@@ -33,3 +33,6 @@ desktop.ini
 .vscode/*
 !.vscode/extensions.json
 *.swp
+
+# Installers copied for local use (published via GitHub Releases)
+/instaladores/

@@ -1,0 +1,44 @@
+name: Bug report
+description: Reportar um problema reproduzível no BURO AI
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por ajudar a melhorar o BURO AI. Não inclua tokens, senhas ou dados privados.
+  - type: textarea
+    id: description
+    attributes:
+      label: Problema
+      description: O que aconteceu?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Como reproduzir
+      description: Passos mínimos para reproduzir o problema.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Comportamento esperado
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versão/commit
+  - type: textarea
+    id: environment
+    attributes:
+      label: Ambiente
+      description: Sistema operacional, CPU, GPU, RAM e runtime relevante.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs relevantes
+      description: Remova credenciais e dados pessoais antes de enviar.
+      render: shell

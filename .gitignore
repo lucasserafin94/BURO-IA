@@ -1,0 +1,52 @@
+# Node / package managers
+node_modules/
+.pnpm-store/
+.npm/
+.yarn/
+
+# Frontend builds
+apps/desktop/dist/
+dist/
+coverage/
+
+# Rust / Tauri
+/target/
+**/target/
+apps/desktop/src-tauri/gen/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local data / databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+.data/
+data/
+
+# Models / generated assets
+models/
+assets/generated/
+downloads/
+
+# Logs
+*.log
+logs/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Tool scratch
+.superpowers/
+.tmp/
+tmp/

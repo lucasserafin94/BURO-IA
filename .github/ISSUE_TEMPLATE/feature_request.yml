@@ -1,0 +1,26 @@
+name: Funcionalidade
+description: Sugira uma melhoria
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Qual problema isso resolve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposta
+  - type: dropdown
+    id: area
+    attributes:
+      label: Área
+      options:
+        - Chat / interface
+        - Modelos / catálogo
+        - Hardware / desempenho
+        - Multimodal (imagem, áudio, visão)
+        - Agentes / ferramentas
+        - Conexões remotas
+        - Outra

@@ -1,0 +1,14 @@
+[workspace]
+members = [
+  "apps/desktop/src-tauri",
+  "crates/buro-core",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

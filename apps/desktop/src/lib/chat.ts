@@ -1,0 +1,73 @@
+import type { QueryClient } from '@tanstack/react-query';
+import type { ChatEvent, Message } from '@buro/shared-types';
+import { api, errorMessage } from './ipc';
+import { useChat } from '../store/ui';
+
+export const qk = {
+  conversations: (q = '') => ['conversations', q] as const,
+  messages: (id: string) => ['messages', id] as const,
+  installed: ['installed-models'] as const,
+  settings: ['settings'] as const,
+  hardware: ['hardware'] as const,
+  runtimes: ['runtimes'] as const,
+  recommendations: (cap: string) => ['recommendations', cap] as const,
+  appInfo: ['app-info'] as const,
+  loaded: ['loaded-models'] as const,
+};
+
+function upsertMessage(list: Message[] | undefined, m: Message): Message[] {
+  const cur = list ?? [];
+  const i = cur.findIndex((x) => x.id === m.id);
+  if (i === -1) return [...cur, m];
+  const next = cur.slice();
+  next[i] = m;
+  return next;
+}
+
+/** Applies one streamed chat event to the caches/stores. */
+export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatEvent) {
+  const chat = useChat.getState();
+  const key = qk.messages(conversationId);
+  switch (e.event) {
+    case 'started':
+      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.userMessage));
+      chat.started(conversationId, e.data.assistantMessageId, e.data.model);
+      void qc.invalidateQueries({ queryKey: ['conversations'] });
+      break;
+    case 'delta':
+      chat.delta(conversationId, e.data.text);
+      break;
+    case 'notice':
+      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      break;
+    case 'finished':
+      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      break;
+    case 'failed':
+      if (e.data.message) {
+        const m = e.data.message;
+        qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, m));
+      }
+      chat.fail(conversationId, e.data.error);
+      break;
+  }
+}
+
+export async function sendChat(
+  qc: QueryClient,
+  conversationId: string,
+  text: string,
+  model: string | null,
+): Promise<void> {
+  const chat = useChat.getState();
+  chat.begin(conversationId, text);
+  try {
+    await api.sendMessage(conversationId, text, model, (e) => applyChatEvent(qc, conversationId, e));
+  } catch (err) {
+    useChat.getState().fail(conversationId, errorMessage(err));
+  } finally {
+    useChat.getState().end(conversationId);
+    await qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+    await qc.invalidateQueries({ queryKey: ['conversations'] });
+  }
+}

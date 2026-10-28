@@ -1,0 +1,172 @@
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { Conversation } from '@buro/shared-types';
+import { api } from '../lib/ipc';
+import { qk } from '../lib/chat';
+import { useUi } from '../store/ui';
+import { Icon, Logo } from './Icon';
+
+function groupLabel(iso: string): string {
+  const d = new Date(iso);
+  const now = new Date();
+  const days = Math.floor((now.setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 86_400_000);
+  if (days <= 0) return 'Hoje';
+  if (days === 1) return 'Ontem';
+  if (days < 7) return 'Últimos 7 dias';
+  return 'Anteriores';
+}
+
+function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
+  const qc = useQueryClient();
+  const setActive = useUi((s) => s.setActiveConversation);
+  const [mode, setMode] = useState<'view' | 'rename' | 'confirm'>('view');
+  const [title, setTitle] = useState(c.title);
+
+  const rename = useMutation({
+    mutationFn: (t: string) => api.renameConversation(c.id, t),
+    onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
+  });
+  const remove = useMutation({
+    mutationFn: () => api.deleteConversation(c.id),
+    onSuccess: () => {
+      if (active) setActive(null);
+      qc.removeQueries({ queryKey: qk.messages(c.id) });
+    },
+    onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
+  });
+
+  if (mode === 'rename') {
+    return (
+      <form
+        className="conv-row editing"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const t = title.trim();
+          if (t) rename.mutate(t);
+          setMode('view');
+        }}
+      >
+        <input
+          autoFocus
+          value={title}
+          maxLength={120}
+          onChange={(e) => setTitle(e.target.value)}
+          onBlur={() => setMode('view')}
+          onKeyDown={(e) => e.key === 'Escape' && setMode('view')}
+          aria-label="Novo título"
+        />
+      </form>
+    );
+  }
+  if (mode === 'confirm') {
+    return (
+      <div className="conv-row confirm">
+        <span>Excluir conversa?</span>
+        <button type="button" className="ghost-btn small danger" onClick={() => remove.mutate()}>
+          Excluir
+        </button>
+        <button type="button" className="ghost-btn small" onClick={() => setMode('view')}>
+          Cancelar
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className={`conv-row${active ? ' active' : ''}`}>
+      <button type="button" className="conv-title" onClick={() => setActive(c.id)} title={c.title}>
+        {c.title}
+      </button>
+      <div className="conv-actions">
+        <button
+          type="button"
+          className="icon-btn tiny"
+          aria-label="Renomear"
+          onClick={() => {
+            setTitle(c.title);
+            setMode('rename');
+          }}
+        >
+          <Icon name="edit" size={14} />
+        </button>
+        <button type="button" className="icon-btn tiny" aria-label="Excluir" onClick={() => setMode('confirm')}>
+          <Icon name="trash" size={14} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function Sidebar() {
+  const qc = useQueryClient();
+  const [query, setQuery] = useState('');
+  const activeId = useUi((s) => s.activeConversationId);
+  const setActive = useUi((s) => s.setActiveConversation);
+  const openSettings = useUi((s) => s.openSettings);
+
+  const { data: conversations = [] } = useQuery({
+    queryKey: qk.conversations(query),
+    queryFn: () => api.listConversations(query),
+  });
+
+  const create = useMutation({
+    mutationFn: api.createConversation,
+    onSuccess: (c) => {
+      setActive(c.id);
+      void qc.invalidateQueries({ queryKey: ['conversations'] });
+    },
+  });
+
+  const groups: [string, Conversation[]][] = [];
+  for (const c of conversations) {
+    const label = groupLabel(c.updatedAt);
+    const g = groups.find(([l]) => l === label);
+    if (g) g[1].push(c);
+    else groups.push([label, [c]]);
+  }
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-head">
+        <div className="brand">
+          <Logo size={26} />
+          <span>BURO</span>
+        </div>
+      </div>
+      <button type="button" className="new-chat" onClick={() => create.mutate()} disabled={create.isPending}>
+        <Icon name="plus" size={16} />
+        Nova conversa
+      </button>
+      <label className="search">
+        <Icon name="search" size={15} />
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Buscar conversas"
+          aria-label="Buscar conversas"
+        />
+      </label>
+      <nav className="conv-list" aria-label="Histórico">
+        {groups.map(([label, items]) => (
+          <div key={label} className="conv-group">
+            <div className="conv-group-label">{label}</div>
+            {items.map((c) => (
+              <ConversationRow key={c.id} c={c} active={c.id === activeId} />
+            ))}
+          </div>
+        ))}
+        {conversations.length === 0 && (
+          <div className="conv-empty">{query ? 'Nada encontrado.' : 'Suas conversas aparecem aqui.'}</div>
+        )}
+      </nav>
+      <div className="sidebar-foot">
+        <button type="button" className="foot-btn" onClick={() => openSettings('general')}>
+          <Icon name="settings" size={16} />
+          Configurações
+        </button>
+        <span className="badge local" title="Tudo roda neste computador">
+          <Icon name="lock" size={12} /> LOCAL
+        </span>
+      </div>
+    </aside>
+  );
+}

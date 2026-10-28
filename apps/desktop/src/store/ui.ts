@@ -1,0 +1,93 @@
+import { create } from 'zustand';
+import type { DownloadState } from '@buro/shared-types';
+
+export type SettingsSection = 'general' | 'models' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
+
+interface UiState {
+  activeConversationId: string | null;
+  settingsOpen: boolean;
+  settingsSection: SettingsSection;
+  setActiveConversation: (id: string | null) => void;
+  openSettings: (section?: SettingsSection) => void;
+  closeSettings: () => void;
+}
+
+export const useUi = create<UiState>((set) => ({
+  activeConversationId: null,
+  settingsOpen: false,
+  settingsSection: 'general',
+  setActiveConversation: (id) => set({ activeConversationId: id }),
+  openSettings: (section) => set((s) => ({ settingsOpen: true, settingsSection: section ?? s.settingsSection })),
+  closeSettings: () => set({ settingsOpen: false }),
+}));
+
+export interface StreamState {
+  /** Text the user sent, shown until the backend confirms the message. */
+  pendingUserText: string | null;
+  assistantId: string | null;
+  model: string | null;
+  text: string;
+  error: string | null;
+}
+
+interface ChatStore {
+  streams: Record<string, StreamState>;
+  begin: (conversationId: string, text: string) => void;
+  started: (conversationId: string, assistantId: string, model: string) => void;
+  delta: (conversationId: string, text: string) => void;
+  fail: (conversationId: string, error: string) => void;
+  end: (conversationId: string) => void;
+  clearError: (conversationId: string) => void;
+}
+
+const empty: StreamState = { pendingUserText: null, assistantId: null, model: null, text: '', error: null };
+
+function without<T>(record: Record<string, T>, key: string): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([k]) => k !== key));
+}
+
+export const useChat = create<ChatStore>((set) => ({
+  streams: {},
+  begin: (cid, text) => set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: text } } })),
+  started: (cid, assistantId, model) =>
+    set((s) => ({
+      streams: { ...s.streams, [cid]: { ...empty, assistantId, model } },
+    })),
+  delta: (cid, text) =>
+    set((s) => {
+      const cur = s.streams[cid];
+      if (!cur) return s;
+      return { streams: { ...s.streams, [cid]: { ...cur, text: cur.text + text } } };
+    }),
+  fail: (cid, error) => set((s) => ({ streams: { ...s.streams, [cid]: { ...(s.streams[cid] ?? empty), error } } })),
+  end: (cid) =>
+    set((s) => {
+      const cur = s.streams[cid];
+      if (!cur) return s;
+      // Keep only an error to show; drop the finished stream.
+      return {
+        streams: cur.error ? { ...s.streams, [cid]: { ...empty, error: cur.error } } : without(s.streams, cid),
+      };
+    }),
+  clearError: (cid) => set((s) => ({ streams: without(s.streams, cid) })),
+}));
+
+interface DownloadStore {
+  byId: Record<string, DownloadState>;
+  upsert: (d: DownloadState) => void;
+  setAll: (list: DownloadState[]) => void;
+}
+
+export const useDownloads = create<DownloadStore>((set) => ({
+  byId: {},
+  upsert: (d) => set((s) => ({ byId: { ...s.byId, [d.id]: d } })),
+  setAll: (list) => set({ byId: Object.fromEntries(list.map((d) => [d.id, d])) }),
+}));
+
+/** Latest download for a model reference, if any. */
+export function selectDownloadFor(byId: Record<string, DownloadState>, modelRef: string | null) {
+  if (!modelRef) return undefined;
+  return Object.values(byId)
+    .filter((d) => d.modelRef === modelRef)
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+}

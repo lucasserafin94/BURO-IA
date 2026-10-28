@@ -1,0 +1,11 @@
+{
+  "name": "buro-ai",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --filter @buro/desktop dev",
+    "build": "pnpm --filter @buro/desktop build",
+    "tauri": "pnpm --filter @buro/desktop tauri",
+    "typecheck": "pnpm --filter @buro/desktop typecheck"
+  }
+}

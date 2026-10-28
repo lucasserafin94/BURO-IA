@@ -1,0 +1,24 @@
+{
+  "name": "buro-ai",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/desktop",
+    "packages/shared-types"
+  ],
+  "scripts": {
+    "dev": "npm run tauri dev -w @buro/desktop",
+    "build": "npm run tauri build -w @buro/desktop",
+    "lint": "npm run lint -w @buro/desktop",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test -w @buro/desktop",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "prettier": "^3.6.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

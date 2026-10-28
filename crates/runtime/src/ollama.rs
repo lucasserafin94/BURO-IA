@@ -1,0 +1,671 @@
+use crate::adapter::*;
+use crate::ndjson::NdjsonDecoder;
+use crate::process::{background_command, find_executable};
+use async_trait::async_trait;
+use buro_core::RuntimeKind;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::json;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434";
+pub const OFFICIAL_REGISTRY: &str = "https://registry.ollama.ai";
+
+/// Adapter for the Ollama HTTP API (<https://docs.ollama.com/api>).
+pub struct OllamaAdapter {
+    endpoint: String,
+    registry: String,
+    client: reqwest::Client,
+    probe: reqwest::Client,
+    child: Mutex<Option<tokio::process::Child>>,
+}
+
+impl OllamaAdapter {
+    /// Uses `OLLAMA_HOST` when set, as the Ollama CLI does.
+    pub fn from_env() -> Self {
+        let endpoint = std::env::var("OLLAMA_HOST")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .map(|h| normalize_host(&h))
+            .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string());
+        Self::new(endpoint)
+    }
+
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+        let probe = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(800))
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap_or_default();
+        Self {
+            endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            registry: OFFICIAL_REGISTRY.to_string(),
+            client,
+            probe,
+            child: Mutex::new(None),
+        }
+    }
+
+    /// Overrides the model registry base URL (tests / mirrors).
+    pub fn with_registry(mut self, registry: impl Into<String>) -> Self {
+        self.registry = registry.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.endpoint, path)
+    }
+
+    fn known_locations() -> Vec<PathBuf> {
+        let mut v = Vec::new();
+        if cfg!(windows) {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+                v.push(
+                    PathBuf::from(local)
+                        .join("Programs")
+                        .join("Ollama")
+                        .join("ollama.exe"),
+                );
+            }
+            v.push(PathBuf::from(r"C:\Program Files\Ollama\ollama.exe"));
+        } else if cfg!(target_os = "macos") {
+            v.push(PathBuf::from(
+                "/Applications/Ollama.app/Contents/Resources/ollama",
+            ));
+            v.push(PathBuf::from("/usr/local/bin/ollama"));
+            v.push(PathBuf::from("/opt/homebrew/bin/ollama"));
+        } else {
+            v.push(PathBuf::from("/usr/local/bin/ollama"));
+            v.push(PathBuf::from("/usr/bin/ollama"));
+        }
+        v
+    }
+
+    async fn version(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct V {
+            version: String,
+        }
+        let resp = self.probe.get(self.url("/api/version")).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<V>().await.ok().map(|v| v.version)
+    }
+
+    /// Download size of a model from the Ollama registry manifest, used to
+    /// verify disk space before a pull. Returns `None` for references the
+    /// registry cannot describe (e.g. `hf.co/...`).
+    pub async fn remote_model_size(&self, reference: &str) -> RuntimeResult<Option<u64>> {
+        let Some((repo, tag)) = split_reference(reference) else {
+            return Ok(None);
+        };
+        #[derive(Deserialize)]
+        struct Layer {
+            size: u64,
+        }
+        #[derive(Deserialize)]
+        struct Manifest {
+            config: Option<Layer>,
+            #[serde(default)]
+            layers: Vec<Layer>,
+        }
+        let url = format!("{}/v2/{repo}/manifests/{tag}", self.registry);
+        let resp = self
+            .client
+            .get(url)
+            .header(
+                "Accept",
+                "application/vnd.docker.distribution.manifest.v2+json",
+            )
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(RuntimeError::ModelNotFound(reference.to_string()));
+        }
+        let manifest: Manifest = resp.error_for_status()?.json().await?;
+        let total = manifest.layers.iter().map(|l| l.size).sum::<u64>()
+            + manifest.config.map(|c| c.size).unwrap_or(0);
+        Ok(Some(total))
+    }
+
+    async fn post_ndjson(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> RuntimeResult<reqwest::Response> {
+        let resp = self
+            .client
+            .post(self.url(path))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    RuntimeError::NotRunning
+                } else {
+                    RuntimeError::Network(e)
+                }
+            })?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let msg = error_message(&text).unwrap_or(text);
+        if status == reqwest::StatusCode::NOT_FOUND {
+            Err(RuntimeError::ModelNotFound(msg))
+        } else {
+            Err(RuntimeError::Remote(format!("{status}: {msg}")))
+        }
+    }
+}
+
+/// `OLLAMA_HOST` accepts `host`, `host:port` or a full URL.
+pub fn normalize_host(h: &str) -> String {
+    let h = h.trim().trim_end_matches('/');
+    let with_scheme = if h.starts_with("http://") || h.starts_with("https://") {
+        h.to_string()
+    } else {
+        format!("http://{h}")
+    };
+    let after_scheme = with_scheme.split("://").nth(1).unwrap_or_default();
+    let host = after_scheme.replace("0.0.0.0", "127.0.0.1");
+    let scheme = with_scheme.split("://").next().unwrap_or("http");
+    if host.contains(':') {
+        format!("{scheme}://{host}")
+    } else {
+        format!("{scheme}://{host}:11434")
+    }
+}
+
+/// `qwen3:8b` → (`library/qwen3`, `8b`); `user/model` → (`user/model`, `latest`).
+pub fn split_reference(reference: &str) -> Option<(String, String)> {
+    let r = reference.trim();
+    if r.is_empty() || r.contains("://") || r.starts_with("hf.co/") || r.contains("huggingface.co")
+    {
+        return None;
+    }
+    let (name, tag) = match r.rsplit_once(':') {
+        Some((n, t)) if !t.contains('/') => (n, t),
+        _ => (r, "latest"),
+    };
+    let repo = if name.contains('/') {
+        name.to_string()
+    } else {
+        format!("library/{name}")
+    };
+    Some((repo, tag.to_string()))
+}
+
+fn error_message(text: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()?
+        .get("error")?
+        .as_str()
+        .map(String::from)
+}
+
+#[derive(Deserialize)]
+struct TagsResponse {
+    #[serde(default)]
+    models: Vec<TagModel>,
+}
+
+#[derive(Deserialize)]
+struct TagModel {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    digest: Option<String>,
+    modified_at: Option<String>,
+    details: Option<TagDetails>,
+}
+
+#[derive(Deserialize)]
+struct TagDetails {
+    family: Option<String>,
+    parameter_size: Option<String>,
+    quantization_level: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PsResponse {
+    #[serde(default)]
+    models: Vec<PsModel>,
+}
+
+#[derive(Deserialize)]
+struct PsModel {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    size_vram: u64,
+    expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatChunk {
+    message: Option<ChunkMessage>,
+    #[serde(default)]
+    done: bool,
+    done_reason: Option<String>,
+    prompt_eval_count: Option<u64>,
+    eval_count: Option<u64>,
+    load_duration: Option<u64>,
+    total_duration: Option<u64>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChunkMessage {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    thinking: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PullLine {
+    status: Option<String>,
+    digest: Option<String>,
+    total: Option<u64>,
+    completed: Option<u64>,
+    error: Option<String>,
+}
+
+fn ns_to_ms(ns: Option<u64>) -> Option<u64> {
+    ns.map(|n| n / 1_000_000)
+}
+
+#[async_trait]
+impl RuntimeAdapter for OllamaAdapter {
+    fn kind(&self) -> RuntimeKind {
+        RuntimeKind::Ollama
+    }
+
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            can_pull: true,
+            can_delete: true,
+            can_stream_chat: true,
+            can_report_memory: true,
+            can_unload: true,
+        }
+    }
+
+    async fn detect(&self) -> RuntimeStatus {
+        let exe = find_executable("ollama", &Self::known_locations());
+        let version = self.version().await;
+        let managed = self.child.lock().await.is_some();
+        RuntimeStatus {
+            kind: RuntimeKind::Ollama,
+            // A reachable server counts as installed even if the binary is
+            // elsewhere (remote OLLAMA_HOST, container, …).
+            installed: exe.is_some() || version.is_some(),
+            running: version.is_some(),
+            version,
+            executable: exe.map(|p| p.display().to_string()),
+            endpoint: self.endpoint.clone(),
+            managed,
+        }
+    }
+
+    fn install_url(&self) -> &'static str {
+        "https://ollama.com/download"
+    }
+
+    async fn start(&self) -> RuntimeResult<()> {
+        if self.health_check().await {
+            return Ok(());
+        }
+        let exe = find_executable("ollama", &Self::known_locations())
+            .ok_or(RuntimeError::NotInstalled)?;
+        let mut guard = self.child.lock().await;
+        if guard.is_none() {
+            let child = background_command(&exe)
+                .arg("serve")
+                .spawn()
+                .map_err(|e| RuntimeError::StartFailed(e.to_string()))?;
+            tracing::info!(exe = %exe.display(), "started ollama serve");
+            *guard = Some(child);
+        }
+        drop(guard);
+        for _ in 0..40 {
+            if self.health_check().await {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(RuntimeError::StartFailed(
+            "server did not become healthy within 10s".into(),
+        ))
+    }
+
+    async fn stop(&self) -> RuntimeResult<()> {
+        // Only stop a server BURO started; never kill the user's own.
+        if let Some(mut child) = self.child.lock().await.take() {
+            child
+                .kill()
+                .await
+                .map_err(|e| RuntimeError::StartFailed(e.to_string()))?;
+            tracing::info!("stopped managed ollama server");
+        }
+        Ok(())
+    }
+
+    async fn health_check(&self) -> bool {
+        self.version().await.is_some()
+    }
+
+    async fn list_models(&self) -> RuntimeResult<Vec<InstalledModel>> {
+        let resp = self
+            .client
+            .get(self.url("/api/tags"))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    RuntimeError::NotRunning
+                } else {
+                    RuntimeError::Network(e)
+                }
+            })?;
+        let tags: TagsResponse = resp.error_for_status()?.json().await?;
+        Ok(tags
+            .models
+            .into_iter()
+            .map(|m| InstalledModel {
+                name: m.name,
+                size: m.size,
+                digest: m.digest,
+                family: m.details.as_ref().and_then(|d| d.family.clone()),
+                parameter_size: m.details.as_ref().and_then(|d| d.parameter_size.clone()),
+                quantization: m
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.quantization_level.clone()),
+                modified_at: m.modified_at,
+            })
+            .collect())
+    }
+
+    async fn loaded_models(&self) -> RuntimeResult<Vec<LoadedModel>> {
+        let resp = self
+            .client
+            .get(self.url("/api/ps"))
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    RuntimeError::NotRunning
+                } else {
+                    RuntimeError::Network(e)
+                }
+            })?;
+        let ps: PsResponse = resp.error_for_status()?.json().await?;
+        Ok(ps
+            .models
+            .into_iter()
+            .map(|m| LoadedModel {
+                name: m.name,
+                size: m.size,
+                size_vram: m.size_vram,
+                expires_at: m.expires_at,
+            })
+            .collect())
+    }
+
+    async fn pull_model(
+        &self,
+        model: &str,
+        on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<()> {
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+            r = self.post_ndjson("/api/pull", json!({ "model": model, "stream": true })) => r?,
+        };
+        let mut stream = resp.bytes_stream();
+        let mut decoder = NdjsonDecoder::new();
+        let mut success = false;
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                next = stream.next() => next,
+            };
+            match chunk {
+                Some(Ok(bytes)) => {
+                    if process_pull_lines(&decoder.push(&bytes), &mut success, on_progress)? {
+                        break;
+                    }
+                }
+                Some(Err(e)) => return Err(RuntimeError::Network(e)),
+                None => {
+                    let rest: Vec<String> = decoder.finish().into_iter().collect();
+                    process_pull_lines(&rest, &mut success, on_progress)?;
+                    break;
+                }
+            }
+        }
+        if success {
+            Ok(())
+        } else {
+            Err(RuntimeError::Protocol(
+                "pull stream ended without success".into(),
+            ))
+        }
+    }
+
+    async fn delete_model(&self, model: &str) -> RuntimeResult<()> {
+        let resp = self
+            .client
+            .delete(self.url("/api/delete"))
+            .json(&json!({ "model": model }))
+            .send()
+            .await?;
+        match resp.status() {
+            s if s.is_success() => Ok(()),
+            reqwest::StatusCode::NOT_FOUND => Err(RuntimeError::ModelNotFound(model.to_string())),
+            s => Err(RuntimeError::Remote(format!(
+                "{s}: {}",
+                resp.text().await.unwrap_or_default()
+            ))),
+        }
+    }
+
+    async fn load_model(&self, model: &str) -> RuntimeResult<()> {
+        let resp = self
+            .post_ndjson(
+                "/api/generate",
+                json!({ "model": model, "keep_alive": "10m", "stream": false }),
+            )
+            .await?;
+        let _ = resp.bytes().await?;
+        Ok(())
+    }
+
+    async fn unload_model(&self, model: &str) -> RuntimeResult<()> {
+        let resp = self
+            .post_ndjson(
+                "/api/generate",
+                json!({ "model": model, "keep_alive": 0, "stream": false }),
+            )
+            .await?;
+        let _ = resp.bytes().await?;
+        Ok(())
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ChatOutcome> {
+        let mut options = serde_json::Map::new();
+        if let Some(t) = request.temperature {
+            options.insert("temperature".into(), json!(t));
+        }
+        if let Some(n) = request.num_ctx {
+            options.insert("num_ctx".into(), json!(n));
+        }
+        let body = json!({
+            "model": request.model,
+            "messages": request.messages,
+            "stream": true,
+            "options": options,
+        });
+        let mut out = ChatOutcome::default();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                out.cancelled = true;
+                return Ok(out);
+            }
+            r = self.post_ndjson("/api/chat", body) => r?,
+        };
+        let mut stream = resp.bytes_stream();
+        let mut decoder = NdjsonDecoder::new();
+        let mut in_thinking = false;
+        let emit = |text: &str, out: &mut ChatOutcome| {
+            out.content.push_str(text);
+            on_delta(text);
+        };
+
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => {
+                    if in_thinking { emit("</think>", &mut out); }
+                    out.cancelled = true;
+                    return Ok(out);
+                }
+                next = stream.next() => next,
+            };
+            let (lines, eof) = match next {
+                Some(Ok(bytes)) => (decoder.push(&bytes), false),
+                Some(Err(e)) => return Err(RuntimeError::Network(e)),
+                None => (decoder.finish().into_iter().collect(), true),
+            };
+            for line in lines {
+                let chunk: ChatChunk = serde_json::from_str(&line)
+                    .map_err(|e| RuntimeError::Protocol(format!("{e}: {line}")))?;
+                if let Some(err) = chunk.error {
+                    return Err(RuntimeError::Remote(err));
+                }
+                if let Some(msg) = chunk.message {
+                    // Thinking models stream reasoning separately; it is
+                    // folded into <think> tags so the UI can collapse it.
+                    if let Some(th) = msg.thinking.filter(|t| !t.is_empty()) {
+                        if !in_thinking {
+                            emit("<think>", &mut out);
+                            in_thinking = true;
+                        }
+                        emit(&th, &mut out);
+                    }
+                    if !msg.content.is_empty() {
+                        if in_thinking {
+                            emit("</think>", &mut out);
+                            in_thinking = false;
+                        }
+                        emit(&msg.content, &mut out);
+                    }
+                }
+                if chunk.done {
+                    if in_thinking {
+                        emit("</think>", &mut out);
+                    }
+                    out.done_reason = chunk.done_reason;
+                    out.prompt_tokens = chunk.prompt_eval_count;
+                    out.completion_tokens = chunk.eval_count;
+                    out.load_duration_ms = ns_to_ms(chunk.load_duration);
+                    out.total_duration_ms = ns_to_ms(chunk.total_duration);
+                    return Ok(out);
+                }
+            }
+            if eof {
+                return Err(RuntimeError::Protocol(
+                    "chat stream ended before done".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// Processes pull status lines. Returns true when the stream is finished.
+fn process_pull_lines(
+    lines: &[String],
+    success: &mut bool,
+    on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+) -> RuntimeResult<bool> {
+    for line in lines {
+        let p: PullLine = serde_json::from_str(line)
+            .map_err(|e| RuntimeError::Protocol(format!("{e}: {line}")))?;
+        if let Some(err) = p.error {
+            return Err(
+                if err.contains("file does not exist") || err.contains("not found") {
+                    RuntimeError::ModelNotFound(err)
+                } else {
+                    RuntimeError::Remote(err)
+                },
+            );
+        }
+        let status = p.status.unwrap_or_default();
+        if status == "success" {
+            *success = true;
+        }
+        on_progress(PullProgress {
+            status,
+            digest: p.digest,
+            total: p.total,
+            completed: p.completed,
+        });
+        if *success {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_normalization() {
+        assert_eq!(normalize_host("0.0.0.0"), "http://127.0.0.1:11434");
+        assert_eq!(normalize_host("localhost:8080"), "http://localhost:8080");
+        assert_eq!(
+            normalize_host("https://gpu-box:11434/"),
+            "https://gpu-box:11434"
+        );
+    }
+
+    #[test]
+    fn reference_splitting() {
+        assert_eq!(
+            split_reference("qwen3:8b"),
+            Some(("library/qwen3".into(), "8b".into()))
+        );
+        assert_eq!(
+            split_reference("llama3"),
+            Some(("library/llama3".into(), "latest".into()))
+        );
+        assert_eq!(
+            split_reference("user/model:q4"),
+            Some(("user/model".into(), "q4".into()))
+        );
+        assert_eq!(split_reference("hf.co/org/repo:Q4_K_M"), None);
+    }
+}

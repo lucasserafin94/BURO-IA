@@ -1,0 +1,41 @@
+name: Feature request
+description: Propor uma melhoria ou nova capacidade para o BURO AI
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema do usuário
+      description: Qual necessidade real esta feature resolve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposta
+      description: Descreva o comportamento esperado sem assumir uma implementação específica.
+    validations:
+      required: true
+  - type: dropdown
+    id: capability
+    attributes:
+      label: Área
+      options:
+        - Chat
+        - Hardware
+        - Modelos
+        - Áudio
+        - Imagem/Visão
+        - Agentes/Tools
+        - Conexões
+        - Segurança/Privacidade
+        - Desktop/UI
+        - Outra
+    validations:
+      required: true
+  - type: textarea
+    id: risks
+    attributes:
+      label: Riscos ou trade-offs
+      description: Segurança, privacidade, performance, compatibilidade ou complexidade relevantes.

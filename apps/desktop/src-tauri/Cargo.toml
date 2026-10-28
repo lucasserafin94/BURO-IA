@@ -1,0 +1,16 @@
+[package]
+name = "buro-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[dependencies]
+buro-core = { path = "../../../crates/buro-core" }
+tauri = { version = "2.12.5" }
+
+[build-dependencies]
+tauri-build = { version = "2.7.4" }
+
+[lints]
+workspace = true

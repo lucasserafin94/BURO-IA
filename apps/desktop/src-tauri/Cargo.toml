@@ -14,7 +14,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+buro-agent.workspace = true
 buro-capability-router.workspace = true
+buro-permissions.workspace = true
 buro-conversations.workspace = true
 buro-core.workspace = true
 buro-hardware.workspace = true

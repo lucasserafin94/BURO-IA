@@ -86,6 +86,8 @@ export const api = {
   attachFiles: (paths: string[]) => invoke<StagedAttachment[]>('attach_files', { paths }),
   removeAttachment: (id: string) => invoke<null>('remove_attachment', { id }),
   saveTextFile: (path: string, content: string) => invoke<null>('save_text_file', { path, content }),
+  respondApproval: (approvalId: string, answer: 'once' | 'conversation' | 'deny') =>
+    invoke<boolean>('respond_approval', { approvalId, answer }),
   stopGeneration: (conversationId: string) => invoke<boolean>('stop_generation', { conversationId }),
   getContextUsage: (conversationId: string | null, model: string | null) =>
     invoke<ContextUsage>('get_context_usage', { conversationId, model }),

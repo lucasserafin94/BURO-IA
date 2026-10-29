@@ -35,7 +35,11 @@ pub async fn worker(app: AppHandle, mut rx: UnboundedReceiver<String>) {
                 crate::image::resume_pending(app.clone(), media).await;
             }
         }
-        for cap in [Capability::Vision, Capability::SpeechToText] {
+        for cap in [
+            Capability::Vision,
+            Capability::SpeechToText,
+            Capability::Tools,
+        ] {
             if caps.contains(&cap) {
                 crate::commands::chat::resume_chat_pending(app.clone(), cap).await;
             }

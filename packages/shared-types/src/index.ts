@@ -324,6 +324,7 @@ export type MessageMeta =
       freedModels?: string[];
       error?: string;
     }
+  | { type: 'agent'; status: 'running' | 'done' | 'cancelled' | 'failed'; steps: AgentStep[]; durationMs?: number; error?: string }
   | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
   | { type: 'attachments'; items: StagedAttachment[] }
   | {
@@ -402,7 +403,33 @@ export type ChatEvent =
   | {
       event: 'progress';
       data: { messageId: string; label: string; current: number | null; total: number | null };
-    };
+    }
+  | { event: 'agent'; data: { messageId: string; event: AgentEvent } };
+
+export interface ApprovalRequest {
+  approvalId: string;
+  permission: string;
+  risk: 'READ_ONLY' | 'SAFE_ACTION' | 'WRITE' | 'DESTRUCTIVE' | 'PRIVILEGED';
+  target: string;
+  summary: string;
+  canAllowConversation: boolean;
+}
+
+export type AgentEvent =
+  | { kind: 'stepStarted'; stepId: string; tool: string; summary: string }
+  | { kind: 'stepCompleted'; stepId: string; ok: boolean; summary: string; detail: string }
+  | ({ kind: 'approvalRequired' } & ApprovalRequest)
+  | { kind: 'approvalResolved'; approvalId: string; allowed: boolean }
+  | { kind: 'textReset' };
+
+export interface AgentStep {
+  stepId: string;
+  tool: string;
+  summary: string;
+  ok?: boolean;
+  detail?: string;
+  decision?: string;
+}
 
 export interface ChatEventEnvelope {
   conversationId: string;

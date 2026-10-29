@@ -76,7 +76,11 @@ async fn main() {
     );
 
     let video = spec.extra_args.iter().any(|a| a == "vid_gen");
-    let out = root.join(if video { "e2e-test.webm" } else { "e2e-test.png" });
+    let out = root.join(if video {
+        "e2e-test.webm"
+    } else {
+        "e2e-test.png"
+    });
     let req = GenerateRequest {
         prompt: "A cute small puppy barking happily in a sunny garden, photorealistic, shallow depth of field".into(),
         negative_prompt: None,

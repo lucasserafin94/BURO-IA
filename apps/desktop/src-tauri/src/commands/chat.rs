@@ -78,6 +78,11 @@ pub enum ChatEvent {
         current: Option<u32>,
         total: Option<u32>,
     },
+    /// Agent activity (tool steps, approval requests) of a message.
+    Agent {
+        message_id: String,
+        event: buro_agent::AgentEvent,
+    },
 }
 
 pub fn capability_label(c: Capability) -> &'static str {
@@ -153,8 +158,9 @@ pub fn system_prompt_for(internet: bool) -> String {
          automaticamente com o modelo especializado (e o instala sozinho se faltar). Se um \
          pedido de imagem ou vídeo chegar até você, diga que pode criar e peça para o usuário \
          pedir com \"crie uma imagem de…\" ou \"crie um vídeo de…\". Quando não souber algo \
-         ou não tiver certeza, diga isso com clareza em vez de inventar. Você não tem acesso aos arquivos do usuário \
-         além dos anexados. {web} Data de hoje: {}.",
+         ou não tiver certeza, diga isso com clareza em vez de inventar. Quando o usuário pede para mexer no \
+         computador (arquivos, pastas, terminal, sites), o BURO usa o modo agente, que pede \
+         confirmação antes de alterar algo; fora dele, você só vê os arquivos anexados. {web} Data de hoje: {}.",
         chrono::Local::now().format("%Y-%m-%d")
     )
 }
@@ -386,6 +392,7 @@ async fn offer_install(
     let label = match capability {
         Capability::ImageGeneration => "criar imagens",
         Capability::VideoGeneration => "criar vídeos",
+        Capability::Tools => "agir no seu computador",
         Capability::Vision => "entender imagens",
         Capability::SpeechToText => "entender áudio",
         other => capability_label(other),
@@ -610,6 +617,52 @@ pub async fn orchestrate(
         return res;
     }
 
+    // Tasks on the computer or in the browser go to the agent, which needs
+    // a model that supports function calling.
+    if matches!(exec_plan.intent, Intent::ComputerTask | Intent::BrowserTask) {
+        let Some(chosen) =
+            crate::agent::pick_tools_model(state, &settings, model.as_deref(), &installed).await
+        else {
+            if !installed.iter().any(|m| m.runtime == RuntimeKind::Ollama) {
+                let m = state.store()?.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    "Nenhum modelo de conversa está instalado ainda. Abra **Configurações → Modelos** para instalar o modelo recomendado para o seu computador.",
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+                return Ok(());
+            }
+            let notice = offer_install(
+                app,
+                state,
+                &conversation_id,
+                &user_message,
+                &text,
+                Capability::Tools,
+                &settings,
+            )
+            .await?;
+            send(ChatEvent::Notice { message: notice });
+            return Ok(());
+        };
+        let Some(num_gpu) =
+            memory_gate(state, &chosen, &conversation_id, &user_message, send).await?
+        else {
+            return Ok(());
+        };
+        return crate::agent::run(
+            state,
+            &conversation_id,
+            user_message,
+            &exec_plan,
+            chosen,
+            num_gpu,
+            send,
+        )
+        .await;
+    }
+
     let web_only_missing = exec_plan.intent == Intent::CurrentInformation
         && exec_plan.missing == vec![Capability::WebSearch];
     if !exec_plan.missing.is_empty() && !web_only_missing {
@@ -672,24 +725,10 @@ pub async fn orchestrate(
     let adapter = state.adapter(chosen.runtime)?;
 
     // Memory connector: does the model fit in VRAM? Ask before using RAM.
-    let num_gpu =
-        match crate::memory::decide(state, &chosen, &conversation_id, &user_message).await? {
-            crate::memory::Decision::Run(n) => n,
-            crate::memory::Decision::Asked(notice) => {
-                send(ChatEvent::Notice { message: *notice });
-                return Ok(());
-            }
-            crate::memory::Decision::Refused(reason) => {
-                let m = state.store()?.add_message(
-                    &conversation_id,
-                    Role::Notice,
-                    &reason,
-                    MessageStatus::Complete,
-                )?;
-                send(ChatEvent::Notice { message: m });
-                return Ok(());
-            }
-        };
+    let Some(num_gpu) = memory_gate(state, &chosen, &conversation_id, &user_message, send).await?
+    else {
+        return Ok(());
+    };
 
     // 4. Assistant placeholder + generation token.
     let assistant = state.store()?.add_message(
@@ -979,6 +1018,34 @@ pub async fn orchestrate(
         }
     }
     Ok(())
+}
+
+/// Memory connector gate. `None` when the request was parked (the user is
+/// asked whether to use RAM) or refused; otherwise the GPU layers to use.
+async fn memory_gate(
+    state: &AppState,
+    chosen: &RuntimeModel,
+    conversation_id: &str,
+    user_message: &Message,
+    send: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<Option<Option<u32>>> {
+    match crate::memory::decide(state, chosen, conversation_id, user_message).await? {
+        crate::memory::Decision::Run(n) => Ok(Some(n)),
+        crate::memory::Decision::Asked(notice) => {
+            send(ChatEvent::Notice { message: *notice });
+            Ok(None)
+        }
+        crate::memory::Decision::Refused(reason) => {
+            let m = state.store()?.add_message(
+                conversation_id,
+                Role::Notice,
+                &reason,
+                MessageStatus::Complete,
+            )?;
+            send(ChatEvent::Notice { message: m });
+            Ok(None)
+        }
+    }
 }
 
 /// Resumes requests that were waiting for `capability` (vision, voice).

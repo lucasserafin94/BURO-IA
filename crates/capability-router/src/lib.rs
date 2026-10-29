@@ -208,6 +208,31 @@ const COMPUTER: &[&str] = &[
     "click on",
     "abra o programa",
     "open the app",
+    "na pasta",
+    "da pasta",
+    "nesta pasta",
+    "meus arquivos",
+    "minha pasta",
+    "area de trabalho",
+    "pasta downloads",
+    "pasta de downloads",
+    "pasta documentos",
+    "no terminal",
+    "no powershell",
+    "rode o comando",
+    "execute o comando",
+    "rode este comando",
+    "organize os arquivos",
+    "liste os arquivos",
+    "apague o arquivo",
+    "exclua o arquivo",
+    "crie um arquivo",
+    "crie uma pasta",
+    "salve um arquivo",
+    "renomeie",
+    "in my folder",
+    "my files",
+    "run the command",
 ];
 const CODING: &[&str] = &[
     "codigo",
@@ -455,6 +480,13 @@ mod tests {
             plan_for("clique em salvar no meu computador", &[]).intent,
             Intent::ComputerTask
         );
+        for m in [
+            "liste os arquivos da pasta Downloads",
+            "crie uma pasta chamada Projetos na área de trabalho",
+            "rode o comando ipconfig",
+        ] {
+            assert_eq!(plan_for(m, &[]).intent, Intent::ComputerTask, "{m}");
+        }
     }
 
     #[test]

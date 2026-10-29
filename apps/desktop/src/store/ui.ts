@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { DownloadState, StagedAttachment } from '@buro/shared-types';
+import type { DownloadState, StagedAttachment, AgentEvent, AgentStep, ApprovalRequest } from '@buro/shared-types';
 
 export type SettingsSection = 'general' | 'models' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
 
@@ -65,6 +65,10 @@ export interface StreamState {
   runtime: string | null;
   /** What an `sdCpp` run produces. */
   media: 'image' | 'video' | null;
+  /** Agent tool steps of the running message. */
+  steps: AgentStep[];
+  /** Action waiting for the user's confirmation. */
+  approval: ApprovalRequest | null;
   /** Step of a long-running message (image generation). */
   progress: { label: string; current: number | null; total: number | null } | null;
 }
@@ -84,6 +88,7 @@ interface ChatStore {
   fail: (conversationId: string, error: string) => void;
   end: (conversationId: string) => void;
   clearError: (conversationId: string) => void;
+  agent: (conversationId: string, e: AgentEvent) => void;
 }
 
 const empty: StreamState = {
@@ -96,6 +101,8 @@ const empty: StreamState = {
   startedAt: null,
   runtime: null,
   media: null,
+  steps: [],
+  approval: null,
 };
 
 function without<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -138,6 +145,46 @@ export const useChat = create<ChatStore>((set) => ({
       };
     }),
   clearError: (cid) => set((s) => ({ streams: without(s.streams, cid) })),
+  agent: (cid, e) =>
+    set((s) => {
+      const cur = s.streams[cid];
+      if (!cur) return s;
+      let next = cur;
+      switch (e.kind) {
+        case 'stepStarted':
+          next = { ...cur, steps: [...cur.steps, { stepId: e.stepId, tool: e.tool, summary: e.summary }] };
+          break;
+        case 'stepCompleted':
+          next = {
+            ...cur,
+            steps: cur.steps.map((st) =>
+              st.stepId === e.stepId ? { ...st, ok: e.ok, summary: e.summary, detail: e.detail } : st,
+            ),
+          };
+          break;
+        case 'approvalRequired': {
+          next = {
+            ...cur,
+            approval: {
+              approvalId: e.approvalId,
+              permission: e.permission,
+              risk: e.risk,
+              target: e.target,
+              summary: e.summary,
+              canAllowConversation: e.canAllowConversation,
+            },
+          };
+          break;
+        }
+        case 'approvalResolved':
+          next = { ...cur, approval: null };
+          break;
+        case 'textReset':
+          next = { ...cur, text: '' };
+          break;
+      }
+      return { streams: { ...s.streams, [cid]: next } };
+    }),
 }));
 
 interface DownloadStore {

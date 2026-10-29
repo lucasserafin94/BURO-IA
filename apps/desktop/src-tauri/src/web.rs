@@ -84,7 +84,7 @@ async fn search_query(state: &AppState, settings: &AppSettings, text: &str) -> S
     }
 }
 
-fn providers(settings: &AppSettings) -> Vec<Box<dyn SearchProvider>> {
+pub fn providers(settings: &AppSettings) -> Vec<Box<dyn SearchProvider>> {
     let mut v: Vec<Box<dyn SearchProvider>> = Vec::new();
     if let Some(url) = settings
         .searxng_url

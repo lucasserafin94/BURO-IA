@@ -66,6 +66,9 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
       void qc.invalidateQueries({ queryKey: ['outputs'] });
       break;
+    case 'agent':
+      chat.agent(conversationId, e.data.event);
+      break;
     case 'progress':
       chat.progress(conversationId, e.data.label, e.data.current, e.data.total);
       break;

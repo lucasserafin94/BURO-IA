@@ -40,6 +40,10 @@ pub struct AppState {
     pub installed_tx: tokio::sync::mpsc::UnboundedSender<String>,
     /// Files picked in the composer, not yet bound to a message.
     pub staged: Mutex<HashMap<String, crate::attachments::StagedAttachment>>,
+    /// Gate for every agent action.
+    pub permissions: Mutex<buro_permissions::PermissionsEngine>,
+    /// Approval cards waiting for the user's answer, by approval id.
+    pub approvals: crate::agent::PendingApprovals,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -51,16 +55,33 @@ pub struct RuntimeModel {
 
 /// Capabilities BURO can execute end-to-end in this build. Others are routed
 /// and reported, but marked as not implemented.
-pub const IMPLEMENTED: [Capability; 8] = [
+pub const IMPLEMENTED: [Capability; 10] = [
     Capability::Chat,
     Capability::Reasoning,
     Capability::Coding,
     Capability::Tools,
     Capability::ImageGeneration,
     Capability::VideoGeneration,
+    Capability::ComputerUse,
+    Capability::BrowserAgent,
     Capability::WebSearch,
     Capability::SpeechToText,
 ];
+
+/// Reading files is allowed without asking (system and credential folders
+/// stay blocked by the agent's path policy); everything else asks.
+fn default_permissions() -> buro_permissions::PermissionsEngine {
+    let mut p = buro_permissions::PermissionsEngine::new();
+    let _ = p.grant(
+        &buro_permissions::PermissionRequest {
+            permission: buro_permissions::Permission::FilesystemRead,
+            conversation_id: None,
+            target: String::new(),
+        },
+        buro_permissions::GrantScope::Always,
+    );
+    p
+}
 
 impl AppState {
     pub fn new(
@@ -87,6 +108,8 @@ impl AppState {
             downloads: DownloadManager::new(),
             generations: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
+            permissions: Mutex::new(default_permissions()),
+            approvals: Default::default(),
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))

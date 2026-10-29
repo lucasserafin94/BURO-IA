@@ -8,6 +8,51 @@ import type { StreamState } from '../store/ui';
 import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
 import { formatDuration } from '../lib/format';
+import { api } from '../lib/ipc';
+import type { AgentStep, ApprovalRequest } from '@buro/shared-types';
+
+function AgentSteps({ steps }: { steps: AgentStep[] }) {
+  if (steps.length === 0) return null;
+  return (
+    <ol className="agent-steps">
+      {steps.map((s) => (
+        <li key={s.stepId} className={s.ok === undefined ? 'running' : s.ok ? 'ok' : 'failed'} title={s.detail}>
+          <Icon name={s.ok === undefined ? 'chevronRight' : s.ok ? 'check' : 'info'} size={13} />
+          <span>{s.summary}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function ApprovalCard({ req }: { req: ApprovalRequest }) {
+  const [busy, setBusy] = useState(false);
+  const answer = (a: 'once' | 'conversation' | 'deny') => {
+    setBusy(true);
+    void api.respondApproval(req.approvalId, a);
+  };
+  const danger = req.risk === 'DESTRUCTIVE' || req.risk === 'PRIVILEGED';
+  return (
+    <div className={`approval-card${danger ? ' danger' : ''}`} role="alertdialog" aria-label="Confirmar ação">
+      <div className="approval-title">{danger ? 'Confirme esta ação' : 'Posso fazer isto?'}</div>
+      <div>{req.summary}</div>
+      <code className="approval-target">{req.target}</code>
+      <div className="approval-actions">
+        <button type="button" className="primary-btn small" disabled={busy} onClick={() => answer('once')}>
+          Autorizar
+        </button>
+        {req.canAllowConversation && (
+          <button type="button" className="ghost-btn small" disabled={busy} onClick={() => answer('conversation')}>
+            Autorizar nesta conversa
+          </button>
+        )}
+        <button type="button" className="ghost-btn small" disabled={busy} onClick={() => answer('deny')}>
+          Negar
+        </button>
+      </div>
+    </div>
+  );
+}
 
 interface Props {
   message: Message;
@@ -129,6 +174,12 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
   const { thinking, answer, thinkingOpen } = splitThinking(content);
   return (
     <div className="msg assistant">
+      {streaming && stream ? (
+        <AgentSteps steps={stream.steps} />
+      ) : (
+        meta?.type === 'agent' && <AgentSteps steps={meta.steps} />
+      )}
+      {streaming && stream?.approval && <ApprovalCard req={stream.approval} />}
       {(!streaming || answer) && <Thinking text={thinking} open={false} />}
       {streaming && !answer && (
         <Activity

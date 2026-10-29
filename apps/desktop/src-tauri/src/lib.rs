@@ -1,6 +1,7 @@
 //! BURO AI desktop shell. This crate only wires subsystems together and
 //! exposes typed commands; domain logic lives in `crates/*`.
 
+mod agent;
 mod attachments;
 mod commands;
 mod error;
@@ -106,6 +107,7 @@ pub fn run() {
             speech::get_speech_status,
             speech::prepare_speech,
             speech::transcribe_audio,
+            agent::respond_approval,
         ])
         .build(tauri::generate_context!());
 

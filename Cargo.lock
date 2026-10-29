@@ -443,6 +443,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "buro-agent",
  "buro-capability-router",
  "buro-conversations",
  "buro-core",
@@ -450,6 +451,7 @@ dependencies = [
  "buro-image",
  "buro-model-manager",
  "buro-model-registry",
+ "buro-permissions",
  "buro-recommendation",
  "buro-runtime",
  "buro-speech",

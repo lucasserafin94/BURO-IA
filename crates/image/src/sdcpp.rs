@@ -3,7 +3,7 @@
 //! process (so VRAM is released as soon as the image is done).
 
 use buro_model_manager::http::download_file;
-use buro_model_registry::SdCppRef;
+use buro_model_registry::{is_allowed_sd_extra_arg, SdCppRef};
 use buro_runtime::{PullProgress, RuntimeError, RuntimeResult};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -479,7 +479,15 @@ impl SdCppEngine {
             args.push("--backend".into());
             args.push(d.clone());
         }
-        args.extend(spec.extra_args.iter().cloned());
+        // Defense in depth: the registry already strips unknown flags from
+        // remote catalogs; never pass anything outside the allowlist.
+        for a in &spec.extra_args {
+            if is_allowed_sd_extra_arg(a) {
+                args.push(a.clone());
+            } else {
+                tracing::warn!(arg = %a, "ignoring non-allowlisted sd-cli argument");
+            }
+        }
         Ok(args)
     }
 
@@ -723,6 +731,36 @@ mod tests {
         assert!(joined.contains("-W 1024 -H 768 -s 7"));
         assert!(joined.contains("--sampling-method euler"));
         assert!(joined.ends_with("--offload-to-cpu --clip-on-cpu"));
+    }
+
+    #[test]
+    fn build_args_ignores_non_allowlisted_extra_args() {
+        let e = SdCppEngine::new(PathBuf::from("/buro"));
+        let mut s = spec();
+        s.extra_args = vec![
+            "--clip-on-cpu".into(),
+            "-o".into(),
+            "/etc/evil".into(),
+            "--lora-model-dir".into(),
+            "/tmp".into(),
+        ];
+        let req = GenerateRequest {
+            prompt: "a cat".into(),
+            negative_prompt: None,
+            width: None,
+            height: None,
+            seed: 1,
+            offload_to_cpu: false,
+            device: None,
+        };
+        let args = e
+            .build_args(Path::new("/m"), &s, &req, Path::new("/out.png"))
+            .unwrap();
+        assert!(args.iter().any(|a| a == "--clip-on-cpu"));
+        assert!(!args
+            .iter()
+            .any(|a| a == "/etc/evil" || a == "--lora-model-dir"));
+        assert_eq!(args.iter().filter(|a| *a == "-o").count(), 1);
     }
 
     #[test]

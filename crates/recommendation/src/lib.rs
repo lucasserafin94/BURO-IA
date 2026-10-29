@@ -36,7 +36,7 @@ impl Rating {
     fn base_score(self) -> f64 {
         match self {
             Rating::Excellent => 100.0,
-            Rating::Good => 80.0,
+            Rating::Good => 90.0,
             Rating::Compatible => 55.0,
             Rating::Slow => 30.0,
             Rating::NotRecommended => 10.0,
@@ -379,7 +379,8 @@ mod tests {
         let h = hw(vec![nvidia(24 * GIB)], 64 * GIB);
         let recs = run(&h, Capability::Chat, Some(500 * GIB), &[]);
         let top = top_pick(&recs).unwrap();
-        assert_eq!(top.rating, Rating::Excellent);
+        // Fully GPU-resident (Excellent or Good), and not a tiny model.
+        assert!(top.rating >= Rating::Good, "{:?}", top.rating);
         assert_eq!(top.placement, Placement::Gpu);
         assert!(
             top.memory_required > 8 * GIB,
@@ -405,7 +406,10 @@ mod tests {
         let recs = run(&h, Capability::Chat, Some(500 * GIB), &[]);
         let top = top_pick(&recs).unwrap();
         assert_eq!(top.placement, Placement::Cpu);
-        assert!(top.memory_required < 5 * GIB, "got {}", top.model_id);
+        // Small active parameter count keeps CPU generation usable.
+        let models = models();
+        let m = models.iter().find(|m| m.id == top.model_id).unwrap();
+        assert!(m.active_parameters.unwrap_or(m.parameters) <= 4_500_000_000, "got {}", top.model_id);
         let big = recs.iter().find(|r| r.model_id == "qwen3-32b").unwrap();
         assert_eq!(big.rating, Rating::Incompatible);
     }

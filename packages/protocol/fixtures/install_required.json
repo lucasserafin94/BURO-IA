@@ -1,0 +1,31 @@
+{
+  "v": 1,
+  "messageId": "m-1",
+  "deviceId": "dev_1",
+  "hostId": "host_1",
+  "conversationId": "c-1",
+  "turnId": "t-2",
+  "seq": 50,
+  "ts": "2026-10-29T12:00:00Z",
+  "type": "InstallRequired",
+  "payload": {
+    "pendingId": "p-1",
+    "capability": "IMAGE_GENERATION",
+    "message": {
+      "id": "n-1",
+      "role": "notice",
+      "content": "Para criar imagens preciso de um modelo.",
+      "status": "complete",
+      "createdAt": "2026-10-29T12:00:00Z"
+    },
+    "options": [
+      {
+        "installRef": "sdcpp:z-image-turbo/q4_k",
+        "modelName": "Z-Image Turbo",
+        "rating": "excellent",
+        "downloadSize": 6696835812,
+        "recommended": true
+      }
+    ]
+  }
+}

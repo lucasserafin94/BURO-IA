@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "messageId": "m-1",
+  "deviceId": "dev_1",
+  "hostId": "host_1",
+  "ts": "2026-10-29T12:00:00Z",
+  "type": "Welcome",
+  "payload": {
+    "version": 1,
+    "host": {
+      "hostName": "Notebook-Lucas",
+      "appVersion": "0.2.0",
+      "capabilities": ["CHAT", "IMAGE_GENERATION"],
+      "activeTurns": 0
+    }
+  }
+}

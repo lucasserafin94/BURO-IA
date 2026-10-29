@@ -620,6 +620,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "buro-remote-protocol"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "buro-runtime"
 version = "0.2.0"
 dependencies = [

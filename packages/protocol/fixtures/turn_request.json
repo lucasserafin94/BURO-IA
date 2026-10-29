@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "messageId": "m-1",
+  "deviceId": "dev_1",
+  "hostId": "host_1",
+  "ts": "2026-10-29T12:00:00Z",
+  "type": "TurnRequest",
+  "payload": {
+    "clientTurnId": "ct-1",
+    "conversationId": "c-1",
+    "text": "Olá",
+    "attachments": [
+      {
+        "uploadId": "u-1",
+        "name": "foto.jpg",
+        "kind": "image",
+        "size": 1024
+      }
+    ]
+  }
+}

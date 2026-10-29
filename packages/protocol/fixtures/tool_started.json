@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "messageId": "m-1",
+  "deviceId": "dev_1",
+  "hostId": "host_1",
+  "conversationId": "c-1",
+  "turnId": "t-3",
+  "seq": 55,
+  "ts": "2026-10-29T12:00:00Z",
+  "type": "ToolStarted",
+  "payload": {
+    "stepId": "s-1",
+    "tool": "browser",
+    "summary": "Abrindo página da NVIDIA…"
+  }
+}

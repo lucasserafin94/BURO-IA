@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "messageId": "m-1",
+  "deviceId": "dev_1",
+  "hostId": "host_1",
+  "conversationId": "c-1",
+  "turnId": "t-1",
+  "seq": 42,
+  "ts": "2026-10-29T12:00:00Z",
+  "type": "MessageDelta",
+  "payload": {
+    "messageId": "a-m",
+    "text": "Oi"
+  }
+}

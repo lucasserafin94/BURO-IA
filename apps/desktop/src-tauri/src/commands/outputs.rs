@@ -89,6 +89,7 @@ fn mime_for(path: &Path) -> Option<&'static str> {
         Some("png") => Some("image/png"),
         Some("jpg") | Some("jpeg") => Some("image/jpeg"),
         Some("webp") => Some("image/webp"),
+        Some("webm") => Some("video/webm"),
         _ => None,
     }
 }
@@ -100,10 +101,10 @@ pub fn get_asset_data(state: State<'_, AppState>, id: String) -> CmdResult<Strin
     let path = existing_path(&state, &id)?;
     let p = Path::new(&path);
     let mime =
-        mime_for(p).ok_or_else(|| CommandError::invalid("Este arquivo não é uma imagem."))?;
+        mime_for(p).ok_or_else(|| CommandError::invalid("Este arquivo não pode ser exibido."))?;
     let len = std::fs::metadata(p)?.len();
     if len > MAX_INLINE_BYTES {
-        return Err(CommandError::invalid("Imagem grande demais para exibir."));
+        return Err(CommandError::invalid("Arquivo grande demais para exibir."));
     }
     let bytes = std::fs::read(p)?;
     Ok(format!(

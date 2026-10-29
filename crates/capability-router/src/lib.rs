@@ -127,7 +127,26 @@ const IMAGE_NOUNS: &[&str] = &[
     "retrato",
     "poster",
 ];
-const VIDEO_NOUNS: &[&str] = &["video", "animacao", "animation", "clip "];
+const VIDEO_NOUNS: &[&str] = &[
+    "video",
+    "videio",
+    "vidio",
+    "viedo",
+    "animacao",
+    "animation",
+    "clip ",
+    "clipe",
+    "gif animado",
+];
+/// Asking for a video without a creation verb ("quero um vídeo de…").
+const VIDEO_REQUEST: &[&str] = &[
+    "quero um video",
+    "um video de",
+    "um video com",
+    "video curto",
+    "a video of",
+    "make me a video",
+];
 const SPEECH_OUT: &[&str] = &[
     "leia em voz alta",
     "fale isso",
@@ -237,7 +256,7 @@ pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
     if has_audio && t.trim().is_empty() {
         return Intent::AudioTranscription;
     }
-    if creating && any(&t, VIDEO_NOUNS) {
+    if (creating && any(&t, VIDEO_NOUNS)) || any(&t, VIDEO_REQUEST) {
         return Intent::VideoGeneration;
     }
     if creating && any(&t, IMAGE_NOUNS) {
@@ -408,6 +427,22 @@ mod tests {
             vec![Capability::WebSearch, Capability::Chat]
         );
         assert_eq!(p.missing, vec![Capability::WebSearch]);
+    }
+
+    #[test]
+    fn video_requests_with_typos_and_without_verbs() {
+        for m in [
+            "gere videio de um cachorrinh",
+            "crie um vídeo de um gato pulando",
+            "quero um video de um carro na chuva",
+            "make a video of a dog",
+        ] {
+            assert_eq!(plan_for(m, &[]).intent, Intent::VideoGeneration, "{m}");
+        }
+        assert_ne!(
+            plan_for("qual o melhor editor de video?", &[]).intent,
+            Intent::VideoGeneration
+        );
     }
 
     #[test]

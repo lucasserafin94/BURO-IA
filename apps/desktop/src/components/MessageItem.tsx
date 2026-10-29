@@ -97,7 +97,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
   if (meta?.type === 'installRequired') {
     return <InstallCard message={message} meta={meta} />;
   }
-  if (meta?.type === 'image') {
+  if (meta?.type === 'image' || meta?.type === 'video') {
     return <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
   }
   if (message.role === 'user') {

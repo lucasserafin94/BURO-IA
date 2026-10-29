@@ -1643,7 +1643,8 @@ h3 {
   border: 1px solid var(--border);
   background: var(--bg-sunken);
 }
-.image-frame img {
+.image-frame img,
+.image-frame video {
   display: block;
   width: 100%;
   height: auto;

@@ -241,7 +241,7 @@ export function ChatView() {
                   status: 'streaming',
                   createdAt: new Date().toISOString(),
                   execution: null,
-                  meta: stream.runtime === 'sdCpp' ? { type: 'image', status: 'generating' } : null,
+                  meta: stream.media ? { type: stream.media, status: 'generating' } : null,
                 }}
                 liveText={stream.text}
                 streaming

@@ -471,7 +471,12 @@ mod tests {
             let m = models.iter().find(|m| m.id == r.model_id).unwrap();
             assert!(m.has(Capability::Vision));
         }
-        assert!(run(&h, Capability::VideoGeneration, None, &[]).is_empty());
+        assert!(run(&h, Capability::VideoGeneration, None, &[])
+            .iter()
+            .all(|r| models
+                .iter()
+                .any(|m| m.id == r.model_id && m.has(Capability::VideoGeneration))));
+        assert!(run(&h, Capability::TextToSpeech, None, &[]).is_empty());
     }
 
     #[test]

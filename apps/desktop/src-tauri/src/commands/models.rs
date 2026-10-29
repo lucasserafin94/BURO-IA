@@ -93,7 +93,7 @@ pub async fn recommendations_for(
     let hardware = state.hardware(false).await?;
     let free_disk = if matches!(
         capability,
-        Capability::ImageGeneration | Capability::SpeechToText
+        Capability::ImageGeneration | Capability::VideoGeneration | Capability::SpeechToText
     ) {
         state.free_disk_at(&state.paths.data_dir).await
     } else {

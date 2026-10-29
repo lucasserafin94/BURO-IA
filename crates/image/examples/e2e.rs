@@ -1,7 +1,7 @@
 //! End-to-end check on a real machine: install the runtime and an image
 //! model from the bundled registry, then generate one picture.
 //!
-//! `cargo run -p buro-image --example e2e -- <root-dir> <model-id> <variant-id> [vulkan|cpu|metal]`
+//! `cargo run -p buro-image --example e2e -- <root-dir> <model-id> <variant-id> [vulkan|cpu|metal] [device]`
 
 use buro_image::{select_asset, GenerateRequest, ImageBackend, SdCppEngine};
 use buro_model_registry::ModelRegistry;
@@ -75,7 +75,8 @@ async fn main() {
         engine.model_installed(&model.id, &args[3], &spec)
     );
 
-    let out = root.join("e2e-test.png");
+    let video = spec.extra_args.iter().any(|a| a == "vid_gen");
+    let out = root.join(if video { "e2e-test.webm" } else { "e2e-test.png" });
     let req = GenerateRequest {
         prompt: "A cute small puppy barking happily in a sunny garden, photorealistic, shallow depth of field".into(),
         negative_prompt: None,
@@ -83,7 +84,7 @@ async fn main() {
         height: None,
         seed: 1234,
         offload_to_cpu: false,
-        device: None,
+        device: args.get(5).cloned(),
     };
     let step = |c: u32, t: u32| println!("step {c}/{t}");
     match engine

@@ -61,8 +61,10 @@ export interface StreamState {
   error: string | null;
   /** When the user sent the message (ms), for the elapsed timer. */
   startedAt: number | null;
-  /** Runtime answering (`sdCpp` = image generation). */
+  /** Runtime answering (`sdCpp` = image or video generation). */
   runtime: string | null;
+  /** What an `sdCpp` run produces. */
+  media: 'image' | 'video' | null;
   /** Step of a long-running message (image generation). */
   progress: { label: string; current: number | null; total: number | null } | null;
 }
@@ -70,7 +72,13 @@ export interface StreamState {
 interface ChatStore {
   streams: Record<string, StreamState>;
   begin: (conversationId: string, text: string) => void;
-  started: (conversationId: string, assistantId: string, model: string, runtime: string) => void;
+  started: (
+    conversationId: string,
+    assistantId: string,
+    model: string,
+    runtime: string,
+    media?: 'image' | 'video' | null,
+  ) => void;
   delta: (conversationId: string, text: string) => void;
   progress: (conversationId: string, label: string, current: number | null, total: number | null) => void;
   fail: (conversationId: string, error: string) => void;
@@ -87,6 +95,7 @@ const empty: StreamState = {
   progress: null,
   startedAt: null,
   runtime: null,
+  media: null,
 };
 
 function without<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -97,11 +106,11 @@ export const useChat = create<ChatStore>((set) => ({
   streams: {},
   begin: (cid, text) =>
     set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: text, startedAt: Date.now() } } })),
-  started: (cid, assistantId, model, runtime) =>
+  started: (cid, assistantId, model, runtime, media = null) =>
     set((s) => ({
       streams: {
         ...s.streams,
-        [cid]: { ...empty, assistantId, model, runtime, startedAt: s.streams[cid]?.startedAt ?? Date.now() },
+        [cid]: { ...empty, assistantId, model, runtime, media, startedAt: s.streams[cid]?.startedAt ?? Date.now() },
       },
     })),
   delta: (cid, text) =>

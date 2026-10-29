@@ -12,7 +12,7 @@ import { Markdown } from './Markdown';
 import { Activity } from './Activity';
 
 type InstallMeta = Extract<MessageMeta, { type: 'installRequired' }>;
-type ImageMeta = Extract<MessageMeta, { type: 'image' }>;
+type ImageMeta = Extract<MessageMeta, { type: 'image' | 'video' }>;
 
 const USABLE = new Set(['excellent', 'good', 'compatible', 'slow']);
 
@@ -168,15 +168,17 @@ export function ImageMessage({
   const url = useAssetUrl(meta.status === 'done' ? meta.assetId : undefined);
   const [status, setStatus] = useState<string | null>(null);
   const live = stream?.assistantId === message.id;
+  const video = meta.type === 'video';
+  const noun = video ? 'vídeo' : 'imagem';
 
   if (live || meta.status === 'generating') {
     const p = live ? stream?.progress : null;
     const pct = p?.current && p.total ? (p.current / p.total) * 100 : null;
     return (
       <div className="msg assistant">
-        <div className="image-frame generating" style={{ aspectRatio: `${meta.width ?? 1} / ${meta.height ?? 1}` }}>
+        <div className="image-frame generating" style={{ aspectRatio: `${meta.width ?? (video ? 16 : 1)} / ${meta.height ?? (video ? 9 : 1)}` }}>
           <div className="image-gen-status">
-            <Activity label={p?.label || 'Criando sua imagem'} since={stream?.startedAt ?? null} />
+            <Activity label={p?.label || (video ? 'Criando seu vídeo' : 'Criando sua imagem')} since={stream?.startedAt ?? null} />
             {p?.current !== null && p?.current !== undefined && p.total ? (
               <span className="muted">
                 {p.current}/{p.total}
@@ -198,8 +200,8 @@ export function ImageMessage({
       <div className="msg assistant">
         <div className="msg-flag error">
           {meta.status === 'cancelled'
-            ? 'Geração de imagem interrompida.'
-            : `Não foi possível criar a imagem. ${meta.error ?? ''}`}
+            ? `Geração de ${noun} interrompida.`
+            : `Não foi possível criar ${video ? 'o' : 'a'} ${noun}. ${meta.error ?? ''}`}
         </div>
       </div>
     );
@@ -208,8 +210,8 @@ export function ImageMessage({
   const download = async () => {
     try {
       const path = await save({
-        defaultPath: `buro-imagem-${message.id.slice(0, 8)}.png`,
-        filters: [{ name: 'PNG', extensions: ['png'] }],
+        defaultPath: `buro-${video ? 'video' : 'imagem'}-${message.id.slice(0, 8)}.${video ? 'webm' : 'png'}`,
+        filters: [video ? { name: 'WebM', extensions: ['webm'] } : { name: 'PNG', extensions: ['png'] }],
       });
       if (!path) return;
       await api.saveAssetCopy(assetId, path);
@@ -222,7 +224,9 @@ export function ImageMessage({
   return (
     <div className="msg assistant">
       <figure className="image-frame">
-        {url.data ? (
+        {url.data && video ? (
+          <video src={url.data} controls autoPlay loop muted playsInline aria-label={meta.request ?? 'Vídeo gerado'} />
+        ) : url.data ? (
           <img src={url.data} alt={meta.request ?? 'Imagem gerada'} />
         ) : (
           <div className="image-gen-status">{url.error ? errorMessage(url.error) : 'Carregando…'}</div>

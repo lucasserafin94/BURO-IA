@@ -28,6 +28,63 @@ use tokio_util::sync::CancellationToken;
 /// Chat events produced outside a `send_message` call (resumed requests).
 pub const CHAT_EVENT: &str = "buro://chat-event";
 pub const IMAGE_CAPABILITY: &str = "IMAGE_GENERATION";
+pub const VIDEO_CAPABILITY: &str = "VIDEO_GENERATION";
+
+/// What a stable-diffusion.cpp run produces. Both share the pipeline
+/// (prompt crafting → VRAM hand-off → sd-cli → asset → chat message).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Media {
+    Image,
+    Video,
+}
+
+impl Media {
+    pub fn for_capability(c: Capability) -> Option<Self> {
+        match c {
+            Capability::ImageGeneration => Some(Self::Image),
+            Capability::VideoGeneration => Some(Self::Video),
+            _ => None,
+        }
+    }
+    pub fn capability(self) -> Capability {
+        match self {
+            Self::Image => Capability::ImageGeneration,
+            Self::Video => Capability::VideoGeneration,
+        }
+    }
+    fn pending_key(self) -> &'static str {
+        match self {
+            Self::Image => IMAGE_CAPABILITY,
+            Self::Video => VIDEO_CAPABILITY,
+        }
+    }
+    /// `type` of the message meta and kind of the stored asset.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Image => "png",
+            // WebM plays natively in the app's webview.
+            Self::Video => "webm",
+        }
+    }
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Image => "imagem",
+            Self::Video => "vídeo",
+        }
+    }
+    fn article(self) -> &'static str {
+        match self {
+            Self::Image => "a",
+            Self::Video => "o",
+        }
+    }
+}
 
 /// Only one generation uses the GPU at a time.
 static GPU_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -149,25 +206,28 @@ impl Puller for ImagePuller {
 
 /// Picks the installed image model: the user's preference when installed,
 /// otherwise the best hardware fit.
-fn choose_image_model(state: &AppState) -> Option<String> {
+fn choose_model(state: &AppState, media: Media) -> Option<String> {
     let installed: Vec<String> = state
         .installed_image_models()
         .into_iter()
         .map(|m| m.model.name)
+        .filter(|n| state.capabilities_of(n).contains(&media.capability()))
         .collect();
     if installed.is_empty() {
         return None;
     }
-    if let Ok(s) = state.settings() {
-        if let Some(pref) = s.image_model.filter(|p| installed.contains(p)) {
-            return Some(pref);
+    if media == Media::Image {
+        if let Ok(s) = state.settings() {
+            if let Some(pref) = s.image_model.filter(|p| installed.contains(p)) {
+                return Some(pref);
+            }
         }
     }
     let hw = state.cached_hardware()?;
     let reg = state.registry.read().ok()?;
     recommend(&RecommendationInput {
         hardware: &hw,
-        capability: Capability::ImageGeneration,
+        capability: media.capability(),
         models: reg.models(),
         installed: &installed,
         free_disk: None,
@@ -182,7 +242,12 @@ fn choose_image_model(state: &AppState) -> Option<String> {
 
 /// Turns the user's request into a detailed English image prompt with the
 /// chat model. Falls back to the original text when no chat model answers.
-async fn craft_prompt(state: &AppState, request: &str, cancel: &CancellationToken) -> String {
+async fn craft_prompt(
+    state: &AppState,
+    request: &str,
+    media: Media,
+    cancel: &CancellationToken,
+) -> String {
     let fallback = request.trim().to_string();
     let Ok(settings) = state.settings() else {
         return fallback;
@@ -199,12 +264,19 @@ async fn craft_prompt(state: &AppState, request: &str, cancel: &CancellationToke
         messages: vec![
             ChatMessage {
                 role: ChatRole::System,
-                content: "You write prompts for an image generation model. Rewrite the user's \
+                content: match media {
+                    Media::Image => "You write prompts for an image generation model. Rewrite the user's \
                           request as one vivid, concrete English prompt (subject, setting, style, \
                           lighting, composition), at most 70 words. Keep any text the user wants \
                           written in the image in its original language, in quotes. Reply with \
-                          the prompt only."
-                    .into(),
+                          the prompt only.",
+                    Media::Video => "You write prompts for a text-to-video model that makes a clip of \
+                          a few seconds. Rewrite the user's request as one concrete English prompt: \
+                          the subject, what it does (one simple, continuous motion), the setting, \
+                          the camera (static or one slow movement), lighting and style, at most 70 \
+                          words. Reply with the prompt only.",
+                }
+                .into(),
             },
             ChatMessage {
                 role: ChatRole::User,
@@ -295,22 +367,63 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
     freed
 }
 
+/// Reloads, in the background, the chat models `make_room` unloaded, with
+/// the same GPU/RAM split, so the next chat message does not wait for a
+/// cold load. sd-cli has already exited, so its VRAM is free.
+async fn restore_models(state: &AppState, freed: &[String]) {
+    if freed.is_empty() {
+        return;
+    }
+    let mut plan = Vec::new();
+    for name in freed {
+        let num_ctx = state
+            .settings()
+            .ok()
+            .map(|s| crate::commands::chat::effective_context(&s, state.model_max_context(name)));
+        plan.push((
+            name.clone(),
+            crate::memory::gpu_layers_for(state, name).await,
+            num_ctx,
+        ));
+    }
+    let ollama = state.ollama.clone();
+    tokio::spawn(async move {
+        for (name, num_gpu, num_ctx) in plan {
+            let started = std::time::Instant::now();
+            match ollama.load_model_with(&name, num_gpu, num_ctx).await {
+                Ok(()) => {
+                    tracing::info!(model = %name, ms = started.elapsed().as_millis() as u64, "chat model restored after image")
+                }
+                Err(e) => tracing::warn!(model = %name, error = %e, "could not restore chat model"),
+            }
+        }
+    });
+}
+
 fn random_seed() -> i64 {
     let b = uuid::Uuid::new_v4().into_bytes();
     i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])
 }
 
-/// Runs one image request and posts the result into the conversation.
+/// Runs one image or video request and posts the result into the
+/// conversation.
 pub async fn run_image_generation(
     state: &AppState,
+    media: Media,
     conversation_id: &str,
     user_message: Message,
     plan: &ExecutionPlan,
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
     cancel: CancellationToken,
 ) -> CmdResult<()> {
-    let reference = choose_image_model(state)
-        .ok_or_else(|| CommandError::new("no_model", "Nenhum modelo de imagem instalado."))?;
+    let reference = choose_model(state, media).ok_or_else(|| {
+        CommandError::new(
+            "no_model",
+            format!("Nenhum modelo de {} instalado.", media.noun()),
+        )
+    })?;
+    let noun = media.noun();
+    let art = media.article();
     let (model_id, variant_id, model_name, spec, memory) =
         resolve_spec(&state.registry, &reference)?;
     let request_text = user_message.content.clone();
@@ -320,7 +433,7 @@ pub async fn run_image_generation(
         Role::Assistant,
         "",
         MessageStatus::Streaming,
-        Some(json!({ "type": "image", "status": "generating", "model": model_name })),
+        Some(json!({ "type": media.kind(), "status": "generating", "model": model_name })),
     )?;
     emit(ChatEvent::Started {
         user_message,
@@ -340,7 +453,7 @@ pub async fn run_image_generation(
 
     let started = std::time::Instant::now();
     progress("Preparando o pedido", None, None);
-    let prompt = craft_prompt(state, &request_text, &cancel).await;
+    let prompt = craft_prompt(state, &request_text, media, &cancel).await;
 
     progress("Aguardando a placa de vídeo", None, None);
     let _gpu = GPU_LOCK.lock().await;
@@ -359,7 +472,7 @@ pub async fn run_image_generation(
         .data_dir
         .join("assets")
         .join(conversation_id)
-        .join(format!("{}.png", uuid::Uuid::new_v4()));
+        .join(format!("{}.{}", uuid::Uuid::new_v4(), media.extension()));
     let gpu_name = state
         .cached_hardware()
         .and_then(|h| h.best_gpu().map(|g| g.model.clone()));
@@ -374,13 +487,15 @@ pub async fn run_image_generation(
         offload_to_cpu: offload,
         device,
     };
-    progress("Carregando o modelo de imagem", None, None);
-    let on_step = |cur: u32, total: u32| progress("Gerando imagem", Some(cur), Some(total));
+    progress(&format!("Carregando o modelo de {noun}"), None, None);
+    let step_label = format!("Gerando {noun}");
+    let on_step = |cur: u32, total: u32| progress(&step_label, Some(cur), Some(total));
     let result = state
         .image
         .generate(&model_id, &variant_id, &spec, &req, &out, &on_step, &cancel)
         .await;
     drop(_gpu);
+    restore_models(state, &freed).await;
     let latency_ms = started.elapsed().as_millis() as i64;
 
     let store = state.store()?;
@@ -389,14 +504,14 @@ pub async fn run_image_generation(
             let asset = store.add_asset(
                 conversation_id,
                 Some(&assistant.id),
-                "image",
+                media.kind(),
                 &o.path.display().to_string(),
             )?;
             (
                 MessageStatus::Complete,
                 None,
                 json!({
-                    "type": "image",
+                    "type": media.kind(),
                     "status": "done",
                     "assetId": asset.id,
                     "prompt": prompt,
@@ -416,18 +531,21 @@ pub async fn run_image_generation(
         Err(RuntimeError::Cancelled) => (
             MessageStatus::Cancelled,
             Some("cancelled".to_string()),
-            json!({ "type": "image", "status": "cancelled", "model": model_name }),
+            json!({ "type": media.kind(), "status": "cancelled", "model": model_name }),
         ),
         Err(e) => (
             MessageStatus::Error,
             Some(e.to_string()),
-            json!({ "type": "image", "status": "failed", "model": model_name, "error": e.to_string() }),
+            json!({ "type": media.kind(), "status": "failed", "model": model_name, "error": e.to_string() }),
         ),
     };
     let content = match status {
-        MessageStatus::Complete => format!("Imagem criada: {request_text}"),
-        MessageStatus::Cancelled => "Geração de imagem interrompida.".to_string(),
-        _ => "Não foi possível criar a imagem.".to_string(),
+        MessageStatus::Complete => match media {
+            Media::Image => format!("Imagem criada: {request_text}"),
+            Media::Video => format!("Vídeo criado: {request_text}"),
+        },
+        MessageStatus::Cancelled => format!("Geração de {noun} interrompida."),
+        _ => format!("Não foi possível criar {art} {noun}."),
     };
     store.update_message(&assistant.id, &content, status)?;
     store.set_message_meta(&assistant.id, &meta)?;
@@ -455,8 +573,8 @@ pub async fn run_image_generation(
         Err(e) => {
             tracing::error!(error = %e, model = %reference, "image generation failed");
             emit(ChatEvent::Failed {
-                code: "image_failed".into(),
-                error: format!("Não foi possível criar a imagem: {e}"),
+                code: format!("{}_failed", media.kind()),
+                error: format!("Não foi possível criar {art} {noun}: {e}"),
                 message: Some(final_message),
             });
         }
@@ -464,13 +582,13 @@ pub async fn run_image_generation(
     Ok(())
 }
 
-/// Resumes every request that was waiting for an image model. Called when
-/// an image model finishes installing.
-pub async fn resume_pending(app: AppHandle) {
+/// Resumes every request that was waiting for an image (or video) model.
+/// Called when such a model finishes installing.
+pub async fn resume_pending(app: AppHandle, media: Media) {
     let state = app.state::<AppState>();
     let pending = match state
         .store()
-        .and_then(|s| Ok(s.take_pending(IMAGE_CAPABILITY)?))
+        .and_then(|s| Ok(s.take_pending(media.pending_key())?))
     {
         Ok(p) => p,
         Err(e) => {
@@ -510,7 +628,10 @@ pub async fn resume_pending(app: AppHandle) {
             if let Ok(m) = store.add_message(
                 &cid,
                 Role::Notice,
-                "Pronto! O modelo de imagem terminou de instalar. **Criando sua imagem agora…**",
+                match media {
+                    Media::Image => "Pronto! O modelo de imagem terminou de instalar. **Criando sua imagem agora…**",
+                    Media::Video => "Pronto! O modelo de vídeo terminou de instalar. **Criando seu vídeo agora…**",
+                },
                 MessageStatus::Complete,
             ) {
                 emit_global(&app, &cid, ChatEvent::Notice { message: m });
@@ -528,7 +649,8 @@ pub async fn resume_pending(app: AppHandle) {
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| emit_global(&app_for_emit, &cid_for_emit, ev);
-        let res = run_image_generation(&state, &cid, user_message, &plan, &emit, token).await;
+        let res =
+            run_image_generation(&state, media, &cid, user_message, &plan, &emit, token).await;
         if let Ok(mut g) = state.generations.lock() {
             g.remove(&cid);
         }

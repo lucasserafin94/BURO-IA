@@ -51,12 +51,13 @@ pub struct RuntimeModel {
 
 /// Capabilities BURO can execute end-to-end in this build. Others are routed
 /// and reported, but marked as not implemented.
-pub const IMPLEMENTED: [Capability; 7] = [
+pub const IMPLEMENTED: [Capability; 8] = [
     Capability::Chat,
     Capability::Reasoning,
     Capability::Coding,
     Capability::Tools,
     Capability::ImageGeneration,
+    Capability::VideoGeneration,
     Capability::WebSearch,
     Capability::SpeechToText,
 ];

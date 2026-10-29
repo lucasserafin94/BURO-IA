@@ -147,10 +147,13 @@ pub fn system_prompt_for(internet: bool) -> String {
          Responda no mesmo idioma do usuário, de forma clara e útil, usando Markdown quando \
          ajudar e blocos de código com a linguagem indicada. \
          O BURO é um sistema com vários modelos especializados que ele escolhe e instala \
-         sozinho: ele CRIA IMAGENS, transcreve voz, lê arquivos anexados (texto, código, PDF), \
+         sozinho: ele CRIA IMAGENS e VÍDEOS curtos, transcreve voz, lê arquivos anexados (texto, código, PDF), \
          entende imagens anexadas e pesquisa na web quando a internet está ligada. Nunca diga \
-         que não consegue criar imagens: quando o usuário pede uma imagem, o BURO a gera \
-         automaticamente com o modelo de imagem. Você não tem acesso aos arquivos do usuário \
+         que não consegue criar imagens ou vídeos: quando o usuário pede, o BURO gera \
+         automaticamente com o modelo especializado (e o instala sozinho se faltar). Se um \
+         pedido de imagem ou vídeo chegar até você, diga que pode criar e peça para o usuário \
+         pedir com \"crie uma imagem de…\" ou \"crie um vídeo de…\". Quando não souber algo \
+         ou não tiver certeza, diga isso com clareza em vez de inventar. Você não tem acesso aos arquivos do usuário \
          além dos anexados. {web} Data de hoje: {}.",
         chrono::Local::now().format("%Y-%m-%d")
     )
@@ -382,6 +385,7 @@ async fn offer_install(
     )?;
     let label = match capability {
         Capability::ImageGeneration => "criar imagens",
+        Capability::VideoGeneration => "criar vídeos",
         Capability::Vision => "entender imagens",
         Capability::SpeechToText => "entender áudio",
         other => capability_label(other),
@@ -514,8 +518,9 @@ pub async fn send_message(
 }
 
 /// Capabilities BURO can install on demand and then resume the request.
-const INSTALLABLE: [Capability; 3] = [
+const INSTALLABLE: [Capability; 4] = [
     Capability::ImageGeneration,
+    Capability::VideoGeneration,
     Capability::Vision,
     Capability::SpeechToText,
 ];
@@ -582,7 +587,7 @@ pub async fn orchestrate(
         send(ChatEvent::Notice { message: notice });
         return Ok(());
     }
-    if exec_plan.primary == Capability::ImageGeneration {
+    if let Some(media) = crate::image::Media::for_capability(exec_plan.primary) {
         let token = CancellationToken::new();
         if let Ok(mut g) = state.generations.lock() {
             if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
@@ -591,6 +596,7 @@ pub async fn orchestrate(
         }
         let res = crate::image::run_image_generation(
             state,
+            media,
             &conversation_id,
             user_message,
             &exec_plan,

@@ -30,8 +30,10 @@ pub async fn worker(app: AppHandle, mut rx: UnboundedReceiver<String>) {
             &format!("{name} foi instalado e está pronto."),
         );
         tracing::info!(%model_ref, ?caps, "model installed; resuming waiting requests");
-        if caps.contains(&Capability::ImageGeneration) {
-            crate::image::resume_pending(app.clone()).await;
+        for media in [crate::image::Media::Image, crate::image::Media::Video] {
+            if caps.contains(&media.capability()) {
+                crate::image::resume_pending(app.clone(), media).await;
+            }
         }
         for cap in [Capability::Vision, Capability::SpeechToText] {
             if caps.contains(&cap) {

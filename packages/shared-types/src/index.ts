@@ -309,7 +309,8 @@ export interface Message {
 /** Structured payload of non-text messages. */
 export type MessageMeta =
   | {
-      type: 'image';
+      /** Generated media: a still image, or a short WebM video. */
+      type: 'image' | 'video';
       status: 'generating' | 'done' | 'failed' | 'cancelled';
       model?: string;
       assetId?: string;

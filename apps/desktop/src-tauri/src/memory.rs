@@ -97,6 +97,18 @@ pub fn layers_for(percent: u8, total_layers: u32) -> u32 {
     ((total_layers as f64) * f64::from(percent) / 100.0).round() as u32
 }
 
+/// GPU layers the user chose for an Ollama model (`None` = runtime default).
+pub async fn gpu_layers_for(state: &AppState, name: &str) -> Option<u32> {
+    let pct = state
+        .settings()
+        .ok()?
+        .model_gpu_percent
+        .get(name)
+        .copied()?;
+    let layers = state.ollama.layer_count(name).await.ok().flatten()?;
+    Some(layers_for(pct, layers))
+}
+
 pub enum Decision {
     /// Run with this many GPU layers (`None` = runtime default).
     Run(Option<u32>),
@@ -259,7 +271,13 @@ pub async fn set_model_gpu_split(
                     .map(|l| layers_for(p, l)),
                 None => None,
             };
-            state.ollama.load_model_with(&model, num_gpu).await?;
+            let num_ctx = state.settings().ok().map(|s| {
+                crate::commands::chat::effective_context(&s, state.model_max_context(&model))
+            });
+            state
+                .ollama
+                .load_model_with(&model, num_gpu, num_ctx)
+                .await?;
         }
     }
     state.store()?.audit(

@@ -7,8 +7,8 @@ detecta o hardware, escolhe e baixa o modelo certo, gerencia os runtimes e rotei
 pedido para a capacidade adequada. O usuário não precisa saber o que é CUDA, GGUF,
 quantização ou Ollama.
 
-> Status: **0.1.0 — Fases 0 e 1** (chat local completo). Veja o que funciona e o que falta
-> em [docs/STATUS.md](docs/STATUS.md).
+> Status: **0.2.0 (em desenvolvimento)** — chat, imagem, voz, arquivos e internet. Veja o que
+> funciona e o que falta em [docs/STATUS.md](docs/STATUS.md).
 
 ## O que funciona hoje
 
@@ -18,8 +18,13 @@ quantização ou Ollama.
 - Chat com respostas em streaming, raciocínio recolhível, Markdown e blocos de código.
 - Modo automático (o BURO escolhe o modelo) ou seleção manual.
 - Histórico local em SQLite, busca, renomear/excluir e exportação para Markdown, JSON e HTML.
-- Pedidos que exigem capacidades ainda não implementadas (imagem, áudio, web, agentes)
-  são **detectados e avisados com honestidade**. Nada é fingido.
+- **Imagens**: "crie uma imagem de…" instala o modelo certo para a sua GPU (ou pergunta), e
+  a imagem aparece no chat com Baixar/Abrir. A memória da GPU é liberada automaticamente.
+- **Voz**: o microfone instala o reconhecimento de voz no primeiro uso e transcreve localmente.
+- **Arquivos**: código, texto, PDF, imagens (com modelo de visão) e áudio — arraste para o chat.
+- **Internet opcional**: desligada por padrão; quando ligada, pesquisa e cita as fontes.
+- Pedidos que exigem capacidades ainda não implementadas (agentes, controle do PC) são
+  **detectados e avisados com honestidade**. Nada é fingido.
 
 ## Rodando
 
@@ -58,6 +63,9 @@ crates/model-manager     fila de downloads
 crates/capability-router intenção → ExecutionPlan
 crates/conversations     SQLite, migrations, exportação
 crates/permissions       PermissionsEngine
+crates/image             stable-diffusion.cpp (instalação verificada + geração)
+crates/speech            whisper.cpp (instalação verificada + transcrição)
+crates/web               pesquisa (Wikipedia, SearXNG) e leitura segura de páginas
 packages/shared-types    contrato IPC em TypeScript
 registry/models.json     catálogo CURATED versionado
 docs/                    arquitetura, registry, segurança, status

@@ -4,6 +4,21 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+### Adicionado
+- Painel lateral: ambiente, uso da janela de contexto, memória da GPU e saídas.
+- Geração de imagem local (stable-diffusion.cpp) com Z-Image Turbo e FLUX.1 schnell.
+- "Instalar e continuar": pedidos que precisam de um modelo novo ficam pendentes e rodam sozinhos após a instalação; opção de instalar automaticamente.
+- Troca automática de VRAM entre o modelo de chat e o de imagem.
+- Voz: instalação do whisper.cpp no primeiro clique no microfone e transcrição local.
+- Anexos: texto, código, PDF, imagens (visão) e áudio, com arrastar e soltar.
+- Acesso à internet (desligado / limitado / total) com pesquisa na Wikipedia e SearXNG e fontes numeradas.
+- Botão "Baixar" em blocos de código.
+- Catálogo com Qwen 3.8, Qwen 3.6, Gemma 4, Granite 4.2 e modelos Whisper.
+
+### Alterado
+- Downloads de arquivos com verificação sha256 e retomada.
+- Janela de contexto explícita (padrão 8k).
+
 ## [0.1.0] — 2026-10-28
 
 Primeira versão (Fases 0 e 1).

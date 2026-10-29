@@ -51,3 +51,14 @@ software de sistema exige ação explícita do usuário.
 - Assinatura de código dos instaladores (Authenticode / Apple notarization) — Fase 5.
 - Proteções contra prompt injection em ferramentas e navegador — chegam com essas ferramentas (Fase 3).
 - Integração com o keychain do SO — entra junto com o primeiro segredo (conectores, Fase 4).
+
+## Fase 2 — novos controles
+
+| Superfície | Controle |
+|---|---|
+| Binários nativos (sd-cli, whisper-cli) | Release fixado, sha256 verificado antes de extrair, extração sem path traversal, executados sem janela, sem argumentos vindos da UI além do prompt/arquivo |
+| Pesos de modelos (Hugging Face) | Tamanho e sha256 fixados no catálogo; arquivo parcial apagado se o hash não bater |
+| Anexos | Copiados para a pasta do BURO; limite de 50 MB por arquivo e 10 por envio; nome sanitizado; o frontend só envia ids |
+| Abrir/salvar arquivos | Abrir só por id de asset registrado; salvar só em caminho absoluto escolhido no diálogo; executáveis recusados |
+| Internet | Desligada por padrão; somente hosts públicos (bloqueia localhost/rede privada); limite de tamanho; resultados injetados como dados não confiáveis com instrução explícita para ignorar comandos; cada pesquisa vai para o audit log |
+| Microfone | Gravação só enquanto o botão está ativo; áudio processado localmente e apagado após a transcrição; uso registrado no audit log |

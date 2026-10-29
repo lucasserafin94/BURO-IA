@@ -167,3 +167,37 @@ logados.
 Os backends só são reportados quando há evidência concreta (a ferramenta do driver
 respondeu, a biblioteca existe ou a plataforma garante). O nome comercial da GPU sozinho
 não basta.
+
+## Fase 2: multimodal, internet e retomada de pedidos
+
+```
+mensagem (+ anexos) ──► orchestrate()
+   │  kinds dos anexos (Documento / Imagem / Áudio) entram no CapabilityRouter
+   ├─ falta capability instalável (IMAGE_GENERATION, VISION, SPEECH_TO_TEXT)?
+   │     → PendingExecution + mensagem "installRequired" (cartão com recomendado e opções)
+   │     → instalação automática se "Instalar automaticamente" estiver ligado
+   ├─ IMAGE_GENERATION → image::run_image_generation
+   │     prompt reescrito pelo LLM → libera VRAM do Ollama se não couber (Cenário D)
+   │     → sd-cli (processo filho; VRAM é devolvida ao terminar) → AssetStore → mensagem "image"
+   └─ chat
+         WEB_SEARCH (internet ligada) → web::research → contexto delimitado + fontes [n]
+         anexos: texto/código/PDF → contexto; imagem → `images` do Ollama; áudio → whisper
+```
+
+**Retomada.** Quando um download termina, o *sink* do `DownloadManager` só envia a referência
+instalada para um canal. O `resume::worker` é uma tarefa única, criada no `setup`. Ele vê as
+capabilities do modelo e chama `image::resume_pending` ou `chat::resume_chat_pending`. O
+resultado aparece na conversa pelo evento global `buro://chat-event`. Esse desenho evita
+recursão entre "instalar" e "retomar", e os pedidos continuam pendentes mesmo depois de
+reiniciar o app (`recover_interrupted` os devolve à fila).
+
+**Motores nativos.** `buro-image` (stable-diffusion.cpp) e `buro-speech` (whisper.cpp)
+fixam um release upstream. Nome, tamanho e sha256 de cada pacote ficam no código. O
+download é verificado e retomável (`buro_model_manager::http`). A extração recusa entradas
+que escapam do diretório (zip-slip / tar traversal), e os modelos são arquivos fixados por
+sha256 no catálogo.
+
+**Internet.** `buro-web` oferece `SearchProvider`s permitidos para apps distribuídos
+(Wikipedia e SearXNG do usuário) e `fetch_page_text`, que só aceita hosts públicos HTTP(S),
+tem limite de tamanho e devolve texto puro. O modo "Limitada" só pesquisa. O modo "Total"
+também lê as páginas encontradas.

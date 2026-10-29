@@ -148,6 +148,71 @@ pub struct ChatOutcome {
     pub cancelled: bool,
 }
 
+/// A function the model may call (JSON-schema parameters).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// Conversation turn in a tool-using exchange.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessage {
+    /// `system`, `user`, `assistant` or `tool`.
+    pub role: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For `tool` messages: which tool produced this result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+}
+
+impl AgentMessage {
+    pub fn new(role: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: None,
+        }
+    }
+
+    pub fn tool_result(tool: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: "tool".into(),
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_name: Some(tool.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolChatRequest {
+    pub model: String,
+    pub messages: Vec<AgentMessage>,
+    pub tools: Vec<ToolSpec>,
+    pub num_ctx: Option<u32>,
+    pub num_gpu: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolChatOutcome {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cancelled: bool,
+}
+
 /// Contract every inference runtime implements. Methods that a runtime
 /// cannot honour return [`RuntimeError::Unsupported`]; callers consult
 /// [`RuntimeAdapter::capabilities`] before offering the action in the UI.
@@ -175,9 +240,16 @@ pub trait RuntimeAdapter: Send + Sync {
     ) -> RuntimeResult<()>;
     async fn delete_model(&self, model: &str) -> RuntimeResult<()>;
     async fn load_model(&self, model: &str) -> RuntimeResult<()>;
-    /// Loads a model with an explicit number of GPU layers.
-    async fn load_model_with(&self, model: &str, num_gpu: Option<u32>) -> RuntimeResult<()> {
-        let _ = num_gpu;
+    /// Loads a model with an explicit number of GPU layers and context
+    /// window. Pass the same values chat requests use, or the runtime
+    /// reloads the model on the next message.
+    async fn load_model_with(
+        &self,
+        model: &str,
+        num_gpu: Option<u32>,
+        num_ctx: Option<u32>,
+    ) -> RuntimeResult<()> {
+        let _ = (num_gpu, num_ctx);
         self.load_model(model).await
     }
     /// Number of offloadable layers (transformer blocks + output), if known.
@@ -195,4 +267,21 @@ pub trait RuntimeAdapter: Send + Sync {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome>;
+
+    /// One model step with function calling. Text deltas stream through
+    /// `on_delta`; requested tool calls are returned, not executed.
+    async fn chat_tools(
+        &self,
+        _request: ToolChatRequest,
+        _on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        _cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        Err(RuntimeError::Unsupported("tool calling"))
+    }
+
+    /// Capabilities the runtime reports for an installed model
+    /// (e.g. `completion`, `tools`, `vision`, `thinking`).
+    async fn model_capabilities(&self, _model: &str) -> RuntimeResult<Vec<String>> {
+        Ok(Vec::new())
+    }
 }

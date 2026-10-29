@@ -488,3 +488,56 @@ async fn num_gpu_is_sent_as_option_and_layers_are_read() {
     // Cached: the mock expects a single /api/show call.
     assert_eq!(a.layer_count("m").await.unwrap(), Some(33));
 }
+
+#[tokio::test]
+async fn tool_calls_are_parsed_and_sent() {
+    let s = server_with_version().await;
+    let body = [
+        r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"fs_list","arguments":{"path":"C:/Users/x"}}}]},"done":false}"#,
+        r#"{"message":{"role":"assistant","content":""},"done":true,"eval_count":7}"#,
+    ]
+    .join("\n");
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "fs_list"}}],
+            "messages": [{"role": "tool", "content": "ok", "tool_name": "fs_list"}]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"capabilities":["completion","tools"],"model_info":{"x.block_count":10}}"#,
+        ))
+        .mount(&s)
+        .await;
+    let a = OllamaAdapter::new(s.uri());
+    let out = a
+        .chat_tools(
+            ToolChatRequest {
+                model: "m".into(),
+                messages: vec![AgentMessage::tool_result("fs_list", "ok")],
+                tools: vec![ToolSpec {
+                    name: "fs_list".into(),
+                    description: "list".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }],
+                num_ctx: None,
+                num_gpu: None,
+            },
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.tool_calls.len(), 1);
+    assert_eq!(out.tool_calls[0].name, "fs_list");
+    assert_eq!(out.tool_calls[0].arguments["path"], "C:/Users/x");
+    assert_eq!(out.completion_tokens, Some(7));
+    assert_eq!(
+        a.model_capabilities("m").await.unwrap(),
+        vec!["completion", "tools"]
+    );
+}

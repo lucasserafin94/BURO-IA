@@ -1,0 +1,338 @@
+//! BURO agent runtime.
+//!
+//! Agent = LLM + tool loop + tools + permissions. The model proposes tool
+//! calls; nothing runs until the PermissionsEngine allows it, and actions
+//! that need confirmation wait for the user's answer. The model's private
+//! reasoning is never exposed — only operational activity (which tool,
+//! what it is doing, the result).
+
+pub mod paths;
+pub mod tools;
+
+use async_trait::async_trait;
+use buro_permissions::{Decision, GrantScope, PermissionRequest, PermissionsEngine, RiskLevel};
+use buro_runtime::{AgentMessage, RuntimeResult, ToolCall, ToolChatOutcome, ToolSpec};
+use serde::Serialize;
+use std::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+pub use tools::{default_tools, Intent, InternetLevel, Tool, ToolContext, ToolOutput};
+
+pub const DEFAULT_MAX_STEPS: usize = 12;
+
+/// One model step with function calling.
+#[async_trait]
+pub trait Llm: Send + Sync {
+    async fn step(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSpec],
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome>;
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub approval_id: String,
+    pub permission: String,
+    pub risk: RiskLevel,
+    pub target: String,
+    pub summary: String,
+    /// The user may grant for the rest of the conversation (not offered for
+    /// destructive / privileged actions).
+    pub can_allow_conversation: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAnswer {
+    AllowOnce,
+    AllowConversation,
+    Deny,
+}
+
+/// Asks the user. Implementations must fail closed (deny on timeout).
+#[async_trait]
+pub trait Approver: Send + Sync {
+    async fn approve(&self, request: ApprovalRequest) -> ApprovalAnswer;
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum AgentEvent {
+    StepStarted {
+        step_id: String,
+        tool: String,
+        summary: String,
+    },
+    StepCompleted {
+        step_id: String,
+        ok: bool,
+        summary: String,
+        detail: String,
+    },
+    ApprovalRequired(ApprovalRequest),
+    ApprovalResolved {
+        approval_id: String,
+        allowed: bool,
+    },
+    /// Model text for the current step (cleared if the step calls tools).
+    Text {
+        delta: String,
+    },
+    TextReset,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepRecord {
+    pub step_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub ok: bool,
+    pub detail: String,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRun {
+    pub answer: String,
+    pub steps: Vec<StepRecord>,
+    pub stopped_reason: Option<String>,
+    pub cancelled: bool,
+}
+
+pub struct AgentContext<'a> {
+    pub tools: &'a [Box<dyn Tool>],
+    pub tool_ctx: &'a ToolContext,
+    pub permissions: &'a Mutex<PermissionsEngine>,
+    pub conversation_id: &'a str,
+    pub approver: &'a dyn Approver,
+    pub on_event: &'a (dyn Fn(AgentEvent) + Send + Sync),
+    pub on_audit: &'a (dyn Fn(&str, &str, &str) + Send + Sync),
+    pub max_steps: usize,
+}
+
+fn detail_excerpt(s: &str) -> String {
+    let t: String = s.chars().take(600).collect();
+    if s.chars().count() > 600 {
+        format!("{t}…")
+    } else {
+        t
+    }
+}
+
+/// Runs the tool loop until the model answers without calling tools.
+pub async fn run_agent(
+    llm: &dyn Llm,
+    ctx: AgentContext<'_>,
+    mut messages: Vec<AgentMessage>,
+    cancel: CancellationToken,
+) -> RuntimeResult<AgentRun> {
+    let specs: Vec<ToolSpec> = ctx.tools.iter().map(|t| t.spec()).collect();
+    let mut steps = Vec::new();
+    let emit = ctx.on_event;
+    for _ in 0..ctx.max_steps {
+        if cancel.is_cancelled() {
+            return Ok(AgentRun {
+                answer: String::new(),
+                steps,
+                stopped_reason: None,
+                cancelled: true,
+            });
+        }
+        let on_delta = |d: &str| {
+            emit(AgentEvent::Text {
+                delta: d.to_string(),
+            })
+        };
+        let out = llm
+            .step(&messages, &specs, &on_delta, cancel.clone())
+            .await?;
+        if out.cancelled {
+            return Ok(AgentRun {
+                answer: out.content,
+                steps,
+                stopped_reason: None,
+                cancelled: true,
+            });
+        }
+        if out.tool_calls.is_empty() {
+            return Ok(AgentRun {
+                answer: out.content,
+                steps,
+                stopped_reason: None,
+                cancelled: false,
+            });
+        }
+        emit(AgentEvent::TextReset);
+        messages.push(AgentMessage {
+            role: "assistant".into(),
+            content: out.content.clone(),
+            tool_calls: out.tool_calls.clone(),
+            tool_name: None,
+        });
+        for call in out.tool_calls {
+            let record = run_call(&ctx, &call, &cancel).await;
+            messages.push(AgentMessage::tool_result(&call.name, record.1));
+            steps.push(record.0);
+        }
+    }
+    Ok(AgentRun {
+        answer: "Parei aqui: a tarefa passou do limite de passos. Diga se quer que eu continue."
+            .into(),
+        steps,
+        stopped_reason: Some("max_steps".into()),
+        cancelled: false,
+    })
+}
+
+/// Executes one tool call through the permission gate. Returns the record
+/// for the activity card and the content for the model.
+async fn run_call(
+    ctx: &AgentContext<'_>,
+    call: &ToolCall,
+    cancel: &CancellationToken,
+) -> (StepRecord, String) {
+    let step_id = uuid::Uuid::new_v4().to_string();
+    let emit = ctx.on_event;
+    let finish = |ok: bool, summary: String, content: String, decision: &str| {
+        emit(AgentEvent::StepCompleted {
+            step_id: step_id.clone(),
+            ok,
+            summary: summary.clone(),
+            detail: detail_excerpt(&content),
+        });
+        (
+            StepRecord {
+                step_id: step_id.clone(),
+                tool: call.name.clone(),
+                summary,
+                ok,
+                detail: detail_excerpt(&content),
+                decision: decision.into(),
+            },
+            content,
+        )
+    };
+
+    let Some(tool) = ctx.tools.iter().find(|t| t.name() == call.name) else {
+        emit(AgentEvent::StepStarted {
+            step_id: step_id.clone(),
+            tool: call.name.clone(),
+            summary: format!("Ferramenta {}", call.name),
+        });
+        return finish(
+            false,
+            format!("Ferramenta desconhecida: {}", call.name),
+            format!("ERRO: ferramenta {} não existe", call.name),
+            "invalid",
+        );
+    };
+    let intent = match tool.intent(&call.arguments, ctx.tool_ctx) {
+        Ok(i) => i,
+        Err(e) => {
+            emit(AgentEvent::StepStarted {
+                step_id: step_id.clone(),
+                tool: call.name.clone(),
+                summary: format!("{}: pedido inválido", call.name),
+            });
+            return finish(false, e.clone(), format!("ERRO: {e}"), "invalid");
+        }
+    };
+    emit(AgentEvent::StepStarted {
+        step_id: step_id.clone(),
+        tool: call.name.clone(),
+        summary: intent.summary.clone(),
+    });
+
+    let req = PermissionRequest {
+        permission: intent.permission,
+        conversation_id: Some(ctx.conversation_id.to_string()),
+        target: intent.target.clone(),
+    };
+    let decision = ctx
+        .permissions
+        .lock()
+        .map(|p| p.evaluate(&req))
+        .unwrap_or(Decision::Deny);
+    let decision_label = match decision {
+        Decision::Allow => "allowed",
+        Decision::Deny => {
+            (ctx.on_audit)(
+                &format!("{:?}", intent.permission),
+                &intent.target,
+                "denied_by_policy",
+            );
+            return finish(
+                false,
+                "Bloqueado pela política de permissões".into(),
+                "ERRO: ação bloqueada pela política de permissões do BURO.".into(),
+                "denied_by_policy",
+            );
+        }
+        Decision::Ask => {
+            let risk = intent.permission.risk();
+            let approval = ApprovalRequest {
+                approval_id: uuid::Uuid::new_v4().to_string(),
+                permission: format!("{:?}", intent.permission),
+                risk,
+                target: intent.target.clone(),
+                summary: intent.summary.clone(),
+                can_allow_conversation: risk < RiskLevel::Destructive,
+            };
+            let id = approval.approval_id.clone();
+            emit(AgentEvent::ApprovalRequired(approval.clone()));
+            let answer = tokio::select! {
+                _ = cancel.cancelled() => ApprovalAnswer::Deny,
+                a = ctx.approver.approve(approval) => a,
+            };
+            emit(AgentEvent::ApprovalResolved {
+                approval_id: id,
+                allowed: answer != ApprovalAnswer::Deny,
+            });
+            match answer {
+                ApprovalAnswer::Deny => {
+                    (ctx.on_audit)(
+                        &format!("{:?}", intent.permission),
+                        &intent.target,
+                        "denied_by_user",
+                    );
+                    return finish(false, "Você negou esta ação".into(), "O usuário NEGOU esta ação. Não tente de novo; explique ou siga por outro caminho.".into(), "denied_by_user");
+                }
+                a => {
+                    let scope = if a == ApprovalAnswer::AllowConversation {
+                        GrantScope::Conversation
+                    } else {
+                        GrantScope::Once
+                    };
+                    if let Ok(mut p) = ctx.permissions.lock() {
+                        if p.grant(&req, scope).is_err() {
+                            return finish(
+                                false,
+                                "Bloqueado pela política de permissões".into(),
+                                "ERRO: ação bloqueada pela política.".into(),
+                                "denied_by_policy",
+                            );
+                        }
+                    }
+                    "approved_by_user"
+                }
+            }
+        }
+    };
+    let out = tool.run(&call.arguments, ctx.tool_ctx, cancel).await;
+    if let Ok(mut p) = ctx.permissions.lock() {
+        p.consume(&req);
+    }
+    (ctx.on_audit)(
+        &format!("{:?}", intent.permission),
+        &intent.target,
+        decision_label,
+    );
+    finish(out.ok, out.summary, out.content, decision_label)
+}
+
+#[cfg(test)]
+mod tests;

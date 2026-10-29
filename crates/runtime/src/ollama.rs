@@ -23,6 +23,8 @@ pub struct OllamaAdapter {
     child: Mutex<Option<tokio::process::Child>>,
     /// Cached offloadable layer counts per model.
     layers: Mutex<std::collections::HashMap<String, u32>>,
+    /// Cached runtime-reported capabilities per model.
+    caps: Mutex<std::collections::HashMap<String, Vec<String>>>,
 }
 
 impl OllamaAdapter {
@@ -53,6 +55,7 @@ impl OllamaAdapter {
             probe,
             child: Mutex::new(None),
             layers: Mutex::new(std::collections::HashMap::new()),
+            caps: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -511,11 +514,21 @@ impl RuntimeAdapter for OllamaAdapter {
         Ok(())
     }
 
-    async fn load_model_with(&self, model: &str, num_gpu: Option<u32>) -> RuntimeResult<()> {
-        let mut body = json!({ "model": model, "keep_alive": "10m", "stream": false });
-        if let (Some(g), Some(obj)) = (num_gpu, body.as_object_mut()) {
-            obj.insert("options".into(), json!({ "num_gpu": g }));
+    async fn load_model_with(
+        &self,
+        model: &str,
+        num_gpu: Option<u32>,
+        num_ctx: Option<u32>,
+    ) -> RuntimeResult<()> {
+        let mut options = serde_json::Map::new();
+        if let Some(g) = num_gpu {
+            options.insert("num_gpu".into(), json!(g));
         }
+        if let Some(n) = num_ctx {
+            options.insert("num_ctx".into(), json!(n));
+        }
+        let body =
+            json!({ "model": model, "keep_alive": "10m", "stream": false, "options": options });
         let resp = self.post_ndjson("/api/generate", body).await?;
         let _ = resp.bytes().await?;
         Ok(())
@@ -534,6 +547,157 @@ impl RuntimeAdapter for OllamaAdapter {
             self.layers.lock().await.insert(model.to_string(), n);
         }
         Ok(blocks)
+    }
+
+    async fn model_capabilities(&self, model: &str) -> RuntimeResult<Vec<String>> {
+        if let Some(c) = self.caps.lock().await.get(model).cloned() {
+            return Ok(c);
+        }
+        let resp = self
+            .post_ndjson("/api/show", json!({ "model": model }))
+            .await?;
+        let v: serde_json::Value = resp.json().await?;
+        let caps: Vec<String> = v
+            .get("capabilities")
+            .and_then(|c| c.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.caps
+            .lock()
+            .await
+            .insert(model.to_string(), caps.clone());
+        if let Some(n) = parse_block_count(&v) {
+            self.layers.lock().await.insert(model.to_string(), n);
+        }
+        Ok(caps)
+    }
+
+    async fn chat_tools(
+        &self,
+        request: ToolChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        let messages: Vec<serde_json::Value> = request
+            .messages
+            .iter()
+            .map(|m| {
+                let mut o = json!({ "role": m.role, "content": m.content });
+                if !m.tool_calls.is_empty() {
+                    o["tool_calls"] = json!(m
+                        .tool_calls
+                        .iter()
+                        .map(
+                            |c| json!({ "function": { "name": c.name, "arguments": c.arguments } })
+                        )
+                        .collect::<Vec<_>>());
+                }
+                if let Some(t) = &m.tool_name {
+                    o["tool_name"] = json!(t);
+                }
+                o
+            })
+            .collect();
+        let tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                json!({ "type": "function", "function": {
+                    "name": t.name, "description": t.description, "parameters": t.parameters } })
+            })
+            .collect();
+        let mut options = serde_json::Map::new();
+        if let Some(n) = request.num_ctx {
+            options.insert("num_ctx".into(), json!(n));
+        }
+        if let Some(g) = request.num_gpu {
+            options.insert("num_gpu".into(), json!(g));
+        }
+        let body = json!({
+            "model": request.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": true,
+            "think": false,
+            "options": options,
+        });
+        let mut out = ToolChatOutcome::default();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
+            r = self.post_ndjson("/api/chat", body) => r,
+        };
+        // Models without a thinking mode reject `think`; retry without it.
+        let resp = match resp {
+            Err(RuntimeError::Remote(m)) if m.contains("think") => {
+                let mut b2 = json!({
+                    "model": request.model, "messages": messages, "tools": tools,
+                    "stream": true, "options": options,
+                });
+                if let Some(o) = b2.as_object_mut() {
+                    o.remove("think");
+                }
+                self.post_ndjson("/api/chat", b2).await?
+            }
+            other => other?,
+        };
+        let mut stream = resp.bytes_stream();
+        let mut decoder = NdjsonDecoder::new();
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
+                n = stream.next() => n,
+            };
+            let (lines, eof) = match next {
+                Some(Ok(b)) => (decoder.push(&b), false),
+                Some(Err(e)) => return Err(RuntimeError::Network(e)),
+                None => (decoder.finish().into_iter().collect(), true),
+            };
+            for line in lines {
+                let v: serde_json::Value = serde_json::from_str(&line)
+                    .map_err(|e| RuntimeError::Protocol(format!("{e}: {line}")))?;
+                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                    return Err(RuntimeError::Remote(err.to_string()));
+                }
+                if let Some(msg) = v.get("message") {
+                    if let Some(t) = msg.get("content").and_then(|c| c.as_str()) {
+                        if !t.is_empty() {
+                            out.content.push_str(t);
+                            on_delta(t);
+                        }
+                    }
+                    if let Some(calls) = msg.get("tool_calls").and_then(|c| c.as_array()) {
+                        for c in calls {
+                            let f = c.get("function").unwrap_or(c);
+                            let name = f.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let mut args = f.get("arguments").cloned().unwrap_or(json!({}));
+                            // Some models send arguments as a JSON string.
+                            if let Some(s) = args.as_str() {
+                                args = serde_json::from_str(s).unwrap_or(json!({}));
+                            }
+                            out.tool_calls.push(ToolCall {
+                                name: name.to_string(),
+                                arguments: args,
+                            });
+                        }
+                    }
+                }
+                if v.get("done").and_then(|d| d.as_bool()) == Some(true) {
+                    out.prompt_tokens = v.get("prompt_eval_count").and_then(|x| x.as_u64());
+                    out.completion_tokens = v.get("eval_count").and_then(|x| x.as_u64());
+                    return Ok(out);
+                }
+            }
+            if eof {
+                return Err(RuntimeError::Protocol("tool chat ended before done".into()));
+            }
+        }
     }
 
     async fn unload_model(&self, model: &str) -> RuntimeResult<()> {

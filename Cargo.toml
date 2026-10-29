@@ -22,6 +22,7 @@ buro-permissions = { path = "crates/permissions" }
 buro-image = { path = "crates/image" }
 buro-web = { path = "crates/web" }
 buro-speech = { path = "crates/speech" }
+buro-agent = { path = "crates/agent" }
 
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }

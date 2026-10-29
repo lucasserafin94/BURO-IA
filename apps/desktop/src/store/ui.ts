@@ -59,6 +59,10 @@ export interface StreamState {
   model: string | null;
   text: string;
   error: string | null;
+  /** When the user sent the message (ms), for the elapsed timer. */
+  startedAt: number | null;
+  /** Runtime answering (`sdCpp` = image generation). */
+  runtime: string | null;
   /** Step of a long-running message (image generation). */
   progress: { label: string; current: number | null; total: number | null } | null;
 }
@@ -66,7 +70,7 @@ export interface StreamState {
 interface ChatStore {
   streams: Record<string, StreamState>;
   begin: (conversationId: string, text: string) => void;
-  started: (conversationId: string, assistantId: string, model: string) => void;
+  started: (conversationId: string, assistantId: string, model: string, runtime: string) => void;
   delta: (conversationId: string, text: string) => void;
   progress: (conversationId: string, label: string, current: number | null, total: number | null) => void;
   fail: (conversationId: string, error: string) => void;
@@ -81,6 +85,8 @@ const empty: StreamState = {
   text: '',
   error: null,
   progress: null,
+  startedAt: null,
+  runtime: null,
 };
 
 function without<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -89,10 +95,14 @@ function without<T>(record: Record<string, T>, key: string): Record<string, T> {
 
 export const useChat = create<ChatStore>((set) => ({
   streams: {},
-  begin: (cid, text) => set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: text } } })),
-  started: (cid, assistantId, model) =>
+  begin: (cid, text) =>
+    set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: text, startedAt: Date.now() } } })),
+  started: (cid, assistantId, model, runtime) =>
     set((s) => ({
-      streams: { ...s.streams, [cid]: { ...empty, assistantId, model } },
+      streams: {
+        ...s.streams,
+        [cid]: { ...empty, assistantId, model, runtime, startedAt: s.streams[cid]?.startedAt ?? Date.now() },
+      },
     })),
   delta: (cid, text) =>
     set((s) => {
@@ -104,7 +114,9 @@ export const useChat = create<ChatStore>((set) => ({
     set((s) => {
       const cur = s.streams[cid];
       if (!cur) return s;
-      return { streams: { ...s.streams, [cid]: { ...cur, progress: { label, current, total } } } };
+      // An empty label clears the step (back to the default activity).
+      const progress = label ? { label, current, total } : null;
+      return { streams: { ...s.streams, [cid]: { ...cur, progress } } };
     }),
   fail: (cid, error) => set((s) => ({ streams: { ...s.streams, [cid]: { ...(s.streams[cid] ?? empty), error } } })),
   end: (cid) =>

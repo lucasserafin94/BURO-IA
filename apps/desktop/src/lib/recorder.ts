@@ -62,6 +62,9 @@ export class Recorder {
   private media: MediaRecorder | null = null;
   private stream: MediaStream | null = null;
   private chunks: Blob[] = [];
+  private ctx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private buf: Uint8Array<ArrayBuffer> | null = null;
 
   async start(): Promise<void> {
     this.stream = await navigator.mediaDevices.getUserMedia({
@@ -73,6 +76,29 @@ export class Recorder {
       if (e.data.size > 0) this.chunks.push(e.data);
     };
     this.media.start(250);
+    try {
+      this.ctx = new AudioContext();
+      const src = this.ctx.createMediaStreamSource(this.stream);
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 1024;
+      src.connect(this.analyser);
+      this.buf = new Uint8Array(new ArrayBuffer(this.analyser.fftSize));
+    } catch {
+      // Level meter is optional; recording still works without it.
+      this.analyser = null;
+    }
+  }
+
+  /** Current input loudness, 0..1 (RMS of the waveform, boosted for speech). */
+  level(): number {
+    if (!this.analyser || !this.buf) return 0;
+    this.analyser.getByteTimeDomainData(this.buf);
+    let sum = 0;
+    for (const b of this.buf) {
+      const v = (b - 128) / 128;
+      sum += v * v;
+    }
+    return Math.min(1, Math.sqrt(sum / this.buf.length) * 4);
   }
 
   /** Stops recording and returns the audio as a 16 kHz WAV. */
@@ -100,6 +126,9 @@ export class Recorder {
 
   private release() {
     this.stream?.getTracks().forEach((t) => t.stop());
+    void this.ctx?.close().catch(() => {});
+    this.ctx = null;
+    this.analyser = null;
     this.stream = null;
     this.media = null;
   }

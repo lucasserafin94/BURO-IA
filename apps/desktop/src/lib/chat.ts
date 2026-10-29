@@ -46,7 +46,7 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
   switch (e.event) {
     case 'started':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.userMessage));
-      chat.started(conversationId, e.data.assistantMessageId, e.data.model);
+      chat.started(conversationId, e.data.assistantMessageId, e.data.model, e.data.runtime);
       void qc.invalidateQueries({ queryKey: ['conversations'] });
       break;
     case 'delta':

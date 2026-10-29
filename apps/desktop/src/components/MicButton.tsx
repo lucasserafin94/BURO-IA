@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, errorMessage } from '../lib/ipc';
 import { Recorder, toBase64, uiLanguage } from '../lib/recorder';
@@ -6,20 +6,36 @@ import { formatBytes } from '../lib/format';
 import { selectDownloadFor, useDownloads } from '../store/ui';
 import { Icon } from './Icon';
 
-type Phase = 'idle' | 'installing' | 'recording' | 'transcribing';
+export type VoicePhase = 'idle' | 'installing' | 'recording' | 'transcribing';
+
+export interface Voice {
+  phase: VoicePhase;
+  seconds: number;
+  error: string | null;
+  clearError: () => void;
+  /** Install percentage while the speech system installs. */
+  installPct: number | null;
+  title: string;
+  recorder: Recorder | null;
+  /** Mic button: start, or stop and hand the text to `onText`. */
+  toggle: () => Promise<void>;
+  /** Stops and returns the transcript (used by Send while recording). */
+  finish: () => Promise<string | null>;
+}
 
 /**
- * Voice input. First click installs the speech system if needed (then
- * starts recording by itself); next click stops and transcribes locally.
+ * Voice input state. First use installs the speech system (then starts
+ * recording by itself); stopping transcribes locally on the host.
  */
-export function MicButton({ onText, disabled }: { onText: (text: string) => void; disabled?: boolean }) {
+export function useVoice(onText: (text: string) => void): Voice {
   const qc = useQueryClient();
   const status = useQuery({ queryKey: ['speech-status'], queryFn: api.getSpeechStatus, staleTime: 30_000 });
-  const [phase, setPhase] = useState<Phase>('idle');
+  const [phase, setPhase] = useState<VoicePhase>('idle');
   const [error, setError] = useState<string | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [installRef, setInstallRef] = useState<string | null>(null);
-  const recorder = useRef<Recorder | null>(null);
+  const [recorder, setRecorder] = useState<Recorder | null>(null);
+  const recorderRef = useRef<Recorder | null>(null);
   const download = useDownloads((s) => selectDownloadFor(s.byId, installRef));
   const upsert = useDownloads((s) => s.upsert);
 
@@ -30,13 +46,14 @@ export function MicButton({ onText, disabled }: { onText: (text: string) => void
     return () => clearInterval(t);
   }, [phase]);
 
-  useEffect(() => () => recorder.current?.cancel(), []);
+  useEffect(() => () => recorderRef.current?.cancel(), []);
 
-  const startRecording = async () => {
+  const startRecording = useCallback(async () => {
     try {
       const r = new Recorder();
       await r.start();
-      recorder.current = r;
+      recorderRef.current = r;
+      setRecorder(r);
       setPhase('recording');
     } catch (e) {
       setPhase('idle');
@@ -46,7 +63,7 @@ export function MicButton({ onText, disabled }: { onText: (text: string) => void
           : `Não foi possível usar o microfone: ${errorMessage(e)}`,
       );
     }
-  };
+  }, []);
 
   // When the speech system finishes installing, start listening.
   useEffect(() => {
@@ -58,32 +75,38 @@ export function MicButton({ onText, disabled }: { onText: (text: string) => void
       setPhase('idle');
       setError(download.error ?? 'A instalação do sistema de voz não terminou.');
     }
-  }, [phase, download, qc]);
+  }, [phase, download, qc, startRecording]);
 
-  const stopAndTranscribe = async () => {
-    const r = recorder.current;
-    recorder.current = null;
-    if (!r) return;
+  const finish = useCallback(async (): Promise<string | null> => {
+    const r = recorderRef.current;
+    recorderRef.current = null;
+    setRecorder(null);
+    if (!r) return null;
     setPhase('transcribing');
     try {
       const wav = await r.stop();
       if (wav.length < 16_000) {
         setError('Gravação curta demais.');
-        return;
+        return null;
       }
-      const text = await api.transcribeAudio(toBase64(wav), uiLanguage());
-      if (text.trim()) onText(text.trim());
-      else setError('Não entendi nada no áudio. Tente falar mais perto do microfone.');
+      const text = (await api.transcribeAudio(toBase64(wav), uiLanguage())).trim();
+      if (!text) setError('Não entendi nada no áudio. Tente falar mais perto do microfone.');
+      return text || null;
     } catch (e) {
       setError(errorMessage(e));
+      return null;
     } finally {
       setPhase('idle');
     }
-  };
+  }, []);
 
-  const click = async () => {
+  const toggle = useCallback(async () => {
     setError(null);
-    if (phase === 'recording') return void stopAndTranscribe();
+    if (phase === 'recording') {
+      const t = await finish();
+      if (t) onText(t);
+      return;
+    }
     if (phase !== 'idle') return;
     const s = status.data ?? (await api.getSpeechStatus());
     if (!s.supported) {
@@ -101,13 +124,13 @@ export function MicButton({ onText, disabled }: { onText: (text: string) => void
       setPhase('idle');
       setError(errorMessage(e));
     }
-  };
+  }, [phase, finish, onText, status.data, startRecording, upsert]);
 
-  const pct =
+  const installPct =
     download && download.totalBytes > 0 ? Math.round((download.completedBytes / download.totalBytes) * 100) : null;
   const title =
     phase === 'recording'
-      ? 'Parar e transcrever'
+      ? 'Parar e colocar o texto na caixa'
       : phase === 'installing'
         ? 'Instalando o sistema de voz…'
         : phase === 'transcribing'
@@ -116,30 +139,76 @@ export function MicButton({ onText, disabled }: { onText: (text: string) => void
             ? `Falar (instala o sistema de voz${status.data.recommendedSize ? `, ${formatBytes(status.data.recommendedSize)}` : ''})`
             : 'Falar';
 
+  return {
+    phase,
+    seconds,
+    error,
+    clearError: () => setError(null),
+    installPct,
+    title,
+    recorder,
+    toggle,
+    finish,
+  };
+}
+
+const BARS = 48;
+
+/** Live bars that grow with the voice, scrolling right to left. */
+export function Waveform({ recorder, seconds }: { recorder: Recorder | null; seconds: number }) {
+  const [levels, setLevels] = useState<number[]>(() => Array<number>(BARS).fill(0));
+  useEffect(() => {
+    if (!recorder) return;
+    let raf = 0;
+    let last = 0;
+    const tick = (t: number) => {
+      if (t - last > 60) {
+        last = t;
+        const l = recorder.level();
+        setLevels((prev) => [...prev.slice(1), l]);
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [recorder]);
+  return (
+    <div className="waveform" role="status" aria-label="Gravando áudio">
+      <span className="rec-dot" aria-hidden="true" />
+      <div className="wave-bars" aria-hidden="true">
+        {levels.map((l, i) => (
+          <span key={i} className="wave-bar" style={{ height: `${Math.max(8, Math.round(l * 100))}%` }} />
+        ))}
+      </div>
+      <span className="wave-time">
+        {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+      </span>
+    </div>
+  );
+}
+
+export function MicButton({ voice, disabled }: { voice: Voice; disabled?: boolean }) {
+  const { phase } = voice;
   return (
     <div className="mic-wrap">
       <button
         type="button"
         className={`icon-btn mic-btn ${phase}`}
-        onClick={() => void click()}
+        onClick={() => void voice.toggle()}
         disabled={disabled || phase === 'transcribing'}
-        aria-label={title}
-        title={title}
+        aria-label={voice.title}
+        title={voice.title}
         aria-pressed={phase === 'recording'}
       >
         <Icon name={phase === 'recording' ? 'stop' : 'mic'} size={phase === 'recording' ? 14 : 18} />
-        {phase === 'recording' && (
-          <span className="mic-time">
-            {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
-          </span>
+        {phase === 'installing' && (
+          <span className="mic-time">{voice.installPct !== null ? `${voice.installPct}%` : '…'}</span>
         )}
-        {phase === 'installing' && <span className="mic-time">{pct !== null ? `${pct}%` : '…'}</span>}
-        {phase === 'transcribing' && <span className="typing" />}
       </button>
-      {error && (
+      {voice.error && (
         <div className="mic-error" role="alert">
-          {error}
-          <button type="button" className="icon-btn tiny" aria-label="Fechar" onClick={() => setError(null)}>
+          {voice.error}
+          <button type="button" className="icon-btn tiny" aria-label="Fechar" onClick={voice.clearError}>
             <Icon name="x" size={12} />
           </button>
         </div>

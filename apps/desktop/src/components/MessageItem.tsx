@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Message } from '@buro/shared-types';
 import { Markdown } from './Markdown';
+import { Activity } from './Activity';
 import { ImageMessage, InstallCard } from './MediaMessages';
 import type { StreamState } from '../store/ui';
 import { Icon } from './Icon';
@@ -124,18 +125,14 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
   const { thinking, answer, thinkingOpen } = splitThinking(content);
   return (
     <div className="msg assistant">
-      <Thinking text={thinking} open={!!streaming && thinkingOpen} />
-      {answer ? (
-        <Markdown text={answer} />
-      ) : (
-        streaming &&
-        !thinkingOpen && (
-          <span className="progress-line">
-            <span className="typing" aria-label="Gerando resposta" />
-            {stream?.progress?.label && <span className="muted small">{stream.progress.label}…</span>}
-          </span>
-        )
+      {(!streaming || answer) && <Thinking text={thinking} open={false} />}
+      {streaming && !answer && (
+        <Activity
+          label={stream?.progress?.label || (thinkingOpen || thinking ? 'Pensando' : 'Preparando a resposta')}
+          since={stream?.startedAt ?? null}
+        />
       )}
+      {answer && <Markdown text={answer} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
       {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
       {!streaming && message.status === 'error' && <div className="msg-flag error">A resposta falhou</div>}

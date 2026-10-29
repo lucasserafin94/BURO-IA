@@ -7,6 +7,7 @@ import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
 import { useChat, useComposerFiles, useUi } from '../store/ui';
 import { Composer } from './Composer';
+import { Activity } from './Activity';
 import { MessageItem } from './MessageItem';
 import { Icon, Logo } from './Icon';
 
@@ -227,7 +228,7 @@ export function ChatView() {
             )}
             {stream?.pendingUserText && (
               <div className="msg assistant">
-                <span className="typing" aria-label="Preparando" />
+                <Activity label="Pensando" since={stream.startedAt} />
               </div>
             )}
             {stream?.assistantId && !assistantInList && (
@@ -240,7 +241,7 @@ export function ChatView() {
                   status: 'streaming',
                   createdAt: new Date().toISOString(),
                   execution: null,
-                  meta: stream.progress ? { type: 'image', status: 'generating' } : null,
+                  meta: stream.runtime === 'sdCpp' ? { type: 'image', status: 'generating' } : null,
                 }}
                 liveText={stream.text}
                 streaming

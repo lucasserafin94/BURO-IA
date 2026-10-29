@@ -409,7 +409,11 @@ mod tests {
         // Small active parameter count keeps CPU generation usable.
         let models = models();
         let m = models.iter().find(|m| m.id == top.model_id).unwrap();
-        assert!(m.active_parameters.unwrap_or(m.parameters) <= 4_500_000_000, "got {}", top.model_id);
+        assert!(
+            m.active_parameters.unwrap_or(m.parameters) <= 4_500_000_000,
+            "got {}",
+            top.model_id
+        );
         let big = recs.iter().find(|r| r.model_id == "qwen3-32b").unwrap();
         assert_eq!(big.rating, Rating::Incompatible);
     }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { InternetAccess } from '@buro/shared-types';
 import { Icon } from './Icon';
-import { MicButton } from './MicButton';
+import { MicButton, Waveform, useVoice } from './MicButton';
 import { open } from '@tauri-apps/plugin-dialog';
 import { api, errorMessage } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
@@ -97,6 +97,12 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
     }
   };
   const ref = useRef<HTMLTextAreaElement>(null);
+  const voice = useVoice((t) => {
+    setText((cur) => (cur.trim() ? `${cur.trimEnd()} ${t}` : t));
+    ref.current?.focus();
+  });
+  const recording = voice.phase === 'recording';
+  const transcribing = voice.phase === 'transcribing';
 
   useEffect(() => {
     const el = ref.current;
@@ -109,9 +115,16 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
     if (!busy) ref.current?.focus();
   }, [busy]);
 
-  const submit = () => {
-    const t = text.trim();
-    if ((!t && files.length === 0) || busy || disabled) return;
+  const submit = async () => {
+    if (busy || disabled || transcribing) return;
+    let t = text.trim();
+    // Sending while recording: stop, transcribe and send it all at once.
+    if (recording) {
+      const spoken = await voice.finish();
+      if (!spoken && !t && files.length === 0) return;
+      t = [t, spoken ?? ''].filter(Boolean).join(' ');
+    }
+    if (!t && files.length === 0) return;
     onSend(
       t,
       files.map((f) => f.id),
@@ -123,7 +136,7 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      submit();
+      void submit();
     }
   };
 
@@ -154,16 +167,24 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
         </div>
       )}
       {fileError && <div className="error-text file-error">{fileError}</div>}
-      <textarea
-        ref={ref}
-        value={text}
-        rows={1}
-        placeholder={placeholder ?? 'Diga o que você quer fazer…'}
-        onChange={(e) => setText(e.target.value)}
-        onKeyDown={onKeyDown}
-        disabled={disabled}
-        aria-label="Mensagem"
-      />
+      {recording ? (
+        <Waveform recorder={voice.recorder} seconds={voice.seconds} />
+      ) : transcribing ? (
+        <div className="waveform transcribing" role="status">
+          <span className="typing" /> Transcrevendo…
+        </div>
+      ) : (
+        <textarea
+          ref={ref}
+          value={text}
+          rows={1}
+          placeholder={placeholder ?? 'Diga o que você quer fazer…'}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={onKeyDown}
+          disabled={disabled}
+          aria-label="Mensagem"
+        />
+      )}
       <div className="composer-bar">
         <div className="composer-tools">
           {internet && onInternetChange && <InternetControl value={internet} onChange={onInternetChange} />}
@@ -177,13 +198,7 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
           >
             <Icon name="paperclip" />
           </button>
-          <MicButton
-            disabled={disabled}
-            onText={(t) => {
-              setText((cur) => (cur.trim() ? `${cur.trimEnd()} ${t}` : t));
-              ref.current?.focus();
-            }}
-          />
+          <MicButton voice={voice} disabled={disabled} />
         </div>
         {busy ? (
           <button type="button" className="send-btn stop" onClick={onStop} aria-label="Parar geração">
@@ -193,9 +208,10 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
           <button
             type="button"
             className="send-btn"
-            onClick={submit}
-            disabled={(!text.trim() && files.length === 0) || disabled}
-            aria-label="Enviar"
+            onClick={() => void submit()}
+            disabled={(!text.trim() && files.length === 0 && !recording) || transcribing || disabled}
+            aria-label={recording ? 'Parar e enviar' : 'Enviar'}
+            title={recording ? 'Parar a gravação e enviar' : 'Enviar'}
           >
             <Icon name="send" size={18} />
           </button>

@@ -390,7 +390,7 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "buro-capability-router"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "buro-core",
  "serde",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "buro-conversations"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "buro-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "buro-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "buro-hardware"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "buro-image"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "buro-model-manager",
  "buro-model-registry",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "buro-model-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "buro-core",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "buro-model-registry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "buro-core",
  "reqwest 0.12.28",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "buro-permissions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "buro-recommendation"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "buro-core",
  "buro-hardware",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "buro-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "buro-core",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "buro-speech"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "buro-model-manager",
  "buro-model-registry",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "buro-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "futures-util",

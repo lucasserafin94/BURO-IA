@@ -9,6 +9,7 @@ import { selectDownloadFor, useDownloads, type StreamState } from '../store/ui';
 import { DownloadProgress, RatingBadge } from './models';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
+import { Activity } from './Activity';
 
 type InstallMeta = Extract<MessageMeta, { type: 'installRequired' }>;
 type ImageMeta = Extract<MessageMeta, { type: 'image' }>;
@@ -175,8 +176,7 @@ export function ImageMessage({
       <div className="msg assistant">
         <div className="image-frame generating" style={{ aspectRatio: `${meta.width ?? 1} / ${meta.height ?? 1}` }}>
           <div className="image-gen-status">
-            <span className="typing" />
-            <span>{p?.label ?? 'Criando sua imagem…'}</span>
+            <Activity label={p?.label || 'Criando sua imagem'} since={stream?.startedAt ?? null} />
             {p?.current !== null && p?.current !== undefined && p.total ? (
               <span className="muted">
                 {p.current}/{p.total}

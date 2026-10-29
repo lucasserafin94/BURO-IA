@@ -1908,3 +1908,119 @@ h3 {
   display: inline-flex;
   gap: 2px;
 }
+
+/* ------------------------------------------------------------ recording waveform */
+
+.waveform {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 4px 0;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+.rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--danger);
+  flex-shrink: 0;
+  animation: pulse 1s ease-in-out infinite;
+}
+.wave-bars {
+  flex: 1;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow: hidden;
+}
+.wave-bar {
+  flex: 1;
+  min-width: 2px;
+  max-width: 4px;
+  border-radius: 3px;
+  background: var(--text);
+  opacity: 0.85;
+  transition: height 0.06s linear;
+}
+.wave-time {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* ------------------------------------------------------------ activity line */
+
+.activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13.5px;
+  color: var(--text-soft);
+  padding: 2px 0;
+}
+.activity-mark {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  animation: activity-spin 1.6s linear infinite;
+}
+.activity-mark i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.activity-mark i:nth-child(1) {
+  top: 0;
+  left: 5px;
+}
+.activity-mark i:nth-child(2) {
+  top: 5px;
+  right: 0;
+  opacity: 0.75;
+}
+.activity-mark i:nth-child(3) {
+  bottom: 0;
+  left: 5px;
+  opacity: 0.5;
+}
+.activity-mark i:nth-child(4) {
+  top: 5px;
+  left: 0;
+  opacity: 0.3;
+}
+.activity-label {
+  background: linear-gradient(90deg, var(--text-soft) 0%, var(--text) 50%, var(--text-soft) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: activity-shine 2.2s linear infinite;
+}
+.activity-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  font-size: 12.5px;
+}
+@keyframes activity-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes activity-shine {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+.image-frame.generating {
+  max-width: 340px;
+  max-height: 340px;
+}

@@ -709,12 +709,14 @@ pub async fn orchestrate(
     } else {
         None
     };
-    send(ChatEvent::Progress {
-        message_id: assistant.id.clone(),
-        label: String::new(),
-        current: None,
-        total: None,
-    });
+    if research.is_some() {
+        send(ChatEvent::Progress {
+            message_id: assistant.id.clone(),
+            label: String::new(),
+            current: None,
+            total: None,
+        });
+    }
 
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
     let system = system_prompt_for(internet_on);

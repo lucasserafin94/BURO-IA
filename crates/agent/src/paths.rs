@@ -30,9 +30,13 @@ pub fn resolve(input: &str, home: &Path) -> Result<PathBuf, PathError> {
     } else {
         let p = PathBuf::from(input);
         if p.is_absolute() {
-            p
+            // "C:\Users\ana\Documentos" from a model that guessed the name.
+            p.strip_prefix(home)
+                .ok()
+                .and_then(|rel| known_folder_path(rel, home))
+                .unwrap_or(p)
         } else {
-            home.join(p)
+            known_folder_path(&p, home).unwrap_or_else(|| home.join(p))
         }
     };
     let mut out = PathBuf::new();
@@ -48,6 +52,45 @@ pub fn resolve(input: &str, home: &Path) -> Result<PathBuf, PathError> {
         }
     }
     Ok(out)
+}
+
+/// The system folder a name refers to ("Documentos", "Área de Trabalho"),
+/// in any language the user says it.
+fn known_folder(name: &str) -> Option<PathBuf> {
+    let n: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'â' | 'ã' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'ô' => 'o',
+            'ú' => 'u',
+            other => other,
+        })
+        .collect();
+    match n.as_str() {
+        "documentos" | "documents" | "meus documentos" | "my documents" => dirs::document_dir(),
+        "downloads" | "transferencias" => dirs::download_dir(),
+        "desktop" | "area de trabalho" => dirs::desktop_dir(),
+        "imagens" | "pictures" | "fotos" => dirs::picture_dir(),
+        "musicas" | "music" | "musica" => dirs::audio_dir(),
+        "videos" | "video" => dirs::video_dir(),
+        _ => None,
+    }
+}
+
+/// "Documentos/notas.txt" → the real Documents folder (Windows may move it
+/// into OneDrive, and its name on disk is English). Only used when the
+/// literal folder does not exist and the real one is inside `home`.
+fn known_folder_path(rel: &Path, home: &Path) -> Option<PathBuf> {
+    let mut parts = rel.components();
+    let first = parts.next()?.as_os_str().to_str()?;
+    if home.join(first).exists() {
+        return None;
+    }
+    let dir = known_folder(first)?;
+    dir.starts_with(home).then(|| dir.join(parts.as_path()))
 }
 
 fn lower(p: &Path) -> String {
@@ -155,5 +198,33 @@ mod tests {
             readable("~/.aws/credentials", &h),
             Err(PathError::Protected(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod known_folder_tests {
+    use super::*;
+
+    /// This machine: "Documentos" is the real Documents folder (on this PC,
+    /// inside OneDrive), wherever Windows keeps it.
+    #[test]
+    fn spoken_folder_names_reach_the_real_folders() {
+        let (Some(home), Some(docs)) = (dirs::home_dir(), dirs::document_dir()) else {
+            return;
+        };
+        if !docs.starts_with(&home) || home.join("Documentos").exists() {
+            return;
+        }
+        assert_eq!(resolve("Documentos", &home).unwrap(), docs);
+        assert_eq!(
+            resolve("documentos/a.txt", &home).unwrap(),
+            docs.join("a.txt")
+        );
+        assert_eq!(
+            resolve(&home.join("Documentos").display().to_string(), &home).unwrap(),
+            docs
+        );
+        assert_eq!(known_folder("Área de Trabalho"), dirs::desktop_dir());
+        assert_eq!(known_folder("planilhas"), None);
     }
 }

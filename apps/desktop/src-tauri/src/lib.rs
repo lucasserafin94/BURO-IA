@@ -47,7 +47,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            // BURO_DATA_DIR runs the app on another data folder (tests,
+            // diagnostics) without touching the user's conversations.
+            let data_dir = match std::env::var_os("BURO_DATA_DIR") {
+                Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
+                _ => app.path().app_data_dir()?,
+            };
             let log_dir = app.path().app_log_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             if let Some(guard) = init_logging(&log_dir) {

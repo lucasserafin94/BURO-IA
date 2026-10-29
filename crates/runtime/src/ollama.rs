@@ -11,6 +11,11 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+/// How long a chat model stays loaded after a reply. Ollama's default (5
+/// min) made the first answer after a short break reload a 20 GB model.
+/// Media generation unloads models explicitly when it needs the GPU.
+const CHAT_KEEP_ALIVE: &str = "30m";
+
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:11434";
 pub const OFFICIAL_REGISTRY: &str = "https://registry.ollama.ai";
 
@@ -507,7 +512,7 @@ impl RuntimeAdapter for OllamaAdapter {
         let resp = self
             .post_ndjson(
                 "/api/generate",
-                json!({ "model": model, "keep_alive": "10m", "stream": false }),
+                json!({ "model": model, "keep_alive": CHAT_KEEP_ALIVE, "stream": false }),
             )
             .await?;
         let _ = resp.bytes().await?;
@@ -527,8 +532,7 @@ impl RuntimeAdapter for OllamaAdapter {
         if let Some(n) = num_ctx {
             options.insert("num_ctx".into(), json!(n));
         }
-        let body =
-            json!({ "model": model, "keep_alive": "10m", "stream": false, "options": options });
+        let body = json!({ "model": model, "keep_alive": CHAT_KEEP_ALIVE, "stream": false, "options": options });
         let resp = self.post_ndjson("/api/generate", body).await?;
         let _ = resp.bytes().await?;
         Ok(())
@@ -626,6 +630,7 @@ impl RuntimeAdapter for OllamaAdapter {
             "tools": tools,
             "stream": true,
             "think": false,
+            "keep_alive": CHAT_KEEP_ALIVE,
             "options": options,
         });
         let mut out = ToolChatOutcome::default();
@@ -638,7 +643,7 @@ impl RuntimeAdapter for OllamaAdapter {
             Err(RuntimeError::Remote(m)) if m.contains("think") => {
                 let mut b2 = json!({
                     "model": request.model, "messages": messages, "tools": tools,
-                    "stream": true, "options": options,
+                    "stream": true, "options": options, "keep_alive": CHAT_KEEP_ALIVE,
                 });
                 if let Some(o) = b2.as_object_mut() {
                     o.remove("think");
@@ -747,6 +752,7 @@ impl RuntimeAdapter for OllamaAdapter {
             "messages": messages,
             "stream": true,
             "options": options,
+            "keep_alive": CHAT_KEEP_ALIVE,
         });
         if let (Some(think), Some(obj)) = (request.think, body.as_object_mut()) {
             obj.insert("think".into(), json!(think));

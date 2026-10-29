@@ -110,8 +110,8 @@ pub fn handle_chat(
             let v = view(t);
             (
                 format!(
-                    "{} criada: **{}** — {}. Próxima vez: **{}**. Veja e edite em **Tarefas**, na barra lateral.",
-                    if v.task.kind == "reminder" { "Lembrete" } else { "Tarefa" },
+                    "{}: **{}** — {}. Próxima vez: **{}**. Veja e edite em **Tarefas**, na barra lateral.",
+                    if v.task.kind == "reminder" { "Lembrete criado" } else { "Tarefa criada" },
                     v.task.body,
                     v.when,
                     friendly_next(v.task.next_run)

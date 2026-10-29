@@ -509,6 +509,55 @@ pub fn vague_create(message: &str) -> bool {
     }
 }
 
+/// Phrases of questions about the assistant itself ("o que você consegue
+/// fazer?", "você lê vídeos?").
+const ABOUT_ASSISTANT: &[&str] = &[
+    " voce consegue",
+    " vc consegue",
+    " voce pode ",
+    " vc pode ",
+    " voce sabe ",
+    " vc sabe ",
+    " voce faz",
+    " vc faz",
+    " voce le ",
+    " voce ve ",
+    " voce cria",
+    " voce gera",
+    " voce entende",
+    " voce lembra",
+    " voce abre",
+    " voce tem ",
+    " voce e capaz",
+    " quem e voce",
+    " quem e vc",
+    " o que e o buro",
+    " buro ",
+    " seus recursos",
+    " suas funcoes",
+    " suas capacidades",
+    " como faco para",
+    " como eu faco",
+    " como peco",
+    " como posso pedir",
+    " como uso",
+    " consegue fazer",
+    " pode fazer",
+    " what can you",
+    " can you ",
+    " who are you",
+    " do you ",
+];
+
+/// Whether the message asks about the assistant itself (features, limits).
+pub fn asks_about_assistant(message: &str) -> bool {
+    let t = format!(
+        " {} ",
+        normalize(message).replace(['?', '!', ',', '.'], " ")
+    );
+    any(&t, ABOUT_ASSISTANT)
+}
+
 /// Plan for an intent decided elsewhere (e.g. by the model arbiter).
 pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> ExecutionPlan {
     let input = RouterInput {
@@ -553,6 +602,28 @@ mod tests {
 
     fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
         caps.iter().copied().collect()
+    }
+
+    #[test]
+    fn questions_about_the_assistant() {
+        for m in [
+            "o que você consegue fazer?",
+            "você consegue ler vídeo?",
+            "Você lê PDF?",
+            "quem é você",
+            "como faço para criar uma imagem?",
+            "what can you do?",
+        ] {
+            assert!(asks_about_assistant(m), "{m}");
+        }
+        for m in [
+            "qual a capital da França?",
+            "oi, tudo bem?",
+            "escreva um e-mail para meu chefe",
+            "quanto é 17 vezes 23?",
+        ] {
+            assert!(!asks_about_assistant(m), "{m}");
+        }
     }
 
     #[test]

@@ -398,6 +398,7 @@ dependencies = [
  "buro-permissions",
  "buro-runtime",
  "buro-web",
+ "dirs",
  "serde",
  "serde_json",
  "tempfile",

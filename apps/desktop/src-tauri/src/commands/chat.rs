@@ -148,26 +148,43 @@ pub fn strip_thinking(s: &str) -> String {
 }
 
 pub fn system_prompt() -> String {
-    system_prompt_for(false)
+    system_prompt_for(false, "o que você consegue fazer? crie um site")
 }
 
-pub fn system_prompt_for(internet: bool) -> String {
-    // Short, structured lines: small models follow lists far better than
-    // long paragraphs, and big ones lose nothing.
-    let web = if internet {
-        "- Internet ligada. Só cite fontes como [1], [2] quando houver resultados numerados na conversa; nunca invente fontes."
-    } else {
-        "- Internet desligada: para fatos recentes, avise que pode estar desatualizado e que dá para ligar no botão do globo, abaixo da caixa de mensagem."
-    };
-    format!(
+/// The system prompt for one message: a short base plus only the blocks
+/// that message needs. Small models copy whatever rules they see into
+/// unrelated answers ("BURO executou a ação…", stray HTML, "internet
+/// desligada" on a greeting), and every extra line costs tokens.
+pub fn system_prompt_for(internet: bool, message: &str) -> String {
+    let about_buro = buro_capability_router::asks_about_assistant(message);
+    let n = buro_capability_router::normalize(message);
+    let mut rules = format!(
         "Você é o BURO, um assistente de IA que roda no computador do usuário.\n\
          Regras:\n\
-         - Responda no idioma do usuário, de forma clara e direta. Use Markdown; código em blocos com a linguagem.\n\
+         - Responda à mensagem do usuário no idioma dele, de forma clara e direta. Use Markdown. Escreva código só quando pedirem código.\n\
          - Não invente. Se não souber ou não tiver certeza, diga isso.\n\
-         - Quem executa as ações é o BURO (criar imagem, abrir site, ler vídeo), antes de você responder. Nunca diga que fez algo que não aparece na conversa.\n\
-         - Você não cria sites, arquivos nem links. Nunca escreva links, endereços ou nomes de arquivo que não estejam na conversa. Se pedirem um site, escreva o código HTML completo num bloco ```html e explique como salvar e abrir.\n\
-         - Se o pedido for vago (\"crie\", \"faça um teste\"), pergunte o que a pessoa quer em uma frase, com 2 ou 3 exemplos. Não escolha por ela.\n\
-         {web}\n\
+         - Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
+         Data de hoje: {}.",
+        chrono::Local::now().format("%Y-%m-%d")
+    );
+    if ["site", "pagina", "html", "landing", "website"]
+        .iter()
+        .any(|w| n.contains(w))
+    {
+        rules.push_str(
+            "\n- Pedido de site: escreva o código HTML completo num bloco ```html e explique como salvar e abrir. Nunca invente links ou endereços.",
+        );
+    }
+    if internet {
+        rules.push_str(
+            "\n- Só cite fontes como [1], [2] quando houver resultados numerados na conversa; nunca invente fontes.",
+        );
+    }
+    if !about_buro {
+        return rules;
+    }
+    format!(
+        "{rules}\n\
          Se perguntarem o que você faz, use esta lista (cada item já diz como pedir):\n\
          - Cria imagens novas com um modelo de imagem local. Peça: \"crie uma imagem de um gato astronauta\".\n\
          - Edita fotos: anexe a foto e diga a mudança, por exemplo \"coloque um chapéu nele\".\n\
@@ -182,8 +199,7 @@ pub fn system_prompt_for(internet: bool) -> String {
          Se perguntarem se você lê ou transcreve vídeos: SIM para vídeos do YouTube (cole o link e peça \"resuma\" ou \"transcreva\"; a transcrição completa vem em arquivo); arquivos de vídeo anexados ainda não.\n\
          Limites reais: arquivos de vídeo anexados ainda não são assistidos nem transcritos (use o link do YouTube); \
          modelos maiores raciocinam melhor, e o usuário pode trocar de modelo em Configurações → Modelos.\n\
-         Data de hoje: {}.",
-        chrono::Local::now().format("%Y-%m-%d")
+         Internet: liga e desliga no botão do globo, abaixo da caixa de mensagem."
     )
 }
 
@@ -1006,7 +1022,7 @@ pub async fn orchestrate(
     }
 
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
-    let mut system = system_prompt_for(internet_on);
+    let mut system = system_prompt_for(internet_on, &text);
     system.push_str(&crate::user_memory::prompt_section(state));
     // Tell the model what is happening in the background (installs and
     // requests waiting for them) so it can answer naturally about it.

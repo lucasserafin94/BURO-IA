@@ -43,7 +43,7 @@
     "description": "Abre um site no navegador do BURO (uma janela do Edge/Chrome com perfil próprio) e mostra no painel Navegador.",
     "category": "Internet",
     "builtin": "openSite",
-    "requires": ["browser"],
+    "requires": ["internetFull", "browser"],
     "triggers": [
       "abra o site",
       "abre o site",
@@ -106,7 +106,7 @@
     "name": "Revisor de texto",
     "description": "Corrige ortografia, gramática e clareza, e mostra o que mudou.",
     "category": "Escrita",
-    "instructions": "Tarefa: revisar o texto do usuário. Primeiro mostre o texto corrigido completo. Depois, em até 5 tópicos curtos, diga o que mudou e por quê. Mantenha o sentido e o estilo do autor; não acrescente conteúdo.",
+    "instructions": "Tarefa: corrigir o texto do usuário: ortografia, acentuação, pontuação, concordância e tempo verbal (\"ontem\" pede passado). Responda só com:\n**Texto corrigido:** o texto inteiro já corrigido.\n**Mudanças:** uma linha por erro, no formato \"errado → certo\". Se não houver erro, escreva \"Nenhum erro encontrado.\" Não explique regras de gramática.",
     "triggers": [
       "corrija",
       "corrige",

@@ -199,6 +199,19 @@ pub async fn prepare_speech(
     Ok(Some(d))
 }
 
+/// Transcribes an audio file (WAV/MP3/FLAC/OGG) with the local model.
+pub async fn transcribe_path(state: &AppState, path: &std::path::Path) -> CmdResult<String> {
+    let reference = chosen_model(state).ok_or_else(|| {
+        CommandError::new("no_model", "O sistema de voz ainda não está instalado.")
+    })?;
+    let (model_id, variant_id, _, w) = resolve(&state.registry, &reference)?;
+    let model = state.speech.model_path(&model_id, &variant_id, &w.file)?;
+    Ok(state
+        .speech
+        .transcribe(&model, path, None, &CancellationToken::new())
+        .await?)
+}
+
 /// Transcribes a 16 kHz mono WAV recording (base64) with the local model.
 #[tauri::command]
 pub async fn transcribe_audio(

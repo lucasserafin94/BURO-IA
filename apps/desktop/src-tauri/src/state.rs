@@ -35,6 +35,11 @@ pub struct AppState {
     /// Cancellation tokens of in-flight generations, by conversation id.
     pub generations: Mutex<HashMap<String, CancellationToken>>,
     pub http: reqwest::Client,
+    /// Install references of models that just finished installing; the
+    /// resume worker resumes requests that were waiting for them.
+    pub installed_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    /// Files picked in the composer, not yet bound to a message.
+    pub staged: Mutex<HashMap<String, crate::attachments::StagedAttachment>>,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -57,7 +62,12 @@ pub const IMPLEMENTED: [Capability; 7] = [
 ];
 
 impl AppState {
-    pub fn new(paths: AppPaths, store: Store, registry: ModelRegistry) -> Self {
+    pub fn new(
+        paths: AppPaths,
+        store: Store,
+        registry: ModelRegistry,
+        installed_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Self {
         let hardware = store
             .latest_hardware_profile::<HardwareProfile>()
             .ok()
@@ -75,6 +85,8 @@ impl AppState {
             llamacpp: Arc::new(LlamaCppAdapter::from_env()),
             downloads: DownloadManager::new(),
             generations: Mutex::new(HashMap::new()),
+            staged: Mutex::new(HashMap::new()),
+            installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
                 .build()

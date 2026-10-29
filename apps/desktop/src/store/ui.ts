@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { DownloadState } from '@buro/shared-types';
+import type { DownloadState, StagedAttachment } from '@buro/shared-types';
 
 export type SettingsSection = 'general' | 'models' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
 
@@ -138,3 +138,18 @@ export function selectDownloadFor(byId: Record<string, DownloadState>, modelRef:
     .filter((d) => d.modelRef === modelRef)
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
 }
+
+interface ComposerFiles {
+  files: StagedAttachment[];
+  add: (files: StagedAttachment[]) => void;
+  remove: (id: string) => void;
+  clear: () => void;
+}
+
+/** Files attached in the composer, waiting to be sent. */
+export const useComposerFiles = create<ComposerFiles>((set) => ({
+  files: [],
+  add: (files) => set((s) => ({ files: [...s.files, ...files] })),
+  remove: (id) => set((s) => ({ files: s.files.filter((f) => f.id !== id) })),
+  clear: () => set({ files: [] }),
+}));

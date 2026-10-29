@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { save } from '@tauri-apps/plugin-dialog';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
-import { useChat, useUi } from '../store/ui';
+import { useChat, useComposerFiles, useUi } from '../store/ui';
 import { Composer } from './Composer';
 import { MessageItem } from './MessageItem';
 import { Icon, Logo } from './Icon';
@@ -112,7 +113,7 @@ export function ChatView() {
 
   const busy = !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
 
-  const send = async (text: string) => {
+  const send = async (text: string, attachments: string[] = []) => {
     let id = activeId;
     if (!id) {
       const c = await create.mutateAsync();
@@ -120,7 +121,7 @@ export function ChatView() {
       setActive(id);
       qc.setQueryData<Message[]>(qk.messages(id), []);
     }
-    await sendChat(qc, id, text, modelOverride);
+    await sendChat(qc, id, text, modelOverride, attachments);
   };
 
   const stop = () => {
@@ -128,6 +129,36 @@ export function ChatView() {
   };
 
   const rendered = messages;
+  const addFiles = useComposerFiles((st) => st.add);
+  const [dragging, setDragging] = useState(false);
+
+  // Drag & drop files from the OS onto the chat.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((e) => {
+        if (e.payload.type === 'over' || e.payload.type === 'enter') setDragging(true);
+        else if (e.payload.type === 'leave') setDragging(false);
+        else if (e.payload.type === 'drop') {
+          setDragging(false);
+          if (e.payload.paths.length)
+            void api
+              .attachFiles(e.payload.paths)
+              .then(addFiles)
+              .catch(() => {});
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [addFiles]);
 
   useEffect(() => {
     const el = scroller.current;
@@ -139,7 +170,7 @@ export function ChatView() {
   const assistantInList = stream?.assistantId ? rendered.some((m) => m.id === stream.assistantId) : false;
 
   return (
-    <main className="chat">
+    <main className={`chat${dragging ? ' dragging' : ''}`}>
       <header className="chat-head">
         <div className="chat-title">{conversation?.title ?? 'Nova conversa'}</div>
         <div className="chat-head-actions">
@@ -238,10 +269,11 @@ export function ChatView() {
         )}
       </div>
 
+      {dragging && <div className="drop-hint">Solte para anexar</div>}
       <div className="composer-wrap">
         <Composer
           busy={busy}
-          onSend={(t) => void send(t)}
+          onSend={(t, files) => void send(t, files)}
           onStop={stop}
           internet={settings?.internet ?? 'off'}
           onInternetChange={(internet) => {

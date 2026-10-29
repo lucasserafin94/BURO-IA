@@ -295,6 +295,7 @@ export type MessageMeta =
       error?: string;
     }
   | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
+  | { type: 'attachments'; items: StagedAttachment[] }
   | {
       type: 'installRequired';
       capability: Capability;
@@ -365,6 +366,15 @@ export type ChatEvent =
 export interface ChatEventEnvelope {
   conversationId: string;
   event: ChatEvent;
+}
+
+export type FileKind = 'text' | 'code' | 'pdf' | 'image' | 'audio' | 'other';
+
+export interface StagedAttachment {
+  id: string;
+  name: string;
+  kind: FileKind;
+  size: number;
 }
 
 export interface SpeechStatus {

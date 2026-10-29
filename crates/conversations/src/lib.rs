@@ -633,6 +633,37 @@ impl Store {
         Ok(())
     }
 
+    // ------------------------------------------------------------- attachments
+
+    pub fn add_attachment(
+        &self,
+        message_id: &str,
+        kind: &str,
+        path: &str,
+        mime: Option<&str>,
+        size: u64,
+    ) -> StoreResult<String> {
+        let id = new_id();
+        self.conn.execute(
+            "INSERT INTO attachments (id, message_id, kind, path, mime, size, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, message_id, kind, path, mime, size as i64, now()],
+        )?;
+        Ok(id)
+    }
+
+    /// `(kind, path, mime)` of a message's attachments, in insertion order.
+    pub fn list_attachments(
+        &self,
+        message_id: &str,
+    ) -> StoreResult<Vec<(String, String, Option<String>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT kind, path, mime FROM attachments WHERE message_id = ?1 ORDER BY rowid ASC",
+        )?;
+        let rows = st.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     // ------------------------------------------------------------------ assets
 
     /// Records a file BURO produced (export, and later generated media).

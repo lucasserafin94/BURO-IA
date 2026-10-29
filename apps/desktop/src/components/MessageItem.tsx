@@ -98,6 +98,16 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
   if (message.role === 'user') {
     return (
       <div className="msg user">
+        {message.meta?.type === 'attachments' && (
+          <div className="file-chips sent">
+            {message.meta.items.map((f) => (
+              <span key={f.id} className={`file-chip kind-${f.kind}`} title={f.name}>
+                <Icon name={f.kind === 'audio' ? 'mic' : 'file'} size={13} />
+                <span className="file-chip-name">{f.name}</span>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="bubble">{message.content}</div>
       </div>
     );

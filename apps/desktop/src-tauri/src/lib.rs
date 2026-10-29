@@ -1,9 +1,11 @@
 //! BURO AI desktop shell. This crate only wires subsystems together and
 //! exposes typed commands; domain logic lives in `crates/*`.
 
+mod attachments;
 mod commands;
 mod error;
 mod image;
+mod resume;
 mod settings;
 mod speech;
 mod state;
@@ -54,7 +56,9 @@ pub fn run() {
                 tracing::warn!(recovered, "marked interrupted generations as cancelled");
             }
             let registry = ModelRegistry::load(Some(paths.registry_cache.clone()))?;
-            app.manage(AppState::new(paths, store, registry));
+            let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
+            app.manage(AppState::new(paths, store, registry, installed_tx));
+            tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -89,6 +93,9 @@ pub fn run() {
             commands::outputs::reveal_output,
             commands::outputs::get_asset_data,
             commands::outputs::save_asset_copy,
+            attachments::attach_files,
+            attachments::remove_attachment,
+            attachments::save_text_file,
             speech::get_speech_status,
             speech::prepare_speech,
             speech::transcribe_audio,

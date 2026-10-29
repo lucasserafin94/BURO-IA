@@ -77,11 +77,12 @@ export async function sendChat(
   conversationId: string,
   text: string,
   model: string | null,
+  attachments: string[] = [],
 ): Promise<void> {
   const chat = useChat.getState();
-  chat.begin(conversationId, text);
+  chat.begin(conversationId, text || '📎');
   try {
-    await api.sendMessage(conversationId, text, model, (e) => applyChatEvent(qc, conversationId, e));
+    await api.sendMessage(conversationId, text, model, attachments, (e) => applyChatEvent(qc, conversationId, e));
   } catch (err) {
     useChat.getState().fail(conversationId, errorMessage(err));
   } finally {

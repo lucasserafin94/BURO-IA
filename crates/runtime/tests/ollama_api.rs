@@ -187,6 +187,7 @@ async fn chat_streams_deltas_and_metrics() {
                 temperature: None,
                 num_ctx: None,
                 think: None,
+                images: Vec::new(),
             },
             &move |t| d2.lock().unwrap().push_str(t),
             CancellationToken::new(),
@@ -220,6 +221,7 @@ async fn chat_missing_model_is_typed() {
                 temperature: None,
                 num_ctx: None,
                 think: None,
+                images: Vec::new(),
             },
             &|_| {},
             CancellationToken::new(),
@@ -247,6 +249,7 @@ async fn chat_error_mid_stream() {
                 temperature: None,
                 num_ctx: None,
                 think: None,
+                images: Vec::new(),
             },
             &|_| {},
             CancellationToken::new(),
@@ -344,6 +347,7 @@ async fn llamacpp_streams_sse() {
                 temperature: None,
                 num_ctx: None,
                 think: None,
+                images: Vec::new(),
             },
             &|_| {},
             CancellationToken::new(),
@@ -381,6 +385,7 @@ async fn real_ollama_chat() {
                 temperature: Some(0.0),
                 num_ctx: Some(2048),
                 think: None,
+                images: Vec::new(),
             },
             &|_| {},
             CancellationToken::new(),
@@ -389,4 +394,47 @@ async fn real_ollama_chat() {
         .unwrap();
     assert!(!out.content.is_empty());
     assert!(out.completion_tokens.unwrap_or(0) > 0);
+}
+
+#[tokio::test]
+async fn images_go_on_the_last_user_message() {
+    let s = server_with_version().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "s"},
+                {"role": "user", "content": "o que é isto?", "images": ["aGVsbG8="]}
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"um teste\"},\"done\":true}\n",
+        ))
+        .mount(&s)
+        .await;
+    let out = OllamaAdapter::new(s.uri())
+        .chat_stream(
+            ChatRequest {
+                model: "gemma3:4b".into(),
+                messages: vec![
+                    ChatMessage {
+                        role: ChatRole::System,
+                        content: "s".into(),
+                    },
+                    ChatMessage {
+                        role: ChatRole::User,
+                        content: "o que é isto?".into(),
+                    },
+                ],
+                temperature: None,
+                num_ctx: None,
+                think: None,
+                images: vec!["aGVsbG8=".into()],
+            },
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "um teste");
 }

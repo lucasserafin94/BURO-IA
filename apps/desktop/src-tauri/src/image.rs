@@ -214,6 +214,7 @@ async fn craft_prompt(state: &AppState, request: &str, cancel: &CancellationToke
         temperature: Some(0.6),
         num_ctx: Some(2048),
         think: Some(false),
+        images: Vec::new(),
     };
     let run = |r: ChatRequest| {
         let adapter = adapter.clone();

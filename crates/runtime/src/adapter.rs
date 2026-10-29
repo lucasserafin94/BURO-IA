@@ -127,6 +127,9 @@ pub struct ChatRequest {
     /// Ask reasoning models to think (`Some(true)`) or answer directly
     /// (`Some(false)`); `None` keeps the model default.
     pub think: Option<bool>,
+    /// Base64 images attached to the last user message (vision models).
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

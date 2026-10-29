@@ -522,9 +522,21 @@ impl RuntimeAdapter for OllamaAdapter {
         if let Some(n) = request.num_ctx {
             options.insert("num_ctx".into(), json!(n));
         }
+        let mut messages = serde_json::to_value(&request.messages)
+            .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+        if !request.images.is_empty() {
+            // Ollama takes images on the message they belong to.
+            if let Some(last_user) = messages.as_array_mut().and_then(|a| {
+                a.iter_mut()
+                    .rev()
+                    .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            }) {
+                last_user["images"] = json!(request.images);
+            }
+        }
         let mut body = json!({
             "model": request.model,
-            "messages": request.messages,
+            "messages": messages,
             "stream": true,
             "options": options,
         });

@@ -4,8 +4,8 @@ use crate::commands::conversations::DEFAULT_TITLE;
 use crate::error::{CmdResult, CommandError};
 use crate::settings::AppSettings;
 use crate::state::{AppState, RuntimeModel};
-use buro_capability_router::{plan, ExecutionPlan, Intent, RouterInput};
-use buro_conversations::{Execution, Message, MessageStatus, Role};
+use buro_capability_router::{plan, AttachmentKind, ExecutionPlan, Intent, RouterInput};
+use buro_conversations::{Execution, Message, MessageStatus, PendingStatus, Role};
 use buro_core::{Capability, RuntimeKind};
 use buro_model_registry::normalize_ollama_ref;
 use buro_recommendation::{recommend, Preferences, RecommendationInput};
@@ -200,9 +200,11 @@ pub fn select_model(
     let text_models: Vec<&RuntimeModel> = installed
         .iter()
         .filter(|m| {
-            caps_of(&m.model.name)
-                .iter()
-                .any(|c| c.is_text_generation())
+            let caps = caps_of(&m.model.name);
+            if primary == Capability::Vision {
+                return caps.contains(&Capability::Vision);
+            }
+            caps.iter().any(|c| c.is_text_generation())
         })
         .collect();
     let find = |name: &str| {
@@ -395,7 +397,7 @@ async fn offer_install(
         "autoInstall": false,
     });
     let mut content = format!(
-        "Para {label} preciso de um modelo especializado. Escolha um abaixo: assim que ele          terminar de instalar, seu pedido é feito automaticamente."
+        "Para {label} preciso de um modelo especializado. Escolha um abaixo: assim que ele terminar de instalar, seu pedido é feito automaticamente."
     );
     if let Some(entry) = top {
         if let Some(install_ref) = entry.recommendation.install_ref.clone() {
@@ -412,7 +414,7 @@ async fn offer_install(
                     meta["installRef"] = serde_json::json!(install_ref);
                     meta["modelName"] = serde_json::json!(entry.descriptor.name);
                     content = format!(
-                        "Instalando **{}**, o modelo recomendado para o seu computador.                          Quando terminar, seu pedido é feito automaticamente.",
+                        "Instalando **{}**, o modelo recomendado para o seu computador. Quando terminar, seu pedido é feito automaticamente.",
                         entry.descriptor.name
                     );
                 }
@@ -462,9 +464,14 @@ pub async fn send_message(
     conversation_id: String,
     text: String,
     model: Option<String>,
+    attachments: Option<Vec<String>>,
     on_event: Channel<ChatEvent>,
 ) -> CmdResult<()> {
-    let text = text.trim().to_string();
+    let attachment_ids = attachments.unwrap_or_default();
+    let mut text = text.trim().to_string();
+    if text.is_empty() && !attachment_ids.is_empty() {
+        text = "Veja o que eu anexei.".to_string();
+    }
     if text.is_empty() {
         return Err(CommandError::invalid("Mensagem vazia."));
     }
@@ -477,17 +484,51 @@ pub async fn send_message(
         }
     };
 
-    // 1. Persist the user message; name the conversation after it.
-    let (user_message, history) = {
+    // 1. Persist the user message (and its files); name the conversation.
+    let user_message = {
         let store = state.store()?;
         let conv = store.get_conversation(&conversation_id)?;
         if conv.title == DEFAULT_TITLE {
             store.rename_conversation(&conversation_id, &derive_title(&text))?;
         }
-        let user_message =
-            store.add_message(&conversation_id, Role::User, &text, MessageStatus::Complete)?;
-        (user_message, store.list_messages(&conversation_id)?)
+        store.add_message(&conversation_id, Role::User, &text, MessageStatus::Complete)?
     };
+    let user_message = if attachment_ids.is_empty() {
+        user_message
+    } else {
+        let items = crate::attachments::bind_to_message(&state, &user_message.id, &attachment_ids)?;
+        let meta = serde_json::json!({
+            "type": "attachments",
+            "items": items,
+        });
+        let store = state.store()?;
+        store.set_message_meta(&user_message.id, &meta)?;
+        store.get_message(&conversation_id, &user_message.id)?
+    };
+    orchestrate(&app, &state, conversation_id, user_message, model, &send).await
+}
+
+/// Capabilities BURO can install on demand and then resume the request.
+const INSTALLABLE: [Capability; 3] = [
+    Capability::ImageGeneration,
+    Capability::Vision,
+    Capability::SpeechToText,
+];
+
+/// Routes and executes one user message. Used by `send_message` and by
+/// requests resumed after a model finished installing.
+pub async fn orchestrate(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    conversation_id: String,
+    user_message: Message,
+    model: Option<String>,
+    send: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<()> {
+    let text = user_message.content.clone();
+    let history = state.store()?.list_messages(&conversation_id)?;
+    let files = crate::attachments::load_for_message(state, &user_message.id)?;
+    let kinds: Vec<AttachmentKind> = files.iter().filter_map(|f| f.kind.router_kind()).collect();
 
     // 2. Route.
     let settings = state.settings()?;
@@ -510,47 +551,52 @@ pub async fn send_message(
     }
     let exec_plan = plan(&RouterInput {
         message: &text,
-        attachments: &[],
+        attachments: &kinds,
         available: &available,
     });
     tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, "routed message");
 
-    // Image requests: generate now, or offer / start the install and park
-    // the request so it runs by itself once the model is ready.
-    if exec_plan.primary == Capability::ImageGeneration {
-        if exec_plan.missing.is_empty() {
-            let token = CancellationToken::new();
-            if let Ok(mut g) = state.generations.lock() {
-                if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
-                    prev.cancel();
-                }
-            }
-            let res = crate::image::run_image_generation(
-                &state,
-                &conversation_id,
-                user_message,
-                &exec_plan,
-                &send,
-                token,
-            )
-            .await;
-            if let Ok(mut g) = state.generations.lock() {
-                g.remove(&conversation_id);
-            }
-            return res;
-        }
+    // Missing but installable (image model, vision, voice): offer or start
+    // the install and park the request so it runs by itself afterwards.
+    if let Some(cap) = exec_plan
+        .missing
+        .iter()
+        .copied()
+        .find(|c| INSTALLABLE.contains(c))
+    {
         let notice = offer_install(
-            &app,
-            &state,
+            app,
+            state,
             &conversation_id,
             &user_message,
             &text,
-            Capability::ImageGeneration,
+            cap,
             &settings,
         )
         .await?;
         send(ChatEvent::Notice { message: notice });
         return Ok(());
+    }
+    if exec_plan.primary == Capability::ImageGeneration {
+        let token = CancellationToken::new();
+        if let Ok(mut g) = state.generations.lock() {
+            if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
+                prev.cancel();
+            }
+        }
+        let res = crate::image::run_image_generation(
+            state,
+            &conversation_id,
+            user_message,
+            &exec_plan,
+            send,
+            token,
+        )
+        .await;
+        if let Ok(mut g) = state.generations.lock() {
+            g.remove(&conversation_id);
+        }
+        return res;
     }
 
     let web_only_missing = exec_plan.intent == Intent::CurrentInformation
@@ -605,7 +651,7 @@ pub async fn send_message(
 
     // 3. Pick the model.
     let chosen = resolve_model(
-        &state,
+        state,
         exec_plan.primary,
         &settings,
         model.as_deref(),
@@ -649,7 +695,7 @@ pub async fn send_message(
                 total: None,
             })
         };
-        let r = crate::web::research(&state, &settings, &text, &status).await;
+        let r = crate::web::research(state, &settings, &text, &status).await;
         if let Ok(store) = state.store() {
             let _ = store.audit(
                 "agent",
@@ -672,17 +718,90 @@ pub async fn send_message(
 
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
     let system = system_prompt_for(internet_on);
+
+    // Files: documents become quoted context, images go to the vision
+    // model, audio is transcribed locally.
+    let mut file_context = String::new();
+    let mut images = Vec::new();
+    if !files.is_empty() {
+        let doc_count = files
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    crate::attachments::FileKind::Text
+                        | crate::attachments::FileKind::Code
+                        | crate::attachments::FileKind::Pdf
+                )
+            })
+            .count()
+            .max(1);
+        let room_tokens =
+            num_ctx.saturating_sub(estimate_tokens(&system) + ANSWER_RESERVE) / 10 * 6;
+        let per_doc_chars = ((room_tokens as f64 * 3.5) as usize / doc_count).max(2000);
+        for f in &files {
+            let status = |label: String| {
+                send(ChatEvent::Progress {
+                    message_id: assistant.id.clone(),
+                    label,
+                    current: None,
+                    total: None,
+                })
+            };
+            use crate::attachments::FileKind as K;
+            match f.kind {
+                K::Text | K::Code | K::Pdf => {
+                    status(format!("Lendo {}", f.name));
+                    let lang = crate::attachments::classify(&f.path).1.unwrap_or("");
+                    match crate::attachments::extract_text(f, per_doc_chars).await {
+                        Ok(t) => file_context.push_str(&format!(
+                            "\n\n[Arquivo anexado: {}]\n```{lang}\n{t}\n```",
+                            f.name
+                        )),
+                        Err(e) => file_context.push_str(&format!("\n\n[Arquivo {}: {e}]", f.name)),
+                    }
+                }
+                K::Image => match crate::attachments::image_base64(f) {
+                    Ok(b) => images.push(b),
+                    Err(e) => file_context.push_str(&format!("\n\n[Imagem {}: {e}]", f.name)),
+                },
+                K::Audio => {
+                    status(format!("Transcrevendo {}", f.name));
+                    match crate::speech::transcribe_path(state, &f.path).await {
+                        Ok(t) => file_context
+                            .push_str(&format!("\n\n[Transcrição do áudio {}]\n{t}", f.name)),
+                        Err(e) => {
+                            file_context.push_str(&format!("\n\n[Áudio {}: {}]", f.name, e.message))
+                        }
+                    }
+                }
+                K::Other => file_context.push_str(&format!(
+                    "\n\n[Arquivo {}: este tipo de arquivo ainda não pode ser lido]",
+                    f.name
+                )),
+            }
+        }
+    }
     let web_context = research
         .as_ref()
         .map(|r| r.context.clone())
         .unwrap_or_default();
-    let budget = num_ctx
-        .saturating_sub(estimate_tokens(&system) + estimate_tokens(&web_context) + ANSWER_RESERVE);
+    let budget = num_ctx.saturating_sub(
+        estimate_tokens(&system)
+            + estimate_tokens(&web_context)
+            + estimate_tokens(&file_context)
+            + ANSWER_RESERVE,
+    );
     let mut messages = vec![ChatMessage {
         role: ChatRole::System,
         content: system,
     }];
     let mut hist = build_history(&history, budget);
+    if !file_context.is_empty() {
+        if let Some(last) = hist.iter_mut().rev().find(|m| m.role == ChatRole::User) {
+            last.content.push_str(&file_context);
+        }
+    }
     if !web_context.is_empty() {
         // Right before the user's latest message, so it is fresh context.
         let at = hist.len().saturating_sub(1);
@@ -701,6 +820,7 @@ pub async fn send_message(
         temperature: None,
         num_ctx: Some(num_ctx),
         think: None,
+        images,
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses
@@ -818,6 +938,74 @@ pub async fn send_message(
         }
     }
     Ok(())
+}
+
+/// Resumes requests that were waiting for `capability` (vision, voice).
+pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
+    let pending = match state
+        .store()
+        .and_then(|s| Ok(s.take_pending(&capability.to_string())?))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e.message, "could not read pending requests");
+            return;
+        }
+    };
+    for p in pending {
+        let cid = p.conversation_id.clone();
+        let user_message = match state
+            .store()
+            .and_then(|s| Ok(s.get_message(&cid, &p.user_message_id)?))
+        {
+            Ok(m) => m,
+            Err(_) => {
+                let _ = state
+                    .store()
+                    .map(|s| s.set_pending_status(&p.id, PendingStatus::Failed));
+                continue;
+            }
+        };
+        if let Some(notice_id) = &p.notice_message_id {
+            if let Ok(store) = state.store() {
+                if let Ok(mut n) = store.get_message(&cid, notice_id) {
+                    let mut meta = n.meta.take().unwrap_or_else(|| serde_json::json!({}));
+                    meta["status"] = serde_json::json!("resumed");
+                    let _ = store.set_message_meta(notice_id, &meta);
+                    if let Ok(updated) = store.get_message(&cid, notice_id) {
+                        crate::image::emit_global(
+                            &app,
+                            &cid,
+                            ChatEvent::Notice { message: updated },
+                        );
+                    }
+                }
+            }
+        }
+        let app_for_emit = app.clone();
+        let cid_for_emit = cid.clone();
+        let emit = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
+        let res = orchestrate(&app, &state, cid.clone(), user_message, None, &emit).await;
+        let status = if res.is_ok() {
+            PendingStatus::Done
+        } else {
+            PendingStatus::Failed
+        };
+        if let Err(e) = res {
+            crate::image::emit_global(
+                &app,
+                &cid,
+                ChatEvent::Failed {
+                    code: e.code.into(),
+                    error: e.message,
+                    message: None,
+                },
+            );
+        }
+        let _ = state.store().map(|s| s.set_pending_status(&p.id, status));
+    }
 }
 
 #[tauri::command]

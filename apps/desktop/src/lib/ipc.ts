@@ -21,6 +21,7 @@ import type {
   RuntimeKind,
   RuntimeStatus,
   SpeechStatus,
+  StagedAttachment,
 } from '@buro/shared-types';
 
 export function isCommandError(e: unknown): e is CommandError {
@@ -67,11 +68,22 @@ export const api = {
     invoke<null>('export_conversation', { id, format, path }),
 
   // chat
-  sendMessage: (conversationId: string, text: string, model: string | null, onEvent: (e: ChatEvent) => void) => {
+  sendMessage: (
+    conversationId: string,
+    text: string,
+    model: string | null,
+    attachments: string[],
+    onEvent: (e: ChatEvent) => void,
+  ) => {
     const channel = new Channel<ChatEvent>();
     channel.onmessage = onEvent;
-    return invoke<null>('send_message', { conversationId, text, model, onEvent: channel });
+    return invoke<null>('send_message', { conversationId, text, model, attachments, onEvent: channel });
   },
+
+  // files
+  attachFiles: (paths: string[]) => invoke<StagedAttachment[]>('attach_files', { paths }),
+  removeAttachment: (id: string) => invoke<null>('remove_attachment', { id }),
+  saveTextFile: (path: string, content: string) => invoke<null>('save_text_file', { path, content }),
   stopGeneration: (conversationId: string) => invoke<boolean>('stop_generation', { conversationId }),
   getContextUsage: (conversationId: string | null, model: string | null) =>
     invoke<ContextUsage>('get_context_usage', { conversationId, model }),

@@ -281,13 +281,13 @@ pub async fn start_download(
         if let Err(e) = sink_app.emit(DOWNLOAD_EVENT, s) {
             tracing::warn!(error = %e, "failed to emit download event");
         }
-        if s.status == DownloadStatus::Completed
-            && crate::image::parse_sd_ref(&s.model_ref).is_some()
-        {
-            let app = sink_app.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::image::resume_pending(app).await;
-            });
+        if s.status == DownloadStatus::Completed {
+            use tauri::Manager;
+            // The resume worker picks this up (see `resume::worker`).
+            let _ = sink_app
+                .state::<AppState>()
+                .installed_tx
+                .send(s.model_ref.clone());
         }
     });
     let st = state.downloads.start(

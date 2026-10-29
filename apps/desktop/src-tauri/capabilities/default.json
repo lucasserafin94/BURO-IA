@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Permissions for the main window. The frontend never gets shell or filesystem access; everything goes through BURO commands.",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-save"]
+  "permissions": ["core:default", "dialog:allow-save", "dialog:allow-open"]
 }

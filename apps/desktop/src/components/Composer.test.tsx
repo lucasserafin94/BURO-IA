@@ -20,7 +20,7 @@ describe('Composer', () => {
     wrap(<Composer busy={false} onSend={onSend} onStop={() => {}} />);
     const box = screen.getByLabelText('Mensagem');
     await userEvent.type(box, 'Olá{Enter}');
-    expect(onSend).toHaveBeenCalledWith('Olá');
+    expect(onSend).toHaveBeenCalledWith('Olá', []);
     expect(box).toHaveValue('');
   });
 
@@ -40,6 +40,11 @@ describe('Composer', () => {
     wrap(<Composer busy onSend={() => {}} onStop={onStop} />);
     await userEvent.click(screen.getByLabelText('Parar geração'));
     expect(onStop).toHaveBeenCalled();
+  });
+
+  it('offers file attachments', () => {
+    wrap(<Composer busy={false} onSend={() => {}} onStop={() => {}} />);
+    expect(screen.getByLabelText('Anexar arquivos')).toBeEnabled();
   });
 
   it('offers voice input', () => {

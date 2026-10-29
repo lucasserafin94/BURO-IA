@@ -2,6 +2,20 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { InternetAccess } from '@buro/shared-types';
 import { Icon } from './Icon';
 import { MicButton } from './MicButton';
+import { open } from '@tauri-apps/plugin-dialog';
+import { api, errorMessage } from '../lib/ipc';
+import { formatBytes } from '../lib/format';
+import { useComposerFiles } from '../store/ui';
+
+const KIND_ICON = { text: 'file', code: 'file', pdf: 'file', image: 'file', audio: 'mic', other: 'file' } as const;
+const KIND_LABEL = {
+  text: 'Texto',
+  code: 'Código',
+  pdf: 'PDF',
+  image: 'Imagem',
+  audio: 'Áudio',
+  other: 'Arquivo',
+} as const;
 
 const INTERNET_OPTIONS: { value: InternetAccess; label: string; help: string }[] = [
   { value: 'off', label: 'Desligada', help: 'Tudo fica neste computador.' },
@@ -59,12 +73,29 @@ interface Props {
   onInternetChange?: (v: InternetAccess) => void;
   disabled?: boolean;
   placeholder?: string;
-  onSend: (text: string) => void;
+  onSend: (text: string, attachments: string[]) => void;
   onStop: () => void;
 }
 
 export function Composer({ busy, disabled, placeholder, onSend, onStop, internet, onInternetChange }: Props) {
   const [text, setText] = useState('');
+  const files = useComposerFiles((st) => st.files);
+  const addFiles = useComposerFiles((st) => st.add);
+  const removeFile = useComposerFiles((st) => st.remove);
+  const clearFiles = useComposerFiles((st) => st.clear);
+  const [fileError, setFileError] = useState<string | null>(null);
+
+  const pickFiles = async () => {
+    setFileError(null);
+    try {
+      const picked = await open({ multiple: true, directory: false });
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      if (paths.length) addFiles(await api.attachFiles(paths));
+    } catch (e) {
+      setFileError(errorMessage(e));
+    }
+  };
   const ref = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -80,9 +111,13 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
 
   const submit = () => {
     const t = text.trim();
-    if (!t || busy || disabled) return;
-    onSend(t);
+    if ((!t && files.length === 0) || busy || disabled) return;
+    onSend(
+      t,
+      files.map((f) => f.id),
+    );
     setText('');
+    clearFiles();
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -94,6 +129,31 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
 
   return (
     <div className="composer">
+      {files.length > 0 && (
+        <div className="file-chips">
+          {files.map((f) => (
+            <span key={f.id} className={`file-chip kind-${f.kind}`} title={f.name}>
+              <Icon name={KIND_ICON[f.kind]} size={13} />
+              <span className="file-chip-name">{f.name}</span>
+              <span className="file-chip-meta">
+                {KIND_LABEL[f.kind]} · {formatBytes(f.size)}
+              </span>
+              <button
+                type="button"
+                className="icon-btn tiny"
+                aria-label={`Remover ${f.name}`}
+                onClick={() => {
+                  removeFile(f.id);
+                  void api.removeAttachment(f.id);
+                }}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {fileError && <div className="error-text file-error">{fileError}</div>}
       <textarea
         ref={ref}
         value={text}
@@ -110,9 +170,10 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
           <button
             type="button"
             className="icon-btn"
-            disabled
-            title="Anexos — ainda não implementado (Fase 2)"
-            aria-label="Anexar arquivo (ainda não implementado)"
+            onClick={() => void pickFiles()}
+            disabled={disabled}
+            title="Anexar arquivos (código, texto, PDF, imagens, áudio)"
+            aria-label="Anexar arquivos"
           >
             <Icon name="paperclip" />
           </button>
@@ -133,7 +194,7 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
             type="button"
             className="send-btn"
             onClick={submit}
-            disabled={!text.trim() || disabled}
+            disabled={(!text.trim() && files.length === 0) || disabled}
             aria-label="Enviar"
           >
             <Icon name="send" size={18} />

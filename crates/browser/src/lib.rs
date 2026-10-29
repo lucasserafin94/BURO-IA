@@ -863,6 +863,7 @@ mod tests {
             t.text.len()
         );
         println!("{}", t.text.chars().take(300).collect::<String>());
+        let _ = std::fs::write(std::env::temp_dir().join("yt-transcript.txt"), &t.text);
         s.close().await;
     }
 }

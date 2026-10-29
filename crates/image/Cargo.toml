@@ -1,0 +1,28 @@
+[package]
+name = "buro-image"
+description = "Image generation: stable-diffusion.cpp runtime installer, verified model downloads and generation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+buro-model-registry.workspace = true
+buro-runtime.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
+
+[lints]
+workspace = true

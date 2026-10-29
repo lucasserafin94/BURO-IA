@@ -92,6 +92,8 @@ impl fmt::Display for Capability {
 pub enum RuntimeKind {
     Ollama,
     LlamaCpp,
+    /// stable-diffusion.cpp (`sd-cli`), used for image generation.
+    SdCpp,
 }
 
 impl fmt::Display for RuntimeKind {
@@ -99,6 +101,7 @@ impl fmt::Display for RuntimeKind {
         f.write_str(match self {
             RuntimeKind::Ollama => "ollama",
             RuntimeKind::LlamaCpp => "llama.cpp",
+            RuntimeKind::SdCpp => "stable-diffusion.cpp",
         })
     }
 }

@@ -73,6 +73,65 @@ pub struct RuntimeRefs {
     pub ollama: Option<String>,
     /// GGUF file usable by llama.cpp.
     pub hugging_face: Option<HuggingFaceRef>,
+    /// Multi-file image model run by stable-diffusion.cpp.
+    #[serde(default)]
+    pub sd_cpp: Option<SdCppRef>,
+}
+
+/// One file of a multi-file model, pinned by size and sha256.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelFile {
+    /// What the file is for: `diffusionModel`, `model`, `vae`, `llm`,
+    /// `clipL`, `t5xxl`.
+    pub role: String,
+    /// Hugging Face repository.
+    pub repo: String,
+    /// Path inside the repository.
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// How to run an image model with stable-diffusion.cpp.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdCppRef {
+    pub files: Vec<ModelFile>,
+    pub steps: u32,
+    /// Passed verbatim to `--cfg-scale`.
+    pub cfg_scale: String,
+    pub width: u32,
+    pub height: u32,
+    pub sampler: Option<String>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+pub const SD_CPP_REF_PREFIX: &str = "sdcpp:";
+
+impl ModelVariant {
+    /// Reference used to install / detect this variant: the Ollama tag, or
+    /// `sdcpp:<model>/<variant>` for stable-diffusion.cpp models.
+    pub fn install_ref(&self, model_id: &str) -> Option<String> {
+        if let Some(o) = &self.runtime_refs.ollama {
+            return Some(o.clone());
+        }
+        self.runtime_refs
+            .sd_cpp
+            .as_ref()
+            .map(|_| format!("{SD_CPP_REF_PREFIX}{model_id}/{}", self.id))
+    }
+}
+
+/// Compares install references: Ollama tags are case-insensitive and
+/// `:latest` is implied; other references must match exactly.
+pub fn same_install_ref(a: &str, b: &str) -> bool {
+    if a.starts_with(SD_CPP_REF_PREFIX) || b.starts_with(SD_CPP_REF_PREFIX) {
+        a == b
+    } else {
+        normalize_ollama_ref(a) == normalize_ollama_ref(b)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,8 +288,23 @@ impl RegistryDocument {
                         m.id, v.id
                     )));
                 }
-                let has_ref =
-                    v.runtime_refs.ollama.is_some() || v.runtime_refs.hugging_face.is_some();
+                if let Some(sd) = &v.runtime_refs.sd_cpp {
+                    let bad_file = sd.files.iter().any(|f| {
+                        f.size == 0
+                            || f.sha256.len() != 64
+                            || f.repo.is_empty()
+                            || f.path.contains("..")
+                    });
+                    if sd.files.is_empty() || bad_file {
+                        return Err(RegistryError::Invalid(format!(
+                            "`{}/{}` has invalid model files",
+                            m.id, v.id
+                        )));
+                    }
+                }
+                let has_ref = v.runtime_refs.ollama.is_some()
+                    || v.runtime_refs.hugging_face.is_some()
+                    || v.runtime_refs.sd_cpp.is_some();
                 if !has_ref {
                     return Err(RegistryError::Invalid(format!(
                         "`{}/{}` has no runtime reference",
@@ -311,6 +385,19 @@ impl ModelRegistry {
 
     pub fn with_capability(&self, cap: Capability) -> impl Iterator<Item = &ModelDescriptor> {
         self.doc.models.iter().filter(move |m| m.has(cap))
+    }
+
+    /// Resolves an install reference (any runtime) to descriptor + variant.
+    pub fn match_install_ref(&self, reference: &str) -> Option<(&ModelDescriptor, &ModelVariant)> {
+        self.doc.models.iter().find_map(|m| {
+            m.variants
+                .iter()
+                .find(|v| {
+                    v.install_ref(&m.id)
+                        .is_some_and(|r| same_install_ref(&r, reference))
+                })
+                .map(|v| (m, v))
+        })
     }
 
     /// Resolves an installed Ollama model to its descriptor and variant.

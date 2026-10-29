@@ -7,7 +7,7 @@
 
 use buro_core::{Capability, RuntimeKind};
 use buro_hardware::{Backend, HardwareProfile};
-use buro_model_registry::{normalize_ollama_ref, ModelDescriptor, ModelVariant};
+use buro_model_registry::{same_install_ref, ModelDescriptor, ModelVariant};
 use serde::Serialize;
 
 /// Fraction of dedicated VRAM a runtime can realistically fill.
@@ -80,6 +80,8 @@ pub struct Recommendation {
     pub variant_id: String,
     pub variant_label: String,
     pub ollama_ref: Option<String>,
+    /// Reference passed to the installer (any runtime).
+    pub install_ref: Option<String>,
     pub rating: Rating,
     pub placement: Placement,
     pub score: f64,
@@ -117,12 +119,19 @@ struct MemoryBudget {
     unified: bool,
 }
 
-fn budget(hw: &HardwareProfile) -> MemoryBudget {
-    let accelerated = hw.gpus.iter().filter(|g| {
-        g.backends
-            .iter()
-            .any(|b| matches!(b, Backend::Cuda | Backend::Rocm | Backend::Metal))
-    });
+/// `vulkan`: whether the model's runtime can use Vulkan (stable-diffusion.cpp
+/// does; the Ollama builds BURO targets use CUDA / ROCm / Metal).
+fn budget(hw: &HardwareProfile, vulkan: bool) -> MemoryBudget {
+    let accelerated = hw
+        .gpus
+        .iter()
+        .filter(|g| !g.integrated || g.unified_memory && g.backends.contains(&Backend::Metal))
+        .filter(|g| {
+            g.backends.iter().any(|b| {
+                matches!(b, Backend::Cuda | Backend::Rocm | Backend::Metal)
+                    || (vulkan && *b == Backend::Vulkan)
+            })
+        });
     let best = accelerated.max_by_key(|g| g.vram_total.unwrap_or(0));
     let (gpu, unified) = match best {
         Some(g) if g.unified_memory => (g.vram_total.unwrap_or(0) as f64, true),
@@ -153,10 +162,10 @@ fn evaluate_variant(
         reasons.push(ReasonCode::MixtureOfExperts);
     }
 
-    let installed = v.runtime_refs.ollama.as_deref().is_some_and(|r| {
-        let r = normalize_ollama_ref(r);
-        input.installed.iter().any(|i| normalize_ollama_ref(i) == r)
-    });
+    let install_ref = v.install_ref(&m.id);
+    let installed = install_ref
+        .as_deref()
+        .is_some_and(|r| input.installed.iter().any(|i| same_install_ref(i, r)));
 
     let (mut rating, placement) = if b.gpu > 0.0 && need <= b.gpu {
         reasons.push(ReasonCode::FitsInGpu);
@@ -228,6 +237,7 @@ fn evaluate_variant(
         variant_id: v.id.clone(),
         variant_label: v.label.clone(),
         ollama_ref: v.runtime_refs.ollama.clone(),
+        install_ref,
         rating,
         placement,
         score,
@@ -240,7 +250,8 @@ fn evaluate_variant(
 
 /// Returns one entry per model (its best variant), best first.
 pub fn recommend(input: &RecommendationInput<'_>) -> Vec<Recommendation> {
-    let b = budget(input.hardware);
+    let b_default = budget(input.hardware, false);
+    let b_vulkan = budget(input.hardware, true);
     let mut out: Vec<Recommendation> = input
         .models
         .iter()
@@ -248,7 +259,14 @@ pub fn recommend(input: &RecommendationInput<'_>) -> Vec<Recommendation> {
         .filter_map(|m| {
             m.variants
                 .iter()
-                .map(|v| evaluate_variant(m, v, input, b))
+                .map(|v| {
+                    let b = if m.supported_runtimes.contains(&RuntimeKind::SdCpp) {
+                        b_vulkan
+                    } else {
+                        b_default
+                    };
+                    evaluate_variant(m, v, input, b)
+                })
                 // On equal score, the lighter variant wins.
                 .max_by(|a, b| {
                     a.score
@@ -464,6 +482,33 @@ mod tests {
         });
         assert!(recs.iter().all(|r| r.rating == Rating::Incompatible));
         assert!(top_pick(&recs).is_none());
+    }
+
+    #[test]
+    fn image_models_use_vulkan_gpus() {
+        // AMD/Intel discrete cards without CUDA/ROCm still run
+        // stable-diffusion.cpp through Vulkan.
+        let mut g = nvidia(16 * GIB);
+        g.vendor = GpuVendor::Amd;
+        g.backends = vec![Backend::Vulkan];
+        let h = hw(vec![g], 32 * GIB);
+        let recs = run(&h, Capability::ImageGeneration, Some(500 * GIB), &[]);
+        let top = top_pick(&recs).unwrap();
+        assert_eq!(top.placement, Placement::Gpu);
+        assert!(top.install_ref.as_deref().unwrap().starts_with("sdcpp:"));
+        // The same card is CPU-only for chat models (no CUDA/ROCm).
+        let chat = run(&h, Capability::Chat, Some(500 * GIB), &[]);
+        assert_eq!(top_pick(&chat).unwrap().placement, Placement::Cpu);
+    }
+
+    #[test]
+    fn installed_image_model_is_detected_by_install_ref() {
+        let h = hw(vec![nvidia(24 * GIB)], 64 * GIB);
+        let installed = vec!["sdcpp:z-image-turbo/q4_k".to_string()];
+        let recs = run(&h, Capability::ImageGeneration, Some(500 * GIB), &installed);
+        let z = recs.iter().find(|r| r.model_id == "z-image-turbo").unwrap();
+        assert!(z.installed);
+        assert_eq!(z.variant_id, "q4_k");
     }
 
     #[test]

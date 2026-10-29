@@ -124,6 +124,9 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     /// Context window to request; `None` uses the runtime default.
     pub num_ctx: Option<u32>,
+    /// Ask reasoning models to think (`Some(true)`) or answer directly
+    /// (`Some(false)`); `None` keeps the model default.
+    pub think: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

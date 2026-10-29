@@ -7,7 +7,8 @@
 //! the sha256 of every blob before writing the manifest) and surfaced as the
 //! `Verifying` phase.
 
-use buro_runtime::{PullProgress, RuntimeAdapter, RuntimeError};
+use async_trait::async_trait;
+use buro_runtime::{PullProgress, RuntimeAdapter, RuntimeError, RuntimeResult};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -80,6 +81,39 @@ impl DownloadState {
 }
 
 pub type UpdateSink = Arc<dyn Fn(&DownloadState) + Send + Sync>;
+
+/// Anything that can install a model by reference: a runtime's own pull
+/// (Ollama) or BURO's file downloader (stable-diffusion.cpp models).
+#[async_trait]
+pub trait Puller: Send + Sync {
+    fn can_pull(&self) -> bool {
+        true
+    }
+    async fn pull(
+        &self,
+        reference: &str,
+        on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<()>;
+}
+
+/// Adapts a [`RuntimeAdapter`] to [`Puller`].
+pub struct RuntimePuller(pub Arc<dyn RuntimeAdapter>);
+
+#[async_trait]
+impl Puller for RuntimePuller {
+    fn can_pull(&self) -> bool {
+        self.0.capabilities().can_pull
+    }
+    async fn pull(
+        &self,
+        reference: &str,
+        on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<()> {
+        self.0.pull_model(reference, on_progress, cancel).await
+    }
+}
 
 struct Entry {
     state: DownloadState,
@@ -154,11 +188,11 @@ impl DownloadManager {
 
     pub fn start(
         &self,
-        adapter: Arc<dyn RuntimeAdapter>,
+        adapter: Arc<dyn Puller>,
         req: DownloadRequest,
         sink: UpdateSink,
     ) -> Result<DownloadState, DownloadError> {
-        if !adapter.capabilities().can_pull {
+        if !adapter.can_pull() {
             return Err(DownloadError::Unsupported);
         }
         if let Some(existing) = self.active_for(&req.model_ref) {
@@ -221,7 +255,7 @@ impl DownloadManager {
 
     async fn run(
         &self,
-        adapter: Arc<dyn RuntimeAdapter>,
+        adapter: Arc<dyn Puller>,
         id: String,
         model_ref: String,
         token: CancellationToken,
@@ -272,10 +306,7 @@ impl DownloadManager {
                     }
                 });
             };
-            match adapter
-                .pull_model(&model_ref, &on_progress, token.clone())
-                .await
-            {
+            match adapter.pull(&model_ref, &on_progress, token.clone()).await {
                 Ok(()) => break Ok(()),
                 Err(RuntimeError::Cancelled) => break Err(RuntimeError::Cancelled),
                 Err(e) if e.is_transient() && attempt < MAX_ATTEMPTS => {
@@ -515,6 +546,10 @@ mod tests {
         }
     }
 
+    fn puller(rt: Arc<FakeRuntime>) -> Arc<dyn Puller> {
+        Arc::new(RuntimePuller(rt))
+    }
+
     fn req(model: &str) -> DownloadRequest {
         DownloadRequest {
             model_ref: model.into(),
@@ -550,7 +585,7 @@ mod tests {
         let m = DownloadManager::new();
         let (sink, seen) = sink();
         let st = m
-            .start(Arc::new(FakeRuntime::ok()), req("a:1b"), sink)
+            .start(puller(Arc::new(FakeRuntime::ok())), req("a:1b"), sink)
             .unwrap();
         let done = wait_terminal(&m, &st.id).await;
         assert_eq!(done.status, DownloadStatus::Completed);
@@ -566,7 +601,7 @@ mod tests {
         let (sink, _) = sink();
         let err = m
             .start(
-                Arc::new(FakeRuntime::ok()),
+                puller(Arc::new(FakeRuntime::ok())),
                 DownloadRequest {
                     model_ref: "big:30b".into(),
                     model_id: None,
@@ -588,7 +623,7 @@ mod tests {
             fail_first: 2,
             ..FakeRuntime::ok()
         });
-        let st = m.start(rt.clone(), req("a:1b"), sink).unwrap();
+        let st = m.start(puller(rt.clone()), req("a:1b"), sink).unwrap();
         let done = wait_terminal(&m, &st.id).await;
         assert_eq!(done.status, DownloadStatus::Completed);
         assert_eq!(done.attempts, 3);
@@ -603,7 +638,7 @@ mod tests {
             fail_first: 10,
             ..FakeRuntime::ok()
         });
-        let st = m.start(rt, req("a:1b"), sink).unwrap();
+        let st = m.start(puller(rt), req("a:1b"), sink).unwrap();
         let done = wait_terminal(&m, &st.id).await;
         assert_eq!(done.status, DownloadStatus::Failed);
         assert!(done.error.is_some());
@@ -617,7 +652,7 @@ mod tests {
             hard_error: true,
             ..FakeRuntime::ok()
         });
-        let st = m.start(rt.clone(), req("a:1b"), sink).unwrap();
+        let st = m.start(puller(rt.clone()), req("a:1b"), sink).unwrap();
         assert_eq!(
             wait_terminal(&m, &st.id).await.status,
             DownloadStatus::Failed
@@ -633,7 +668,7 @@ mod tests {
             hang: true,
             ..FakeRuntime::ok()
         });
-        let st = m.start(rt, req("a:1b"), sink).unwrap();
+        let st = m.start(puller(rt), req("a:1b"), sink).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         m.cancel(&st.id).unwrap();
         assert_eq!(
@@ -650,8 +685,10 @@ mod tests {
             hang: true,
             ..FakeRuntime::ok()
         });
-        let a = m.start(rt.clone(), req("a:1b"), sink.clone()).unwrap();
-        let b = m.start(rt, req("a:1b"), sink).unwrap();
+        let a = m
+            .start(puller(rt.clone()), req("a:1b"), sink.clone())
+            .unwrap();
+        let b = m.start(puller(rt), req("a:1b"), sink).unwrap();
         assert_eq!(a.id, b.id);
         m.cancel(&a.id).unwrap();
     }
@@ -664,9 +701,9 @@ mod tests {
             hang: true,
             ..FakeRuntime::ok()
         });
-        let first = m.start(hang, req("a:1b"), sink.clone()).unwrap();
+        let first = m.start(puller(hang), req("a:1b"), sink.clone()).unwrap();
         let second = m
-            .start(Arc::new(FakeRuntime::ok()), req("b:1b"), sink)
+            .start(puller(Arc::new(FakeRuntime::ok())), req("b:1b"), sink)
             .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(m.get(&second.id).unwrap().status, DownloadStatus::Queued);

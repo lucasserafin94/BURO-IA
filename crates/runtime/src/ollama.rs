@@ -522,12 +522,15 @@ impl RuntimeAdapter for OllamaAdapter {
         if let Some(n) = request.num_ctx {
             options.insert("num_ctx".into(), json!(n));
         }
-        let body = json!({
+        let mut body = json!({
             "model": request.model,
             "messages": request.messages,
             "stream": true,
             "options": options,
         });
+        if let (Some(think), Some(obj)) = (request.think, body.as_object_mut()) {
+            obj.insert("think".into(), json!(think));
+        }
         let mut out = ChatOutcome::default();
         let resp = tokio::select! {
             _ = cancel.cancelled() => {

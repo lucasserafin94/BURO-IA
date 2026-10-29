@@ -216,9 +216,162 @@ pub fn site_url(message: &str) -> Option<String> {
         .map(|w| format!("https://{w}"))
 }
 
+/// "Open program X" read from a message, for opening installed apps by
+/// rules (Start menu entries), never through a shell command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppQuery {
+    /// Words that name the program ("nvidia").
+    pub words: Vec<String>,
+    /// The user said "app", "programa" or "aplicativo".
+    pub explicit: bool,
+}
+
+const OPEN_VERBS: &[&str] = &[
+    "abra", "abre", "abrir", "inicie", "inicia", "iniciar", "execute", "executa", "executar",
+    "rode", "roda", "open", "launch", "start", "run",
+];
+const APP_WORDS: &[&str] = &[
+    "app",
+    "aplicativo",
+    "aplicacao",
+    "programa",
+    "application",
+    "program",
+];
+const APP_FILLER: &[&str] = &[
+    "o",
+    "a",
+    "os",
+    "as",
+    "um",
+    "uma",
+    "meu",
+    "minha",
+    "do",
+    "da",
+    "de",
+    "pra",
+    "para",
+    "mim",
+    "por",
+    "favor",
+    "agora",
+    "ai",
+    "no",
+    "na",
+    "pc",
+    "computador",
+    "the",
+    "my",
+    "please",
+    "me",
+];
+/// Words that mean the target is not a program (folders, files, sites).
+const NOT_APP: &[&str] = &[
+    "pasta",
+    "arquivo",
+    "arquivos",
+    "site",
+    "pagina",
+    "link",
+    "url",
+    "navegador",
+    "folder",
+    "file",
+    "website",
+    "page",
+    "comando",
+    "terminal",
+];
+
+pub fn app_query(message: &str) -> Option<AppQuery> {
+    if first_url(message).is_some() || message.chars().count() > 80 {
+        return None;
+    }
+    let n = normalize(message);
+    let words: Vec<&str> = n
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    // The verb comes first, after at most a polite lead ("buro, por favor").
+    let verb = words.iter().take(4).position(|w| OPEN_VERBS.contains(w))?;
+    let rest = &words[verb + 1..];
+    if rest.iter().any(|w| NOT_APP.contains(w)) {
+        return None;
+    }
+    let explicit = rest.iter().any(|w| APP_WORDS.contains(w));
+    let named: Vec<String> = rest
+        .iter()
+        .filter(|w| !APP_WORDS.contains(w) && !APP_FILLER.contains(w))
+        .map(|w| w.to_string())
+        .collect();
+    if named.is_empty() || named.len() > 5 {
+        return None;
+    }
+    Some(AppQuery {
+        words: named,
+        explicit,
+    })
+}
+
+/// Indices of the programs whose names contain every query word, best
+/// first (more words of the message in the name, then the shorter name).
+pub fn rank_apps(query: &AppQuery, names: &[String]) -> Vec<usize> {
+    let mut hits: Vec<(usize, usize, usize)> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, name)| {
+            let n = normalize(name);
+            let name_words: Vec<&str> = n
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            let all = query
+                .words
+                .iter()
+                .all(|q| name_words.iter().any(|w| w.starts_with(q.as_str())));
+            if !all {
+                return None;
+            }
+            let bonus = usize::from(query.explicit && name_words.contains(&"app"));
+            Some((i, query.words.len() + bonus, n.len()))
+        })
+        .collect();
+    hits.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
+    hits.into_iter().map(|h| h.0).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_are_found_by_name() {
+        let names: Vec<String> = [
+            "NVIDIA Broadcast",
+            "NVIDIA Control Panel",
+            "NVIDIA App",
+            "Calculadora",
+            "Bloco de Notas",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let q = app_query("abra o app nvidia").unwrap();
+        assert!(q.explicit);
+        assert_eq!(q.words, vec!["nvidia"]);
+        let r = rank_apps(&q, &names);
+        assert_eq!(r.len(), 3);
+        assert_eq!(names[r[0]], "NVIDIA App");
+        let q = app_query("buro, abre a calculadora").unwrap();
+        assert_eq!(names[rank_apps(&q, &names)[0]], "Calculadora");
+        let q = app_query("abra o bloco de notas").unwrap();
+        assert_eq!(names[rank_apps(&q, &names)[0]], "Bloco de Notas");
+        assert!(rank_apps(&app_query("abra o photoshop").unwrap(), &names).is_empty());
+        assert!(app_query("abra a pasta Downloads").is_none());
+        assert!(app_query("abra https://example.com").is_none());
+        assert!(app_query("o que é nvidia").is_none());
+    }
 
     fn enabled() -> Vec<Skill> {
         catalog()

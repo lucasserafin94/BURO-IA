@@ -174,6 +174,7 @@ pub fn system_prompt_for(internet: bool) -> String {
          - Cria vídeos curtos (cerca de 3 segundos). Peça: \"crie um vídeo de um cachorro correndo\".\n\
          - Resume vídeos do YouTube lendo a transcrição: cole o link e escreva \"resuma\".\n\
          - Lê e resume páginas da web: cole o link e faça o pedido.\n\
+         - Abre programas instalados pelo nome do Menu Iniciar: \"abra o app NVIDIA\", \"abra a calculadora\".\n\
          - Abre sites e usa o computador: \"abra o youtube\", \"liste os arquivos da pasta Downloads\". Ações que alteram algo pedem autorização.\n\
          - Lembretes e tarefas no horário: \"me lembre amanhã às 9h de pagar a conta\", \"todo dia às 8h me dê as notícias\".\n\
          - Memória entre conversas: \"lembre que meu nome é Ana\". O que foi guardado aparece abaixo destas instruções; nunca diga que esquece tudo.\n\
@@ -639,6 +640,47 @@ pub async fn orchestrate(
         )?;
         send(ChatEvent::Notice { message: m });
         return Ok(());
+    }
+    // "Abra o app NVIDIA": installed programs open from the Start menu by
+    // rules. Known sites ("abra o youtube") stay with the browser unless the
+    // user said "app"; unknown names fall through to the agent.
+    if let Some(q) = buro_skills::app_query(&text)
+        .filter(|q| files.is_empty() && (q.explicit || buro_skills::site_url(&text).is_none()))
+    {
+        let content = match crate::apps::open(&q).await {
+            crate::apps::OpenOutcome::Opened { name, others } => {
+                let mut s = format!("Abri o **{name}**.");
+                if !others.is_empty() {
+                    s.push_str(&format!(
+                        " Também encontrei: {}. Peça pelo nome se era outro.",
+                        others.join(", ")
+                    ));
+                }
+                let _ = state
+                    .store()?
+                    .audit("user", "app.open", Some(&name), "allowed", None);
+                Some(s)
+            }
+            crate::apps::OpenOutcome::Failed(e) => {
+                Some(format!("Encontrei o programa, mas o Windows não o abriu: {e}"))
+            }
+            crate::apps::OpenOutcome::NotFound if q.explicit => Some(format!(
+                "Não encontrei **{}** entre os programas do Menu Iniciar. Se ele estiver instalado com outro nome, \
+                 peça pelo nome que aparece no Menu Iniciar (por exemplo \"abra o NVIDIA App\").",
+                q.words.join(" ")
+            )),
+            crate::apps::OpenOutcome::NotFound => None,
+        };
+        if let Some(content) = content {
+            let m = state.store()?.add_message(
+                &conversation_id,
+                Role::Notice,
+                &content,
+                MessageStatus::Complete,
+            )?;
+            send(ChatEvent::Notice { message: m });
+            return Ok(());
+        }
     }
     let mut exec_plan = plan(&RouterInput {
         message: &text,

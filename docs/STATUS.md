@@ -13,7 +13,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | SQLite com migrations | ✅ | 2 migrations (meta de mensagens, pedidos pendentes) |
 | Logging estruturado (`tracing`, JSON) | ✅ | |
 | IPC tipado | ✅ | `shared-types` espelhado à mão |
-| CI e release workflows | 🟡 | Escritos, **nunca executados** (push ao GitHub pendente) |
+| CI e release workflows | 🟡 | Workflows no GitHub. No Ubuntu o pacote do Tauri 2 é `libayatana-appindicator3-dev`. O release workflow continua gerando rascunho ao publicar uma tag `v*` |
 | Instaladores Windows (NSIS/MSI pt-BR) | ✅ | Sem assinatura de código |
 
 ## Fase 1 — Core local AI

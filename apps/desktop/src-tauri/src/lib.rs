@@ -120,6 +120,7 @@ pub fn run() {
             speech::prepare_speech,
             speech::transcribe_audio,
             agent::respond_approval,
+            agent::list_audit_log,
             user_memory::list_memories,
             user_memory::add_memory,
             user_memory::delete_memory,

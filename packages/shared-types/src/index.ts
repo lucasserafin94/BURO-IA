@@ -464,3 +464,21 @@ export interface CommandError {
   code: string;
   message: string;
 }
+
+/** A fact the user asked BURO to remember across conversations. */
+export interface Memory {
+  id: string;
+  content: string;
+  sourceConversationId: string | null;
+  createdAt: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  at: string;
+  actor: string;
+  action: string;
+  target: string | null;
+  decision: string;
+  details: string | null;
+}

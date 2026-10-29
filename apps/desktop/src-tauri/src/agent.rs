@@ -96,6 +96,15 @@ impl Approver for UiApprover {
     }
 }
 
+/// Most recent entries of the audit log (agent and user actions).
+#[tauri::command]
+pub fn list_audit_log(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> CmdResult<Vec<buro_conversations::AuditEntry>> {
+    Ok(state.store()?.list_audit(limit.unwrap_or(100).min(500))?)
+}
+
 /// Answer to an approval card: `once`, `conversation` or `deny`.
 #[tauri::command]
 pub fn respond_approval(

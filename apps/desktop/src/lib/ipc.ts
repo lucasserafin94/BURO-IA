@@ -24,6 +24,8 @@ import type {
   RuntimeStatus,
   SpeechStatus,
   StagedAttachment,
+  AuditEntry,
+  Memory,
 } from '@buro/shared-types';
 
 export function isCommandError(e: unknown): e is CommandError {
@@ -86,6 +88,10 @@ export const api = {
   attachFiles: (paths: string[]) => invoke<StagedAttachment[]>('attach_files', { paths }),
   removeAttachment: (id: string) => invoke<null>('remove_attachment', { id }),
   saveTextFile: (path: string, content: string) => invoke<null>('save_text_file', { path, content }),
+  listMemories: () => invoke<Memory[]>('list_memories'),
+  addMemory: (content: string) => invoke<Memory>('add_memory', { content }),
+  deleteMemory: (id: string) => invoke<boolean>('delete_memory', { id }),
+  listAuditLog: (limit: number) => invoke<AuditEntry[]>('list_audit_log', { limit }),
   respondApproval: (approvalId: string, answer: 'once' | 'conversation' | 'deny') =>
     invoke<boolean>('respond_approval', { approvalId, answer }),
   stopGeneration: (conversationId: string) => invoke<boolean>('stop_generation', { conversationId }),

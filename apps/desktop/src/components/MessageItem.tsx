@@ -9,6 +9,47 @@ import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
 import { formatDuration } from '../lib/format';
 import { api } from '../lib/ipc';
+import { speak, speechSupported, stopSpeaking } from '../lib/speak';
+
+/** Copy / read aloud under a finished answer. */
+function AnswerActions({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  return (
+    <div className="answer-actions">
+      <button
+        type="button"
+        className="ghost-btn small"
+        onClick={() => {
+          void navigator.clipboard.writeText(text).then(() => {
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1800);
+          });
+        }}
+      >
+        <Icon name={copied ? 'check' : 'file'} size={13} /> {copied ? 'Copiado' : 'Copiar'}
+      </button>
+      {speechSupported() && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          aria-pressed={speaking}
+          onClick={() => {
+            if (speaking) {
+              stopSpeaking();
+              setSpeaking(false);
+            } else {
+              setSpeaking(true);
+              speak(text, () => setSpeaking(false));
+            }
+          }}
+        >
+          <Icon name="mic" size={13} /> {speaking ? 'Parar' : 'Ouvir'}
+        </button>
+      )}
+    </div>
+  );
+}
 import type { AgentStep, ApprovalRequest } from '@buro/shared-types';
 
 function AgentSteps({ steps }: { steps: AgentStep[] }) {
@@ -207,6 +248,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
           </ol>
         </div>
       )}
+      {!streaming && answer && message.status === 'complete' && <AnswerActions text={answer} />}
       {showDetails && !streaming && <Details message={message} />}
     </div>
   );

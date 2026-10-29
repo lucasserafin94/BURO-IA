@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import type { DownloadState, StagedAttachment, AgentEvent, AgentStep, ApprovalRequest } from '@buro/shared-types';
 
-export type SettingsSection = 'general' | 'models' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
+export type SettingsSection =
+  'general' | 'models' | 'memory' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
 
 const PANEL_KEY = 'buro.panelOpen';
 

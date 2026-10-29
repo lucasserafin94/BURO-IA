@@ -7,11 +7,13 @@ import { CAPABILITY_LABEL, formatBytes, formatMemory } from '../lib/format';
 import { useUi, type SettingsSection } from '../store/ui';
 import { HardwareCard, ModelCard } from './models';
 import { Icon } from './Icon';
+import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
   { id: 'models', label: 'Modelos' },
-  { id: 'agents', label: 'Agentes' },
+  { id: 'memory', label: 'Memória' },
+  { id: 'agents', label: 'Agente' },
   { id: 'connections', label: 'Conexões' },
   { id: 'audio', label: 'Áudio' },
   { id: 'privacy', label: 'Privacidade' },
@@ -23,10 +25,10 @@ const CATEGORIES: { cap: Capability; label: string; runnable: boolean }[] = [
   { cap: 'CHAT', label: 'Conversa', runnable: true },
   { cap: 'REASONING', label: 'Raciocínio', runnable: true },
   { cap: 'CODING', label: 'Código', runnable: true },
-  { cap: 'VISION', label: 'Visão', runnable: false },
+  { cap: 'VISION', label: 'Visão', runnable: true },
   { cap: 'IMAGE_GENERATION', label: 'Imagem', runnable: true },
-  { cap: 'SPEECH_TO_TEXT', label: 'Áudio', runnable: false },
-  { cap: 'VIDEO_GENERATION', label: 'Vídeo', runnable: false },
+  { cap: 'SPEECH_TO_TEXT', label: 'Áudio', runnable: true },
+  { cap: 'VIDEO_GENERATION', label: 'Vídeo', runnable: true },
   { cap: 'EMBEDDINGS', label: 'Embeddings', runnable: false },
 ];
 
@@ -580,15 +582,8 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           </button>
           {section === 'general' && <General settings={settings} />}
           {section === 'models' && <Models />}
-          {section === 'agents' && (
-            <div className="settings-body">
-              <h2>Agentes</h2>
-              <NotImplemented title="Agentes e ferramentas">
-                Ferramentas (arquivos, navegador, terminal isolado) e servidores MCP chegam na Fase 3. O motor de
-                permissões já existe no núcleo e exigirá confirmação para qualquer ação de risco.
-              </NotImplemented>
-            </div>
-          )}
+          {section === 'memory' && <MemorySettings />}
+          {section === 'agents' && <AgentSettings />}
           {section === 'connections' && (
             <div className="settings-body">
               <h2>Conexões</h2>
@@ -598,14 +593,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
               </NotImplemented>
             </div>
           )}
-          {section === 'audio' && (
-            <div className="settings-body">
-              <h2>Áudio</h2>
-              <NotImplemented title="Voz e transcrição">
-                Transcrição (whisper.cpp) e leitura em voz alta estão planejadas para a Fase 2.
-              </NotImplemented>
-            </div>
-          )}
+          {section === 'audio' && <AudioSettings />}
           {section === 'privacy' && <Privacy settings={settings} />}
           {section === 'advanced' && <Advanced settings={settings} />}
         </div>

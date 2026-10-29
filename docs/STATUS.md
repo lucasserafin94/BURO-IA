@@ -66,25 +66,33 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 
 ## Fases 3–5
 
-| Item | Estado |
-|---|---|
-| Memória de longo prazo | ✅ | "lembre que…" / "esqueça que…"; tabela `memories` (migration 3), até 200 itens; entra no prompt do chat e do agente; Configurações → Memória |
-| Roteamento com árbitro | ✅ | Regras primeiro; mensagens ambíguas que parecem ação vão a um classificador com o modelo carregado (exemplos few-shot, mesmo `num_ctx`): 7 de 8 corretas no teste real, ~0,3 s |
-| Agente no PC: arquivos (listar, ler, buscar, criar, apagar → Lixeira), terminal (PowerShell/sh, 120 s), pesquisa e leitura de páginas | 🟡 Funciona com modelos Ollama que suportam ferramentas; todo passo passa pelo PermissionsEngine; escrever/executar pede aprovação (cartão Autorizar/Negar), apagar pede sempre; leitura liberada exceto pastas do sistema e de credenciais; auditoria em `audit_log`. Cenário E coberto por testes. Ainda não validado ponta a ponta no app |
-| Navegador com capturas de tela | ✅ `web_screenshot`: Edge/Chrome headless com perfil descartável, só URLs públicas e internet "Total"; a captura aparece no cartão e vai para modelos com visão. Validado (7 s) |
-| MCP | ⏳ |
-| Acesso ao computador (computer use) | ⏳ |
-| Conectores (Telegram, WhatsApp…) | ⏳ |
-| Keychain do SO | ⏳ (ainda não há segredos) |
-| Updater assinado, assinatura de código | ⏳ |
+| Item | Estado | Notas |
+|---|---|---|
+| Skills (catálogo + criadas pelo usuário) | ✅ | 10 skills oficiais escolhidas por regras (não pelo modelo): YouTube, ler página, abrir site, resumo de documento, tradutor, revisor, e-mails, posts, explicar simples, revisor de código. Aba Skills: ativar, criar, editar, apagar. Requisito faltando → aviso com correção em um clique |
+| YouTube: resumo e transcrição | ✅ | Navegador do BURO abre o vídeo, recusa cookies, abre "Mostrar transcrição" com cliques reais e lê o texto (validado: 34 mil caracteres). Transcrição completa salva em arquivo junto da resposta; sem legendas → resposta pelo título/descrição avisando |
+| Textos longos em janelas pequenas | ✅ | Leitura em partes (anotações por parte, depois resumo), mesmo `num_ctx` do chat. Validado com Llama 3.2 3B em 8k: resumo correto de um vídeo de 34 mil caracteres em ~13 s |
+| Tarefas e lembretes | ✅ | Criados por regras no chat ou na tela Tarefas ("me lembre amanhã às 9h…", "todo dia às 8h…", "a cada 2 horas…", "dias úteis"); agendador com notificação, mensagem na conversa e Telegram. Pedidos agendados passam pelo fluxo normal. O BURO precisa estar aberto |
+| Telegram | ✅ código / ⏳ validação | Token no cofre de senhas do sistema; só conexões de saída; pareamento por código de 6 dígitos (10 min); aprovações do agente por botões; imagens/vídeos como mídia. Não testado com um bot real (precisa do token do usuário) |
+| WhatsApp | ❌ não planejado como está | API oficial exige servidor público e conta empresarial; alternativas violam os termos |
+| Discord | ⏳ | |
+| Navegador do BURO (DevTools) | ✅ | Janela visível do Edge/Chrome com perfil próprio, porta de controle só em 127.0.0.1. Ler (texto + elementos numerados), clicar e digitar de verdade, rolar, voltar. Validado em página real e no YouTube |
+| Painel Navegador | ✅ código | Visão ao vivo da janela, barra de endereço, cliques e digitação do usuário; abre sozinho quando o agente ou uma skill usa o navegador |
+| Agente no PC | 🟡 | Arquivos (listar, ler, buscar, criar, apagar → Lixeira), terminal (120 s), web e navegador; tudo pelo PermissionsEngine; clicar/digitar em sites e escrever/executar pedem aprovação; apagar pede sempre; auditoria. Modelos pequenos usam ferramentas com menos precisão |
+| Memória de longo prazo | ✅ | "lembre que…" / "esqueça que…"; Configurações → Memória |
+| Roteamento com árbitro | ✅ | Regras → skills → árbitro com o modelo carregado (few-shot). Real: 7/8 com Nemotron 30B, 8/8 com Llama 3.2 3B, ~30–300 ms |
+| Prompt para modelos pequenos | ✅ | Regras curtas e lista de capacidades com "como pedir"; validado com Llama 3.2 3B |
+| Keychain do SO | ✅ | Windows Credential Manager / Keychain / keyring do kernel (Telegram) |
+| MCP | ⏳ | |
+| Transcrever arquivos de vídeo anexados | ⏳ | Precisa extrair o áudio (ffmpeg); hoje só links do YouTube |
+| Updater assinado, assinatura de código | ⏳ | |
 
 ## Testes (2026-10-29, Windows 11 x64)
 
 | Suite | Resultado |
 |---|---|
-| `cargo test --workspace --lib --tests` | 134 passaram, 1 ignorado |
+| `cargo test --workspace --lib --tests` | 182 passaram (+ testes reais `--ignored`: navegador, YouTube) |
 | `cargo clippy -D warnings`, `cargo fmt --check` | ok |
-| Vitest | 16 passaram |
+| Vitest | 21 passaram |
 | ESLint, tsc, Prettier | ok |
 | Real: pesquisa Wikipedia | ok |
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |
@@ -93,7 +101,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 
 ## Problemas conhecidos / limitações reais
 
-- ⚠️ Chat contra o Ollama real não testado automaticamente nesta máquina (o usuário testou manualmente: funciona).
+- ⚠️ Fluxos completos dentro da janela do app (skills, tarefas, painel do navegador, Telegram) foram validados por partes (motores e prompts reais), não por E2E automatizado da janela.
 - ⚠️ Sem E2E automatizado da janela (WebDriver).
 - ⚠️ O microfone depende da permissão do WebView: no Windows o WebView2 pede autorização; no Linux (WebKitGTK) pode ser negado sem aviso.
 - ⚠️ macOS: não há binário oficial do whisper.cpp; é usado um `whisper-cli` no PATH (`brew install whisper-cpp`).

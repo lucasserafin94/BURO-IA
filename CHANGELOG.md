@@ -22,6 +22,16 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Botões "Copiar" e "Ouvir" (voz do sistema) em cada resposta.
 - Árbitro de intenção: o modelo local confirma pedidos ambíguos (imagem, vídeo, ações no PC).
 - Configurações: telas Memória, Agente (com histórico de ações) e Áudio.
+- Skills: 10 oficiais + skills próprias, escolhidas por regras; aba Skills.
+- Resumo e transcrição de vídeos do YouTube pelo navegador do BURO.
+- Leitura em partes para textos longos (funciona com modelos pequenos e janelas de 8k).
+- Tarefas e lembretes agendados, criados no chat ou na tela Tarefas.
+- Telegram: bot pessoal com pareamento, aprovações por botões e mídia.
+- Navegador do BURO controlado pelo agente e painel Navegador ao vivo.
+
+### Corrigido (estabilidade)
+- Chamadas auxiliares (pesquisa, prompt de imagem) recarregavam o modelo inteiro; agora usam as mesmas opções do chat.
+- Prompt de sistema reescrito para modelos pequenos; sem citações inventadas; limites honestos.
 
 ### Corrigido
 - Depois de gerar uma imagem, o modelo de chat volta a ficar carregado logo em seguida (sem espera na próxima mensagem).

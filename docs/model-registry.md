@@ -11,12 +11,16 @@ LLMs, embeddings e, nas próximas fases, modelos de imagem, áudio e visão.
 | **COMMUNITY** | Busca no Ollama Registry / Hugging Face Hub | `community` (UI mostra "Não verificado") | Pendente (Fase 2) |
 
 O catálogo CURATED é **embutido no binário** em tempo de compilação. Ele também pode ser
-atualizado de uma URL HTTPS configurada em Configurações → Avançado, sem nova versão do
-app. A última cópia válida fica em `<app-data>/registry/models.json`, para o app funcionar
-offline. Um cache corrompido é ignorado e o app volta ao catálogo embutido.
+atualizado do catálogo oficial (URL fixa no binário), sem nova versão do app, desde que o
+arquivo venha com assinatura minisign válida (`models.json.minisig`) da chave embutida. A
+última cópia válida fica em `<app-data>/registry/models.json` (+ `.minisig`), para o app
+funcionar offline. Um cache corrompido ou sem assinatura válida é ignorado e o app volta ao
+catálogo embutido.
 
-Enquanto não existir `registry.buro.ai`, a URL pode apontar para o arquivo bruto deste
-repositório ou para um asset de GitHub Release.
+Enquanto a chave e a URL oficial não forem configuradas (`OFFICIAL_REMOTE = None`), a
+atualização remota fica desligada. Como gerar a chave e assinar: `docs/security.md`,
+seção "Catálogo remoto assinado". `extraArgs` vindos de catálogo remoto passam por uma
+allowlist (`ALLOWED_SD_EXTRA_ARGS`).
 
 ## Esquema (v1)
 

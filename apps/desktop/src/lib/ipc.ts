@@ -30,6 +30,7 @@ import type {
   BrowserFrame,
   SkillDraft,
   SkillView,
+  TaskView,
 } from '@buro/shared-types';
 
 export function isCommandError(e: unknown): e is CommandError {
@@ -106,6 +107,11 @@ export const api = {
   browserNav: (action: 'back' | 'forward' | 'reload' | 'up' | 'down') =>
     invoke<BrowserFrame | null>('browser_nav', { action }),
   browserClose: () => invoke<null>('browser_close'),
+  listTasks: () => invoke<TaskView[]>('list_tasks'),
+  createTask: (text: string) => invoke<TaskView>('create_task', { text }),
+  setTaskEnabled: (id: string, enabled: boolean) => invoke<TaskView[]>('set_task_enabled', { id, enabled }),
+  deleteTask: (id: string) => invoke<TaskView[]>('delete_task', { id }),
+  runTaskNow: (id: string) => invoke<null>('run_task_now', { id }),
   listSkills: () => invoke<SkillView[]>('list_skills'),
   setSkillEnabled: (id: string, enabled: boolean) => invoke<SkillView[]>('set_skill_enabled', { id, enabled }),
   saveCustomSkill: (skill: SkillDraft) =>

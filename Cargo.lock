@@ -474,6 +474,7 @@ dependencies = [
  "buro-runtime",
  "buro-skills",
  "buro-speech",
+ "buro-tasks",
  "buro-web",
  "chrono",
  "imagesize",
@@ -625,6 +626,15 @@ dependencies = [
  "tokio-util",
  "tracing",
  "zip",
+]
+
+[[package]]
+name = "buro-tasks"
+version = "0.2.0"
+dependencies = [
+ "buro-capability-router",
+ "chrono",
+ "serde",
 ]
 
 [[package]]

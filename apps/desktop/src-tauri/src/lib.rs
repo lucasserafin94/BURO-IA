@@ -16,6 +16,7 @@ mod settings;
 mod skills;
 mod speech;
 mod state;
+mod tasks;
 mod telegram;
 mod user_memory;
 mod web;
@@ -80,6 +81,7 @@ pub fn run() {
             app.manage(AppState::new(paths, store, registry, installed_tx));
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
             telegram::start_if_configured(app.handle());
+            tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -139,6 +141,11 @@ pub fn run() {
             browser_panel::browser_input,
             browser_panel::browser_nav,
             browser_panel::browser_close,
+            tasks::list_tasks,
+            tasks::create_task,
+            tasks::set_task_enabled,
+            tasks::delete_task,
+            tasks::run_task_now,
             skills::list_skills,
             skills::set_skill_enabled,
             skills::save_custom_skill,

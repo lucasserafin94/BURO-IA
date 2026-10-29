@@ -173,6 +173,26 @@ pub struct Memory {
     pub created_at: DateTime<Utc>,
 }
 
+/// A scheduled task or reminder. `schedule` is the JSON of
+/// `buro_tasks::Schedule`; this crate does not interpret it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    /// `reminder` or `prompt`.
+    pub kind: String,
+    pub schedule: serde_json::Value,
+    pub next_run: Option<DateTime<Utc>>,
+    pub enabled: bool,
+    pub conversation_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_run: Option<DateTime<Utc>>,
+    pub last_status: Option<String>,
+    pub run_count: i64,
+}
+
 /// Longest memory kept, in characters.
 pub const MEMORY_MAX_CHARS: usize = 500;
 /// Most memories kept; the oldest are dropped first.
@@ -857,6 +877,135 @@ impl Store {
         Ok(removed)
     }
 
+    // ---------------------------------------------------------------- tasks
+
+    fn row_task(r: &Row<'_>) -> rusqlite::Result<Task> {
+        let schedule: String = r.get(4)?;
+        let opt_ts = |v: Option<String>| v.map(ts);
+        Ok(Task {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            body: r.get(2)?,
+            kind: r.get(3)?,
+            schedule: serde_json::from_str(&schedule).unwrap_or(serde_json::Value::Null),
+            next_run: opt_ts(r.get(5)?),
+            enabled: r.get::<_, i64>(6)? != 0,
+            conversation_id: r.get(7)?,
+            created_at: ts(r.get(8)?),
+            last_run: opt_ts(r.get(9)?),
+            last_status: r.get(10)?,
+            run_count: r.get(11)?,
+        })
+    }
+
+    const TASK_COLS: &'static str = "id, title, body, kind, schedule, next_run, enabled, conversation_id, created_at, last_run, last_status, run_count";
+
+    pub fn add_task(
+        &self,
+        title: &str,
+        body: &str,
+        kind: &str,
+        schedule: &serde_json::Value,
+        next_run: Option<DateTime<Utc>>,
+        conversation_id: Option<&str>,
+    ) -> StoreResult<Task> {
+        let id = new_id();
+        self.conn.execute(
+            "INSERT INTO tasks (id, title, body, kind, schedule, next_run, enabled, conversation_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+            params![
+                id,
+                title,
+                body,
+                kind,
+                schedule.to_string(),
+                next_run.map(|t| t.to_rfc3339()),
+                conversation_id,
+                now()
+            ],
+        )?;
+        self.get_task(&id)
+    }
+
+    pub fn get_task(&self, id: &str) -> StoreResult<Task> {
+        self.conn
+            .query_row(
+                &format!("SELECT {} FROM tasks WHERE id = ?1", Self::TASK_COLS),
+                [id],
+                Self::row_task,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
+    }
+
+    pub fn list_tasks(&self) -> StoreResult<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM tasks ORDER BY enabled DESC, next_run IS NULL, next_run, created_at DESC",
+            Self::TASK_COLS
+        ))?;
+        let rows = st.query_map([], Self::row_task)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Enabled tasks whose next run is at or before `at`.
+    pub fn due_tasks(&self, at: DateTime<Utc>) -> StoreResult<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {} FROM tasks WHERE enabled = 1 AND next_run IS NOT NULL AND next_run <= ?1 ORDER BY next_run",
+            Self::TASK_COLS
+        ))?;
+        let rows = st.query_map([at.to_rfc3339()], Self::row_task)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records a run and sets the next one (`None` disables the task).
+    pub fn finish_task_run(
+        &self,
+        id: &str,
+        status: &str,
+        next_run: Option<DateTime<Utc>>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET last_run = ?2, last_status = ?3, next_run = ?4,
+               enabled = CASE WHEN ?4 IS NULL THEN 0 ELSE enabled END, run_count = run_count + 1
+             WHERE id = ?1",
+            params![id, now(), status, next_run.map(|t| t.to_rfc3339())],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_task_status(&self, id: &str, status: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET last_status = ?2 WHERE id = ?1",
+            params![id, status],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        next_run: Option<DateTime<Utc>>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET enabled = ?2, next_run = ?3 WHERE id = ?1",
+            params![id, enabled as i64, next_run.map(|t| t.to_rfc3339())],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_conversation(&self, id: &str, conversation_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET conversation_id = ?2 WHERE id = ?1",
+            params![id, conversation_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_task(&self, id: &str) -> StoreResult<bool> {
+        Ok(self.conn.execute("DELETE FROM tasks WHERE id = ?1", [id])? > 0)
+    }
+
     // ---------------------------------------------------------------- hardware
 
     pub fn save_hardware_profile<T: Serialize>(&self, profile: &T) -> StoreResult<()> {
@@ -1177,5 +1326,35 @@ mod tests {
         let got = s.get_message(&c.id, &m.id).unwrap();
         assert_eq!(got.status, MessageStatus::Cancelled);
         assert_eq!(got.meta.unwrap()["status"], "cancelled");
+    }
+
+    #[test]
+    fn tasks_due_run_and_disable() {
+        let s = Store::open_in_memory().unwrap();
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        let t = s
+            .add_task(
+                "Água",
+                "beber água",
+                "reminder",
+                &serde_json::json!({"kind": "every", "minutes": 60}),
+                Some(past),
+                None,
+            )
+            .unwrap();
+        assert_eq!(s.due_tasks(Utc::now()).unwrap().len(), 1);
+        let next = Utc::now() + chrono::Duration::hours(1);
+        s.finish_task_run(&t.id, "ok", Some(next)).unwrap();
+        assert!(s.due_tasks(Utc::now()).unwrap().is_empty());
+        let got = s.get_task(&t.id).unwrap();
+        assert_eq!(got.run_count, 1);
+        assert!(got.enabled);
+        s.finish_task_run(&t.id, "ok", None).unwrap();
+        assert!(
+            !s.get_task(&t.id).unwrap().enabled,
+            "one-shot disables itself"
+        );
+        assert!(s.delete_task(&t.id).unwrap());
+        assert!(s.list_tasks().unwrap().is_empty());
     }
 }

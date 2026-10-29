@@ -253,6 +253,11 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
         <div className="notice-body">
           <Markdown text={message.content} />
           {meta?.type === 'fix' && <FixAction retry={meta.retry} conversationId={message.conversationId} />}
+          {meta?.type === 'task' && (
+            <button type="button" className="ghost-btn small" onClick={() => useUi.getState().openSettings('tasks')}>
+              <Icon name="bolt" size={13} /> Ver tarefas
+            </button>
+          )}
           {meta?.type === 'browser' && (
             <button type="button" className="ghost-btn small" onClick={() => useUi.getState().setBrowserOpen(true)}>
               <Icon name="globe" size={13} /> Mostrar navegador

@@ -344,6 +344,7 @@ export type MessageMeta =
     }
   | { type: 'fix'; fix: 'internetFull'; retry: string; skill?: string }
   | { type: 'browser'; url: string }
+  | { type: 'task'; taskId: string }
   | { type: 'attachments'; items: StagedAttachment[] }
   | {
       type: 'memorySplit';
@@ -546,4 +547,21 @@ export interface SkillDraft {
   description: string;
   instructions: string;
   triggers: string[];
+}
+
+export interface TaskView {
+  id: string;
+  title: string;
+  body: string;
+  kind: 'reminder' | 'prompt';
+  schedule: unknown;
+  nextRun: string | null;
+  enabled: boolean;
+  conversationId: string | null;
+  createdAt: string;
+  lastRun: string | null;
+  lastStatus: string | null;
+  runCount: number;
+  /** e.g. "todo dia às 08:00" */
+  when: string;
 }

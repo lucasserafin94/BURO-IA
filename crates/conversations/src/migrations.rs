@@ -113,4 +113,22 @@ pub const MIGRATIONS: &[&str] = &[
         created_at              TEXT NOT NULL
     );
     "#,
+    // 4 — scheduled tasks and reminders
+    r#"
+    CREATE TABLE tasks (
+        id               TEXT PRIMARY KEY,
+        title            TEXT NOT NULL,
+        body             TEXT NOT NULL,
+        kind             TEXT NOT NULL,
+        schedule         TEXT NOT NULL,
+        next_run         TEXT,
+        enabled          INTEGER NOT NULL DEFAULT 1,
+        conversation_id  TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+        created_at       TEXT NOT NULL,
+        last_run         TEXT,
+        last_status      TEXT,
+        run_count        INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_tasks_next ON tasks(enabled, next_run);
+    "#,
 ];

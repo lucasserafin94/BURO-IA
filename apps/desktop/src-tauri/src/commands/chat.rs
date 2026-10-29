@@ -586,6 +586,14 @@ pub async fn orchestrate(
     }
     // Explicit memory requests ("lembre que…") are stored, then answered
     // as a normal conversation turn.
+    // Tasks and reminders ("me lembre amanhã às 9h…") are created by
+    // rules, with no model involved.
+    if files.is_empty() {
+        if let Some(notice) = crate::tasks::handle_chat(state, &conversation_id, &text)? {
+            send(ChatEvent::Notice { message: notice });
+            return Ok(());
+        }
+    }
     let memory_cmd = crate::user_memory::parse(&text);
     if let Some(cmd) = &memory_cmd {
         let store = state.store()?;

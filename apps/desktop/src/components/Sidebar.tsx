@@ -159,6 +159,14 @@ export function Sidebar() {
         )}
       </nav>
       <div className="sidebar-foot">
+        <button type="button" className="foot-btn" onClick={() => openSettings('tasks')}>
+          <Icon name="bolt" size={16} />
+          Tarefas
+        </button>
+        <button type="button" className="foot-btn" onClick={() => openSettings('skills')}>
+          <Icon name="chip" size={16} />
+          Skills
+        </button>
         <button type="button" className="foot-btn" onClick={() => openSettings('general')}>
           <Icon name="settings" size={16} />
           Configurações

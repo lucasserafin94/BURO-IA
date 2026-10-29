@@ -10,10 +10,12 @@ import { Icon } from './Icon';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
 import { SkillsSettings } from './SkillsSettings';
+import { TasksSettings } from './TasksSettings';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
   { id: 'models', label: 'Modelos' },
+  { id: 'tasks', label: 'Tarefas' },
   { id: 'skills', label: 'Skills' },
   { id: 'memory', label: 'Memória' },
   { id: 'agents', label: 'Agente' },
@@ -575,6 +577,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           </button>
           {section === 'general' && <General settings={settings} />}
           {section === 'models' && <Models />}
+          {section === 'tasks' && <TasksSettings />}
           {section === 'skills' && <SkillsSettings />}
           {section === 'memory' && <MemorySettings />}
           {section === 'agents' && <AgentSettings />}

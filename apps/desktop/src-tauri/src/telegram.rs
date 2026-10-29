@@ -830,6 +830,29 @@ async fn handle_callback(app: &AppHandle, bot: &Bot, q: CallbackQuery) {
     }
 }
 
+/// Sends text to the Telegram chat paired with `conversation_id`, if any
+/// (used by scheduled tasks). Silently does nothing otherwise.
+pub async fn send_to_conversation(app: &AppHandle, conversation_id: &str, text: &str) {
+    let state = app.state::<AppState>();
+    let Ok(cfg) = config(&state) else { return };
+    if !cfg.enabled {
+        return;
+    }
+    let Some(chat) = cfg
+        .chats
+        .iter()
+        .find(|c| c.conversation_id == conversation_id)
+    else {
+        return;
+    };
+    let Ok(Some(token)) = crate::secrets::get(SECRET_NAME) else {
+        return;
+    };
+    if let Err(e) = Bot::new(token).send_text(chat.chat_id, text, None).await {
+        tracing::warn!(error = %e, "telegram: task delivery failed");
+    }
+}
+
 // ---------------------------------------------------------------- commands
 
 #[tauri::command]

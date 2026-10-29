@@ -185,6 +185,7 @@ export function ChatView() {
                   liveText={live ? stream.text : undefined}
                   streaming={live}
                   showDetails={showDetails}
+                  stream={stream}
                 />
               );
             })}
@@ -208,10 +209,12 @@ export function ChatView() {
                   status: 'streaming',
                   createdAt: new Date().toISOString(),
                   execution: null,
+                  meta: stream.progress ? { type: 'image', status: 'generating' } : null,
                 }}
                 liveText={stream.text}
                 streaming
                 showDetails={false}
+                stream={stream}
               />
             )}
             {stream?.error && (
@@ -236,9 +239,22 @@ export function ChatView() {
       </div>
 
       <div className="composer-wrap">
-        <Composer busy={busy} onSend={(t) => void send(t)} onStop={stop} />
+        <Composer
+          busy={busy}
+          onSend={(t) => void send(t)}
+          onStop={stop}
+          internet={settings?.internet ?? 'off'}
+          onInternetChange={(internet) => {
+            if (settings)
+              void api.updateSettings({ ...settings, internet }).then((s) => qc.setQueryData(qk.settings, s));
+          }}
+        />
         <div className="composer-hint">
-          <Icon name="lock" size={11} /> Processado localmente. O BURO pode errar; confira informações importantes.
+          <Icon name="lock" size={11} />{' '}
+          {settings?.internet && settings.internet !== 'off'
+            ? 'Modelo local · internet ligada para pesquisas.'
+            : 'Processado localmente.'}{' '}
+          O BURO pode errar; confira informações importantes.
         </div>
       </div>
     </main>

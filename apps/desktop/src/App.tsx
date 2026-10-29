@@ -1,9 +1,9 @@
 import { useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { listen } from '@tauri-apps/api/event';
-import type { DownloadState, Theme } from '@buro/shared-types';
-import { api, DOWNLOAD_EVENT, errorMessage } from './lib/ipc';
-import { qk } from './lib/chat';
+import type { ChatEventEnvelope, DownloadState, Theme } from '@buro/shared-types';
+import { api, CHAT_EVENT, DOWNLOAD_EVENT, errorMessage } from './lib/ipc';
+import { applyBackgroundEvent, qk } from './lib/chat';
 import { useDownloads, useUi } from './store/ui';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
@@ -46,12 +46,32 @@ function useDownloadEvents() {
   }, [qc, upsert, setAll]);
 }
 
+/** Chat events for requests that run in the background (resumed installs). */
+function useBackgroundChatEvents() {
+  const qc = useQueryClient();
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<ChatEventEnvelope>(CHAT_EVENT, (e) => {
+      applyBackgroundEvent(qc, e.payload.conversationId, e.payload.event);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [qc]);
+}
+
 export function App() {
   const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const settingsOpen = useUi((s) => s.settingsOpen);
   const panelOpen = useUi((s) => s.panelOpen);
   useTheme(settings.data?.theme);
   useDownloadEvents();
+  useBackgroundChatEvents();
 
   if (settings.isLoading) {
     return (

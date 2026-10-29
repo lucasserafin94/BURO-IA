@@ -79,6 +79,9 @@ export const api = {
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
+  getAssetData: (id: string) => invoke<string>('get_asset_data', { id }),
+  saveAssetCopy: (id: string, dest: string) => invoke<null>('save_asset_copy', { id, dest }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';
+export const CHAT_EVENT = 'buro://chat-event';

@@ -59,6 +59,8 @@ export interface StreamState {
   model: string | null;
   text: string;
   error: string | null;
+  /** Step of a long-running message (image generation). */
+  progress: { label: string; current: number | null; total: number | null } | null;
 }
 
 interface ChatStore {
@@ -66,12 +68,20 @@ interface ChatStore {
   begin: (conversationId: string, text: string) => void;
   started: (conversationId: string, assistantId: string, model: string) => void;
   delta: (conversationId: string, text: string) => void;
+  progress: (conversationId: string, label: string, current: number | null, total: number | null) => void;
   fail: (conversationId: string, error: string) => void;
   end: (conversationId: string) => void;
   clearError: (conversationId: string) => void;
 }
 
-const empty: StreamState = { pendingUserText: null, assistantId: null, model: null, text: '', error: null };
+const empty: StreamState = {
+  pendingUserText: null,
+  assistantId: null,
+  model: null,
+  text: '',
+  error: null,
+  progress: null,
+};
 
 function without<T>(record: Record<string, T>, key: string): Record<string, T> {
   return Object.fromEntries(Object.entries(record).filter(([k]) => k !== key));
@@ -89,6 +99,12 @@ export const useChat = create<ChatStore>((set) => ({
       const cur = s.streams[cid];
       if (!cur) return s;
       return { streams: { ...s.streams, [cid]: { ...cur, text: cur.text + text } } };
+    }),
+  progress: (cid, label, current, total) =>
+    set((s) => {
+      const cur = s.streams[cid];
+      if (!cur) return s;
+      return { streams: { ...s.streams, [cid]: { ...cur, progress: { label, current, total } } } };
     }),
   fail: (cid, error) => set((s) => ({ streams: { ...s.streams, [cid]: { ...(s.streams[cid] ?? empty), error } } })),
   end: (cid) =>

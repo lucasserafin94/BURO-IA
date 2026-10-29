@@ -71,6 +71,13 @@ pub enum ChatEvent {
         error: String,
         message: Option<Message>,
     },
+    /// Long-running step (image generation, installs) of a message.
+    Progress {
+        message_id: String,
+        label: String,
+        current: Option<u32>,
+        total: Option<u32>,
+    },
 }
 
 pub fn capability_label(c: Capability) -> &'static str {
@@ -122,11 +129,24 @@ pub fn strip_thinking(s: &str) -> String {
 }
 
 pub fn system_prompt() -> String {
+    system_prompt_for(false)
+}
+
+pub fn system_prompt_for(internet: bool) -> String {
+    let web = if internet {
+        "Quando houver resultados de pesquisa na web na conversa, baseie-se neles e cite as \
+         fontes como [1], [2]. Sem resultados, avise que seu conhecimento pode estar \
+         desatualizado."
+    } else {
+        "A internet está desligada nas configurações do BURO; se perguntarem sobre fatos \
+         recentes, avise que seu conhecimento pode estar desatualizado e que o usuário pode \
+         ligar o acesso à internet no botão do globo, abaixo da caixa de mensagem."
+    };
     format!(
         "Você é o BURO, um assistente de IA que roda localmente no computador do usuário. \
-         Responda no mesmo idioma do usuário, de forma clara e útil, usando Markdown quando ajudar. \
-         Você não tem acesso à internet nem a arquivos do usuário nesta versão; se perguntarem sobre \
-         fatos recentes, avise que seu conhecimento pode estar desatualizado. Data de hoje: {}.",
+         Responda no mesmo idioma do usuário, de forma clara e útil, usando Markdown quando \
+         ajudar e blocos de código com a linguagem indicada. Você não tem acesso aos arquivos \
+         do usuário. {web} Data de hoje: {}.",
         chrono::Local::now().format("%Y-%m-%d")
     )
 }
@@ -335,6 +355,83 @@ pub async fn get_context_usage(
     })
 }
 
+/// Parks a request that needs a missing capability and posts the install
+/// card. With auto-install on, the recommended model starts downloading
+/// right away; the request resumes when the download completes.
+async fn offer_install(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    conversation_id: &str,
+    user_message: &Message,
+    text: &str,
+    capability: Capability,
+    settings: &AppSettings,
+) -> CmdResult<Message> {
+    let pending = state.store()?.add_pending(
+        conversation_id,
+        &user_message.id,
+        &capability.to_string(),
+        text,
+    )?;
+    let label = match capability {
+        Capability::ImageGeneration => "criar imagens",
+        Capability::Vision => "entender imagens",
+        Capability::SpeechToText => "entender áudio",
+        other => capability_label(other),
+    };
+    let top = if settings.auto_install {
+        crate::commands::models::recommendations_for(state, capability)
+            .await
+            .ok()
+            .and_then(|v| v.top)
+    } else {
+        None
+    };
+    let mut meta = serde_json::json!({
+        "type": "installRequired",
+        "capability": capability,
+        "pendingId": pending.id,
+        "status": "waiting",
+        "autoInstall": false,
+    });
+    let mut content = format!(
+        "Para {label} preciso de um modelo especializado. Escolha um abaixo: assim que ele          terminar de instalar, seu pedido é feito automaticamente."
+    );
+    if let Some(entry) = top {
+        if let Some(install_ref) = entry.recommendation.install_ref.clone() {
+            match crate::commands::models::start_download(
+                app,
+                state,
+                install_ref.clone(),
+                Some(entry.descriptor.id.clone()),
+            )
+            .await
+            {
+                Ok(_) => {
+                    meta["autoInstall"] = serde_json::json!(true);
+                    meta["installRef"] = serde_json::json!(install_ref);
+                    meta["modelName"] = serde_json::json!(entry.descriptor.name);
+                    content = format!(
+                        "Instalando **{}**, o modelo recomendado para o seu computador.                          Quando terminar, seu pedido é feito automaticamente.",
+                        entry.descriptor.name
+                    );
+                }
+                Err(e) => tracing::warn!(error = %e.message, "auto-install could not start"),
+            }
+        }
+    }
+    let store = state.store()?;
+    let notice = store.add_message_with_meta(
+        conversation_id,
+        Role::Notice,
+        &content,
+        MessageStatus::Complete,
+        Some(meta),
+    )?;
+    store.set_pending_notice(&pending.id, &notice.id)?;
+    Ok(notice)
+}
+
 fn friendly_error(e: &RuntimeError) -> (String, String) {
     let (code, msg) = match e {
         RuntimeError::NotInstalled => ("runtime_not_installed", "O Ollama não está instalado. Instale-o em Configurações → Avançado.".to_string()),
@@ -360,6 +457,7 @@ fn notice_for(plan: &ExecutionPlan) -> String {
 
 #[tauri::command]
 pub async fn send_message(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
     text: String,
@@ -405,13 +503,55 @@ pub async fn send_message(
             installed = state.installed_models().await;
         }
     }
-    let available = state.available_capabilities(&installed);
+    let mut available = state.available_capabilities(&installed);
+    let internet_on = settings.internet != crate::settings::InternetAccess::Off;
+    if internet_on {
+        available.insert(Capability::WebSearch);
+    }
     let exec_plan = plan(&RouterInput {
         message: &text,
         attachments: &[],
         available: &available,
     });
     tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, "routed message");
+
+    // Image requests: generate now, or offer / start the install and park
+    // the request so it runs by itself once the model is ready.
+    if exec_plan.primary == Capability::ImageGeneration {
+        if exec_plan.missing.is_empty() {
+            let token = CancellationToken::new();
+            if let Ok(mut g) = state.generations.lock() {
+                if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
+                    prev.cancel();
+                }
+            }
+            let res = crate::image::run_image_generation(
+                &state,
+                &conversation_id,
+                user_message,
+                &exec_plan,
+                &send,
+                token,
+            )
+            .await;
+            if let Ok(mut g) = state.generations.lock() {
+                g.remove(&conversation_id);
+            }
+            return res;
+        }
+        let notice = offer_install(
+            &app,
+            &state,
+            &conversation_id,
+            &user_message,
+            &text,
+            Capability::ImageGeneration,
+            &settings,
+        )
+        .await?;
+        send(ChatEvent::Notice { message: notice });
+        return Ok(());
+    }
 
     let web_only_missing = exec_plan.intent == Intent::CurrentInformation
         && exec_plan.missing == vec![Capability::WebSearch];
@@ -457,7 +597,7 @@ pub async fn send_message(
         let m = store.add_message(
             &conversation_id,
             Role::Notice,
-            "A pesquisa na web ainda não está disponível no BURO. A resposta abaixo usa apenas o conhecimento do modelo local e **pode estar desatualizada**.",
+            "A internet está **desligada**, então a resposta abaixo usa só o conhecimento do modelo e **pode estar desatualizada**. Para pesquisar, ligue a internet no botão do globo, abaixo da caixa de mensagem.",
             MessageStatus::Complete,
         )?;
         send(ChatEvent::Notice { message: m });
@@ -472,7 +612,7 @@ pub async fn send_message(
         &installed,
     )
     .ok_or_else(|| CommandError::new("no_model", "Nenhum modelo de conversa disponível."))?;
-    let adapter = state.adapter(chosen.runtime);
+    let adapter = state.adapter(chosen.runtime)?;
 
     // 4. Assistant placeholder + generation token.
     let assistant = state.store()?.add_message(
@@ -495,19 +635,72 @@ pub async fn send_message(
         plan: exec_plan.clone(),
     });
 
+    // Web research (only when the plan asks for it and access is on).
+    let research = if internet_on
+        && exec_plan
+            .required_capabilities
+            .contains(&Capability::WebSearch)
+    {
+        let status = |label: &str| {
+            send(ChatEvent::Progress {
+                message_id: assistant.id.clone(),
+                label: label.to_string(),
+                current: None,
+                total: None,
+            })
+        };
+        let r = crate::web::research(&state, &settings, &text, &status).await;
+        if let Ok(store) = state.store() {
+            let _ = store.audit(
+                "agent",
+                "network.internet.search",
+                Some(&r.query),
+                "allowed",
+                Some(&format!("{} resultados", r.sources.len())),
+            );
+        }
+        Some(r)
+    } else {
+        None
+    };
+    send(ChatEvent::Progress {
+        message_id: assistant.id.clone(),
+        label: String::new(),
+        current: None,
+        total: None,
+    });
+
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
-    let system = system_prompt();
-    let budget = num_ctx.saturating_sub(estimate_tokens(&system) + ANSWER_RESERVE);
+    let system = system_prompt_for(internet_on);
+    let web_context = research
+        .as_ref()
+        .map(|r| r.context.clone())
+        .unwrap_or_default();
+    let budget = num_ctx
+        .saturating_sub(estimate_tokens(&system) + estimate_tokens(&web_context) + ANSWER_RESERVE);
     let mut messages = vec![ChatMessage {
         role: ChatRole::System,
         content: system,
     }];
-    messages.extend(build_history(&history, budget));
+    let mut hist = build_history(&history, budget);
+    if !web_context.is_empty() {
+        // Right before the user's latest message, so it is fresh context.
+        let at = hist.len().saturating_sub(1);
+        hist.insert(
+            at,
+            ChatMessage {
+                role: ChatRole::System,
+                content: web_context,
+            },
+        );
+    }
+    messages.extend(hist);
     let request = ChatRequest {
         model: chosen.model.name.clone(),
         messages,
         temperature: None,
         num_ctx: Some(num_ctx),
+        think: None,
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses
@@ -577,6 +770,18 @@ pub async fn send_message(
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
+        if let Some(r) = &research {
+            store.set_message_meta(
+                &assistant.id,
+                &serde_json::json!({
+                    "type": "answer",
+                    "web": true,
+                    "query": r.query,
+                    "sources": r.sources,
+                    "searchErrors": r.errors,
+                }),
+            )?;
+        }
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
@@ -724,6 +929,7 @@ mod tests {
             status,
             created_at: chrono::Utc::now(),
             execution: None,
+            meta: None,
         };
         let msgs = vec![
             mk(Role::User, "oi", MessageStatus::Complete),
@@ -751,6 +957,7 @@ mod tests {
             status: MessageStatus::Complete,
             created_at: chrono::Utc::now(),
             execution: None,
+            meta: None,
         };
         let msgs: Vec<Message> = (0..10)
             .map(|i| mk(format!("{i}{}", "x".repeat(349))))

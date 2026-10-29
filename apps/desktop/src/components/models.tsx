@@ -90,7 +90,7 @@ export function DownloadProgress({ d }: { d: DownloadState }) {
 /** Install / progress / installed control for one catalog entry. */
 export function InstallControl({ entry, onInstalled }: { entry: CatalogEntry; onInstalled?: () => void }) {
   const qc = useQueryClient();
-  const ref = entry.recommendation.ollamaRef;
+  const ref = entry.recommendation.installRef;
   const download = useDownloads((s) => selectDownloadFor(s.byId, ref));
   const upsert = useDownloads((s) => s.upsert);
   const [error, setError] = useState<string | null>(null);
@@ -188,7 +188,7 @@ export function ModelCard({
       {advanced && (
         <dl className="model-adv">
           <dt>Referência</dt>
-          <dd>{r.ollamaRef ?? '—'}</dd>
+          <dd>{r.installRef ?? '—'}</dd>
           <dt>Variante</dt>
           <dd>
             {d.variants.find((v) => v.id === r.variantId)?.quantization} ({r.variantLabel})

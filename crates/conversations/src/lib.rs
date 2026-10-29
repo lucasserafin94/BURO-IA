@@ -122,6 +122,56 @@ pub struct Message {
     pub status: MessageStatus,
     pub created_at: DateTime<Utc>,
     pub execution: Option<Execution>,
+    /// Structured payload for non-text messages (generated image, install
+    /// card, …). `None` for plain text.
+    #[serde(default)]
+    pub meta: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingStatus {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl PendingStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            PendingStatus::Waiting => "waiting",
+            PendingStatus::Running => "running",
+            PendingStatus::Done => "done",
+            PendingStatus::Failed => "failed",
+            PendingStatus::Cancelled => "cancelled",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s {
+            "waiting" => PendingStatus::Waiting,
+            "running" => PendingStatus::Running,
+            "done" => PendingStatus::Done,
+            "cancelled" => PendingStatus::Cancelled,
+            _ => PendingStatus::Failed,
+        }
+    }
+}
+
+/// A request that could not run because a capability was missing. It is
+/// resumed automatically once the capability is installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingExecution {
+    pub id: String,
+    pub conversation_id: String,
+    pub user_message_id: String,
+    pub notice_message_id: Option<String>,
+    pub capability: String,
+    pub text: String,
+    pub status: PendingStatus,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +369,17 @@ impl Store {
         content: &str,
         status: MessageStatus,
     ) -> StoreResult<Message> {
+        self.add_message_with_meta(conversation_id, role, content, status, None)
+    }
+
+    pub fn add_message_with_meta(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        status: MessageStatus,
+        meta: Option<serde_json::Value>,
+    ) -> StoreResult<Message> {
         let m = Message {
             id: new_id(),
             conversation_id: conversation_id.to_string(),
@@ -327,17 +388,20 @@ impl Store {
             status,
             created_at: Utc::now(),
             execution: None,
+            meta,
         };
+        let meta_json = m.meta.as_ref().map(serde_json::to_string).transpose()?;
         self.conn.execute(
-            "INSERT INTO messages (id, conversation_id, role, content, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO messages (id, conversation_id, role, content, status, created_at, meta)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 m.id,
                 m.conversation_id,
                 role.as_str(),
                 m.content,
                 status.as_str(),
-                m.created_at.to_rfc3339()
+                m.created_at.to_rfc3339(),
+                meta_json
             ],
         )?;
         self.touch(conversation_id)?;
@@ -357,13 +421,122 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_message_meta(&self, id: &str, meta: &serde_json::Value) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE messages SET meta = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(meta)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_message(&self, conversation_id: &str, id: &str) -> StoreResult<Message> {
+        self.list_messages(conversation_id)?
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
+    }
+
+    // ------------------------------------------------------- pending executions
+
+    pub fn add_pending(
+        &self,
+        conversation_id: &str,
+        user_message_id: &str,
+        capability: &str,
+        text: &str,
+    ) -> StoreResult<PendingExecution> {
+        let p = PendingExecution {
+            id: new_id(),
+            conversation_id: conversation_id.into(),
+            user_message_id: user_message_id.into(),
+            notice_message_id: None,
+            capability: capability.into(),
+            text: text.into(),
+            status: PendingStatus::Waiting,
+            created_at: Utc::now(),
+        };
+        self.conn.execute(
+            "INSERT INTO pending_executions
+                (id, conversation_id, user_message_id, capability, text, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                p.id,
+                p.conversation_id,
+                p.user_message_id,
+                p.capability,
+                p.text,
+                p.status.as_str(),
+                p.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(p)
+    }
+
+    pub fn set_pending_notice(&self, id: &str, notice_message_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE pending_executions SET notice_message_id = ?2 WHERE id = ?1",
+            params![id, notice_message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_pending_status(&self, id: &str, status: PendingStatus) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE pending_executions SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Waiting requests for a capability, oldest first. Marks them
+    /// `running` in the same transaction so two completions never resume
+    /// the same request.
+    pub fn take_pending(&self, capability: &str) -> StoreResult<Vec<PendingExecution>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let list: Vec<PendingExecution> = {
+            let mut st = tx.prepare(
+                "SELECT id, conversation_id, user_message_id, notice_message_id, capability, text,
+                        status, created_at
+                 FROM pending_executions
+                 WHERE capability = ?1 AND status = 'waiting'
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = st.query_map([capability], |r| {
+                Ok(PendingExecution {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    user_message_id: r.get(2)?,
+                    notice_message_id: r.get(3)?,
+                    capability: r.get(4)?,
+                    text: r.get(5)?,
+                    status: PendingStatus::parse(&r.get::<_, String>(6)?),
+                    created_at: ts(r.get(7)?),
+                })
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        tx.execute(
+            "UPDATE pending_executions SET status = 'running'
+             WHERE capability = ?1 AND status = 'waiting'",
+            [capability],
+        )?;
+        tx.commit()?;
+        Ok(list)
+    }
+
     /// Messages left `streaming` by a crash or forced quit are marked
-    /// cancelled at startup so the UI never shows a phantom spinner.
+    /// cancelled at startup so the UI never shows a phantom spinner; resumed
+    /// requests interrupted mid-run go back to the queue.
     pub fn recover_interrupted(&self) -> StoreResult<usize> {
-        Ok(self.conn.execute(
+        let messages = self.conn.execute(
             "UPDATE messages SET status = 'cancelled' WHERE status = 'streaming'",
             [],
-        )?)
+        )?;
+        let pending = self.conn.execute(
+            "UPDATE pending_executions SET status = 'waiting' WHERE status = 'running'",
+            [],
+        )?;
+        Ok(messages + pending)
     }
 
     pub fn record_execution(&self, e: &Execution) -> StoreResult<()> {
@@ -393,7 +566,7 @@ impl Store {
         let mut st = self.conn.prepare(
             "SELECT m.id, m.conversation_id, m.role, m.content, m.status, m.created_at,
                     e.id, e.plan, e.model, e.runtime, e.locality, e.prompt_tokens, e.completion_tokens,
-                    e.latency_ms, e.first_token_ms, e.error, e.created_at
+                    e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta
              FROM messages m LEFT JOIN executions e ON e.message_id = m.id
              WHERE m.conversation_id = ?1
              ORDER BY m.created_at ASC, m.rowid ASC",
@@ -428,6 +601,9 @@ impl Store {
                 status: MessageStatus::parse(&r.get::<_, String>(4)?),
                 created_at: ts(r.get(5)?),
                 execution,
+                meta: r
+                    .get::<_, Option<String>>(17)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -758,6 +934,42 @@ mod tests {
         assert_eq!(s.get_asset(&x.id).unwrap().path, "/tmp/a.md");
         s.delete_conversation(&a.id).unwrap();
         assert!(matches!(s.get_asset(&x.id), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn pending_executions_are_taken_once_and_recovered() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        let u = s
+            .add_message(
+                &c.id,
+                Role::User,
+                "gere uma imagem",
+                MessageStatus::Complete,
+            )
+            .unwrap();
+        let p = s
+            .add_pending(&c.id, &u.id, "IMAGE_GENERATION", "gere uma imagem")
+            .unwrap();
+        let n = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Notice,
+                "x",
+                MessageStatus::Complete,
+                Some(serde_json::json!({"type": "installRequired"})),
+            )
+            .unwrap();
+        s.set_pending_notice(&p.id, &n.id).unwrap();
+        let taken = s.take_pending("IMAGE_GENERATION").unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].notice_message_id.as_deref(), Some(n.id.as_str()));
+        assert!(s.take_pending("IMAGE_GENERATION").unwrap().is_empty());
+        // A crash while running puts it back in the queue.
+        s.recover_interrupted().unwrap();
+        assert_eq!(s.take_pending("IMAGE_GENERATION").unwrap().len(), 1);
+        let msgs = s.list_messages(&c.id).unwrap();
+        assert_eq!(msgs[1].meta.as_ref().unwrap()["type"], "installRequired");
     }
 
     #[test]

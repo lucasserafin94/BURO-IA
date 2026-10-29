@@ -20,6 +20,7 @@ const msg = (id: string, role: Message['role'], content: string): Message => ({
   status: 'complete',
   createdAt: '2026-10-28T00:00:00Z',
   execution: null,
+  meta: null,
 });
 
 describe('applyChatEvent', () => {

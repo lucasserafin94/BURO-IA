@@ -145,6 +145,7 @@ mod tests {
             status: MessageStatus::Complete,
             created_at: Utc::now(),
             execution: None,
+            meta: None,
         };
         (
             c,

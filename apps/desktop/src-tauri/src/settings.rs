@@ -2,6 +2,18 @@ use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_KEY: &str = "app_settings";
 
+/// How much of the internet BURO may use. Off by default (local-first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InternetAccess {
+    #[default]
+    Off,
+    /// Search only (Wikipedia, and SearXNG when configured).
+    Limited,
+    /// Search and read the pages found.
+    Full,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -29,6 +41,14 @@ pub struct AppSettings {
     /// Context window (tokens) requested from the runtime, capped by the
     /// model's maximum. Larger windows use more VRAM.
     pub context_window: u32,
+    /// Install missing capabilities (e.g. an image model) without asking,
+    /// using the recommended model for this hardware.
+    pub auto_install: bool,
+    /// Preferred image model install reference (`sdcpp:<model>/<variant>`).
+    pub image_model: Option<String>,
+    pub internet: InternetAccess,
+    /// Local SearXNG instance (JSON enabled), e.g. `http://localhost:8888`.
+    pub searxng_url: Option<String>,
 }
 
 pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 2048..=131_072;
@@ -43,6 +63,10 @@ impl Default for AppSettings {
             show_details: false,
             registry_url: None,
             context_window: 8192,
+            auto_install: false,
+            image_model: None,
+            internet: InternetAccess::Off,
+            searxng_url: None,
         }
     }
 }
@@ -55,6 +79,17 @@ impl AppSettings {
         if let Some(url) = &self.registry_url {
             if !url.trim().is_empty() && !url.trim().to_ascii_lowercase().starts_with("https://") {
                 return Err("A URL do catálogo precisa usar HTTPS.".into());
+            }
+        }
+        if let Some(u) = self.searxng_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            let l = u.trim().to_ascii_lowercase();
+            if !(l.starts_with("https://")
+                || l.starts_with("http://localhost")
+                || l.starts_with("http://127.0.0.1"))
+            {
+                return Err(
+                    "O SearXNG precisa usar HTTPS ou rodar neste computador (localhost).".into(),
+                );
             }
         }
         if let Some(m) = &self.chat_model {

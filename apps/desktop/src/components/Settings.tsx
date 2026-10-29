@@ -24,7 +24,7 @@ const CATEGORIES: { cap: Capability; label: string; runnable: boolean }[] = [
   { cap: 'REASONING', label: 'Raciocínio', runnable: true },
   { cap: 'CODING', label: 'Código', runnable: true },
   { cap: 'VISION', label: 'Visão', runnable: false },
-  { cap: 'IMAGE_GENERATION', label: 'Imagem', runnable: false },
+  { cap: 'IMAGE_GENERATION', label: 'Imagem', runnable: true },
   { cap: 'SPEECH_TO_TEXT', label: 'Áudio', runnable: false },
   { cap: 'VIDEO_GENERATION', label: 'Vídeo', runnable: false },
   { cap: 'EMBEDDINGS', label: 'Embeddings', runnable: false },
@@ -90,6 +90,22 @@ function General({ settings }: { settings: AppSettings }) {
           </select>
         </div>
       )}
+      <div className="field">
+        <div>
+          <div className="field-label">Instalar automaticamente o que faltar</div>
+          <div className="field-help">
+            Quando um pedido precisar de um modelo novo (por exemplo, criar imagens), o BURO instala o recomendado para
+            este computador e continua sozinho, sem perguntar.
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={settings.autoInstall}
+          onChange={(e) => set({ autoInstall: e.target.checked })}
+          aria-label="Instalar automaticamente"
+        />
+      </div>
       <div className="field">
         <div>
           <div className="field-label">Aparência</div>
@@ -259,8 +275,10 @@ function Models() {
   );
 }
 
-function Privacy() {
+function Privacy({ settings }: { settings: AppSettings }) {
   const { data: info } = useQuery({ queryKey: qk.appInfo, queryFn: api.getAppInfo });
+  const save = useSettingsMutation();
+  const [searx, setSearx] = useState(settings.searxngUrl ?? '');
   return (
     <div className="settings-body">
       <h2>Privacidade</h2>
@@ -274,6 +292,41 @@ function Privacy() {
           catálogo.
         </p>
       </div>
+      <div className="field">
+        <div>
+          <div className="field-label">Acesso à internet</div>
+          <div className="field-help">
+            Desligada: nada sai do computador. Limitada: pesquisa na Wikipedia (e no seu SearXNG). Total: também lê as
+            páginas encontradas. Sempre local para o modelo; a pesquisa é registrada no log de auditoria.
+          </div>
+        </div>
+        <select
+          value={settings.internet}
+          onChange={(e) => save.mutate({ ...settings, internet: e.target.value as AppSettings['internet'] })}
+          aria-label="Acesso à internet"
+        >
+          <option value="off">Desligada</option>
+          <option value="limited">Limitada</option>
+          <option value="full">Total</option>
+        </select>
+      </div>
+      <div className="field">
+        <div>
+          <div className="field-label">SearXNG (opcional)</div>
+          <div className="field-help">
+            Endereço de uma instância SearXNG sua, com JSON ativado, para resultados de toda a web.
+          </div>
+        </div>
+        <input
+          className="text-input"
+          placeholder="http://localhost:8888"
+          value={searx}
+          onChange={(e) => setSearx(e.target.value)}
+          onBlur={() => save.mutate({ ...settings, searxngUrl: searx.trim() || null })}
+          aria-label="Endereço do SearXNG"
+        />
+      </div>
+      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
       {info && (
         <dl className="kv">
           <dt>Banco de dados</dt>
@@ -535,7 +588,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
               </NotImplemented>
             </div>
           )}
-          {section === 'privacy' && <Privacy />}
+          {section === 'privacy' && <Privacy settings={settings} />}
           {section === 'advanced' && <Advanced settings={settings} />}
         </div>
       </div>

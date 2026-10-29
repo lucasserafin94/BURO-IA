@@ -26,6 +26,19 @@ function upsertMessage(list: Message[] | undefined, m: Message): Message[] {
   return next;
 }
 
+/**
+ * Applies an event produced outside `sendChat` (e.g. an image request that
+ * resumed by itself after its model finished installing).
+ */
+export function applyBackgroundEvent(qc: QueryClient, conversationId: string, e: ChatEvent) {
+  const chat = useChat.getState();
+  applyChatEvent(qc, conversationId, e);
+  if (e.event === 'finished' || e.event === 'failed') {
+    chat.end(conversationId);
+    void qc.invalidateQueries({ queryKey: ['conversations'] });
+  }
+}
+
 /** Applies one streamed chat event to the caches/stores. */
 export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatEvent) {
   const chat = useChat.getState();
@@ -44,6 +57,10 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       break;
     case 'finished':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      void qc.invalidateQueries({ queryKey: ['outputs'] });
+      break;
+    case 'progress':
+      chat.progress(conversationId, e.data.label, e.data.current, e.data.total);
       break;
     case 'failed':
       if (e.data.message) {

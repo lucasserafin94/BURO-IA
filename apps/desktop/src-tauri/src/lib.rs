@@ -3,8 +3,10 @@
 
 mod commands;
 mod error;
+mod image;
 mod settings;
 mod state;
+mod web;
 
 use buro_conversations::Store;
 use buro_model_registry::ModelRegistry;
@@ -84,6 +86,8 @@ pub fn run() {
             commands::outputs::list_outputs,
             commands::outputs::open_output,
             commands::outputs::reveal_output,
+            commands::outputs::get_asset_data,
+            commands::outputs::save_asset_copy,
         ])
         .build(tauri::generate_context!());
 

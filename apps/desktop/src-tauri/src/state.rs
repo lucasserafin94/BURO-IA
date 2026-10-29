@@ -3,6 +3,7 @@ use crate::settings::{AppSettings, SETTINGS_KEY};
 use buro_conversations::Store;
 use buro_core::{Capability, RuntimeKind};
 use buro_hardware::{HardwareProfile, HardwareProfiler};
+use buro_image::SdCppEngine;
 use buro_model_manager::DownloadManager;
 use buro_model_registry::ModelRegistry;
 use buro_runtime::{InstalledModel, LlamaCppAdapter, OllamaAdapter, RuntimeAdapter};
@@ -22,7 +23,9 @@ pub struct AppState {
     pub paths: AppPaths,
     store: Mutex<Store>,
     hardware: RwLock<Option<HardwareProfile>>,
-    pub registry: RwLock<ModelRegistry>,
+    pub registry: Arc<RwLock<ModelRegistry>>,
+    /// Image generation engine (stable-diffusion.cpp).
+    pub image: Arc<SdCppEngine>,
     pub ollama: Arc<OllamaAdapter>,
     pub llamacpp: Arc<LlamaCppAdapter>,
     pub downloads: DownloadManager,
@@ -40,11 +43,13 @@ pub struct RuntimeModel {
 
 /// Capabilities BURO can execute end-to-end in this build. Others are routed
 /// and reported, but marked as not implemented.
-pub const IMPLEMENTED: [Capability; 4] = [
+pub const IMPLEMENTED: [Capability; 6] = [
     Capability::Chat,
     Capability::Reasoning,
     Capability::Coding,
     Capability::Tools,
+    Capability::ImageGeneration,
+    Capability::WebSearch,
 ];
 
 impl AppState {
@@ -53,11 +58,13 @@ impl AppState {
             .latest_hardware_profile::<HardwareProfile>()
             .ok()
             .flatten();
+        let image = Arc::new(SdCppEngine::new(paths.data_dir.join("image")));
         Self {
+            image,
             paths,
             store: Mutex::new(store),
             hardware: RwLock::new(hardware),
-            registry: RwLock::new(registry),
+            registry: Arc::new(RwLock::new(registry)),
             ollama: Arc::new(OllamaAdapter::from_env()),
             llamacpp: Arc::new(LlamaCppAdapter::from_env()),
             downloads: DownloadManager::new(),
@@ -87,10 +94,15 @@ impl AppState {
         Ok(())
     }
 
-    pub fn adapter(&self, kind: RuntimeKind) -> Arc<dyn RuntimeAdapter> {
+    /// Text runtime adapter. Image runtimes are not `RuntimeAdapter`s.
+    pub fn adapter(&self, kind: RuntimeKind) -> CmdResult<Arc<dyn RuntimeAdapter>> {
         match kind {
-            RuntimeKind::Ollama => self.ollama.clone(),
-            RuntimeKind::LlamaCpp => self.llamacpp.clone(),
+            RuntimeKind::Ollama => Ok(self.ollama.clone()),
+            RuntimeKind::LlamaCpp => Ok(self.llamacpp.clone()),
+            RuntimeKind::SdCpp => Err(CommandError::new(
+                "unsupported",
+                "Operação não disponível para o motor de imagens.",
+            )),
         }
     }
 
@@ -129,6 +141,14 @@ impl AppState {
         home.join(".ollama").join("models")
     }
 
+    /// Free bytes on the volume holding `path`.
+    pub async fn free_disk_at(&self, path: &std::path::Path) -> Option<u64> {
+        let profile = self.hardware(false).await.ok()?;
+        profile
+            .storage_for_path(&path.to_string_lossy())
+            .map(|s| s.available)
+    }
+
     pub async fn free_disk_for_models(&self) -> Option<u64> {
         let profile = self.hardware(false).await.ok()?;
         let dir = Self::ollama_models_dir();
@@ -140,8 +160,16 @@ impl AppState {
     /// Lists models from every runtime that is currently reachable.
     pub async fn installed_models(&self) -> Vec<RuntimeModel> {
         let mut out = Vec::new();
-        for kind in [RuntimeKind::Ollama, RuntimeKind::LlamaCpp] {
-            let adapter = self.adapter(kind);
+        for (kind, adapter) in [
+            (
+                RuntimeKind::Ollama,
+                self.ollama.clone() as Arc<dyn RuntimeAdapter>,
+            ),
+            (
+                RuntimeKind::LlamaCpp,
+                self.llamacpp.clone() as Arc<dyn RuntimeAdapter>,
+            ),
+        ] {
             if !adapter.health_check().await {
                 continue;
             }
@@ -153,13 +181,48 @@ impl AppState {
                 Err(e) => tracing::warn!(runtime = %kind, error = %e, "listing models failed"),
             }
         }
+        out.extend(self.installed_image_models());
+        out
+    }
+
+    /// Image models whose files are present and verified, reported with
+    /// their install reference (`sdcpp:<model>/<variant>`) as the name.
+    pub fn installed_image_models(&self) -> Vec<RuntimeModel> {
+        if !self.image.runtime_installed() {
+            return Vec::new();
+        }
+        let Ok(reg) = self.registry.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for m in reg.models() {
+            for v in &m.variants {
+                let (Some(sd), Some(r)) = (&v.runtime_refs.sd_cpp, v.install_ref(&m.id)) else {
+                    continue;
+                };
+                if self.image.model_installed(&m.id, &v.id, sd) {
+                    out.push(RuntimeModel {
+                        runtime: RuntimeKind::SdCpp,
+                        model: InstalledModel {
+                            name: r,
+                            size: v.download_size,
+                            digest: None,
+                            family: Some(m.family.clone()),
+                            parameter_size: None,
+                            quantization: Some(v.quantization.clone()),
+                            modified_at: None,
+                        },
+                    });
+                }
+            }
+        }
         out
     }
 
     /// Maximum context of an installed model, when the catalog knows it.
     pub fn model_max_context(&self, name: &str) -> Option<u32> {
         let reg = self.registry.read().ok()?;
-        reg.match_ollama(name).map(|(m, _)| m.context_length)
+        reg.match_install_ref(name).map(|(m, _)| m.context_length)
     }
 
     /// Capabilities of an installed model: from the registry when known.
@@ -167,7 +230,7 @@ impl AppState {
     /// except obvious embedding models.
     pub fn capabilities_of(&self, name: &str) -> Vec<Capability> {
         if let Ok(reg) = self.registry.read() {
-            if let Some((m, _)) = reg.match_ollama(name) {
+            if let Some((m, _)) = reg.match_install_ref(name) {
                 return m.capabilities.clone();
             }
         }

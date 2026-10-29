@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import type { Message } from '@buro/shared-types';
 import { Markdown } from './Markdown';
+import { ImageMessage, InstallCard } from './MediaMessages';
+import type { StreamState } from '../store/ui';
 import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
 import { formatDuration } from '../lib/format';
@@ -11,6 +13,8 @@ interface Props {
   liveText?: string;
   streaming?: boolean;
   showDetails: boolean;
+  /** Stream state of the conversation (for progress of long jobs). */
+  stream?: StreamState;
 }
 
 function Thinking({ text, open }: { text: string; open: boolean }) {
@@ -75,7 +79,22 @@ function Details({ message }: { message: Message }) {
   );
 }
 
-export function MessageItem({ message, liveText, streaming, showDetails }: Props) {
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+}
+
+export function MessageItem({ message, liveText, streaming, showDetails, stream }: Props) {
+  const meta = message.meta;
+  if (meta?.type === 'installRequired') {
+    return <InstallCard message={message} meta={meta} />;
+  }
+  if (meta?.type === 'image') {
+    return <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
+  }
   if (message.role === 'user') {
     return (
       <div className="msg user">
@@ -99,11 +118,33 @@ export function MessageItem({ message, liveText, streaming, showDetails }: Props
       {answer ? (
         <Markdown text={answer} />
       ) : (
-        streaming && !thinkingOpen && <span className="typing" aria-label="Gerando resposta" />
+        streaming &&
+        !thinkingOpen && (
+          <span className="progress-line">
+            <span className="typing" aria-label="Gerando resposta" />
+            {stream?.progress?.label && <span className="muted small">{stream.progress.label}…</span>}
+          </span>
+        )
       )}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
       {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
       {!streaming && message.status === 'error' && <div className="msg-flag error">A resposta falhou</div>}
+      {meta?.type === 'answer' && meta.sources.length > 0 && !streaming && (
+        <div className="sources">
+          <div className="sources-title">
+            <Icon name="globe" size={13} /> Fontes
+          </div>
+          <ol>
+            {meta.sources.map((s) => (
+              <li key={s.index} title={s.url}>
+                <span className="source-idx">{s.index}</span>
+                <span className="source-title">{s.title}</span>
+                <span className="source-host">{hostOf(s.url)}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
       {showDetails && !streaming && <Details message={message} />}
     </div>
   );

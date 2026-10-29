@@ -75,3 +75,63 @@ pub fn reveal_output(
         .reveal_item_in_dir(path)
         .map_err(|e| CommandError::internal(e.to_string()))
 }
+
+/// Largest asset returned inline to the UI.
+const MAX_INLINE_BYTES: u64 = 40 * 1024 * 1024;
+
+fn mime_for(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Returns a generated image as a `data:` URL for display in the chat.
+#[tauri::command]
+pub fn get_asset_data(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    use base64::Engine;
+    let path = existing_path(&state, &id)?;
+    let p = Path::new(&path);
+    let mime =
+        mime_for(p).ok_or_else(|| CommandError::invalid("Este arquivo não é uma imagem."))?;
+    let len = std::fs::metadata(p)?.len();
+    if len > MAX_INLINE_BYTES {
+        return Err(CommandError::invalid("Imagem grande demais para exibir."));
+    }
+    let bytes = std::fs::read(p)?;
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
+}
+
+/// Copies an asset to a location the user picked in the save dialog.
+#[tauri::command]
+pub fn save_asset_copy(state: State<'_, AppState>, id: String, dest: String) -> CmdResult<()> {
+    let src = existing_path(&state, &id)?;
+    let dest = Path::new(&dest);
+    if !dest.is_absolute()
+        || dest
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CommandError::invalid("Destino inválido."));
+    }
+    let src_ext = Path::new(&src).extension().map(|e| e.to_ascii_lowercase());
+    let dest_ext = dest.extension().map(|e| e.to_ascii_lowercase());
+    if src_ext != dest_ext {
+        return Err(CommandError::invalid(
+            "Mantenha a mesma extensão do arquivo original.",
+        ));
+    }
+    std::fs::copy(&src, dest)?;
+    tracing::info!(asset = %id, "asset saved by user");
+    Ok(())
+}

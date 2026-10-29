@@ -88,4 +88,20 @@ pub const MIGRATIONS: &[&str] = &[
         details   TEXT
     );
     "#,
+    // 2 — structured message payloads + resumable requests
+    r#"
+    ALTER TABLE messages ADD COLUMN meta TEXT;
+
+    CREATE TABLE pending_executions (
+        id                 TEXT PRIMARY KEY,
+        conversation_id    TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        user_message_id    TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        notice_message_id  TEXT REFERENCES messages(id) ON DELETE SET NULL,
+        capability         TEXT NOT NULL,
+        text               TEXT NOT NULL,
+        status             TEXT NOT NULL,
+        created_at         TEXT NOT NULL
+    );
+    CREATE INDEX idx_pending_capability ON pending_executions(capability, status);
+    "#,
 ];

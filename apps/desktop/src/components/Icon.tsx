@@ -27,6 +27,8 @@ const PATHS = {
   file: 'M6 3h8l4 4v14H6zM14 3v4h4',
   external: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6',
   bolt: 'M13 3L5 14h6l-1 7 8-11h-6z',
+  globe:
+    'M12 21a9 9 0 100-18 9 9 0 000 18zM3 12h18M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z',
   lock: 'M6 11h12v9H6zM8 11V8a4 4 0 018 0v3',
 } as const;
 

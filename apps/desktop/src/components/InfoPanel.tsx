@@ -69,6 +69,7 @@ function Environment() {
   const modelOverride = useUi((s) => s.modelOverride);
   const activeId = useUi((s) => s.activeConversationId);
   const runtimes = useQuery({ queryKey: qk.runtimes, queryFn: api.getRuntimeStatus, refetchInterval: 15_000 });
+  const settingsQ = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const hw = useQuery({ queryKey: qk.hardware, queryFn: () => api.getHardwareProfile(false) });
   const usage = useQuery({
     queryKey: qk.context(activeId ?? '', modelOverride),
@@ -126,6 +127,17 @@ function Environment() {
         label="Modelo"
         value={usage.data?.model ?? 'nenhum instalado'}
         action={<span className="ip-sub">{modelOverride ? 'manual' : 'auto'}</span>}
+      />
+      <Row
+        icon="globe"
+        label="Internet"
+        value={
+          settingsQ.data?.internet === 'full'
+            ? 'Total'
+            : settingsQ.data?.internet === 'limited'
+              ? 'Limitada'
+              : 'Desligada'
+        }
       />
       {gpu && (
         <Row

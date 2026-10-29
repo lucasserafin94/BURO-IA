@@ -1,7 +1,9 @@
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use buro_core::{Capability, RuntimeKind};
-use buro_model_manager::{DownloadRequest, DownloadState, UpdateSink};
+use buro_model_manager::{
+    DownloadRequest, DownloadState, DownloadStatus, Puller, RuntimePuller, UpdateSink,
+};
 use buro_model_registry::{ModelDescriptor, TrustLevel};
 use buro_recommendation::{recommend, top_pick, Preferences, Recommendation, RecommendationInput};
 use buro_runtime::LoadedModel;
@@ -38,7 +40,7 @@ pub async fn list_installed_models(
     Ok(installed
         .into_iter()
         .map(|rm| {
-            let matched = reg.match_ollama(&rm.model.name);
+            let matched = reg.match_install_ref(&rm.model.name);
             InstalledModelView {
                 display_name: matched
                     .map(|(m, _)| m.name.clone())
@@ -81,9 +83,19 @@ pub async fn get_recommendations(
     state: State<'_, AppState>,
     capability: Option<Capability>,
 ) -> CmdResult<RecommendationsView> {
-    let capability = capability.unwrap_or(Capability::Chat);
+    recommendations_for(&state, capability.unwrap_or(Capability::Chat)).await
+}
+
+pub async fn recommendations_for(
+    state: &AppState,
+    capability: Capability,
+) -> CmdResult<RecommendationsView> {
     let hardware = state.hardware(false).await?;
-    let free_disk = state.free_disk_for_models().await;
+    let free_disk = if capability == Capability::ImageGeneration {
+        state.free_disk_at(&state.paths.data_dir).await
+    } else {
+        state.free_disk_for_models().await
+    };
     let installed: Vec<String> = state
         .installed_models()
         .await
@@ -135,6 +147,18 @@ pub async fn start_model_download(
     model_ref: String,
     model_id: Option<String>,
 ) -> CmdResult<DownloadState> {
+    start_download(&app, &state, model_ref, model_id).await
+}
+
+/// Queues the installation of one model reference (Ollama tag or
+/// `sdcpp:<model>/<variant>`). Progress is broadcast as `buro://download`;
+/// when an image model completes, waiting image requests are resumed.
+pub async fn start_download(
+    app: &AppHandle,
+    state: &AppState,
+    model_ref: String,
+    model_id: Option<String>,
+) -> CmdResult<DownloadState> {
     let model_ref = model_ref.trim().to_string();
     if model_ref.is_empty()
         || model_ref.len() > 200
@@ -144,44 +168,95 @@ pub async fn start_model_download(
     {
         return Err(CommandError::invalid("Referência de modelo inválida."));
     }
-    let ollama = state.ollama.clone();
-    if !buro_runtime::RuntimeAdapter::health_check(ollama.as_ref()).await {
-        buro_runtime::RuntimeAdapter::start(ollama.as_ref()).await?;
-    }
 
-    // Prefer the authoritative size from the registry manifest; fall back to
-    // the catalog estimate when offline.
-    let catalog_size = {
-        let reg = state
-            .registry
-            .read()
-            .map_err(|_| CommandError::internal("registry lock"))?;
-        reg.match_ollama(&model_ref).map(|(_, v)| v.download_size)
-    };
-    let size_hint = match ollama.remote_model_size(&model_ref).await {
-        Ok(Some(s)) => Some(s),
-        Ok(None) => catalog_size,
-        Err(buro_runtime::RuntimeError::ModelNotFound(_)) => {
-            return Err(CommandError::new(
+    let is_image = crate::image::parse_sd_ref(&model_ref).is_some();
+    let (puller, size_hint, free_disk): (Arc<dyn Puller>, Option<u64>, Option<u64>) = if is_image {
+        let catalog_size = {
+            let reg = state
+                .registry
+                .read()
+                .map_err(|_| CommandError::internal("registry lock"))?;
+            reg.match_install_ref(&model_ref)
+                .map(|(_, v)| v.download_size)
+        }
+        .ok_or_else(|| {
+            CommandError::new(
                 "model_not_found",
-                format!("O modelo {model_ref} não existe no registro do Ollama."),
+                format!("O modelo {model_ref} não está no catálogo."),
+            )
+        })?;
+        let profile = state.cached_hardware();
+        let asset = crate::image::runtime_asset(profile.as_ref());
+        let runtime_installed = state.image.runtime_installed();
+        if asset.is_none() && !runtime_installed {
+            return Err(CommandError::new(
+                "unsupported",
+                "Ainda não há motor de imagens para esta plataforma.",
             ));
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "manifest size lookup failed; using catalog estimate");
-            catalog_size
+        let runtime_size = if runtime_installed {
+            0
+        } else {
+            asset.map(|a| a.size).unwrap_or(0)
+        };
+        let puller: Arc<dyn Puller> = Arc::new(crate::image::ImagePuller {
+            engine: state.image.clone(),
+            registry: state.registry.clone(),
+            asset,
+        });
+        (
+            puller,
+            Some(catalog_size + runtime_size),
+            state.free_disk_at(&state.paths.data_dir).await,
+        )
+    } else {
+        let ollama = state.ollama.clone();
+        if !buro_runtime::RuntimeAdapter::health_check(ollama.as_ref()).await {
+            buro_runtime::RuntimeAdapter::start(ollama.as_ref()).await?;
         }
+        // Prefer the authoritative size from the registry manifest; fall
+        // back to the catalog estimate when offline.
+        let catalog_size = {
+            let reg = state
+                .registry
+                .read()
+                .map_err(|_| CommandError::internal("registry lock"))?;
+            reg.match_ollama(&model_ref).map(|(_, v)| v.download_size)
+        };
+        let size_hint = match ollama.remote_model_size(&model_ref).await {
+            Ok(Some(s)) => Some(s),
+            Ok(None) => catalog_size,
+            Err(buro_runtime::RuntimeError::ModelNotFound(_)) => {
+                return Err(CommandError::new(
+                    "model_not_found",
+                    format!("O modelo {model_ref} não existe no registro do Ollama."),
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "manifest size lookup failed; using catalog estimate");
+                catalog_size
+            }
+        };
+        let puller: Arc<dyn Puller> = Arc::new(RuntimePuller(ollama));
+        (puller, size_hint, state.free_disk_for_models().await)
     };
-    let free_disk = state.free_disk_for_models().await;
 
     let sink_app = app.clone();
     let sink: UpdateSink = Arc::new(move |s: &DownloadState| {
         if let Err(e) = sink_app.emit(DOWNLOAD_EVENT, s) {
             tracing::warn!(error = %e, "failed to emit download event");
         }
+        if s.status == DownloadStatus::Completed
+            && crate::image::parse_sd_ref(&s.model_ref).is_some()
+        {
+            let app = sink_app.clone();
+            tauri::async_runtime::spawn(async move {
+                crate::image::resume_pending(app).await;
+            });
+        }
     });
     let st = state.downloads.start(
-        ollama,
+        puller,
         DownloadRequest {
             model_ref: model_ref.clone(),
             model_id,
@@ -219,11 +294,21 @@ pub async fn delete_model(
     runtime: RuntimeKind,
     name: String,
 ) -> CmdResult<()> {
-    state.adapter(runtime).delete_model(&name).await?;
+    if runtime == RuntimeKind::SdCpp {
+        let (m, v) = crate::image::parse_sd_ref(&name)
+            .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
+        state.image.remove_model(&m, &v)?;
+    } else {
+        state.adapter(runtime)?.delete_model(&name).await?;
+    }
     // Forget the selection if the user removed the chosen model.
     let mut s = state.settings()?;
     if s.chat_model.as_deref() == Some(name.as_str()) {
         s.chat_model = None;
+        state.save_settings(&s)?;
+    }
+    if s.image_model.as_deref() == Some(name.as_str()) {
+        s.image_model = None;
         state.save_settings(&s)?;
     }
     state

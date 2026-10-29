@@ -19,7 +19,7 @@ export type Capability =
   | 'COMPUTER_USE'
   | 'WEB_SEARCH';
 
-export type RuntimeKind = 'ollama' | 'llamaCpp';
+export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp';
 
 // ---------------------------------------------------------------- hardware
 
@@ -143,6 +143,7 @@ export interface Recommendation {
   variantId: string;
   variantLabel: string;
   ollamaRef: string | null;
+  installRef: string | null;
   rating: Rating;
   placement: Placement;
   score: number;
@@ -210,6 +211,19 @@ export interface AppSettings {
   showDetails: boolean;
   registryUrl: string | null;
   contextWindow: number;
+  autoInstall: boolean;
+  imageModel: string | null;
+  internet: InternetAccess;
+  searxngUrl: string | null;
+}
+
+export type InternetAccess = 'off' | 'limited' | 'full';
+
+export interface WebSource {
+  index: number;
+  title: string;
+  url: string;
+  provider: string;
 }
 
 export interface AppInfo {
@@ -259,7 +273,36 @@ export interface Message {
   status: MessageStatus;
   createdAt: string;
   execution: Execution | null;
+  meta: MessageMeta | null;
 }
+
+/** Structured payload of non-text messages. */
+export type MessageMeta =
+  | {
+      type: 'image';
+      status: 'generating' | 'done' | 'failed' | 'cancelled';
+      model?: string;
+      assetId?: string;
+      prompt?: string;
+      request?: string;
+      seed?: number;
+      width?: number;
+      height?: number;
+      steps?: number;
+      durationMs?: number;
+      freedModels?: string[];
+      error?: string;
+    }
+  | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
+  | {
+      type: 'installRequired';
+      capability: Capability;
+      pendingId: string;
+      status: 'waiting' | 'resumed';
+      autoInstall: boolean;
+      installRef?: string;
+      modelName?: string;
+    };
 
 export type ExportFormat = 'markdown' | 'json' | 'html';
 
@@ -312,7 +355,16 @@ export type ChatEvent =
   | { event: 'delta'; data: { text: string } }
   | { event: 'notice'; data: { message: Message } }
   | { event: 'finished'; data: { message: Message } }
-  | { event: 'failed'; data: { code: string; error: string; message: Message | null } };
+  | { event: 'failed'; data: { code: string; error: string; message: Message | null } }
+  | {
+      event: 'progress';
+      data: { messageId: string; label: string; current: number | null; total: number | null };
+    };
+
+export interface ChatEventEnvelope {
+  conversationId: string;
+  event: ChatEvent;
+}
 
 export interface CommandError {
   code: string;

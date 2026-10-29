@@ -36,10 +36,10 @@ pub async fn get_runtime_status(state: State<'_, AppState>) -> CmdResult<Vec<Run
 
 impl AppState {
     async fn ollama_status(&self) -> RuntimeStatus {
-        self.adapter(RuntimeKind::Ollama).detect().await
+        buro_runtime::RuntimeAdapter::detect(self.ollama.as_ref()).await
     }
     async fn llamacpp_status(&self) -> RuntimeStatus {
-        self.adapter(RuntimeKind::LlamaCpp).detect().await
+        buro_runtime::RuntimeAdapter::detect(self.llamacpp.as_ref()).await
     }
 }
 
@@ -48,7 +48,7 @@ pub async fn start_runtime(
     state: State<'_, AppState>,
     kind: RuntimeKind,
 ) -> CmdResult<RuntimeStatus> {
-    let adapter = state.adapter(kind);
+    let adapter = state.adapter(kind)?;
     adapter.start().await?;
     Ok(adapter.detect().await)
 }
@@ -61,7 +61,7 @@ pub async fn open_runtime_download(
     state: State<'_, AppState>,
     kind: RuntimeKind,
 ) -> CmdResult<()> {
-    let url = state.adapter(kind).install_url();
+    let url = state.adapter(kind)?.install_url();
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|e| CommandError::internal(e.to_string()))

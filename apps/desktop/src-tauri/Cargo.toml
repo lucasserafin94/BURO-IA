@@ -36,6 +36,7 @@ buro-recommendation.workspace = true
 buro-runtime.workspace = true
 chrono.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }

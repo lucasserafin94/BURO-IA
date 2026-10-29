@@ -12,6 +12,7 @@ mod image;
 mod longtext;
 mod memory;
 mod resume;
+mod runtime_install;
 mod secrets;
 mod settings;
 mod skills;
@@ -95,6 +96,7 @@ pub fn run() {
             commands::system::get_runtime_status,
             commands::system::start_runtime,
             commands::system::open_runtime_download,
+            runtime_install::install_runtime,
             commands::system::get_app_info,
             commands::system::update_registry,
             commands::system::get_settings,

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { AppSettings, Rating } from '@buro/shared-types';
+import { listen } from '@tauri-apps/api/event';
+import type { AppSettings, Rating, RuntimeInstallProgress } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { HardwareCard, ModelCard } from './models';
@@ -9,6 +10,23 @@ import { Logo } from './Icon';
 type Step = 'hardware' | 'runtime' | 'model';
 
 const USABLE: Rating[] = ['excellent', 'good', 'compatible', 'slow'];
+
+// One-click install exists only on Windows (see runtime_install.rs).
+const IS_WINDOWS = navigator.userAgent.includes('Windows');
+
+function installLabel(p: RuntimeInstallProgress): string {
+  const gb = (n: number) => (n / 1e9).toFixed(1).replace('.', ',');
+  switch (p.stage) {
+    case 'downloading':
+      return p.total ? `Baixando o Ollama: ${gb(p.received)} de ${gb(p.total)} GB` : 'Baixando o Ollama…';
+    case 'verifying':
+      return 'Conferindo a assinatura digital do instalador…';
+    case 'installing':
+      return 'Instalando o Ollama (pode levar alguns minutos)…';
+    case 'starting':
+      return 'Iniciando o motor de IA…';
+  }
+}
 
 export function Onboarding({ settings }: { settings: AppSettings }) {
   const qc = useQueryClient();
@@ -25,6 +43,24 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
     enabled: step === 'model',
   });
   const installed = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels, enabled: step === 'model' });
+
+  const [installProgress, setInstallProgress] = useState<RuntimeInstallProgress | null>(null);
+  useEffect(() => {
+    const off = listen<RuntimeInstallProgress>('buro://runtime-install', (e) => setInstallProgress(e.payload));
+    return () => {
+      void off.then((f) => f());
+    };
+  }, []);
+  const installRuntime = useMutation({
+    mutationFn: api.installRuntime,
+    onMutate: () => {
+      setRuntimeError(null);
+      setInstallProgress({ stage: 'downloading', received: 0, total: null });
+    },
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.runtimes }),
+    onError: (e) => setRuntimeError(errorMessage(e)),
+    onSettled: () => setInstallProgress(null),
+  });
 
   const startRuntime = useMutation({
     mutationFn: () => api.startRuntime('ollama'),
@@ -91,14 +127,35 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
                   O BURO usa o <strong>Ollama</strong>, um motor gratuito e de código aberto, para rodar modelos no seu
                   computador. Instale uma vez — depois o BURO cuida de tudo.
                 </p>
-                <div className="onb-actions">
-                  <button type="button" className="primary-btn" onClick={() => void api.openRuntimeDownload('ollama')}>
-                    Baixar o Ollama
-                  </button>
-                  <button type="button" className="ghost-btn" onClick={() => void runtimes.refetch()}>
-                    Já instalei — verificar
-                  </button>
-                </div>
+                {installRuntime.isPending && installProgress ? (
+                  <div className="install-progress">
+                    <div>{installLabel(installProgress)}</div>
+                    {installProgress.stage === 'downloading' && installProgress.total ? (
+                      <progress value={installProgress.received} max={installProgress.total} />
+                    ) : (
+                      <progress />
+                    )}
+                  </div>
+                ) : (
+                  <div className="onb-actions">
+                    {IS_WINDOWS && (
+                      <button type="button" className="primary-btn" onClick={() => installRuntime.mutate()}>
+                        Instalar o Ollama
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={IS_WINDOWS ? 'ghost-btn' : 'primary-btn'}
+                      onClick={() => void api.openRuntimeDownload('ollama')}
+                    >
+                      {IS_WINDOWS ? 'Baixar pelo site' : 'Baixar o Ollama'}
+                    </button>
+                    <button type="button" className="ghost-btn" onClick={() => void runtimes.refetch()}>
+                      Já instalei — verificar
+                    </button>
+                  </div>
+                )}
+                {runtimeError && <div className="error-text">{runtimeError}</div>}
               </div>
             )}
             {ollama && ollama.installed && !ollama.running && (

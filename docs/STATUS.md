@@ -77,6 +77,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Discord | ⏳ | |
 | Navegador do BURO (DevTools) | ✅ | Janela visível do Edge/Chrome com perfil próprio, porta de controle só em 127.0.0.1. Ler (texto + elementos numerados), clicar e digitar de verdade, rolar, voltar. Validado em página real e no YouTube |
 | Painel Navegador | ✅ código | Visão ao vivo da janela, barra de endereço, cliques e digitação do usuário; abre sozinho quando o agente ou uma skill usa o navegador |
+| Instalar o Ollama com um clique | ✅ Windows | Baixa o instalador oficial (ollama.com), executa só com assinatura digital válida da Ollama Inc. (conferida; arquivo sem assinatura é recusado) e instala em silêncio, com progresso. Mac/Linux: página oficial de download |
 | Abrir programas instalados | ✅ | "abra o app NVIDIA", "abra a calculadora": busca no Menu Iniciar (Get-StartApps) e abre pela entrada do menu, por regras, sem shell. Validado com o NVIDIA App. Só Windows |
 | Agente no PC | 🟡 | Arquivos (listar, ler, buscar, criar, apagar → Lixeira), terminal (120 s), web e navegador; tudo pelo PermissionsEngine; clicar/digitar em sites e escrever/executar pedem aprovação; apagar pede sempre; auditoria. Modelos pequenos usam ferramentas com menos precisão |
 | Memória de longo prazo | ✅ | "lembre que…" / "esqueça que…"; Configurações → Memória |

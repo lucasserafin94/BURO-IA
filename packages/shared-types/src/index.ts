@@ -76,6 +76,13 @@ export interface RuntimeStatus {
   managed: boolean;
 }
 
+/** Progress of the one-click Ollama install (event `buro://runtime-install`). */
+export interface RuntimeInstallProgress {
+  stage: 'downloading' | 'verifying' | 'installing' | 'starting';
+  received: number;
+  total: number | null;
+}
+
 export interface LoadedModel {
   name: string;
   size: number;

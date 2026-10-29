@@ -176,9 +176,15 @@ export function ImageMessage({
     const pct = p?.current && p.total ? (p.current / p.total) * 100 : null;
     return (
       <div className="msg assistant">
-        <div className="image-frame generating" style={{ aspectRatio: `${meta.width ?? (video ? 16 : 1)} / ${meta.height ?? (video ? 9 : 1)}` }}>
+        <div
+          className="image-frame generating"
+          style={{ aspectRatio: `${meta.width ?? (video ? 16 : 1)} / ${meta.height ?? (video ? 9 : 1)}` }}
+        >
           <div className="image-gen-status">
-            <Activity label={p?.label || (video ? 'Criando seu vídeo' : 'Criando sua imagem')} since={stream?.startedAt ?? null} />
+            <Activity
+              label={p?.label || (video ? 'Criando seu vídeo' : 'Criando sua imagem')}
+              since={stream?.startedAt ?? null}
+            />
             {p?.current !== null && p?.current !== undefined && p.total ? (
               <span className="muted">
                 {p.current}/{p.total}

@@ -14,6 +14,12 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Acesso à internet (desligado / limitado / total) com pesquisa na Wikipedia e SearXNG e fontes numeradas.
 - Botão "Baixar" em blocos de código.
 - Catálogo com Qwen 3.8, Qwen 3.6, Gemma 4, Granite 4.2 e modelos Whisper.
+- Geração de vídeo curto com Wan 2.2 (5B), reprodução no chat e instalação automática.
+- Agente no PC (arquivos, terminal, web) com aprovação por ação e registro de auditoria.
+
+### Corrigido
+- Depois de gerar uma imagem, o modelo de chat volta a ficar carregado logo em seguida (sem espera na próxima mensagem).
+- Pedidos de vídeo com erro de digitação ("videio") ou sem verbo agora são reconhecidos.
 
 ### Alterado
 - Downloads de arquivos com verificação sha256 e retomada.

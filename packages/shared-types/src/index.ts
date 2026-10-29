@@ -324,7 +324,13 @@ export type MessageMeta =
       freedModels?: string[];
       error?: string;
     }
-  | { type: 'agent'; status: 'running' | 'done' | 'cancelled' | 'failed'; steps: AgentStep[]; durationMs?: number; error?: string }
+  | {
+      type: 'agent';
+      status: 'running' | 'done' | 'cancelled' | 'failed';
+      steps: AgentStep[];
+      durationMs?: number;
+      error?: string;
+    }
   | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
   | { type: 'attachments'; items: StagedAttachment[] }
   | {

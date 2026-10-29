@@ -509,6 +509,16 @@ impl Store {
         Ok(p)
     }
 
+    /// How many times this message already waited for an install. A
+    /// request resumed after an install must never park itself again.
+    pub fn pending_count_for_message(&self, user_message_id: &str) -> StoreResult<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_executions WHERE user_message_id = ?1",
+            params![user_message_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn set_pending_notice(&self, id: &str, notice_message_id: &str) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE pending_executions SET notice_message_id = ?2 WHERE id = ?1",
@@ -1256,9 +1266,12 @@ mod tests {
                 MessageStatus::Complete,
             )
             .unwrap();
+        assert_eq!(s.pending_count_for_message(&u.id).unwrap(), 0);
         let p = s
             .add_pending(&c.id, &u.id, "IMAGE_GENERATION", "gere uma imagem")
             .unwrap();
+        // The install loop guard sees that this message already waited.
+        assert_eq!(s.pending_count_for_message(&u.id).unwrap(), 1);
         let n = s
             .add_message_with_meta(
                 &c.id,

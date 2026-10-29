@@ -405,6 +405,22 @@ async fn offer_install(
     capability: Capability,
     settings: &AppSettings,
 ) -> CmdResult<Message> {
+    // Loop guard: a request that already waited for an install and still
+    // cannot run is answered honestly instead of installing again.
+    if state.store()?.pending_count_for_message(&user_message.id)? > 0 {
+        tracing::error!(capability = %capability, "capability still missing after install; not installing again");
+        return Ok(state.store()?.add_message(
+            conversation_id,
+            Role::Notice,
+            &format!(
+                "Instalei o modelo, mas ainda não consigo usar a capacidade **{}** neste pedido. \
+                 Isso é uma falha do BURO, não sua. Veja o modelo em **Configurações → Modelos** \
+                 ou tente reformular o pedido.",
+                capability_label(capability)
+            ),
+            MessageStatus::Complete,
+        )?);
+    }
     let pending = state.store()?.add_pending(
         conversation_id,
         &user_message.id,

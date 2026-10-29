@@ -47,6 +47,8 @@ pub struct AppState {
     pub telegram: crate::telegram::TelegramRuntime,
     /// The BURO browser window (agent tools, skills and the panel).
     pub browser: Arc<buro_browser::SharedBrowser>,
+    /// Last native file drop, claimable once by the UI.
+    pub dropped: crate::attachments::PendingDrop,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -120,6 +122,7 @@ impl AppState {
             approvals: Default::default(),
             telegram: Default::default(),
             browser,
+            dropped: crate::attachments::PendingDrop::default(),
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))

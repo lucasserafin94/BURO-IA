@@ -79,6 +79,9 @@ pub struct AppInfo {
     pub registry_updated_at: String,
     pub registry_origin: CatalogOrigin,
     pub registry_models: usize,
+    /// True when this build has a signing key and can fetch signed catalog
+    /// updates from the official URL.
+    pub registry_remote_enabled: bool,
 }
 
 #[tauri::command]
@@ -97,25 +100,21 @@ pub fn get_app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
         registry_updated_at: reg.updated_at().to_string(),
         registry_origin: reg.origin(),
         registry_models: reg.models().len(),
+        registry_remote_enabled: buro_model_registry::remote_updates_enabled(),
     })
 }
 
 #[tauri::command]
 pub async fn update_registry(state: State<'_, AppState>) -> CmdResult<bool> {
-    let url = state
-        .settings()?
-        .registry_url
-        .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| {
-            CommandError::new("not_configured", "Nenhuma URL de catálogo configurada.")
-        })?;
+    // Only the official signed catalog is used; the URL and key are compiled
+    // in, so the webview cannot redirect updates.
     // Fetch outside the lock, then swap.
     let mut reg = state
         .registry
         .read()
         .map_err(|_| CommandError::internal("registry lock"))?
         .clone();
-    let changed = reg.update_from_url(&state.http, &url).await?;
+    let changed = reg.update_official(&state.http).await?;
     if changed {
         *state
             .registry

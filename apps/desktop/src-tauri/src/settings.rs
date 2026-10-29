@@ -49,8 +49,6 @@ pub struct AppSettings {
     pub theme: Theme,
     /// Show per-message execution details (model, tokens, latency).
     pub show_details: bool,
-    /// HTTPS URL of a newer curated registry. `None` = offline catalog only.
-    pub registry_url: Option<String>,
     /// Context window (tokens) requested from the runtime, capped by the
     /// model's maximum. Larger windows use more VRAM.
     pub context_window: u32,
@@ -79,7 +77,6 @@ impl Default for AppSettings {
             chat_model: None,
             theme: Theme::System,
             show_details: false,
-            registry_url: None,
             context_window: 8192,
             auto_install: false,
             image_model: None,
@@ -96,11 +93,6 @@ impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
         if !CONTEXT_WINDOW_RANGE.contains(&self.context_window) {
             return Err("A janela de contexto deve ficar entre 2.048 e 131.072 tokens.".into());
-        }
-        if let Some(url) = &self.registry_url {
-            if !url.trim().is_empty() && !url.trim().to_ascii_lowercase().starts_with("https://") {
-                return Err("A URL do catálogo precisa usar HTTPS.".into());
-            }
         }
         if let Some(u) = self.searxng_url.as_deref().filter(|u| !u.trim().is_empty()) {
             let l = u.trim().to_ascii_lowercase();
@@ -145,11 +137,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_http_registry() {
-        let s = AppSettings {
-            registry_url: Some("http://x".into()),
-            ..Default::default()
-        };
-        assert!(s.validate().is_err());
+    fn legacy_registry_url_is_ignored() {
+        // 0.2.0 let the UI pick the catalog URL; that field is now ignored
+        // (updates only come from the signed official catalog).
+        let s: AppSettings =
+            serde_json::from_str(r#"{"registryUrl":"https://evil.example/models.json"}"#).unwrap();
+        assert_eq!(s, AppSettings::default());
+        assert!(!serde_json::to_string(&s).unwrap().contains("registryUrl"));
     }
 }

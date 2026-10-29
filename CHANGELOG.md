@@ -52,6 +52,12 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Downloads de arquivos com verificação sha256 e retomada.
 - Janela de contexto explícita (padrão 8k).
 
+### Segurança
+- Diálogos de abrir/salvar abertos pelo backend; o frontend não envia mais caminhos de arquivo e perdeu as permissões `dialog:allow-open`/`dialog:allow-save`. Arrastar e soltar usa o evento nativo da janela.
+- "Baixar" de código usa uma allowlist de extensões de texto (antes era uma lista de bloqueio).
+- Anexos: limite de 50 MB aplicado durante a cópia (corrige TOCTOU).
+- Catálogo remoto: exige assinatura minisign da chave embutida, URL fixa (o campo de URL nas configurações foi removido) e allowlist de `extraArgs`. Sem chave configurada, a atualização remota fica desligada e o cache não assinado é ignorado.
+
 ## [0.1.0] — 2026-10-28
 
 Primeira versão (Fases 0 e 1).

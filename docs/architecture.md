@@ -35,7 +35,7 @@ filesystem; a única permissão de plugin é o diálogo nativo "Salvar como" usa
 |---|---|---|
 | `buro-core` | Vocabulário compartilhado: `Capability`, `RuntimeKind`, `Locality` | — |
 | `buro-hardware` | `HardwareProfiler`: SO, arquitetura, CPU, RAM, GPUs, VRAM, discos, backends | sysinfo |
-| `buro-model-registry` | `ModelDescriptor`, catálogo CURATED embutido, cache offline e atualização remota | core |
+| `buro-model-registry` | `ModelDescriptor`, catálogo CURATED embutido, cache offline e atualização remota assinada (minisign) | core |
 | `buro-recommendation` | `ModelRecommendationEngine`: pontua modelos contra o hardware real | core, hardware, registry |
 | `buro-runtime` | Trait `RuntimeAdapter` + `OllamaAdapter` + `LlamaCppAdapter` | core |
 | `buro-model-manager` | Fila de downloads: progresso, velocidade/ETA, retry, cancelamento, checagem de disco | runtime |

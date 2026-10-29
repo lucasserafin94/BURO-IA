@@ -25,7 +25,8 @@ cmd /c mklink /J "$d\speech" "$env:APPDATA\ai.buro.desktop\speech"
 node scripts/e2e/run.js llama3.2:3b off          # internet desligada
 node scripts/e2e/run.js qwen3.8:27b full         # internet "Total"
 node scripts/e2e/run.js llama3.2:3b off "^capital$"   # filtro por id
-node scripts/e2e/vision.js qwen3.8:27b           # imagem anexada, sem loop de instalação
+# vision.js (imagem anexada) não roda mais: por segurança, anexos só entram pelo
+# diálogo do sistema ou arrastando para a janela, nunca por um caminho vindo do WebView.
 ```
 
 Cada linha mostra `OK`/`FAIL`, o tempo e o começo da resposta; o resultado

@@ -47,7 +47,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Voz (whisper.cpp) com instalação no primeiro clique | ✅ | Validado em máquina real: 1,9 s para 5 s de áudio (Whisper Small, CPU) |
 | Anexos (texto, código, PDF, imagem, áudio) | ✅ | Arrastar e soltar; PDF via `pdf-extract` |
 | Visão (imagem anexada → modelo com visão) | ✅ | Sem modelo de visão → cartão "Instalar e continuar" |
-| Botão "Baixar" em blocos de código | ✅ | Recusa executáveis |
+| Botão "Baixar" em blocos de código | ✅ | Diálogo no backend; só extensões de texto (allowlist) |
 | Edição de imagem (img2img) | ✅ | Imagem anexada + pedido ("coloque uma capa nele") → modelo de imagem com `-i`/`--strength 0.65`, mantendo a proporção. Validado em máquina real: 12,8 s (Z-Image Turbo). O prompt é escrito pelo modelo de chat sem ver a foto |
 | Ler respostas em voz alta | ✅ | Botão "Ouvir" com as vozes do sistema (Web Speech, local); voz e velocidade em Configurações → Áudio |
 | Busca COMMUNITY no Hugging Face | ⏳ | |
@@ -88,13 +88,23 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Transcrever arquivos de vídeo anexados | ⏳ | Precisa extrair o áudio (ffmpeg); hoje só links do YouTube |
 | Updater assinado, assinatura de código | ⏳ | |
 
+## Segurança (correções críticas, 2026-10-29)
+
+| Item | Estado | Notas |
+|---|---|---|
+| Caminhos de arquivo só via diálogo nativo do backend | ✅ | Sem `dialog:*` nas capabilities; arrastar e soltar pelo evento nativo |
+| Allowlist de extensões ao salvar código | ✅ | |
+| Limite de tamanho de anexo durante a cópia | ✅ | |
+| Catálogo remoto assinado (minisign) | 🟡 | Verificação pronta e testada; **chave e URL oficiais não configuradas**, então a atualização remota está desligada (fail-closed) |
+| Allowlist de `extraArgs` do sd-cli | ✅ | No registry e de novo no `sd-cli` |
+
 ## Testes (2026-10-29, Windows 11 x64)
 
 | Suite | Resultado |
 |---|---|
-| `cargo test --workspace --lib --tests` | 192 passaram (+ testes reais `--ignored`: navegador, YouTube, navegador após travamento, Menu Iniciar) |
+| `cargo test --workspace --lib --tests` | 209 passaram (+ testes reais `--ignored`: navegador, YouTube, navegador após travamento, Menu Iniciar) |
 | `cargo clippy -D warnings`, `cargo fmt --check` | ok |
-| Vitest | 21 passaram |
+| Vitest | 25 passaram |
 | ESLint, tsc, Prettier | ok |
 | Real: pesquisa Wikipedia | ok |
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |
@@ -117,3 +127,4 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 - O árbitro de intenção depende do modelo de chat instalado; sem ele, valem só as regras.
 - Recuperação: gerações e cartões interrompidos por travamento são fechados ao abrir; panics vão para o log; o agente reinicia o Ollama uma vez se ele cair.
 - Instaladores sem assinatura (SmartScreen avisa).
+- Atualização remota do catálogo desligada até o mantenedor configurar a chave minisign e a URL oficial (`docs/security.md`).

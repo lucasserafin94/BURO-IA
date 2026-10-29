@@ -56,7 +56,7 @@ npm test
 apps/desktop/            UI React + shell Tauri (src-tauri: comandos IPC)
 crates/core              vocabulário compartilhado (Capability, RuntimeKind)
 crates/hardware          HardwareProfiler
-crates/model-registry    catálogo de modelos (CURATED, offline, update remoto)
+crates/model-registry    catálogo de modelos (CURATED, offline, update remoto assinado)
 crates/recommendation    ModelRecommendationEngine
 crates/runtime           RuntimeAdapter + Ollama + llama.cpp
 crates/model-manager     fila de downloads

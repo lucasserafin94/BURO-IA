@@ -216,7 +216,6 @@ export interface AppSettings {
   chatModel: string | null;
   theme: Theme;
   showDetails: boolean;
-  registryUrl: string | null;
   contextWindow: number;
   autoInstall: boolean;
   imageModel: string | null;
@@ -273,6 +272,8 @@ export interface AppInfo {
   registryUpdatedAt: string;
   registryOrigin: 'bundled' | 'cached';
   registryModels: number;
+  /** Build has a signing key and can fetch the signed official catalog. */
+  registryRemoteEnabled: boolean;
 }
 
 // ---------------------------------------------------------------- conversations

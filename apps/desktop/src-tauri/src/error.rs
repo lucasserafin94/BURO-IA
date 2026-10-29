@@ -71,7 +71,18 @@ impl From<buro_model_manager::DownloadError> for CommandError {
 
 impl From<buro_model_registry::RegistryError> for CommandError {
     fn from(e: buro_model_registry::RegistryError) -> Self {
-        Self::new("registry", e.to_string())
+        use buro_model_registry::RegistryError as E;
+        match e {
+            E::RemoteDisabled => Self::new(
+                "registry_disabled",
+                "A atualização remota do catálogo está desativada nesta versão.",
+            ),
+            E::BadSignature(_) => Self::new(
+                "registry_signature",
+                "O catálogo baixado não tem uma assinatura válida e foi ignorado.",
+            ),
+            e => Self::new("registry", e.to_string()),
+        }
     }
 }
 

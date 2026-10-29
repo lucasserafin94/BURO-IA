@@ -76,6 +76,15 @@ pub struct RuntimeRefs {
     /// Multi-file image model run by stable-diffusion.cpp.
     #[serde(default)]
     pub sd_cpp: Option<SdCppRef>,
+    /// Speech model run by whisper.cpp.
+    #[serde(default)]
+    pub whisper_cpp: Option<WhisperRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhisperRef {
+    pub file: ModelFile,
 }
 
 /// One file of a multi-file model, pinned by size and sha256.
@@ -109,6 +118,7 @@ pub struct SdCppRef {
 }
 
 pub const SD_CPP_REF_PREFIX: &str = "sdcpp:";
+pub const WHISPER_REF_PREFIX: &str = "whisper:";
 
 impl ModelVariant {
     /// Reference used to install / detect this variant: the Ollama tag, or
@@ -117,17 +127,21 @@ impl ModelVariant {
         if let Some(o) = &self.runtime_refs.ollama {
             return Some(o.clone());
         }
+        if self.runtime_refs.sd_cpp.is_some() {
+            return Some(format!("{SD_CPP_REF_PREFIX}{model_id}/{}", self.id));
+        }
         self.runtime_refs
-            .sd_cpp
+            .whisper_cpp
             .as_ref()
-            .map(|_| format!("{SD_CPP_REF_PREFIX}{model_id}/{}", self.id))
+            .map(|_| format!("{WHISPER_REF_PREFIX}{model_id}/{}", self.id))
     }
 }
 
 /// Compares install references: Ollama tags are case-insensitive and
 /// `:latest` is implied; other references must match exactly.
 pub fn same_install_ref(a: &str, b: &str) -> bool {
-    if a.starts_with(SD_CPP_REF_PREFIX) || b.starts_with(SD_CPP_REF_PREFIX) {
+    let local = |r: &str| r.starts_with(SD_CPP_REF_PREFIX) || r.starts_with(WHISPER_REF_PREFIX);
+    if local(a) || local(b) {
         a == b
     } else {
         normalize_ollama_ref(a) == normalize_ollama_ref(b)
@@ -304,7 +318,8 @@ impl RegistryDocument {
                 }
                 let has_ref = v.runtime_refs.ollama.is_some()
                     || v.runtime_refs.hugging_face.is_some()
-                    || v.runtime_refs.sd_cpp.is_some();
+                    || v.runtime_refs.sd_cpp.is_some()
+                    || v.runtime_refs.whisper_cpp.is_some();
                 if !has_ref {
                     return Err(RegistryError::Invalid(format!(
                         "`{}/{}` has no runtime reference",

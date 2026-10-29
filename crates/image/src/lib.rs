@@ -6,7 +6,7 @@
 //! child process, so GPU memory is returned to the system as soon as an
 //! image is done and the chat model can be reloaded.
 
-pub mod download;
+pub use buro_model_manager::http as download;
 mod sdcpp;
 
 pub use sdcpp::{

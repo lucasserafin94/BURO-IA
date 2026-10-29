@@ -46,6 +46,8 @@ pub struct AppSettings {
     pub auto_install: bool,
     /// Preferred image model install reference (`sdcpp:<model>/<variant>`).
     pub image_model: Option<String>,
+    /// Preferred speech model install reference (`whisper:<model>/<variant>`).
+    pub speech_model: Option<String>,
     pub internet: InternetAccess,
     /// Local SearXNG instance (JSON enabled), e.g. `http://localhost:8888`.
     pub searxng_url: Option<String>,
@@ -65,6 +67,7 @@ impl Default for AppSettings {
             context_window: 8192,
             auto_install: false,
             image_model: None,
+            speech_model: None,
             internet: InternetAccess::Off,
             searxng_url: None,
         }

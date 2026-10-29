@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { InternetAccess } from '@buro/shared-types';
 import { Icon } from './Icon';
+import { MicButton } from './MicButton';
 
 const INTERNET_OPTIONS: { value: InternetAccess; label: string; help: string }[] = [
   { value: 'off', label: 'Desligada', help: 'Tudo fica neste computador.' },
@@ -115,15 +116,13 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
           >
             <Icon name="paperclip" />
           </button>
-          <button
-            type="button"
-            className="icon-btn"
-            disabled
-            title="Voz — ainda não implementado (Fase 2)"
-            aria-label="Microfone (ainda não implementado)"
-          >
-            <Icon name="mic" />
-          </button>
+          <MicButton
+            disabled={disabled}
+            onText={(t) => {
+              setText((cur) => (cur.trim() ? `${cur.trimEnd()} ${t}` : t));
+              ref.current?.focus();
+            }}
+          />
         </div>
         {busy ? (
           <button type="button" className="send-btn stop" onClick={onStop} aria-label="Parar geração">

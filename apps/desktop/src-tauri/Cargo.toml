@@ -20,6 +20,7 @@ buro-core.workspace = true
 buro-hardware.workspace = true
 buro-image.workspace = true
 buro-web.workspace = true
+buro-speech.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 buro-model-manager.workspace = true

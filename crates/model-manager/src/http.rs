@@ -8,6 +8,18 @@ use std::path::Path;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+pub use reqwest::Client;
+
+/// HTTP client for model and runtime downloads (no overall timeout: files
+/// can be many gigabytes; connection setup is bounded).
+pub fn default_client() -> Client {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_default()
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);

@@ -20,6 +20,7 @@ import type {
   RecommendationsView,
   RuntimeKind,
   RuntimeStatus,
+  SpeechStatus,
 } from '@buro/shared-types';
 
 export function isCommandError(e: unknown): e is CommandError {
@@ -81,6 +82,12 @@ export const api = {
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
   getAssetData: (id: string) => invoke<string>('get_asset_data', { id }),
   saveAssetCopy: (id: string, dest: string) => invoke<null>('save_asset_copy', { id, dest }),
+
+  // voice
+  getSpeechStatus: () => invoke<SpeechStatus>('get_speech_status'),
+  prepareSpeech: () => invoke<DownloadState | null>('prepare_speech'),
+  transcribeAudio: (wavBase64: string, language: string | null) =>
+    invoke<string>('transcribe_audio', { wavBase64, language }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

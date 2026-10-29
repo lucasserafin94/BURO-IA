@@ -94,6 +94,8 @@ pub enum RuntimeKind {
     LlamaCpp,
     /// stable-diffusion.cpp (`sd-cli`), used for image generation.
     SdCpp,
+    /// whisper.cpp (`whisper-cli`), used for speech-to-text.
+    WhisperCpp,
 }
 
 impl fmt::Display for RuntimeKind {
@@ -102,6 +104,7 @@ impl fmt::Display for RuntimeKind {
             RuntimeKind::Ollama => "ollama",
             RuntimeKind::LlamaCpp => "llama.cpp",
             RuntimeKind::SdCpp => "stable-diffusion.cpp",
+            RuntimeKind::WhisperCpp => "whisper.cpp",
         })
     }
 }

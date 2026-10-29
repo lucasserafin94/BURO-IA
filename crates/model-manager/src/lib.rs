@@ -7,6 +7,8 @@
 //! the sha256 of every blob before writing the manifest) and surfaced as the
 //! `Verifying` phase.
 
+pub mod http;
+
 use async_trait::async_trait;
 use buro_runtime::{PullProgress, RuntimeAdapter, RuntimeError, RuntimeResult};
 use chrono::{DateTime, Utc};

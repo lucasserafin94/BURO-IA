@@ -7,6 +7,7 @@ use buro_image::SdCppEngine;
 use buro_model_manager::DownloadManager;
 use buro_model_registry::ModelRegistry;
 use buro_runtime::{InstalledModel, LlamaCppAdapter, OllamaAdapter, RuntimeAdapter};
+use buro_speech::WhisperEngine;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -26,6 +27,8 @@ pub struct AppState {
     pub registry: Arc<RwLock<ModelRegistry>>,
     /// Image generation engine (stable-diffusion.cpp).
     pub image: Arc<SdCppEngine>,
+    /// Speech-to-text engine (whisper.cpp).
+    pub speech: Arc<WhisperEngine>,
     pub ollama: Arc<OllamaAdapter>,
     pub llamacpp: Arc<LlamaCppAdapter>,
     pub downloads: DownloadManager,
@@ -43,13 +46,14 @@ pub struct RuntimeModel {
 
 /// Capabilities BURO can execute end-to-end in this build. Others are routed
 /// and reported, but marked as not implemented.
-pub const IMPLEMENTED: [Capability; 6] = [
+pub const IMPLEMENTED: [Capability; 7] = [
     Capability::Chat,
     Capability::Reasoning,
     Capability::Coding,
     Capability::Tools,
     Capability::ImageGeneration,
     Capability::WebSearch,
+    Capability::SpeechToText,
 ];
 
 impl AppState {
@@ -59,8 +63,10 @@ impl AppState {
             .ok()
             .flatten();
         let image = Arc::new(SdCppEngine::new(paths.data_dir.join("image")));
+        let speech = Arc::new(WhisperEngine::new(paths.data_dir.join("speech")));
         Self {
             image,
+            speech,
             paths,
             store: Mutex::new(store),
             hardware: RwLock::new(hardware),
@@ -99,9 +105,9 @@ impl AppState {
         match kind {
             RuntimeKind::Ollama => Ok(self.ollama.clone()),
             RuntimeKind::LlamaCpp => Ok(self.llamacpp.clone()),
-            RuntimeKind::SdCpp => Err(CommandError::new(
+            RuntimeKind::SdCpp | RuntimeKind::WhisperCpp => Err(CommandError::new(
                 "unsupported",
-                "Operação não disponível para o motor de imagens.",
+                "Operação não disponível para este motor.",
             )),
         }
     }
@@ -182,6 +188,7 @@ impl AppState {
             }
         }
         out.extend(self.installed_image_models());
+        out.extend(self.installed_speech_models());
         out
     }
 

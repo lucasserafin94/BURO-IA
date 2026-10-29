@@ -19,7 +19,7 @@ export type Capability =
   | 'COMPUTER_USE'
   | 'WEB_SEARCH';
 
-export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp';
+export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp' | 'whisperCpp';
 
 // ---------------------------------------------------------------- hardware
 
@@ -213,6 +213,7 @@ export interface AppSettings {
   contextWindow: number;
   autoInstall: boolean;
   imageModel: string | null;
+  speechModel: string | null;
   internet: InternetAccess;
   searxngUrl: string | null;
 }
@@ -364,6 +365,15 @@ export type ChatEvent =
 export interface ChatEventEnvelope {
   conversationId: string;
   event: ChatEvent;
+}
+
+export interface SpeechStatus {
+  supported: boolean;
+  ready: boolean;
+  installedRef: string | null;
+  recommendedRef: string | null;
+  recommendedName: string | null;
+  recommendedSize: number | null;
 }
 
 export interface CommandError {

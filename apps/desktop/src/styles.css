@@ -1783,3 +1783,54 @@ h3 {
   color: var(--text-faint);
   white-space: nowrap;
 }
+
+/* ------------------------------------------------------------ voice */
+
+.mic-wrap {
+  position: relative;
+}
+.mic-btn {
+  width: auto;
+  min-width: 32px;
+  padding: 0 7px;
+  gap: 6px;
+  display: inline-flex;
+}
+.mic-btn.recording {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.mic-btn.recording::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: pulse 1s ease-in-out infinite;
+}
+.mic-btn.installing {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+.mic-time {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.mic-error {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 300px;
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  background: var(--bg-elev);
+  border: 1px solid var(--danger-soft);
+  color: var(--danger);
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+  box-shadow: var(--shadow);
+  z-index: 10;
+}

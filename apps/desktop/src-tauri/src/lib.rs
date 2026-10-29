@@ -5,6 +5,7 @@ mod commands;
 mod error;
 mod image;
 mod settings;
+mod speech;
 mod state;
 mod web;
 
@@ -88,6 +89,9 @@ pub fn run() {
             commands::outputs::reveal_output,
             commands::outputs::get_asset_data,
             commands::outputs::save_asset_copy,
+            speech::get_speech_status,
+            speech::prepare_speech,
+            speech::transcribe_audio,
         ])
         .build(tauri::generate_context!());
 

@@ -91,7 +91,10 @@ pub async fn recommendations_for(
     capability: Capability,
 ) -> CmdResult<RecommendationsView> {
     let hardware = state.hardware(false).await?;
-    let free_disk = if capability == Capability::ImageGeneration {
+    let free_disk = if matches!(
+        capability,
+        Capability::ImageGeneration | Capability::SpeechToText
+    ) {
         state.free_disk_at(&state.paths.data_dir).await
     } else {
         state.free_disk_for_models().await
@@ -170,7 +173,39 @@ pub async fn start_download(
     }
 
     let is_image = crate::image::parse_sd_ref(&model_ref).is_some();
-    let (puller, size_hint, free_disk): (Arc<dyn Puller>, Option<u64>, Option<u64>) = if is_image {
+    let is_speech = crate::speech::parse_whisper_ref(&model_ref).is_some();
+    let (puller, size_hint, free_disk): (Arc<dyn Puller>, Option<u64>, Option<u64>) = if is_speech {
+        let catalog_size = {
+            let reg = state
+                .registry
+                .read()
+                .map_err(|_| CommandError::internal("registry lock"))?;
+            reg.match_install_ref(&model_ref)
+                .map(|(_, v)| v.download_size)
+        }
+        .ok_or_else(|| {
+            CommandError::new(
+                "model_not_found",
+                format!("O modelo {model_ref} não está no catálogo."),
+            )
+        })?;
+        let asset = crate::speech::runtime_asset();
+        let runtime_size = if state.speech.runtime_installed() {
+            0
+        } else {
+            asset.map(|a| a.size).unwrap_or(0)
+        };
+        let puller: Arc<dyn Puller> = Arc::new(crate::speech::SpeechPuller {
+            engine: state.speech.clone(),
+            registry: state.registry.clone(),
+            asset,
+        });
+        (
+            puller,
+            Some(catalog_size + runtime_size),
+            state.free_disk_at(&state.paths.data_dir).await,
+        )
+    } else if is_image {
         let catalog_size = {
             let reg = state
                 .registry
@@ -294,7 +329,11 @@ pub async fn delete_model(
     runtime: RuntimeKind,
     name: String,
 ) -> CmdResult<()> {
-    if runtime == RuntimeKind::SdCpp {
+    if runtime == RuntimeKind::WhisperCpp {
+        let (m, v) = crate::speech::parse_whisper_ref(&name)
+            .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
+        state.speech.remove_model(&m, &v)?;
+    } else if runtime == RuntimeKind::SdCpp {
         let (m, v) = crate::image::parse_sd_ref(&name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.image.remove_model(&m, &v)?;
@@ -305,6 +344,10 @@ pub async fn delete_model(
     let mut s = state.settings()?;
     if s.chat_model.as_deref() == Some(name.as_str()) {
         s.chat_model = None;
+        state.save_settings(&s)?;
+    }
+    if s.speech_model.as_deref() == Some(name.as_str()) {
+        s.speech_model = None;
         state.save_settings(&s)?;
     }
     if s.image_model.as_deref() == Some(name.as_str()) {

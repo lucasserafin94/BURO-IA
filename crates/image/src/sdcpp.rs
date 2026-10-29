@@ -2,7 +2,7 @@
 //! model files under BURO's own directory and runs generations as a child
 //! process (so VRAM is released as soon as the image is done).
 
-use crate::download::download_file;
+use buro_model_manager::http::download_file;
 use buro_model_registry::SdCppRef;
 use buro_runtime::{PullProgress, RuntimeError, RuntimeResult};
 use std::path::{Path, PathBuf};
@@ -663,7 +663,7 @@ mod tests {
 
     #[tokio::test]
     async fn installs_model_files_and_marks_verified() {
-        use crate::download::hex;
+        use buro_model_manager::http::hex;
         use sha2::{Digest, Sha256};
         use wiremock::matchers::path;
         use wiremock::{Mock, MockServer, ResponseTemplate};

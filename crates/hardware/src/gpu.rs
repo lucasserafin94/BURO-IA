@@ -66,6 +66,10 @@ pub fn parse_nvidia_smi_csv(output: &str) -> Vec<NvidiaSmiGpu> {
         .collect()
 }
 
+pub(crate) fn query_nvidia_live() -> Vec<NvidiaSmiGpu> {
+    query_nvidia_smi()
+}
+
 fn query_nvidia_smi() -> Vec<NvidiaSmiGpu> {
     let base = "name,memory.total,memory.free,driver_version";
     let with_cc = format!("--query-gpu={base},compute_cap");

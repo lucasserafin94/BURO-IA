@@ -216,6 +216,35 @@ export interface AppSettings {
   speechModel: string | null;
   internet: InternetAccess;
   searxngUrl: string | null;
+  memoryMode: MemoryMode;
+  modelGpuPercent: Record<string, number>;
+}
+
+export type MemoryMode = 'ask' | 'allowRam' | 'gpuOnly';
+
+export interface GpuStatus {
+  name: string;
+  total: number;
+  free: number | null;
+  integrated: boolean;
+}
+
+export interface LoadedSplit {
+  name: string;
+  size: number;
+  sizeVram: number;
+  sizeRam: number;
+  gpuPercent: number;
+  chosenPercent: number | null;
+}
+
+export interface MemoryStatus {
+  gpus: GpuStatus[];
+  vramTotal: number;
+  ramTotal: number;
+  ramAvailable: number;
+  loaded: LoadedSplit[];
+  mode: MemoryMode;
 }
 
 export type InternetAccess = 'off' | 'limited' | 'full';
@@ -296,6 +325,17 @@ export type MessageMeta =
     }
   | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
   | { type: 'attachments'; items: StagedAttachment[] }
+  | {
+      type: 'memorySplit';
+      pendingId: string;
+      model: string;
+      neededBytes: number;
+      vramBytes: number;
+      ramAvailable: number;
+      suggestedPercent: number;
+      status: 'waiting' | 'resumed';
+      chosenPercent?: number;
+    }
   | {
       type: 'installRequired';
       capability: Capability;

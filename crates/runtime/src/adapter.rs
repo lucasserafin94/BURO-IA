@@ -130,6 +130,10 @@ pub struct ChatRequest {
     /// Base64 images attached to the last user message (vision models).
     #[serde(default)]
     pub images: Vec<String>,
+    /// Layers to place on the GPU(s); the rest runs from system RAM.
+    /// `None` lets the runtime decide (Ollama fits as many as possible).
+    #[serde(default)]
+    pub num_gpu: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +175,15 @@ pub trait RuntimeAdapter: Send + Sync {
     ) -> RuntimeResult<()>;
     async fn delete_model(&self, model: &str) -> RuntimeResult<()>;
     async fn load_model(&self, model: &str) -> RuntimeResult<()>;
+    /// Loads a model with an explicit number of GPU layers.
+    async fn load_model_with(&self, model: &str, num_gpu: Option<u32>) -> RuntimeResult<()> {
+        let _ = num_gpu;
+        self.load_model(model).await
+    }
+    /// Number of offloadable layers (transformer blocks + output), if known.
+    async fn layer_count(&self, _model: &str) -> RuntimeResult<Option<u32>> {
+        Ok(None)
+    }
     async fn unload_model(&self, model: &str) -> RuntimeResult<()>;
 
     /// Streams a chat completion. `on_delta` receives text fragments in

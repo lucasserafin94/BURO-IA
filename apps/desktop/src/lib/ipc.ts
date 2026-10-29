@@ -15,6 +15,7 @@ import type {
   HardwareView,
   InstalledModelView,
   LoadedModel,
+  MemoryStatus,
   Message,
   OutputView,
   RecommendationsView,
@@ -94,6 +95,12 @@ export const api = {
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
   getAssetData: (id: string) => invoke<string>('get_asset_data', { id }),
   saveAssetCopy: (id: string, dest: string) => invoke<null>('save_asset_copy', { id, dest }),
+
+  // memory connector
+  getMemoryStatus: () => invoke<MemoryStatus>('get_memory_status'),
+  setModelGpuSplit: (model: string, percent: number | null) => invoke<null>('set_model_gpu_split', { model, percent }),
+  resolveMemorySplit: (pendingId: string, model: string, percent: number, neverAsk: boolean) =>
+    invoke<null>('resolve_memory_split', { pendingId, model, percent, neverAsk }),
 
   // voice
   getSpeechStatus: () => invoke<SpeechStatus>('get_speech_status'),

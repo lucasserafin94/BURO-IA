@@ -14,4 +14,4 @@ mod process;
 pub use adapter::*;
 pub use llamacpp::LlamaCppAdapter;
 pub use ndjson::NdjsonDecoder;
-pub use ollama::OllamaAdapter;
+pub use ollama::{parse_block_count, OllamaAdapter};

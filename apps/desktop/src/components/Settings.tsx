@@ -451,6 +451,24 @@ function Advanced({ settings }: { settings: AppSettings }) {
       </div>
       <div className="field">
         <div>
+          <div className="field-label">Quando um modelo não couber na placa de vídeo</div>
+          <div className="field-help">
+            A RAM permite rodar modelos maiores, mas mais devagar. Você também ajusta a divisão de cada modelo no painel
+            lateral, em Memória.
+          </div>
+        </div>
+        <select
+          value={settings.memoryMode}
+          onChange={(e) => save.mutate({ ...settings, memoryMode: e.target.value as AppSettings['memoryMode'] })}
+          aria-label="Uso da memória RAM"
+        >
+          <option value="ask">Perguntar antes de usar a RAM</option>
+          <option value="allowRam">Usar a RAM quando precisar</option>
+          <option value="gpuOnly">Só placa de vídeo</option>
+        </select>
+      </div>
+      <div className="field">
+        <div>
           <div className="field-label">Janela de contexto</div>
           <div className="field-help">
             Quanto da conversa o modelo enxerga de uma vez. Janelas maiores lembram mais, mas usam mais memória da placa

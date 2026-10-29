@@ -21,6 +21,8 @@ pub struct OllamaAdapter {
     client: reqwest::Client,
     probe: reqwest::Client,
     child: Mutex<Option<tokio::process::Child>>,
+    /// Cached offloadable layer counts per model.
+    layers: Mutex<std::collections::HashMap<String, u32>>,
 }
 
 impl OllamaAdapter {
@@ -50,6 +52,7 @@ impl OllamaAdapter {
             client,
             probe,
             child: Mutex::new(None),
+            layers: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -208,6 +211,16 @@ pub fn split_reference(reference: &str) -> Option<(String, String)> {
         format!("library/{name}")
     };
     Some((repo, tag.to_string()))
+}
+
+/// `<arch>.block_count` from `/api/show`, plus one for the output layer
+/// (Ollama counts it when offloading).
+pub fn parse_block_count(show: &serde_json::Value) -> Option<u32> {
+    let info = show.get("model_info")?.as_object()?;
+    info.iter()
+        .find(|(k, _)| k.ends_with(".block_count"))
+        .and_then(|(_, v)| v.as_u64())
+        .map(|n| n as u32 + 1)
 }
 
 fn error_message(text: &str) -> Option<String> {
@@ -498,6 +511,31 @@ impl RuntimeAdapter for OllamaAdapter {
         Ok(())
     }
 
+    async fn load_model_with(&self, model: &str, num_gpu: Option<u32>) -> RuntimeResult<()> {
+        let mut body = json!({ "model": model, "keep_alive": "10m", "stream": false });
+        if let (Some(g), Some(obj)) = (num_gpu, body.as_object_mut()) {
+            obj.insert("options".into(), json!({ "num_gpu": g }));
+        }
+        let resp = self.post_ndjson("/api/generate", body).await?;
+        let _ = resp.bytes().await?;
+        Ok(())
+    }
+
+    async fn layer_count(&self, model: &str) -> RuntimeResult<Option<u32>> {
+        if let Some(n) = self.layers.lock().await.get(model).copied() {
+            return Ok(Some(n));
+        }
+        let resp = self
+            .post_ndjson("/api/show", json!({ "model": model }))
+            .await?;
+        let v: serde_json::Value = resp.json().await?;
+        let blocks = parse_block_count(&v);
+        if let Some(n) = blocks {
+            self.layers.lock().await.insert(model.to_string(), n);
+        }
+        Ok(blocks)
+    }
+
     async fn unload_model(&self, model: &str) -> RuntimeResult<()> {
         let resp = self
             .post_ndjson(
@@ -521,6 +559,9 @@ impl RuntimeAdapter for OllamaAdapter {
         }
         if let Some(n) = request.num_ctx {
             options.insert("num_ctx".into(), json!(n));
+        }
+        if let Some(g) = request.num_gpu {
+            options.insert("num_gpu".into(), json!(g));
         }
         let mut messages = serde_json::to_value(&request.messages)
             .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
@@ -665,6 +706,13 @@ mod tests {
             normalize_host("https://gpu-box:11434/"),
             "https://gpu-box:11434"
         );
+    }
+
+    #[test]
+    fn block_count_from_show() {
+        let v = serde_json::json!({"model_info": {"general.architecture": "qwen3", "qwen3.block_count": 36}});
+        assert_eq!(parse_block_count(&v), Some(37));
+        assert_eq!(parse_block_count(&serde_json::json!({})), None);
     }
 
     #[test]

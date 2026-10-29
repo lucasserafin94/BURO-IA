@@ -188,6 +188,7 @@ async fn chat_streams_deltas_and_metrics() {
                 num_ctx: None,
                 think: None,
                 images: Vec::new(),
+                num_gpu: None,
             },
             &move |t| d2.lock().unwrap().push_str(t),
             CancellationToken::new(),
@@ -222,6 +223,7 @@ async fn chat_missing_model_is_typed() {
                 num_ctx: None,
                 think: None,
                 images: Vec::new(),
+                num_gpu: None,
             },
             &|_| {},
             CancellationToken::new(),
@@ -250,6 +252,7 @@ async fn chat_error_mid_stream() {
                 num_ctx: None,
                 think: None,
                 images: Vec::new(),
+                num_gpu: None,
             },
             &|_| {},
             CancellationToken::new(),
@@ -348,6 +351,7 @@ async fn llamacpp_streams_sse() {
                 num_ctx: None,
                 think: None,
                 images: Vec::new(),
+                num_gpu: None,
             },
             &|_| {},
             CancellationToken::new(),
@@ -386,6 +390,7 @@ async fn real_ollama_chat() {
                 num_ctx: Some(2048),
                 think: None,
                 images: Vec::new(),
+                num_gpu: None,
             },
             &|_| {},
             CancellationToken::new(),
@@ -430,6 +435,7 @@ async fn images_go_on_the_last_user_message() {
                 num_ctx: None,
                 think: None,
                 images: vec!["aGVsbG8=".into()],
+                num_gpu: None,
             },
             &|_| {},
             CancellationToken::new(),
@@ -437,4 +443,48 @@ async fn images_go_on_the_last_user_message() {
         .await
         .unwrap();
     assert_eq!(out.content, "um teste");
+}
+
+#[tokio::test]
+async fn num_gpu_is_sent_as_option_and_layers_are_read() {
+    let s = server_with_version().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(
+            serde_json::json!({"options": {"num_gpu": 20}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":true}\n",
+        ))
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/show"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"model_info":{"general.architecture":"llama","llama.block_count":32}}"#,
+        ))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = OllamaAdapter::new(s.uri());
+    let out = a
+        .chat_stream(
+            ChatRequest {
+                model: "m".into(),
+                messages: vec![],
+                temperature: None,
+                num_ctx: None,
+                think: None,
+                images: Vec::new(),
+                num_gpu: Some(20),
+            },
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "ok");
+    assert_eq!(a.layer_count("m").await.unwrap(), Some(33));
+    // Cached: the mock expects a single /api/show call.
+    assert_eq!(a.layer_count("m").await.unwrap(), Some(33));
 }

@@ -488,6 +488,35 @@ impl Store {
         Ok(())
     }
 
+    /// Takes one waiting request by id (marks it running).
+    pub fn take_pending_by_id(&self, id: &str) -> StoreResult<Option<PendingExecution>> {
+        let p = self
+            .conn
+            .query_row(
+                "SELECT id, conversation_id, user_message_id, notice_message_id, capability, text,
+                        status, created_at
+                 FROM pending_executions WHERE id = ?1 AND status = 'waiting'",
+                [id],
+                |r| {
+                    Ok(PendingExecution {
+                        id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        user_message_id: r.get(2)?,
+                        notice_message_id: r.get(3)?,
+                        capability: r.get(4)?,
+                        text: r.get(5)?,
+                        status: PendingStatus::parse(&r.get::<_, String>(6)?),
+                        created_at: ts(r.get(7)?),
+                    })
+                },
+            )
+            .optional()?;
+        if p.is_some() {
+            self.set_pending_status(id, PendingStatus::Running)?;
+        }
+        Ok(p)
+    }
+
     /// Waiting requests for a capability, oldest first. Marks them
     /// `running` in the same transaction so two completions never resume
     /// the same request.

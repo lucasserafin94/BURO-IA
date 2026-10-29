@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { Message } from '@buro/shared-types';
 import { Markdown } from './Markdown';
 import { Activity } from './Activity';
+import { MemorySplitCard } from './MemorySplit';
 import { ImageMessage, InstallCard } from './MediaMessages';
 import type { StreamState } from '../store/ui';
 import { Icon } from './Icon';
@@ -90,6 +91,9 @@ function hostOf(url: string): string {
 
 export function MessageItem({ message, liveText, streaming, showDetails, stream }: Props) {
   const meta = message.meta;
+  if (meta?.type === 'memorySplit') {
+    return <MemorySplitCard message={message} meta={meta} />;
+  }
   if (meta?.type === 'installRequired') {
     return <InstallCard message={message} meta={meta} />;
   }

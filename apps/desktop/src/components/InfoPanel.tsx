@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ContextUsage } from '@buro/shared-types';
+import type { ContextUsage, LoadedSplit } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { formatBytes, formatMemory } from '../lib/format';
 import { useChat, useUi } from '../store/ui';
 import { Icon } from './Icon';
+import { SplitBar, SplitSlider } from './MemorySplit';
 
 function Section({ title, right, children }: { title: string; right?: ReactNode; children: ReactNode }) {
   const [open, setOpen] = useState(true);
@@ -223,48 +224,124 @@ function Context() {
   );
 }
 
-function Memory() {
+function UsageBar({ used, total }: { used: number; total: number }) {
+  const pct = total > 0 ? Math.min(100, (used / total) * 100) : 0;
+  return (
+    <div className="ip-bar">
+      <span className={`ip-seg ${pct > 90 ? 'seg-hot' : 'seg-messages'}`} style={{ width: `${pct}%` }} />
+    </div>
+  );
+}
+
+function ModelSplitRow({ m }: { m: LoadedSplit }) {
   const qc = useQueryClient();
-  const loaded = useQuery({ queryKey: qk.loaded, queryFn: api.getLoadedModels, refetchInterval: 5000 });
-  const hw = useQuery({ queryKey: qk.hardware, queryFn: () => api.getHardwareProfile(false) });
-  const gpu = hw.data?.profile.gpus.find((g) => !g.integrated && g.vramTotal);
-  const unload = useMutation({
-    mutationFn: api.unloadModel,
-    onSettled: () => qc.invalidateQueries({ queryKey: qk.loaded }),
+  const [editing, setEditing] = useState(false);
+  const [pct, setPct] = useState(m.chosenPercent ?? m.gpuPercent);
+  const apply = useMutation({
+    mutationFn: (p: number | null) => api.setModelGpuSplit(m.name, p),
+    onSettled: () => {
+      setEditing(false);
+      void qc.invalidateQueries({ queryKey: qk.memory });
+      void qc.invalidateQueries({ queryKey: qk.settings });
+    },
   });
-  const models = loaded.data ?? [];
-  const vramUsed = models.reduce((a, m) => a + m.sizeVram, 0);
+  const unload = useMutation({
+    mutationFn: () => api.unloadModel(m.name),
+    onSettled: () => qc.invalidateQueries({ queryKey: qk.memory }),
+  });
+  return (
+    <div className="mem-model">
+      <div className="ip-row">
+        <Icon name="bolt" size={16} />
+        <span className="ip-label" title={m.name}>
+          {m.name}
+        </span>
+        <button type="button" className="ip-link" onClick={() => setEditing((v) => !v)}>
+          {editing ? 'Fechar' : 'Ajustar'}
+        </button>
+        <button type="button" className="ip-link" onClick={() => unload.mutate()} disabled={unload.isPending}>
+          Liberar
+        </button>
+      </div>
+      <SplitBar gpuPercent={m.gpuPercent} />
+      <div className="ip-sub mem-sub">
+        {formatBytes(m.sizeVram)} na placa de vídeo{m.sizeRam > 0 ? ` · ${formatBytes(m.sizeRam)} na RAM` : ''}
+        {m.chosenPercent !== null ? ` · escolhido: ${m.chosenPercent}%` : ' · automático'}
+      </div>
+      {editing && (
+        <div className="mem-edit">
+          <SplitSlider value={pct} max={100} onChange={setPct} neededBytes={m.size} />
+          <div className="install-actions">
+            <button
+              type="button"
+              className="primary-btn small-btn"
+              disabled={apply.isPending}
+              onClick={() => apply.mutate(pct)}
+            >
+              {apply.isPending ? 'Recarregando…' : 'Aplicar'}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn small"
+              disabled={apply.isPending}
+              onClick={() => apply.mutate(null)}
+            >
+              Automático
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Memory() {
+  const { data } = useQuery({ queryKey: qk.memory, queryFn: api.getMemoryStatus, refetchInterval: 4000 });
+  if (!data)
+    return (
+      <Section title="Memória">
+        <div className="muted small">Lendo a memória…</div>
+      </Section>
+    );
+  const dedicated = data.gpus.filter((g) => !g.integrated && g.total > 0);
+  const loadedVram = data.loaded.reduce((a, m) => a + m.sizeVram, 0);
+  const ramUsed = data.ramTotal - data.ramAvailable;
   return (
     <Section title="Memória">
-      {gpu?.vramTotal ? (
-        <>
-          <div className="ip-ctx-top">
-            <span>Placa de vídeo</span>
-            <span>
-              {formatBytes(vramUsed)} / {formatMemory(gpu.vramTotal)}
-            </span>
+      {dedicated.map((g) => {
+        const used = g.free !== null ? g.total - g.free : loadedVram;
+        return (
+          <div key={g.name} className="mem-block">
+            <div className="ip-ctx-top">
+              <span>Memória de vídeo</span>
+              <span>
+                {formatBytes(used)} / {formatMemory(g.total)}
+              </span>
+            </div>
+            <UsageBar used={used} total={g.total} />
+            <div className="ip-sub mem-sub">{g.name.replace(/^NVIDIA |GeForce /g, '')}</div>
           </div>
-          <div className="ip-bar">
-            <span
-              className="ip-seg seg-messages"
-              style={{ width: `${Math.min(100, (vramUsed / gpu.vramTotal) * 100)}%` }}
-            />
-          </div>
-        </>
-      ) : null}
-      {models.length === 0 && (
-        <div className="muted small">Nenhum modelo carregado. Eles são carregados quando você conversa.</div>
-      )}
-      {models.map((m) => (
-        <div key={m.name} className="ip-row">
-          <Icon name="bolt" size={16} />
-          <span className="ip-label">{m.name}</span>
-          <span className="ip-value">{formatBytes(m.size)}</span>
-          <button type="button" className="ip-link" onClick={() => unload.mutate(m.name)} disabled={unload.isPending}>
-            Liberar
-          </button>
+        );
+      })}
+      {dedicated.length > 1 && (
+        <div className="ip-sub mem-sub">
+          {dedicated.length} placas unidas: os modelos podem usar {formatMemory(data.vramTotal)} juntas.
         </div>
-      ))}
+      )}
+      <div className="mem-block">
+        <div className="ip-ctx-top">
+          <span>Memória RAM</span>
+          <span>
+            {formatBytes(ramUsed)} / {formatMemory(data.ramTotal)}
+          </span>
+        </div>
+        <UsageBar used={ramUsed} total={data.ramTotal} />
+      </div>
+      {data.loaded.length === 0 ? (
+        <div className="muted small">Nenhum modelo carregado. Eles são carregados quando você conversa.</div>
+      ) : (
+        data.loaded.map((m) => <ModelSplitRow key={m.name} m={m} />)
+      )}
     </Section>
   );
 }

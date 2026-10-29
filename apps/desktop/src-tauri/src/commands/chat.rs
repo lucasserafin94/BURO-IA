@@ -665,6 +665,26 @@ pub async fn orchestrate(
     .ok_or_else(|| CommandError::new("no_model", "Nenhum modelo de conversa disponível."))?;
     let adapter = state.adapter(chosen.runtime)?;
 
+    // Memory connector: does the model fit in VRAM? Ask before using RAM.
+    let num_gpu =
+        match crate::memory::decide(state, &chosen, &conversation_id, &user_message).await? {
+            crate::memory::Decision::Run(n) => n,
+            crate::memory::Decision::Asked(notice) => {
+                send(ChatEvent::Notice { message: *notice });
+                return Ok(());
+            }
+            crate::memory::Decision::Refused(reason) => {
+                let m = state.store()?.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    &reason,
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+                return Ok(());
+            }
+        };
+
     // 4. Assistant placeholder + generation token.
     let assistant = state.store()?.add_message(
         &conversation_id,
@@ -835,6 +855,7 @@ pub async fn orchestrate(
         num_ctx: Some(num_ctx),
         think: None,
         images,
+        num_gpu,
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses

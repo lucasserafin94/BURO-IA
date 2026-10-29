@@ -120,6 +120,35 @@ fn os_info() -> OsInfo {
     }
 }
 
+/// Live memory of one GPU (bytes).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuMemory {
+    pub name: String,
+    pub total: u64,
+    pub free: u64,
+}
+
+/// Current free VRAM per NVIDIA GPU (other vendors expose no portable
+/// live counter; callers fall back to the profile).
+pub fn live_gpu_memory() -> Vec<GpuMemory> {
+    gpu::query_nvidia_live()
+        .into_iter()
+        .map(|g| GpuMemory {
+            name: g.name,
+            total: g.memory_total_mib * 1024 * 1024,
+            free: g.memory_free_mib * 1024 * 1024,
+        })
+        .collect()
+}
+
+/// Current total / available system RAM (bytes).
+pub fn live_ram() -> (u64, u64) {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    (sys.total_memory(), sys.available_memory())
+}
+
 /// Every machine can fall back to the CPU; this is kept out of `GpuInfo` so a
 /// GPU never claims CPU as one of its backends.
 pub fn cpu_backend_available() -> Backend {

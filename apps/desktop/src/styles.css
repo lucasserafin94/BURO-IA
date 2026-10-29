@@ -2051,3 +2051,92 @@ body {
 .chat-scroll {
   min-height: 0;
 }
+
+/* ------------------------------------------------------------ memory connector */
+
+.mem-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.mem-sub {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.mem-model {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.mem-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 0 2px;
+}
+.seg-hot {
+  background: var(--danger);
+}
+.split-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: var(--bg-sunken);
+}
+.split-gpu {
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.split-ram {
+  background: var(--border-strong);
+  transition: width 0.2s ease;
+}
+.split-slider {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.split-slider input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.split-legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-soft);
+  flex-wrap: wrap;
+}
+.split-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 4px;
+}
+.dot-gpu {
+  background: var(--accent);
+}
+.dot-ram {
+  background: var(--border-strong);
+}
+.split-hint {
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.split-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+.small-btn {
+  padding: 5px 12px;
+  font-size: 12.5px;
+}

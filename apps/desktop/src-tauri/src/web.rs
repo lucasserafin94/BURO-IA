@@ -62,6 +62,7 @@ async fn search_query(state: &AppState, settings: &AppSettings, text: &str) -> S
         num_ctx: Some(2048),
         think: Some(false),
         images: Vec::new(),
+        num_gpu: None,
     };
     let fut = adapter.chat_stream(req, &|_| {}, CancellationToken::new());
     match tokio::time::timeout(Duration::from_secs(20), fut).await {

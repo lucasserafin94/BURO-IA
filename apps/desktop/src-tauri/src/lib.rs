@@ -5,6 +5,7 @@ mod attachments;
 mod commands;
 mod error;
 mod image;
+mod memory;
 mod resume;
 mod settings;
 mod speech;
@@ -97,6 +98,9 @@ pub fn run() {
             attachments::attach_files,
             attachments::remove_attachment,
             attachments::save_text_file,
+            memory::get_memory_status,
+            memory::set_model_gpu_split,
+            memory::resolve_memory_split,
             speech::get_speech_status,
             speech::prepare_speech,
             speech::transcribe_audio,

@@ -1,0 +1,354 @@
+//! Memory connector: how a chat model is split between GPU memory (fast)
+//! and system RAM (slower). BURO measures what fits, asks before spilling
+//! into RAM (unless told not to), and applies the chosen split through the
+//! runtime's GPU-layer control (`num_gpu` in Ollama / llama.cpp). Several
+//! GPUs are pooled by the runtime; BURO budgets their combined VRAM.
+
+use crate::commands::chat::ChatEvent;
+use crate::error::{CmdResult, CommandError};
+use crate::settings::MemoryMode;
+use crate::state::{AppState, RuntimeModel};
+use buro_conversations::{Message, MessageStatus, Role};
+use buro_core::RuntimeKind;
+use buro_runtime::RuntimeAdapter;
+use serde::Serialize;
+use tauri::{AppHandle, State};
+
+pub const MEMORY_CAPABILITY: &str = "MEMORY_SPLIT";
+/// VRAM kept free for the desktop and the runtime's own buffers.
+const VRAM_HEADROOM: f64 = 0.92;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuStatus {
+    pub name: String,
+    pub total: u64,
+    /// Live free VRAM when the driver reports it (NVIDIA), else `None`.
+    pub free: Option<u64>,
+    pub integrated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadedSplit {
+    pub name: String,
+    pub size: u64,
+    pub size_vram: u64,
+    pub size_ram: u64,
+    /// Share of the model running on the GPU(s), 0–100.
+    pub gpu_percent: u8,
+    /// User-chosen share for this model, if any.
+    pub chosen_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryStatus {
+    pub gpus: Vec<GpuStatus>,
+    /// Combined dedicated VRAM BURO budgets for models.
+    pub vram_total: u64,
+    pub ram_total: u64,
+    pub ram_available: u64,
+    pub loaded: Vec<LoadedSplit>,
+    pub mode: MemoryMode,
+}
+
+/// Dedicated VRAM across GPUs (integrated GPUs share RAM and are skipped).
+fn vram_budget(state: &AppState) -> u64 {
+    state
+        .cached_hardware()
+        .map(|h| {
+            let dedicated: u64 = h
+                .gpus
+                .iter()
+                .filter(|g| !g.integrated || g.unified_memory && h.gpus.len() == 1)
+                .filter_map(|g| g.vram_total)
+                .sum();
+            (dedicated as f64 * VRAM_HEADROOM) as u64
+        })
+        .unwrap_or(0)
+}
+
+/// Estimated memory to run a model: catalog estimate, else size + 20%.
+fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
+    state
+        .registry
+        .read()
+        .ok()
+        .and_then(|r| {
+            r.match_install_ref(&model.model.name)
+                .map(|(_, v)| v.memory_required)
+        })
+        .unwrap_or(model.model.size / 10 * 12)
+}
+
+/// Largest GPU share (%) that fits, given the budget.
+pub fn fitting_percent(needed: u64, budget: u64) -> u8 {
+    if needed == 0 || budget >= needed {
+        return 100;
+    }
+    ((budget as f64 / needed as f64) * 100.0)
+        .floor()
+        .clamp(0.0, 100.0) as u8
+}
+
+/// Layers to put on the GPU for a percentage.
+pub fn layers_for(percent: u8, total_layers: u32) -> u32 {
+    ((total_layers as f64) * f64::from(percent) / 100.0).round() as u32
+}
+
+pub enum Decision {
+    /// Run with this many GPU layers (`None` = runtime default).
+    Run(Option<u32>),
+    /// Ask the user first (card posted, request parked).
+    Asked(Box<Message>),
+    /// GPU-only mode and the model does not fit.
+    Refused(String),
+}
+
+/// Decides how to load `model` for a turn.
+pub async fn decide(
+    state: &AppState,
+    model: &RuntimeModel,
+    conversation_id: &str,
+    user_message: &Message,
+) -> CmdResult<Decision> {
+    if model.runtime != RuntimeKind::Ollama {
+        return Ok(Decision::Run(None));
+    }
+    let settings = state.settings()?;
+    let layers = state
+        .ollama
+        .layer_count(&model.model.name)
+        .await
+        .ok()
+        .flatten();
+    if let Some(pct) = settings.model_gpu_percent.get(&model.model.name).copied() {
+        return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
+    }
+    let budget = vram_budget(state);
+    let needed = needed_bytes(state, model);
+    let fit = fitting_percent(needed, budget);
+    if budget == 0 || fit >= 100 {
+        return Ok(Decision::Run(None));
+    }
+    match settings.memory_mode {
+        MemoryMode::AllowRam => Ok(Decision::Run(None)),
+        MemoryMode::GpuOnly => Ok(Decision::Refused(format!(
+            "O modelo precisa de cerca de {:.1} GB, mas a placa de vídeo tem {:.1} GB livres para modelos. \
+             Ative \"usar memória RAM\" em Configurações → Avançado ou escolha um modelo menor.",
+            needed as f64 / 1e9,
+            budget as f64 / 1e9
+        ))),
+        MemoryMode::Ask => {
+            let store = state.store()?;
+            let pending = store.add_pending(
+                conversation_id,
+                &user_message.id,
+                MEMORY_CAPABILITY,
+                &user_message.content,
+            )?;
+            let ram = buro_hardware::live_ram();
+            let meta = serde_json::json!({
+                "type": "memorySplit",
+                "pendingId": pending.id,
+                "model": model.model.name,
+                "neededBytes": needed,
+                "vramBytes": budget,
+                "ramAvailable": ram.1,
+                "suggestedPercent": fit,
+                "status": "waiting",
+            });
+            let m = store.add_message_with_meta(
+                conversation_id,
+                Role::Notice,
+                "Este modelo não cabe inteiro na placa de vídeo. Posso usar também a memória RAM \
+                 — funciona, mas responde mais devagar.",
+                MessageStatus::Complete,
+                Some(meta),
+            )?;
+            store.set_pending_notice(&pending.id, &m.id)?;
+            Ok(Decision::Asked(Box::new(m)))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_memory_status(state: State<'_, AppState>) -> CmdResult<MemoryStatus> {
+    let settings = state.settings()?;
+    let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
+        .await
+        .unwrap_or_default();
+    let gpus: Vec<GpuStatus> = state
+        .cached_hardware()
+        .map(|h| {
+            h.gpus
+                .iter()
+                .map(|g| GpuStatus {
+                    free: live.iter().find(|l| l.name == g.model).map(|l| l.free),
+                    name: g.model.clone(),
+                    total: g.vram_total.unwrap_or(0),
+                    integrated: g.integrated,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let (ram_total, ram_available) = buro_hardware::live_ram();
+    let loaded = if state.ollama.health_check().await {
+        state.ollama.loaded_models().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(MemoryStatus {
+        vram_total: vram_budget(&state),
+        gpus,
+        ram_total,
+        ram_available,
+        loaded: loaded
+            .into_iter()
+            .map(|m| LoadedSplit {
+                gpu_percent: (m.size_vram * 100)
+                    .checked_div(m.size)
+                    .unwrap_or(0)
+                    .min(100) as u8,
+                chosen_percent: settings.model_gpu_percent.get(&m.name).copied(),
+                size_ram: m.size.saturating_sub(m.size_vram),
+                name: m.name,
+                size: m.size,
+                size_vram: m.size_vram,
+            })
+            .collect(),
+        mode: settings.memory_mode,
+    })
+}
+
+/// Sets (or clears) a model's GPU share and reloads it if it is loaded.
+#[tauri::command]
+pub async fn set_model_gpu_split(
+    state: State<'_, AppState>,
+    model: String,
+    percent: Option<u8>,
+) -> CmdResult<()> {
+    if let Some(p) = percent {
+        if !(5..=100).contains(&p) {
+            return Err(CommandError::invalid(
+                "A porcentagem deve ficar entre 5% e 100%.",
+            ));
+        }
+    }
+    let mut s = state.settings()?;
+    match percent {
+        Some(p) => {
+            s.model_gpu_percent.insert(model.clone(), p);
+        }
+        None => {
+            s.model_gpu_percent.remove(&model);
+        }
+    }
+    state.save_settings(&s)?;
+    // Apply now if loaded: unload, then load with the new split.
+    if state.ollama.health_check().await {
+        let loaded = state.ollama.loaded_models().await.unwrap_or_default();
+        if loaded.iter().any(|m| m.name == model) {
+            state.ollama.unload_model(&model).await?;
+            let num_gpu = match percent {
+                Some(p) => state
+                    .ollama
+                    .layer_count(&model)
+                    .await?
+                    .map(|l| layers_for(p, l)),
+                None => None,
+            };
+            state.ollama.load_model_with(&model, num_gpu).await?;
+        }
+    }
+    state.store()?.audit(
+        "user",
+        "memory.split",
+        Some(&model),
+        "allowed",
+        Some(&format!("{percent:?}")),
+    )?;
+    Ok(())
+}
+
+/// Answer to the "use RAM too?" card: saves the choice and runs the
+/// parked request.
+#[tauri::command]
+pub async fn resolve_memory_split(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pending_id: String,
+    model: String,
+    percent: u8,
+    never_ask: bool,
+) -> CmdResult<()> {
+    if !(5..=100).contains(&percent) {
+        return Err(CommandError::invalid(
+            "A porcentagem deve ficar entre 5% e 100%.",
+        ));
+    }
+    let mut s = state.settings()?;
+    s.model_gpu_percent.insert(model, percent);
+    if never_ask {
+        s.memory_mode = MemoryMode::AllowRam;
+    }
+    state.save_settings(&s)?;
+    let p = state
+        .store()?
+        .take_pending_by_id(&pending_id)?
+        .ok_or_else(|| CommandError::new("not_found", "Esse pedido já foi atendido."))?;
+    let cid = p.conversation_id.clone();
+    if let Some(notice_id) = &p.notice_message_id {
+        let store = state.store()?;
+        if let Ok(mut n) = store.get_message(&cid, notice_id) {
+            let mut meta = n.meta.take().unwrap_or_else(|| serde_json::json!({}));
+            meta["status"] = serde_json::json!("resumed");
+            meta["chosenPercent"] = serde_json::json!(percent);
+            store.set_message_meta(notice_id, &meta)?;
+            if let Ok(updated) = store.get_message(&cid, notice_id) {
+                crate::image::emit_global(&app, &cid, ChatEvent::Notice { message: updated });
+            }
+        }
+    }
+    let user_message = state.store()?.get_message(&cid, &p.user_message_id)?;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager;
+        let state = app2.state::<AppState>();
+        let emit_app = app2.clone();
+        let emit_cid = cid.clone();
+        let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
+        let res = crate::commands::chat::orchestrate(
+            &app2,
+            &state,
+            cid.clone(),
+            user_message,
+            None,
+            &emit,
+        )
+        .await;
+        let status = if res.is_ok() {
+            buro_conversations::PendingStatus::Done
+        } else {
+            buro_conversations::PendingStatus::Failed
+        };
+        let _ = state.store().map(|s| s.set_pending_status(&p.id, status));
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitting_and_layers() {
+        assert_eq!(fitting_percent(10, 20), 100);
+        assert_eq!(fitting_percent(30_000, 22_000), 73);
+        assert_eq!(fitting_percent(0, 0), 100);
+        assert_eq!(layers_for(73, 49), 36);
+        assert_eq!(layers_for(100, 49), 49);
+        assert_eq!(layers_for(5, 10), 1);
+    }
+}

@@ -2,6 +2,19 @@ use serde::{Deserialize, Serialize};
 
 pub const SETTINGS_KEY: &str = "app_settings";
 
+/// What to do when a chat model does not fit in GPU memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum MemoryMode {
+    /// Ask once per model before spilling into system RAM.
+    #[default]
+    Ask,
+    /// Use system RAM when needed, without asking.
+    AllowRam,
+    /// Never use system RAM for model weights.
+    GpuOnly,
+}
+
 /// How much of the internet BURO may use. Off by default (local-first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +64,9 @@ pub struct AppSettings {
     pub internet: InternetAccess,
     /// Local SearXNG instance (JSON enabled), e.g. `http://localhost:8888`.
     pub searxng_url: Option<String>,
+    pub memory_mode: MemoryMode,
+    /// Share (5–100%) of each model kept on the GPU; the rest runs from RAM.
+    pub model_gpu_percent: std::collections::BTreeMap<String, u8>,
 }
 
 pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 2048..=131_072;
@@ -70,6 +86,8 @@ impl Default for AppSettings {
             speech_model: None,
             internet: InternetAccess::Off,
             searxng_url: None,
+            memory_mode: MemoryMode::Ask,
+            model_gpu_percent: std::collections::BTreeMap::new(),
         }
     }
 }

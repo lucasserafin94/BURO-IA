@@ -302,6 +302,105 @@ impl SearchProvider for SearxngProvider {
     }
 }
 
+// ----------------------------------------------------------- query
+
+/// Words of a request that are commands or filler, not what to search.
+const NOT_SEARCH_TERMS: &[&str] = &[
+    "pesquise",
+    "pesquisa",
+    "pesquisar",
+    "procure",
+    "procura",
+    "procurar",
+    "busque",
+    "busca",
+    "buscar",
+    "google",
+    "internet",
+    "web",
+    "na",
+    "no",
+    "nas",
+    "nos",
+    "em",
+    "pra",
+    "para",
+    "mim",
+    "me",
+    "por",
+    "favor",
+    "diga",
+    "fale",
+    "sobre",
+    "quero",
+    "saber",
+    "gostaria",
+    "voce",
+    "vc",
+    "pode",
+    "poderia",
+    "consegue",
+    "ai",
+    "quem",
+    "qual",
+    "quais",
+    "e",
+    "foi",
+    "o",
+    "a",
+    "os",
+    "as",
+    "um",
+    "uma",
+    "que",
+    "search",
+    "for",
+    "please",
+    "tell",
+    "about",
+    "look",
+    "up",
+    "who",
+    "what",
+    "is",
+    "the",
+    "me",
+    "find",
+];
+
+/// Search terms from a request, by rules: commands and filler go, content
+/// words stay ("pesquise quem é o presidente atual do Brasil" → "presidente
+/// atual do Brasil"). Asking a model to rewrite the query made small models
+/// search from their own dated knowledge (a past president's name).
+pub fn search_terms(text: &str) -> String {
+    let fold = |w: &str| -> String {
+        w.to_lowercase()
+            .chars()
+            .map(|c| match c {
+                'á' | 'à' | 'â' | 'ã' => 'a',
+                'é' | 'ê' => 'e',
+                'í' => 'i',
+                'ó' | 'ô' | 'õ' => 'o',
+                'ú' => 'u',
+                'ç' => 'c',
+                other => other,
+            })
+            .collect()
+    };
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '?' | '!' | ',' | ';' | ':' | '"'))
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let kept: Vec<&str> = words
+        .iter()
+        .copied()
+        .filter(|w| !NOT_SEARCH_TERMS.contains(&fold(w).as_str()))
+        .collect();
+    let q = if kept.is_empty() { words } else { kept }.join(" ");
+    q.chars().take(200).collect()
+}
+
 // ----------------------------------------------------------- page fetch
 
 /// Only http(s) URLs to public hosts. Loopback and private ranges are
@@ -419,6 +518,23 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn search_terms_keep_the_content() {
+        assert_eq!(
+            search_terms("pesquise quem é o presidente atual do Brasil"),
+            "presidente atual do Brasil"
+        );
+        assert_eq!(
+            search_terms("Qual a previsão do tempo em São Paulo amanhã?"),
+            "previsão do tempo São Paulo amanhã"
+        );
+        assert_eq!(
+            search_terms("procure na internet o preço do bitcoin hoje"),
+            "preço do bitcoin hoje"
+        );
+        assert_eq!(search_terms("quem é?"), "quem é");
+    }
 
     #[test]
     fn strips_search_highlights() {

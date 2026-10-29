@@ -195,7 +195,8 @@ impl Cdp {
 
 /// A running BURO browser window.
 pub struct BrowserSession {
-    child: tokio::process::Child,
+    /// None when reconnected to a browser left open by an earlier run.
+    child: Option<tokio::process::Child>,
     cdp: Cdp,
     pub visible: bool,
 }
@@ -273,6 +274,18 @@ impl BrowserSession {
         let exe = find_browser().ok_or(BrowserError::NotFound)?;
         std::fs::create_dir_all(profile_dir).map_err(|e| BrowserError::Launch(e.to_string()))?;
         let port_file = profile_dir.join("DevToolsActivePort");
+        // A browser left running on this profile (BURO was closed or
+        // crashed) keeps the profile locked: a new launch would only hand
+        // the request to it and never open a control port. Reconnect.
+        if let Some(port) = live_port(&port_file).await {
+            match Self::attach(port, None, visible).await {
+                Ok(s) => {
+                    tracing::info!(port, "reconnected to the BURO browser left open");
+                    return Ok(s);
+                }
+                Err(e) => tracing::warn!(error = %e, "could not reuse the open BURO browser"),
+            }
+        }
         let _ = std::fs::remove_file(&port_file);
         let mut cmd = tokio::process::Command::new(&exe);
         cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -314,8 +327,22 @@ impl BrowserSession {
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         };
-        let http = reqwest::Client::new();
+        Self::attach(port, Some(child), visible).await
+    }
+
+    /// Connects to the browser listening on `port` and prepares its tab.
+    async fn attach(
+        port: u16,
+        child: Option<tokio::process::Child>,
+        visible: bool,
+    ) -> BrowserResult<Self> {
+        let started = Instant::now();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| BrowserError::Launch(e.to_string()))?;
         let list_url = format!("http://127.0.0.1:{port}/json/list");
+        let mut opened_tab = false;
         let ws_url = loop {
             let targets: Vec<Value> = match http.get(&list_url).send().await {
                 Ok(r) => r.json().await.unwrap_or_default(),
@@ -327,6 +354,14 @@ impl BrowserSession {
                 .and_then(|t| t.get("webSocketDebuggerUrl").and_then(Value::as_str))
             {
                 break u.to_string();
+            }
+            // A browser left open may have no tab left: open one.
+            if child.is_none() && !opened_tab {
+                opened_tab = true;
+                let _ = http
+                    .put(format!("http://127.0.0.1:{port}/json/new?about:blank"))
+                    .send()
+                    .await;
             }
             if started.elapsed() > LAUNCH_TIMEOUT {
                 return Err(BrowserError::Launch("nenhuma aba encontrada".into()));
@@ -350,7 +385,11 @@ impl BrowserSession {
     }
 
     pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None)) && self.cdp.alive.load(Ordering::SeqCst)
+        let process_ok = match self.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => true,
+        };
+        process_ok && self.cdp.alive.load(Ordering::SeqCst)
     }
 
     async fn eval(&self, expr: &str) -> BrowserResult<Value> {
@@ -703,9 +742,27 @@ impl BrowserSession {
 
     pub async fn close(mut self) {
         let _ = self.cdp.call("Browser.close", json!({})).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
-        let _ = self.child.kill().await;
+        if let Some(mut child) = self.child.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            let _ = child.kill().await;
+        }
     }
+}
+
+/// The DevTools port of a browser still running on this profile, if any.
+async fn live_port(port_file: &Path) -> Option<u16> {
+    let s = std::fs::read_to_string(port_file).ok()?;
+    let port = s.lines().next()?.trim().parse::<u16>().ok()?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1500))
+        .build()
+        .ok()?;
+    let r = http
+        .get(format!("http://127.0.0.1:{port}/json/version"))
+        .send()
+        .await
+        .ok()?;
+    r.status().is_success().then_some(port)
 }
 
 fn decode_base64(s: &str) -> Option<Vec<u8>> {
@@ -829,6 +886,21 @@ mod tests {
     }
 
     /// Real run: `cargo test -p buro-browser -- --ignored --nocapture`.
+    /// After a crash the browser stays open on the BURO profile; the next
+    /// launch must reconnect to it instead of failing.
+    #[tokio::test]
+    #[ignore]
+    async fn real_reconnects_after_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = BrowserSession::launch(dir.path(), false).await.unwrap();
+        std::mem::forget(first); // like a crash: nothing closes the browser
+        let s = BrowserSession::launch(dir.path(), false).await.unwrap();
+        assert!(s.child.is_none(), "reconnected, not relaunched");
+        s.navigate("https://example.com").await.unwrap();
+        assert!(s.snapshot().await.unwrap().title.contains("Example"));
+        s.close().await;
+    }
+
     #[tokio::test]
     #[ignore]
     async fn real_missing_domain() {

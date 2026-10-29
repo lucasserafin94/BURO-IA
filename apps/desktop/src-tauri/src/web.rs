@@ -1,16 +1,10 @@
-//! Web research step of the chat pipeline: turns the request into a short
-//! query, searches the allowed providers and, with full access, reads the
+//! Web research step of the chat pipeline: takes the search terms from the
+//! request, searches the allowed providers and, with full access, reads the
 //! top pages. The result is injected as clearly delimited, untrusted data.
 
-use crate::commands::chat::{resolve_model, strip_thinking};
 use crate::settings::{AppSettings, InternetAccess};
-use crate::state::AppState;
-use buro_core::Capability;
-use buro_runtime::{ChatMessage, ChatRequest, ChatRole};
 use buro_web::{fetch_page_text, SearchProvider, SearchResult, SearxngProvider, WikipediaProvider};
 use serde::Serialize;
-use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 
 const MAX_RESULTS: usize = 5;
 const PAGES_TO_READ: usize = 3;
@@ -34,59 +28,6 @@ pub struct Research {
     pub errors: Vec<String>,
 }
 
-/// Asks the chat model for a short search query; falls back to the text.
-async fn search_query(state: &AppState, settings: &AppSettings, text: &str) -> String {
-    let fallback: String = text.chars().take(200).collect();
-    let installed = state.installed_models().await;
-    let Some(model) = resolve_model(state, Capability::Chat, settings, None, &installed) else {
-        return fallback;
-    };
-    let Ok(adapter) = state.adapter(model.runtime) else {
-        return fallback;
-    };
-    let (num_ctx, num_gpu) =
-        crate::commands::chat::aux_options(state, settings, &model.model.name).await;
-    let req = ChatRequest {
-        model: model.model.name,
-        messages: vec![
-            ChatMessage {
-                role: ChatRole::System,
-                content: "Convert the user's message into a short web search query (2 to 8 \
-                          words) in the language most likely to find good results. Reply with \
-                          the query only, no quotes."
-                    .into(),
-            },
-            ChatMessage {
-                role: ChatRole::User,
-                content: text.to_string(),
-            },
-        ],
-        temperature: Some(0.0),
-        num_ctx,
-        think: Some(false),
-        images: Vec::new(),
-        num_gpu,
-    };
-    let fut = adapter.chat_stream(req, &|_| {}, CancellationToken::new());
-    match tokio::time::timeout(Duration::from_secs(20), fut).await {
-        Ok(Ok(o)) => {
-            let q = strip_thinking(&o.content)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .to_string();
-            if q.is_empty() || q.len() > 200 {
-                fallback
-            } else {
-                q
-            }
-        }
-        _ => fallback,
-    }
-}
-
 pub fn providers(settings: &AppSettings) -> Vec<Box<dyn SearchProvider>> {
     let mut v: Vec<Box<dyn SearchProvider>> = Vec::new();
     if let Some(url) = settings
@@ -104,13 +45,13 @@ pub fn providers(settings: &AppSettings) -> Vec<Box<dyn SearchProvider>> {
 }
 
 pub async fn research(
-    state: &AppState,
     settings: &AppSettings,
     text: &str,
     on_status: &(dyn Fn(&str) + Send + Sync),
 ) -> Research {
-    on_status("Preparando a pesquisa");
-    let query = search_query(state, settings, text).await;
+    // By rules, not by the model: small models rewrote queries from their
+    // own dated knowledge. This also saves a model call.
+    let query = buro_web::search_terms(text);
     on_status("Pesquisando na web");
     let mut results: Vec<SearchResult> = Vec::new();
     let mut errors = Vec::new();

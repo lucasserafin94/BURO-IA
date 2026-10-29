@@ -203,6 +203,50 @@ pub fn system_prompt_for(internet: bool, message: &str) -> String {
     )
 }
 
+/// "Hoje é quarta-feira, 29 de outubro de 2026." / "Agora são 19:42."
+pub fn clock_answer<Tz: chrono::TimeZone>(
+    q: buro_capability_router::ClockQuestion,
+    now: chrono::DateTime<Tz>,
+) -> String {
+    use chrono::{Datelike, Timelike};
+    const DAYS: [&str; 7] = [
+        "segunda-feira",
+        "terça-feira",
+        "quarta-feira",
+        "quinta-feira",
+        "sexta-feira",
+        "sábado",
+        "domingo",
+    ];
+    const MONTHS: [&str; 12] = [
+        "janeiro",
+        "fevereiro",
+        "março",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ];
+    let day = DAYS[now.weekday().num_days_from_monday() as usize];
+    let month = MONTHS[now.month0() as usize];
+    match q {
+        buro_capability_router::ClockQuestion::Date => {
+            format!("Hoje é {day}, {} de {month} de {}.", now.day(), now.year())
+        }
+        buro_capability_router::ClockQuestion::Time => format!(
+            "Agora são {:02}:{:02} ({day}, {} de {month}).",
+            now.hour(),
+            now.minute(),
+            now.day()
+        ),
+    }
+}
+
 /// Builds the prompt history: newest messages that fit `token_budget`, with
 /// reasoning blocks removed, in chronological order. The newest message is
 /// always included.
@@ -673,6 +717,17 @@ pub async fn orchestrate(
         send(ChatEvent::Notice { message: m });
         return Ok(());
     }
+    // "Que dia é hoje?" has an exact answer: the clock, not the model.
+    if let Some(q) = buro_capability_router::clock_question(&text).filter(|_| files.is_empty()) {
+        let m = state.store()?.add_message(
+            &conversation_id,
+            Role::Notice,
+            &clock_answer(q, chrono::Local::now()),
+            MessageStatus::Complete,
+        )?;
+        send(ChatEvent::Notice { message: m });
+        return Ok(());
+    }
     // "Abra o app NVIDIA": installed programs open from the Start menu by
     // rules. Known sites ("abra o youtube") stay with the browser unless the
     // user said "app"; unknown names fall through to the agent.
@@ -998,7 +1053,7 @@ pub async fn orchestrate(
                 total: None,
             })
         };
-        let r = crate::web::research(state, &settings, &text, &status).await;
+        let r = crate::web::research(&settings, &text, &status).await;
         if let Ok(store) = state.store() {
             let _ = store.audit(
                 "agent",
@@ -1447,6 +1502,20 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn clock_answers_in_portuguese() {
+        use chrono::TimeZone;
+        let t = chrono::Utc.with_ymd_and_hms(2026, 10, 29, 9, 5, 0).unwrap();
+        assert_eq!(
+            clock_answer(buro_capability_router::ClockQuestion::Date, t),
+            "Hoje é quinta-feira, 29 de outubro de 2026."
+        );
+        assert_eq!(
+            clock_answer(buro_capability_router::ClockQuestion::Time, t),
+            "Agora são 09:05 (quinta-feira, 29 de outubro)."
+        );
+    }
 
     fn rm(name: &str) -> RuntimeModel {
         RuntimeModel {

@@ -28,8 +28,19 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Tarefas e lembretes agendados, criados no chat ou na tela Tarefas.
 - Telegram: bot pessoal com pareamento, aprovações por botões e mídia.
 - Navegador do BURO controlado pelo agente e painel Navegador ao vivo.
+- Abrir programas instalados pelo nome ("abra o app NVIDIA"), pelo Menu Iniciar.
+- Instalação do Ollama com um clique no Windows, com conferência da assinatura digital.
+- Testes reais da janela do app (BURO_DATA_DIR + DevTools), com modelos de 3B e 27B.
 
 ### Corrigido (estabilidade)
+- Pedido com imagem anexada instalava o modelo de visão em loop (Visão não constava como implementada); pedidos retomados nunca instalam de novo.
+- Respostas inventadas: site que não abriu, links falsos, "criei o site"; quando todas as ferramentas do agente falham, a resposta é a falha real.
+- Prompt curto com blocos só quando a mensagem precisa: modelos de 3B pararam de narrar ações e colar HTML em respostas comuns.
+- Pedidos vagos ("quero que você crie") recebem uma pergunta com exemplos.
+- Links sem http (www…, dominio.com) chegam à skill de página; falha de site explica o motivo (endereço não existe, fora do ar).
+- "abra o youtube" respeita a internet desligada.
+- Pastas ditas pelo nome ("Documentos") chegam à pasta real do sistema, inclusive no OneDrive.
+- Modelo de chat fica carregado por 30 min (antes 5): sem recarregar 20 GB após uma pausa curta.
 - Chamadas auxiliares (pesquisa, prompt de imagem) recarregavam o modelo inteiro; agora usam as mesmas opções do chat.
 - Prompt de sistema reescrito para modelos pequenos; sem citações inventadas; limites honestos.
 

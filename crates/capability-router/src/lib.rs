@@ -558,6 +558,53 @@ pub fn asks_about_assistant(message: &str) -> bool {
     any(&t, ABOUT_ASSISTANT)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockQuestion {
+    Date,
+    Time,
+}
+
+/// "Que dia é hoje?", "que horas são?": short questions the app answers
+/// exactly (small models answer with their training cutoff instead).
+pub fn clock_question(message: &str) -> Option<ClockQuestion> {
+    let t = normalize(message).replace(['?', '!', ',', '.'], " ");
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.is_empty() || words.len() > 7 {
+        return None;
+    }
+    let t = format!(" {} ", words.join(" "));
+    const TIME: &[&str] = &[
+        " que horas sao ",
+        " que hora e ",
+        " qual o horario ",
+        " qual e o horario ",
+        " what time is it ",
+    ];
+    const DATE: &[&str] = &[
+        " que dia e hoje ",
+        " qual dia e hoje ",
+        " que dia e hj ",
+        " qual a data de hoje ",
+        " qual e a data de hoje ",
+        " que data e hoje ",
+        " qual a data ",
+        " data de hoje ",
+        " hoje e que dia ",
+        " what day is it ",
+        " what day is today ",
+        " what is the date ",
+        " whats the date ",
+    ];
+    let only = |pats: &[&str]| pats.iter().any(|p| t.ends_with(p));
+    if only(TIME) {
+        Some(ClockQuestion::Time)
+    } else if only(DATE) {
+        Some(ClockQuestion::Date)
+    } else {
+        None
+    }
+}
+
 /// Plan for an intent decided elsewhere (e.g. by the model arbiter).
 pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> ExecutionPlan {
     let input = RouterInput {
@@ -602,6 +649,26 @@ mod tests {
 
     fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
         caps.iter().copied().collect()
+    }
+
+    #[test]
+    fn clock_questions() {
+        assert_eq!(clock_question("que dia é hoje?"), Some(ClockQuestion::Date));
+        assert_eq!(clock_question("Que horas são?"), Some(ClockQuestion::Time));
+        assert_eq!(
+            clock_question("buro, qual a data de hoje?"),
+            Some(ClockQuestion::Date)
+        );
+        assert_eq!(
+            clock_question("what time is it?"),
+            Some(ClockQuestion::Time)
+        );
+        assert_eq!(clock_question("que dia é hoje o jogo do Brasil?"), None);
+        assert_eq!(clock_question("que dia é hoje o jogo?"), None);
+        assert_eq!(
+            clock_question("me explique como funciona o calendário"),
+            None
+        );
     }
 
     #[test]

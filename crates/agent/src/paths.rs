@@ -26,14 +26,14 @@ pub fn resolve(input: &str, home: &Path) -> Result<PathBuf, PathError> {
         .strip_prefix("~/")
         .or_else(|| input.strip_prefix("~\\"))
     {
-        home.join(rest)
+        let rest = Path::new(rest);
+        known_folder_path(rest, home).unwrap_or_else(|| home.join(rest))
     } else {
         let p = PathBuf::from(input);
         if p.is_absolute() {
             // "C:\Users\ana\Documentos" from a model that guessed the name.
-            p.strip_prefix(home)
-                .ok()
-                .and_then(|rel| known_folder_path(rel, home))
+            relative_to(&p, home)
+                .and_then(|rel| known_folder_path(&rel, home))
                 .unwrap_or(p)
         } else {
             known_folder_path(&p, home).unwrap_or_else(|| home.join(p))
@@ -78,6 +78,26 @@ fn known_folder(name: &str) -> Option<PathBuf> {
         "videos" | "video" => dirs::video_dir(),
         _ => None,
     }
+}
+
+/// `p` relative to `home`, ignoring case on Windows ("C:\Users\Ana\x").
+fn relative_to(p: &Path, home: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = p.strip_prefix(home) {
+        return Some(rel.to_path_buf());
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let h: Vec<_> = home.components().collect();
+    let c: Vec<_> = p.components().collect();
+    let same = |a: &Component, b: &Component| {
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    };
+    if c.len() < h.len() || !h.iter().zip(&c).all(|(a, b)| same(a, b)) {
+        return None;
+    }
+    Some(c[h.len()..].iter().map(|x| x.as_os_str()).collect())
 }
 
 /// "Documentos/notas.txt" → the real Documents folder (Windows may move it
@@ -213,6 +233,7 @@ mod known_folder_tests {
             return;
         };
         if !docs.starts_with(&home) || home.join("Documentos").exists() {
+            eprintln!("skipped: Documents is outside home or Documentos exists");
             return;
         }
         assert_eq!(resolve("Documentos", &home).unwrap(), docs);
@@ -222,6 +243,12 @@ mod known_folder_tests {
         );
         assert_eq!(
             resolve(&home.join("Documentos").display().to_string(), &home).unwrap(),
+            docs
+        );
+        assert_eq!(resolve("~/Documentos", &home).unwrap(), docs);
+        let upper = home.display().to_string().to_uppercase();
+        assert_eq!(
+            resolve(&format!(r"{upper}\Documentos"), &home).unwrap(),
             docs
         );
         assert_eq!(known_folder("Área de Trabalho"), dirs::desktop_dir());

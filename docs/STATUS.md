@@ -92,7 +92,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 
 | Suite | Resultado |
 |---|---|
-| `cargo test --workspace --lib --tests` | 182 passaram (+ testes reais `--ignored`: navegador, YouTube) |
+| `cargo test --workspace --lib --tests` | 192 passaram (+ testes reais `--ignored`: navegador, YouTube, navegador após travamento, Menu Iniciar) |
 | `cargo clippy -D warnings`, `cargo fmt --check` | ok |
 | Vitest | 21 passaram |
 | ESLint, tsc, Prettier | ok |
@@ -100,11 +100,16 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |
 | Real: instalação stable-diffusion.cpp | ok (Vulkan, detecta a RTX 5090) |
 | Real: geração de imagem | ver seção abaixo |
+| **Real, na janela do app** (DevTools do WebView2 + `BURO_DATA_DIR`) | 25 pedidos reais digitados no chat: conversa, conta, código, tradução, revisão, e-mail, memória, lembretes, tarefas, pedido vago, data, avisos de internet, pasta Documentos (OneDrive), imagem anexada, geração de imagem, página real, site inexistente, YouTube, pesquisa |
+| — Llama 3.2 3B, internet desligada | 21/21 (limite do modelo: erra fatos que não sabe, com aviso de que pode estar desatualizado) |
+| — Qwen 3.8 27B, internet desligada | 21/21, respostas em 1–8 s |
+| — Imagem anexada (visão) | descrição correta em 7 s, sem loop de instalação |
 
 ## Problemas conhecidos / limitações reais
 
-- ⚠️ Fluxos completos dentro da janela do app (skills, tarefas, painel do navegador, Telegram) foram validados por partes (motores e prompts reais), não por E2E automatizado da janela.
-- ⚠️ Sem E2E automatizado da janela (WebDriver).
+- ⚠️ Os testes da janela são um roteiro local (DevTools do WebView2), ainda fora do CI. Telegram não foi testado com um bot real.
+- ⚠️ Pesquisa: Wikipedia (e o SearXNG do usuário) não traz notícias do dia; sem SearXNG, perguntas sobre fatos muito recentes podem ficar sem resposta (o modelo diz que os resultados não respondem). Buscadores que proíbem uso automatizado não são usados.
+- ⚠️ Modelos de 3B: seguem o fluxo (skills, tarefas, avisos são por regras), mas erram fatos e revisões de texto mais difíceis.
 - ⚠️ O microfone depende da permissão do WebView: no Windows o WebView2 pede autorização; no Linux (WebKitGTK) pode ser negado sem aviso.
 - ⚠️ macOS: não há binário oficial do whisper.cpp; é usado um `whisper-cli` no PATH (`brew install whisper-cpp`).
 - Transcrição na CPU (build oficial sem GPU); suficiente para ditado, lenta para áudios muito longos.

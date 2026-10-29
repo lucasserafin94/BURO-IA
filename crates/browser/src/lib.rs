@@ -33,6 +33,10 @@ pub enum BrowserError {
     Protocol(String),
     #[error("elemento [{0}] não encontrado; leia a página de novo")]
     NoElement(u32),
+    /// The site asked to prove a person is there (CAPTCHA). BURO never
+    /// solves these; the user can, in the visible BURO browser.
+    #[error("{0} pediu uma verificação de que você não é um robô (muitos acessos seguidos desta rede). Abra o painel Navegador, resolva a verificação na janela do navegador do BURO e peça de novo")]
+    HumanCheck(String),
 }
 
 pub type BrowserResult<T> = Result<T, BrowserError>;
@@ -286,8 +290,22 @@ impl BrowserSession {
                 Err(e) => tracing::warn!(error = %e, "could not reuse the open BURO browser"),
             }
         }
+        match Self::spawn(&exe, profile_dir, visible).await {
+            Err(BrowserError::Launch(m)) if m == HANDED_OFF => {
+                // A browser on this profile lost its control file and still
+                // holds the profile: close only BURO's own browser, retry once.
+                tracing::warn!("BURO browser profile is held by a stale browser; restarting it");
+                close_profile_browsers(profile_dir).await;
+                Self::spawn(&exe, profile_dir, visible).await
+            }
+            other => other,
+        }
+    }
+
+    async fn spawn(exe: &Path, profile_dir: &Path, visible: bool) -> BrowserResult<Self> {
+        let port_file = profile_dir.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
-        let mut cmd = tokio::process::Command::new(&exe);
+        let mut cmd = tokio::process::Command::new(exe);
         cmd.arg(format!("--user-data-dir={}", profile_dir.display()))
             // Port 0: the OS picks a free port; DevTools listens on 127.0.0.1 only.
             .arg("--remote-debugging-port=0")
@@ -308,7 +326,7 @@ impl BrowserSession {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| BrowserError::Launch(e.to_string()))?;
 
@@ -319,6 +337,11 @@ impl BrowserSession {
                 if let Some(p) = s.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
                     break p;
                 }
+            }
+            // The process ended at once: it handed the request to a browser
+            // already running on this profile.
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Err(BrowserError::Launch(HANDED_OFF.into()));
             }
             if started.elapsed() > LAUNCH_TIMEOUT {
                 return Err(BrowserError::Launch(
@@ -437,6 +460,28 @@ impl BrowserSession {
         }
         self.wait_loaded().await;
         self.decline_cookies().await;
+        self.check_human_verification().await
+    }
+
+    /// Google's "unusual traffic" page and similar bot checks.
+    async fn check_human_verification(&self) -> BrowserResult<()> {
+        const JS: &str = r#"(() => {
+          const t = ((document.body && document.body.innerText) || '').slice(0, 3000).toLowerCase();
+          const check = /google\.[a-z.]+\/sorry\//.test(location.href)
+            || /tráfego incomum|unusual traffic|não é um robô|not a robot|verify you are human/.test(t);
+          return JSON.stringify({ u: location.href, c: check });
+        })()"#;
+        let v = self.eval(JS).await.unwrap_or(Value::Null);
+        let parsed: Value = serde_json::from_str(v.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+        if parsed.get("c").and_then(Value::as_bool) == Some(true) {
+            let url = parsed.get("u").and_then(Value::as_str).unwrap_or_default();
+            let site = if url.contains("youtube") || url.contains("google.") {
+                "O Google/YouTube"
+            } else {
+                "O site"
+            };
+            return Err(BrowserError::HumanCheck(site.into()));
+        }
         Ok(())
     }
 
@@ -749,6 +794,39 @@ impl BrowserSession {
     }
 }
 
+const HANDED_OFF: &str = "o navegador do BURO já estava aberto e não respondeu";
+
+/// Ends the browsers running on BURO's own profile (and nothing else: the
+/// profile path is unique to BURO), so the profile can be opened again.
+async fn close_profile_browsers(profile_dir: &Path) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"name='msedge.exe' or name='chrome.exe'\" | \n             Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:BURO_PROFILE) } | \n             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
+        ]);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("pkill");
+        c.arg("-f").arg(profile_dir);
+        c
+    };
+    let _ = cmd
+        .env("BURO_PROFILE", profile_dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    // Give the profile lock a moment to be released.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+}
+
 /// The DevTools port of a browser still running on this profile, if any.
 async fn live_port(port_file: &Path) -> Option<u16> {
     let s = std::fs::read_to_string(port_file).ok()?;
@@ -886,6 +964,21 @@ mod tests {
     }
 
     /// Real run: `cargo test -p buro-browser -- --ignored --nocapture`.
+    /// Worst case: the stale browser also lost its control file. BURO closes
+    /// its own stale browser and opens a new one.
+    #[tokio::test]
+    #[ignore]
+    async fn real_recovers_from_stale_browser_without_port_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = BrowserSession::launch(dir.path(), false).await.unwrap();
+        std::mem::forget(first);
+        std::fs::remove_file(dir.path().join("DevToolsActivePort")).unwrap();
+        let s = BrowserSession::launch(dir.path(), false).await.unwrap();
+        s.navigate("https://example.com").await.unwrap();
+        assert!(s.snapshot().await.unwrap().title.contains("Example"));
+        s.close().await;
+    }
+
     /// After a crash the browser stays open on the BURO profile; the next
     /// launch must reconnect to it instead of failing.
     #[tokio::test]

@@ -145,8 +145,13 @@ pub fn system_prompt_for(internet: bool) -> String {
     format!(
         "Você é o BURO, um assistente de IA que roda localmente no computador do usuário. \
          Responda no mesmo idioma do usuário, de forma clara e útil, usando Markdown quando \
-         ajudar e blocos de código com a linguagem indicada. Você não tem acesso aos arquivos \
-         do usuário. {web} Data de hoje: {}.",
+         ajudar e blocos de código com a linguagem indicada. \
+         O BURO é um sistema com vários modelos especializados que ele escolhe e instala \
+         sozinho: ele CRIA IMAGENS, transcreve voz, lê arquivos anexados (texto, código, PDF), \
+         entende imagens anexadas e pesquisa na web quando a internet está ligada. Nunca diga \
+         que não consegue criar imagens: quando o usuário pede uma imagem, o BURO a gera \
+         automaticamente com o modelo de imagem. Você não tem acesso aos arquivos do usuário \
+         além dos anexados. {web} Data de hoje: {}.",
         chrono::Local::now().format("%Y-%m-%d")
     )
 }
@@ -719,7 +724,14 @@ pub async fn orchestrate(
     }
 
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
-    let system = system_prompt_for(internet_on);
+    let mut system = system_prompt_for(internet_on);
+    // Tell the model what is happening in the background (installs and
+    // requests waiting for them) so it can answer naturally about it.
+    let activity = state.background_activity();
+    if !activity.is_empty() {
+        system.push_str("\n\nAgora, em segundo plano: ");
+        system.push_str(&activity);
+    }
 
     // Files: documents become quoted context, images go to the vision
     // model, audio is transcribed locally.

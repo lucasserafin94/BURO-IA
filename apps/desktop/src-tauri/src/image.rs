@@ -359,6 +359,11 @@ pub async fn run_image_generation(
         .join("assets")
         .join(conversation_id)
         .join(format!("{}.png", uuid::Uuid::new_v4()));
+    let gpu_name = state
+        .cached_hardware()
+        .and_then(|h| h.best_gpu().map(|g| g.model.clone()));
+    let device = buro_image::pick_device(&state.image.list_devices().await, gpu_name.as_deref());
+    tracing::info!(?device, "image generation device");
     let req = GenerateRequest {
         prompt: prompt.clone(),
         negative_prompt: None,
@@ -366,6 +371,7 @@ pub async fn run_image_generation(
         height: None,
         seed: random_seed(),
         offload_to_cpu: offload,
+        device,
     };
     progress("Carregando o modelo de imagem", None, None);
     let on_step = |cur: u32, total: u32| progress("Gerando imagem", Some(cur), Some(total));
@@ -496,6 +502,17 @@ pub async fn resume_pending(app: AppHandle) {
                         emit_global(&app, &cid, ChatEvent::Notice { message: updated });
                     }
                 }
+            }
+        }
+        // Tell the user in the conversation before starting.
+        if let Ok(store) = state.store() {
+            if let Ok(m) = store.add_message(
+                &cid,
+                Role::Notice,
+                "Pronto! O modelo de imagem terminou de instalar. **Criando sua imagem agora…**",
+                MessageStatus::Complete,
+            ) {
+                emit_global(&app, &cid, ChatEvent::Notice { message: m });
             }
         }
         let plan = buro_capability_router::plan(&buro_capability_router::RouterInput {

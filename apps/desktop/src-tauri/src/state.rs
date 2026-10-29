@@ -204,6 +204,40 @@ impl AppState {
         out
     }
 
+    /// Short description of installs in progress, for the chat model.
+    pub fn background_activity(&self) -> String {
+        let active: Vec<String> = self
+            .downloads
+            .list()
+            .into_iter()
+            .filter(|d| !d.status.is_terminal())
+            .map(|d| {
+                let name = self
+                    .registry
+                    .read()
+                    .ok()
+                    .and_then(|r| {
+                        r.match_install_ref(&d.model_ref)
+                            .map(|(m, _)| m.name.clone())
+                    })
+                    .unwrap_or_else(|| d.model_ref.clone());
+                let pct = (d.completed_bytes * 100)
+                    .checked_div(d.total_bytes)
+                    .unwrap_or(0);
+                format!("instalando o modelo {name} ({pct}% concluído)")
+            })
+            .collect();
+        if active.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{}. Pedidos que dependem dele (por exemplo, uma imagem pedida pelo usuário) serão \
+             feitos automaticamente assim que a instalação terminar; o usuário pode continuar \
+             conversando normalmente enquanto isso.",
+            active.join("; ")
+        )
+    }
+
     /// Image models whose files are present and verified, reported with
     /// their install reference (`sdcpp:<model>/<variant>`) as the name.
     pub fn installed_image_models(&self) -> Vec<RuntimeModel> {

@@ -133,6 +133,45 @@ fn flag_for(role: &str) -> Option<&'static str> {
     })
 }
 
+/// Parses `name<TAB>description` lines of `sd-cli --list-devices`.
+pub fn parse_devices(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let (name, desc) = l.split_once('\t')?;
+            let name = name.trim();
+            let ok = !name.is_empty() && !name.contains(' ') && !name.contains(':');
+            ok.then(|| (name.to_string(), desc.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Picks the device for the dedicated GPU: the one whose description
+/// matches the profiled GPU name, else the first GPU that is not an
+/// integrated Intel/AMD adapter. `None` means CPU / let sd-cli decide.
+pub fn pick_device(devices: &[(String, String)], gpu_name: Option<&str>) -> Option<String> {
+    let gpus: Vec<&(String, String)> = devices
+        .iter()
+        .filter(|(n, _)| !n.eq_ignore_ascii_case("cpu"))
+        .collect();
+    if let Some(name) = gpu_name.map(str::to_ascii_lowercase) {
+        if let Some((n, _)) = gpus.iter().find(|(_, d)| {
+            d.to_ascii_lowercase().contains(&name) || name.contains(&d.to_ascii_lowercase())
+        }) {
+            return Some(n.clone());
+        }
+    }
+    let integrated = |d: &str| {
+        let d = d.to_ascii_lowercase();
+        d == "intel(r) graphics"
+            || d.contains("uhd")
+            || d.contains("iris")
+            || d.contains("radeon(tm) graphics")
+    };
+    gpus.iter()
+        .find(|(_, d)| !integrated(d))
+        .map(|(n, _)| n.clone())
+}
+
 /// Extracts `current/total` from an `sd-cli` progress bar line such as
 /// `  |=====>     | 3/8 - 1.20s/it`.
 pub fn parse_progress(line: &str) -> Option<(u32, u32)> {
@@ -156,6 +195,10 @@ pub struct GenerateRequest {
     pub seed: i64,
     /// Keep weights in RAM and stream them to VRAM (low-VRAM machines).
     pub offload_to_cpu: bool,
+    /// Backend device to run on (e.g. `Vulkan0`). `None` lets sd-cli pick,
+    /// which on laptops can be the integrated GPU (it reports more
+    /// "free" shared memory).
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -362,6 +405,29 @@ impl SdCppEngine {
         Ok(())
     }
 
+    /// Devices reported by `sd-cli --list-devices` as (name, description).
+    pub async fn list_devices(&self) -> Vec<(String, String)> {
+        let Some(bin) = self.binary() else {
+            return Vec::new();
+        };
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.arg("--list-devices")
+            .current_dir(bin.parent().unwrap_or(Path::new(".")))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+            Ok(Ok(out)) => parse_devices(&String::from_utf8_lossy(&out.stdout)),
+            _ => Vec::new(),
+        }
+    }
+
     /// Builds the `sd-cli` argument list (exposed for tests).
     pub fn build_args(
         &self,
@@ -408,6 +474,10 @@ impl SdCppEngine {
         }
         if req.offload_to_cpu {
             args.push("--offload-to-cpu".into());
+        }
+        if let Some(d) = &req.device {
+            args.push("--backend".into());
+            args.push(d.clone());
         }
         args.extend(spec.extra_args.iter().cloned());
         Ok(args)
@@ -641,6 +711,7 @@ mod tests {
             height: Some(768),
             seed: 7,
             offload_to_cpu: true,
+            device: None,
         };
         let args = e
             .build_args(Path::new("/m"), &spec(), &req, Path::new("/out.png"))
@@ -652,6 +723,22 @@ mod tests {
         assert!(joined.contains("-W 1024 -H 768 -s 7"));
         assert!(joined.contains("--sampling-method euler"));
         assert!(joined.ends_with("--offload-to-cpu --clip-on-cpu"));
+    }
+
+    #[test]
+    fn picks_dedicated_gpu_over_integrated() {
+        let out = "Vulkan0\tNVIDIA GeForce RTX 5090 Laptop GPU\nVulkan1\tIntel(R) Graphics\nCPU\tIntel(R) Core(TM) Ultra 9 290HX Plus\n";
+        let devs = parse_devices(out);
+        assert_eq!(devs.len(), 3);
+        assert_eq!(
+            pick_device(&devs, Some("NVIDIA GeForce RTX 5090 Laptop GPU")).as_deref(),
+            Some("Vulkan0")
+        );
+        // Order reversed and no profile name: still skips the iGPU.
+        let rev = vec![devs[1].clone(), devs[0].clone(), devs[2].clone()];
+        assert_eq!(pick_device(&rev, None).as_deref(), Some("Vulkan0"));
+        assert_eq!(pick_device(&[devs[2].clone()], None), None);
+        assert!(parse_devices("load_backend: loaded Vulkan backend from x").is_empty());
     }
 
     #[test]

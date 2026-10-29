@@ -393,6 +393,7 @@ name = "buro-agent"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "buro-permissions",
  "buro-runtime",
  "buro-web",

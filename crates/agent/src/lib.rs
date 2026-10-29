@@ -74,6 +74,8 @@ pub enum AgentEvent {
         ok: bool,
         summary: String,
         detail: String,
+        /// Files the step produced (screenshots).
+        images: Vec<String>,
     },
     ApprovalRequired(ApprovalRequest),
     ApprovalResolved {
@@ -96,6 +98,8 @@ pub struct StepRecord {
     pub ok: bool,
     pub detail: String,
     pub decision: String,
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,10 +180,15 @@ pub async fn run_agent(
             content: out.content.clone(),
             tool_calls: out.tool_calls.clone(),
             tool_name: None,
+            images: Vec::new(),
         });
         for call in out.tool_calls {
             let record = run_call(&ctx, &call, &cancel).await;
-            messages.push(AgentMessage::tool_result(&call.name, record.1));
+            let mut result = AgentMessage::tool_result(&call.name, record.1);
+            if ctx.tool_ctx.vision {
+                result.images = images_for_model(&record.0.images);
+            }
+            messages.push(result);
             steps.push(record.0);
         }
     }
@@ -201,24 +210,30 @@ async fn run_call(
 ) -> (StepRecord, String) {
     let step_id = uuid::Uuid::new_v4().to_string();
     let emit = ctx.on_event;
-    let finish = |ok: bool, summary: String, content: String, decision: &str| {
-        emit(AgentEvent::StepCompleted {
-            step_id: step_id.clone(),
-            ok,
-            summary: summary.clone(),
-            detail: detail_excerpt(&content),
-        });
-        (
-            StepRecord {
+    let finish_with =
+        |ok: bool, summary: String, content: String, decision: &str, images: Vec<String>| {
+            emit(AgentEvent::StepCompleted {
                 step_id: step_id.clone(),
-                tool: call.name.clone(),
-                summary,
                 ok,
+                summary: summary.clone(),
                 detail: detail_excerpt(&content),
-                decision: decision.into(),
-            },
-            content,
-        )
+                images: images.clone(),
+            });
+            (
+                StepRecord {
+                    step_id: step_id.clone(),
+                    tool: call.name.clone(),
+                    summary,
+                    ok,
+                    detail: detail_excerpt(&content),
+                    decision: decision.into(),
+                    images,
+                },
+                content,
+            )
+        };
+    let finish = |ok: bool, summary: String, content: String, decision: &str| {
+        finish_with(ok, summary, content, decision, Vec::new())
     };
 
     let Some(tool) = ctx.tools.iter().find(|t| t.name() == call.name) else {
@@ -335,7 +350,18 @@ async fn run_call(
         &intent.target,
         decision_label,
     );
-    finish(out.ok, out.summary, out.content, decision_label)
+    let images = out.images.iter().map(|p| p.display().to_string()).collect();
+    finish_with(out.ok, out.summary, out.content, decision_label, images)
+}
+
+/// Base64 of the step's images, for models that can see.
+fn images_for_model(paths: &[String]) -> Vec<String> {
+    use base64::Engine;
+    paths
+        .iter()
+        .filter_map(|p| std::fs::read(p).ok())
+        .map(|b| base64::engine::general_purpose::STANDARD.encode(b))
+        .collect()
 }
 
 #[cfg(test)]

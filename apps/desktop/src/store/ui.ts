@@ -159,7 +159,7 @@ export const useChat = create<ChatStore>((set) => ({
           next = {
             ...cur,
             steps: cur.steps.map((st) =>
-              st.stepId === e.stepId ? { ...st, ok: e.ok, summary: e.summary, detail: e.detail } : st,
+              st.stepId === e.stepId ? { ...st, ok: e.ok, summary: e.summary, detail: e.detail, images: e.images } : st,
             ),
           };
           break;

@@ -599,6 +599,9 @@ impl RuntimeAdapter for OllamaAdapter {
                 if let Some(t) = &m.tool_name {
                     o["tool_name"] = json!(t);
                 }
+                if !m.images.is_empty() {
+                    o["images"] = json!(m.images);
+                }
                 o
             })
             .collect();

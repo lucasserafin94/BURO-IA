@@ -144,7 +144,7 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
   );
 }
 
-function useAssetUrl(assetId: string | undefined) {
+export function useAssetUrl(assetId: string | undefined) {
   return useQuery({
     queryKey: ['asset-data', assetId],
     queryFn: () => api.getAssetData(assetId ?? ''),

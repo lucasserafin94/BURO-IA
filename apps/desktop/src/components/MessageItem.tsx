@@ -3,7 +3,7 @@ import type { Message } from '@buro/shared-types';
 import { Markdown } from './Markdown';
 import { Activity } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
-import { ImageMessage, InstallCard } from './MediaMessages';
+import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
 import type { StreamState } from '../store/ui';
 import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
@@ -52,6 +52,16 @@ function AnswerActions({ text }: { text: string }) {
 }
 import type { AgentStep, ApprovalRequest } from '@buro/shared-types';
 
+function StepImage({ id }: { id: string }) {
+  const url = useAssetUrl(id);
+  if (!url.data) return null;
+  return (
+    <button type="button" className="step-shot" onClick={() => void api.openOutput(id)} title="Abrir captura">
+      <img src={url.data} alt="Captura de tela da página" />
+    </button>
+  );
+}
+
 function AgentSteps({ steps }: { steps: AgentStep[] }) {
   if (steps.length === 0) return null;
   return (
@@ -60,6 +70,9 @@ function AgentSteps({ steps }: { steps: AgentStep[] }) {
         <li key={s.stepId} className={s.ok === undefined ? 'running' : s.ok ? 'ok' : 'failed'} title={s.detail}>
           <Icon name={s.ok === undefined ? 'chevronRight' : s.ok ? 'check' : 'info'} size={13} />
           <span>{s.summary}</span>
+          {s.images?.map((id) => (
+            <StepImage key={id} id={id} />
+          ))}
         </li>
       ))}
     </ol>

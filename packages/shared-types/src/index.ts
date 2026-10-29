@@ -423,7 +423,7 @@ export interface ApprovalRequest {
 
 export type AgentEvent =
   | { kind: 'stepStarted'; stepId: string; tool: string; summary: string }
-  | { kind: 'stepCompleted'; stepId: string; ok: boolean; summary: string; detail: string }
+  | { kind: 'stepCompleted'; stepId: string; ok: boolean; summary: string; detail: string; images: string[] }
   | ({ kind: 'approvalRequired' } & ApprovalRequest)
   | { kind: 'approvalResolved'; approvalId: string; allowed: boolean }
   | { kind: 'textReset' };
@@ -435,6 +435,8 @@ export interface AgentStep {
   ok?: boolean;
   detail?: string;
   decision?: string;
+  /** Asset ids of images the step produced (screenshots). */
+  images?: string[];
 }
 
 export interface ChatEventEnvelope {

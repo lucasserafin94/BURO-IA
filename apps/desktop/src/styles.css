@@ -2340,3 +2340,22 @@ body {
 .answer-actions:focus-within {
   opacity: 1;
 }
+.agent-steps li {
+  flex-wrap: wrap;
+}
+.step-shot {
+  flex-basis: 100%;
+  padding: 0;
+  margin: 4px 0 6px 19px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  max-width: 420px;
+  background: none;
+  cursor: zoom-in;
+}
+.step-shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+}

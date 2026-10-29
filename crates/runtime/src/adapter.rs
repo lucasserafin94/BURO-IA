@@ -173,6 +173,9 @@ pub struct AgentMessage {
     /// For `tool` messages: which tool produced this result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Base64 images for vision models (e.g. a page screenshot).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl AgentMessage {
@@ -182,6 +185,7 @@ impl AgentMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_name: None,
+            images: Vec::new(),
         }
     }
 
@@ -191,6 +195,7 @@ impl AgentMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             tool_name: Some(tool.into()),
+            images: Vec::new(),
         }
     }
 }

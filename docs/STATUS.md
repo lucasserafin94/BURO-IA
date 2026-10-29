@@ -107,7 +107,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 
 ## Problemas conhecidos / limitações reais
 
-- ⚠️ Os testes da janela são um roteiro local (DevTools do WebView2), ainda fora do CI. Telegram não foi testado com um bot real.
+- ⚠️ Os testes da janela (`scripts/e2e`) são um roteiro local (DevTools do WebView2), ainda fora do CI. Telegram não foi testado com um bot real.
 - ⚠️ Pesquisa: Wikipedia (e o SearXNG do usuário) não traz notícias do dia; sem SearXNG, perguntas sobre fatos muito recentes podem ficar sem resposta (o modelo diz que os resultados não respondem). Buscadores que proíbem uso automatizado não são usados.
 - ⚠️ Modelos de 3B: seguem o fluxo (skills, tarefas, avisos são por regras), mas erram fatos e revisões de texto mais difíceis.
 - ⚠️ O microfone depende da permissão do WebView: no Windows o WebView2 pede autorização; no Linux (WebKitGTK) pode ser negado sem aviso.

@@ -1,0 +1,36 @@
+# Testes reais da janela do BURO
+
+Roteiros que abrem o app de verdade (build de release), digitam pedidos no
+chat como um usuário e conferem o que aparece na tela. Rodam com qualquer
+modelo instalado no Ollama, por exemplo um de 3B e um de 27B, antes de cada
+versão.
+
+O app roda numa pasta de dados própria (`BURO_DATA_DIR`), fora do repositório
+e do OneDrive, então as conversas do usuário não são tocadas. O controle é
+pela porta DevTools do WebView2 (só Windows).
+
+## Preparar (uma vez)
+
+```powershell
+cd apps/desktop; npx tauri build --no-bundle
+$d = "$env:TEMP\buro-e2e\data"; New-Item -ItemType Directory -Force $d | Out-Null
+# Opcional: usar os modelos de imagem/voz já instalados, sem baixar de novo.
+cmd /c mklink /J "$d\image" "$env:APPDATA\ai.buro.desktop\image"
+cmd /c mklink /J "$d\speech" "$env:APPDATA\ai.buro.desktop\speech"
+```
+
+## Rodar
+
+```powershell
+node scripts/e2e/run.js llama3.2:3b off          # internet desligada
+node scripts/e2e/run.js qwen3.8:27b full         # internet "Total"
+node scripts/e2e/run.js llama3.2:3b off "^capital$"   # filtro por id
+node scripts/e2e/vision.js qwen3.8:27b           # imagem anexada, sem loop de instalação
+```
+
+Cada linha mostra `OK`/`FAIL`, o tempo e o começo da resposta; o resultado
+completo vai para `%TEMP%\result-<modelo>-<internet>.json`. Pedidos de
+aprovação do agente são sempre negados: os testes nunca alteram o PC.
+
+Evite rodar a bateria com internet muitas vezes seguidas: o YouTube passa a
+pedir verificação de robô para o IP (o BURO avisa isso ao usuário).

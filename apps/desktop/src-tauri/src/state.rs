@@ -156,6 +156,12 @@ impl AppState {
         out
     }
 
+    /// Maximum context of an installed model, when the catalog knows it.
+    pub fn model_max_context(&self, name: &str) -> Option<u32> {
+        let reg = self.registry.read().ok()?;
+        reg.match_ollama(name).map(|(m, _)| m.context_length)
+    }
+
     /// Capabilities of an installed model: from the registry when known.
     /// Unknown models (pulled outside BURO) are assumed to be chat models,
     /// except obvious embedding models.

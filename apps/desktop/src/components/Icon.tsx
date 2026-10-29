@@ -22,6 +22,10 @@ const PATHS = {
   info: 'M12 21a9 9 0 100-18 9 9 0 000 18zM12 11v5M12 8h.01',
   alert: 'M12 4l9 16H3zM12 10v4M12 17h.01',
   sidebar: 'M4 5h16v14H4zM9 5v14',
+  panel: 'M4 5h16v14H4zM15 5v14',
+  folder: 'M3 7h6l2 2h10v10H3z',
+  file: 'M6 3h8l4 4v14H6zM14 3v4h4',
+  external: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6',
   bolt: 'M13 3L5 14h6l-1 7 8-11h-6z',
   lock: 'M6 11h12v9H6zM8 11V8a4 4 0 018 0v3',
 } as const;

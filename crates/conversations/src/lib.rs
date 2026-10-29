@@ -136,6 +136,19 @@ pub struct AuditEntry {
     pub details: Option<String>,
 }
 
+/// A file produced by BURO and tracked so the UI can list and open it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub id: String,
+    pub conversation_id: String,
+    pub message_id: Option<String>,
+    /// e.g. `export.markdown`, later `image`, `audio`.
+    pub kind: String,
+    pub path: String,
+    pub created_at: DateTime<Utc>,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -444,6 +457,71 @@ impl Store {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ assets
+
+    /// Records a file BURO produced (export, and later generated media).
+    pub fn add_asset(
+        &self,
+        conversation_id: &str,
+        message_id: Option<&str>,
+        kind: &str,
+        path: &str,
+    ) -> StoreResult<Asset> {
+        let a = Asset {
+            id: new_id(),
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.map(String::from),
+            kind: kind.to_string(),
+            path: path.to_string(),
+            created_at: Utc::now(),
+        };
+        self.conn.execute(
+            "INSERT INTO generated_assets (id, conversation_id, message_id, kind, path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                a.id,
+                a.conversation_id,
+                a.message_id,
+                a.kind,
+                a.path,
+                a.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(a)
+    }
+
+    fn row_asset(r: &Row<'_>) -> rusqlite::Result<Asset> {
+        Ok(Asset {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            message_id: r.get(2)?,
+            kind: r.get(3)?,
+            path: r.get(4)?,
+            created_at: ts(r.get(5)?),
+        })
+    }
+
+    /// Assets of one conversation, or of all conversations, newest first.
+    pub fn list_assets(&self, conversation_id: Option<&str>) -> StoreResult<Vec<Asset>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, conversation_id, message_id, kind, path, created_at FROM generated_assets
+             WHERE ?1 IS NULL OR conversation_id = ?1 ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = st.query_map([conversation_id], Self::row_asset)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_asset(&self, id: &str) -> StoreResult<Asset> {
+        self.conn
+            .query_row(
+                "SELECT id, conversation_id, message_id, kind, path, created_at FROM generated_assets WHERE id = ?1",
+                [id],
+                Self::row_asset,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("asset {id}")))
+    }
+
     // ---------------------------------------------------------------- hardware
 
     pub fn save_hardware_profile<T: Serialize>(&self, profile: &T) -> StoreResult<()> {
@@ -663,6 +741,23 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].title, "Persistente");
         assert_eq!(s.list_messages(&id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn assets_are_listed_per_conversation_and_cascade() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("A").unwrap();
+        let b = s.create_conversation("B").unwrap();
+        let x = s
+            .add_asset(&a.id, None, "export.markdown", "/tmp/a.md")
+            .unwrap();
+        s.add_asset(&b.id, None, "export.json", "/tmp/b.json")
+            .unwrap();
+        assert_eq!(s.list_assets(Some(&a.id)).unwrap().len(), 1);
+        assert_eq!(s.list_assets(None).unwrap().len(), 2);
+        assert_eq!(s.get_asset(&x.id).unwrap().path, "/tmp/a.md");
+        s.delete_conversation(&a.id).unwrap();
+        assert!(matches!(s.get_asset(&x.id), Err(StoreError::NotFound(_))));
     }
 
     #[test]

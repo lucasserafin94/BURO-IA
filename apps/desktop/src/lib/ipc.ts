@@ -8,6 +8,7 @@ import type {
   Capability,
   ChatEvent,
   CommandError,
+  ContextUsage,
   Conversation,
   DownloadState,
   ExportFormat,
@@ -15,6 +16,7 @@ import type {
   InstalledModelView,
   LoadedModel,
   Message,
+  OutputView,
   RecommendationsView,
   RuntimeKind,
   RuntimeStatus,
@@ -70,6 +72,13 @@ export const api = {
     return invoke<null>('send_message', { conversationId, text, model, onEvent: channel });
   },
   stopGeneration: (conversationId: string) => invoke<boolean>('stop_generation', { conversationId }),
+  getContextUsage: (conversationId: string | null, model: string | null) =>
+    invoke<ContextUsage>('get_context_usage', { conversationId, model }),
+
+  // outputs
+  listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),
+  openOutput: (id: string) => invoke<null>('open_output', { id }),
+  revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

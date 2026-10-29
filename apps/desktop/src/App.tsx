@@ -10,6 +10,7 @@ import { ChatView } from './components/ChatView';
 import { Onboarding } from './components/Onboarding';
 import { SettingsDialog } from './components/Settings';
 import { Logo } from './components/Icon';
+import { InfoPanel } from './components/InfoPanel';
 
 function useTheme(theme: Theme | undefined) {
   useEffect(() => {
@@ -48,6 +49,7 @@ function useDownloadEvents() {
 export function App() {
   const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const settingsOpen = useUi((s) => s.settingsOpen);
+  const panelOpen = useUi((s) => s.panelOpen);
   useTheme(settings.data?.theme);
   useDownloadEvents();
 
@@ -69,9 +71,10 @@ export function App() {
     return <Onboarding settings={settings.data} />;
   }
   return (
-    <div className="shell">
+    <div className={`shell${panelOpen ? ' with-panel' : ''}`}>
       <Sidebar />
       <ChatView />
+      {panelOpen && <InfoPanel />}
       {settingsOpen && <SettingsDialog settings={settings.data} />}
     </div>
   );

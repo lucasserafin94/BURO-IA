@@ -102,6 +102,10 @@ pub fn export_conversation(
     };
     let content = render_export(&conv, &messages, format)?;
     std::fs::write(path, content)?;
+    let kind = format!("export.{}", format.extension());
+    state
+        .store()?
+        .add_asset(&id, None, &kind, &path.display().to_string())?;
     tracing::info!(conversation = %id, ?format, "conversation exported");
     Ok(())
 }

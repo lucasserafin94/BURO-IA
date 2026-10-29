@@ -398,6 +398,29 @@ function Advanced({ settings }: { settings: AppSettings }) {
       </div>
       <div className="field">
         <div>
+          <div className="field-label">Janela de contexto</div>
+          <div className="field-help">
+            Quanto da conversa o modelo enxerga de uma vez. Janelas maiores lembram mais, mas usam mais memória da placa
+            de vídeo. Limitada ao máximo de cada modelo.
+          </div>
+        </div>
+        <select
+          value={settings.contextWindow}
+          onChange={(e) => {
+            save.mutate({ ...settings, contextWindow: Number(e.target.value) });
+            void qc.invalidateQueries({ queryKey: ['context'] });
+          }}
+          aria-label="Janela de contexto"
+        >
+          {[4096, 8192, 16384, 32768, 65536, 131072].map((n) => (
+            <option key={n} value={n}>
+              {(n / 1024).toFixed(0)}k tokens{n === 8192 ? ' (padrão)' : ''}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="field">
+        <div>
           <div className="field-label">Mostrar detalhes técnicos nas respostas</div>
         </div>
         <input

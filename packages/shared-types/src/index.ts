@@ -209,6 +209,7 @@ export interface AppSettings {
   theme: Theme;
   showDetails: boolean;
   registryUrl: string | null;
+  contextWindow: number;
 }
 
 export interface AppInfo {
@@ -261,6 +262,33 @@ export interface Message {
 }
 
 export type ExportFormat = 'markdown' | 'json' | 'html';
+
+export interface ContextUsage {
+  model: string | null;
+  runtime: RuntimeKind | null;
+  contextWindow: number;
+  modelMaxContext: number | null;
+  systemTokens: number;
+  messageTokens: number;
+  reservedTokens: number;
+  freeTokens: number;
+  messagesIncluded: number;
+  messagesTotal: number;
+  lastMeasuredPromptTokens: number | null;
+  estimated: boolean;
+}
+
+export interface OutputView {
+  id: string;
+  conversationId: string;
+  messageId: string | null;
+  kind: string;
+  path: string;
+  createdAt: string;
+  fileName: string;
+  size: number | null;
+  exists: boolean;
+}
 
 export interface ExecutionPlan {
   intent: string;

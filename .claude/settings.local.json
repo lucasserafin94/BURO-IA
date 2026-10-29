@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell($env:Path = [System.Environment]::GetEnvironmentVariable\\(\"Path\",\"Machine\"\\) + \";\" + [System.Environment]::GetEnvironmentVariable\\(\"Path\",\"User\"\\); $env:CARGO_TARGET_DIR = \"$env:LOCALAPPDATA\\\\buro-target\"; Set-Location \"C:\\\\Users\\\\seraf\\\\OneDrive\\\\Documents\\\\BURO IA\\\\apps\\\\desktop\"; npx tauri build 2>&1 | Select-Object -Last 12)",
+      "PowerShell($env:Path = [System.Environment]::GetEnvironmentVariable\\(\"Path\",\"Machine\"\\) + \";\" + [System.Environment]::GetEnvironmentVariable\\(\"Path\",\"User\"\\); $root = \"C:\\\\Users\\\\seraf\\\\OneDrive\\\\Documents\\\\BURO IA\"; $out = \"$root\\\\instaladores\"; New-Item -ItemType Directory -Force $out | Out-Null; Copy-Item \"$env:LOCALAPPDATA\\\\buro-target\\\\release\\\\bundle\\\\nsis\\\\BURO AI_0.1.0_x64-setup.exe\" $out -Force; Copy-Item \"$env:LOCALAPPDATA\\\\buro-target\\\\release\\\\bundle\\\\msi\\\\BURO AI_0.1.0_x64_pt-BR.msi\" $out -Force; Add-Content -Path \"$root\\\\.gitignore\" -Value \"`n# Installers copied for local use \\(published via GitHub Releases\\)`n/instaladores/\" -Encoding utf8; Set-Location $root; npx prettier --check apps/desktop/src-tauri/tauri.conf.json 2>&1 | Select-Object -Last 1; git add .gitignore apps/desktop/src-tauri/tauri.conf.json; git commit -q -m \"build\\(installer\\): ship Portuguese NSIS/MSI installers for current user`n`nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\"; git log -1 --oneline; Get-ChildItem $out | Select-Object Name, @{n='MB';e={[math]::Round\\($_.Length/1MB,1\\)}})"
+    ]
+  }
+}

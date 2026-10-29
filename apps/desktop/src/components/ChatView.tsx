@@ -35,6 +35,7 @@ function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: 
 }
 
 function ExportMenu({ conversationId, title }: { conversationId: string; title: string }) {
+  const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const doExport = async (format: ExportFormat) => {
@@ -53,6 +54,7 @@ function ExportMenu({ conversationId, title }: { conversationId: string; title: 
       if (!path) return;
       await api.exportConversation(conversationId, format, path);
       setStatus('Exportado');
+      void qc.invalidateQueries({ queryKey: qk.outputs(conversationId) });
     } catch (e) {
       setStatus(errorMessage(e));
     }
@@ -88,7 +90,10 @@ export function ChatView() {
   const openSettings = useUi((s) => s.openSettings);
   const stream = useChat((s) => (activeId ? s.streams[activeId] : undefined));
   const clearError = useChat((s) => s.clearError);
-  const [modelOverride, setModelOverride] = useState<string | null>(null);
+  const modelOverride = useUi((s) => s.modelOverride);
+  const setModelOverride = useUi((s) => s.setModelOverride);
+  const panelOpen = useUi((s) => s.panelOpen);
+  const togglePanel = useUi((s) => s.togglePanel);
   const scroller = useRef<HTMLDivElement>(null);
 
   const { data: settings } = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
@@ -129,10 +134,6 @@ export function ChatView() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [rendered.length, stream?.text, stream?.pendingUserText]);
 
-  useEffect(() => {
-    setModelOverride(null);
-  }, [activeId]);
-
   const showDetails = settings?.showDetails ?? false;
   const empty = rendered.length === 0 && !stream?.pendingUserText;
   const assistantInList = stream?.assistantId ? rendered.some((m) => m.id === stream.assistantId) : false;
@@ -146,6 +147,16 @@ export function ChatView() {
           {activeId && rendered.length > 0 && conversation && (
             <ExportMenu conversationId={activeId} title={conversation.title} />
           )}
+          <button
+            type="button"
+            className={`icon-btn${panelOpen ? ' active' : ''}`}
+            onClick={togglePanel}
+            aria-label={panelOpen ? 'Ocultar painel' : 'Mostrar painel'}
+            aria-pressed={panelOpen}
+            title="Painel"
+          >
+            <Icon name="panel" />
+          </button>
         </div>
       </header>
 

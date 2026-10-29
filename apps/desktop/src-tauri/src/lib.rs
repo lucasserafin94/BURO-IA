@@ -80,6 +80,10 @@ pub fn run() {
             commands::conversations::export_conversation,
             commands::chat::send_message,
             commands::chat::stop_generation,
+            commands::chat::get_context_usage,
+            commands::outputs::list_outputs,
+            commands::outputs::open_output,
+            commands::outputs::reveal_output,
         ])
         .build(tauri::generate_context!());
 

@@ -19,9 +19,26 @@ use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 const MAX_INPUT_CHARS: usize = 100_000;
-/// Rough history budget; ~4 chars per token keeps us inside small contexts.
-const HISTORY_CHAR_BUDGET: usize = 24_000;
 const PERSIST_INTERVAL: Duration = Duration::from_millis(1500);
+/// Tokens kept free in the context window for the model's answer.
+pub const ANSWER_RESERVE: u32 = 1024;
+/// Per-message framing overhead (role markers, separators).
+const MESSAGE_OVERHEAD_TOKENS: u32 = 4;
+const MIN_CONTEXT: u32 = 2048;
+
+/// Tokenizer-free estimate (~3.5 characters per token for pt/en text). The
+/// exact count depends on each model's tokenizer, which runtimes do not
+/// expose ahead of time; the UI labels this value as an estimate.
+pub fn estimate_tokens(s: &str) -> u32 {
+    ((s.chars().count() as f64) / 3.5).ceil() as u32 + MESSAGE_OVERHEAD_TOKENS
+}
+
+/// Context window actually requested from the runtime: the user's setting,
+/// capped by what the model supports.
+pub fn effective_context(settings: &AppSettings, model_max: Option<u32>) -> u32 {
+    let wanted = settings.context_window.max(MIN_CONTEXT);
+    model_max.map_or(wanted, |m| wanted.min(m.max(MIN_CONTEXT)))
+}
 
 #[derive(Clone, Serialize)]
 #[serde(
@@ -104,7 +121,7 @@ pub fn strip_thinking(s: &str) -> String {
     out.trim().to_string()
 }
 
-fn system_prompt() -> String {
+pub fn system_prompt() -> String {
     format!(
         "Você é o BURO, um assistente de IA que roda localmente no computador do usuário. \
          Responda no mesmo idioma do usuário, de forma clara e útil, usando Markdown quando ajudar. \
@@ -114,11 +131,12 @@ fn system_prompt() -> String {
     )
 }
 
-/// Builds the prompt history: newest messages that fit the budget, with
-/// reasoning blocks removed, in chronological order.
-pub fn build_history(messages: &[Message]) -> Vec<ChatMessage> {
+/// Builds the prompt history: newest messages that fit `token_budget`, with
+/// reasoning blocks removed, in chronological order. The newest message is
+/// always included.
+pub fn build_history(messages: &[Message], token_budget: u32) -> Vec<ChatMessage> {
     let mut picked = Vec::new();
-    let mut used = 0;
+    let mut used = 0u32;
     for m in messages.iter().rev() {
         let role = match m.role {
             Role::User => ChatRole::User,
@@ -136,8 +154,8 @@ pub fn build_history(messages: &[Message]) -> Vec<ChatMessage> {
         if content.is_empty() {
             continue;
         }
-        used += content.len();
-        if used > HISTORY_CHAR_BUDGET && !picked.is_empty() {
+        used += estimate_tokens(&content);
+        if used > token_budget && !picked.is_empty() {
             break;
         }
         picked.push(ChatMessage { role, content });
@@ -199,6 +217,122 @@ pub fn select_model(
             score(a).total_cmp(&score(b))
         })
         .cloned()
+}
+
+/// Hardware fit score of every catalog model, keyed by Ollama reference.
+fn fit_scores(state: &AppState, installed: &[RuntimeModel]) -> HashMap<String, f64> {
+    match (state.cached_hardware(), state.registry.read()) {
+        (Some(hw), Ok(reg)) => {
+            let names: Vec<String> = installed.iter().map(|m| m.model.name.clone()).collect();
+            recommend(&RecommendationInput {
+                hardware: &hw,
+                capability: Capability::Chat,
+                models: reg.models(),
+                installed: &names,
+                free_disk: None,
+                available_runtimes: None,
+                preferences: Preferences::default(),
+            })
+            .into_iter()
+            .filter_map(|r| r.ollama_ref.map(|o| (normalize_ollama_ref(&o), r.score)))
+            .collect()
+        }
+        _ => HashMap::new(),
+    }
+}
+
+/// The model `send_message` would use right now.
+pub fn resolve_model(
+    state: &AppState,
+    primary: Capability,
+    settings: &AppSettings,
+    explicit: Option<&str>,
+    installed: &[RuntimeModel],
+) -> Option<RuntimeModel> {
+    let caps_of = |n: &str| state.capabilities_of(n);
+    select_model(
+        installed,
+        primary,
+        settings,
+        explicit,
+        &caps_of,
+        &fit_scores(state, installed),
+    )
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub model: Option<String>,
+    pub runtime: Option<RuntimeKind>,
+    /// Window requested from the runtime (`num_ctx`).
+    pub context_window: u32,
+    /// Maximum the model supports, when known from the catalog.
+    pub model_max_context: Option<u32>,
+    pub system_tokens: u32,
+    pub message_tokens: u32,
+    pub reserved_tokens: u32,
+    pub free_tokens: u32,
+    pub messages_included: usize,
+    pub messages_total: usize,
+    /// Prompt tokens the runtime reported for the last answer.
+    pub last_measured_prompt_tokens: Option<i64>,
+    pub estimated: bool,
+}
+
+/// Breaks down how the next request would fill the context window. Uses the
+/// same model choice and history trimming as `send_message`.
+#[tauri::command]
+pub async fn get_context_usage(
+    state: State<'_, AppState>,
+    conversation_id: Option<String>,
+    model: Option<String>,
+) -> CmdResult<ContextUsage> {
+    let settings = state.settings()?;
+    let installed = state.installed_models().await;
+    let chosen = resolve_model(
+        &state,
+        Capability::Chat,
+        &settings,
+        model.as_deref(),
+        &installed,
+    );
+    let model_max = chosen
+        .as_ref()
+        .and_then(|c| state.model_max_context(&c.model.name));
+    let window = effective_context(&settings, model_max);
+    let system_tokens = estimate_tokens(&system_prompt());
+    let messages = match &conversation_id {
+        Some(id) => state.store()?.list_messages(id)?,
+        None => Vec::new(),
+    };
+    let budget = window.saturating_sub(system_tokens + ANSWER_RESERVE);
+    let history = build_history(&messages, budget);
+    let message_tokens: u32 = history.iter().map(|m| estimate_tokens(&m.content)).sum();
+    let reserved_tokens = ANSWER_RESERVE.min(window);
+    let total_eligible = messages
+        .iter()
+        .filter(|m| matches!(m.role, Role::User | Role::Assistant))
+        .count();
+    let last_measured_prompt_tokens = messages
+        .iter()
+        .rev()
+        .filter_map(|m| m.execution.as_ref())
+        .find_map(|e| e.prompt_tokens);
+    Ok(ContextUsage {
+        model: chosen.as_ref().map(|c| c.model.name.clone()),
+        runtime: chosen.as_ref().map(|c| c.runtime),
+        context_window: window,
+        model_max_context: model_max,
+        system_tokens,
+        message_tokens,
+        reserved_tokens,
+        free_tokens: window.saturating_sub(system_tokens + message_tokens + reserved_tokens),
+        messages_included: history.len(),
+        messages_total: total_eligible,
+        last_measured_prompt_tokens,
+        estimated: true,
+    })
 }
 
 fn friendly_error(e: &RuntimeError) -> (String, String) {
@@ -330,32 +464,12 @@ pub async fn send_message(
     }
 
     // 3. Pick the model.
-    let fit_score: HashMap<String, f64> = match (state.cached_hardware(), state.registry.read()) {
-        (Some(hw), Ok(reg)) => {
-            let names: Vec<String> = installed.iter().map(|m| m.model.name.clone()).collect();
-            recommend(&RecommendationInput {
-                hardware: &hw,
-                capability: Capability::Chat,
-                models: reg.models(),
-                installed: &names,
-                free_disk: None,
-                available_runtimes: None,
-                preferences: Preferences::default(),
-            })
-            .into_iter()
-            .filter_map(|r| r.ollama_ref.map(|o| (normalize_ollama_ref(&o), r.score)))
-            .collect()
-        }
-        _ => HashMap::new(),
-    };
-    let caps_of = |n: &str| state.capabilities_of(n);
-    let chosen = select_model(
-        &installed,
+    let chosen = resolve_model(
+        &state,
         exec_plan.primary,
         &settings,
         model.as_deref(),
-        &caps_of,
-        &fit_score,
+        &installed,
     )
     .ok_or_else(|| CommandError::new("no_model", "Nenhum modelo de conversa disponível."))?;
     let adapter = state.adapter(chosen.runtime);
@@ -381,16 +495,19 @@ pub async fn send_message(
         plan: exec_plan.clone(),
     });
 
+    let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
+    let system = system_prompt();
+    let budget = num_ctx.saturating_sub(estimate_tokens(&system) + ANSWER_RESERVE);
     let mut messages = vec![ChatMessage {
         role: ChatRole::System,
-        content: system_prompt(),
+        content: system,
     }];
-    messages.extend(build_history(&history));
+    messages.extend(build_history(&history, budget));
     let request = ChatRequest {
         model: chosen.model.name.clone(),
         messages,
         temperature: None,
-        num_ctx: None,
+        num_ctx: Some(num_ctx),
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses
@@ -619,8 +736,47 @@ mod tests {
             mk(Role::Assistant, "falhou", MessageStatus::Error),
             mk(Role::User, "tudo bem?", MessageStatus::Complete),
         ];
-        let h = build_history(&msgs);
+        let h = build_history(&msgs, 10_000);
         let contents: Vec<&str> = h.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(contents, vec!["oi", "olá", "tudo bem?"]);
+    }
+
+    #[test]
+    fn history_trims_oldest_to_fit_budget() {
+        let mk = |content: String| Message {
+            id: content.clone(),
+            conversation_id: "c".into(),
+            role: Role::User,
+            content,
+            status: MessageStatus::Complete,
+            created_at: chrono::Utc::now(),
+            execution: None,
+        };
+        let msgs: Vec<Message> = (0..10)
+            .map(|i| mk(format!("{i}{}", "x".repeat(349))))
+            .collect();
+        // Each message ≈ 104 tokens; a 350-token budget keeps the newest 3.
+        let h = build_history(&msgs, 350);
+        assert_eq!(h.len(), 3);
+        assert!(h[2].content.starts_with('9'));
+        // The newest message is kept even when it alone exceeds the budget.
+        assert_eq!(build_history(&msgs, 10).len(), 1);
+    }
+
+    #[test]
+    fn context_window_is_capped_by_model() {
+        let s = AppSettings {
+            context_window: 32_768,
+            ..Default::default()
+        };
+        assert_eq!(effective_context(&s, Some(8192)), 8192);
+        assert_eq!(effective_context(&s, None), 32_768);
+        let tiny = AppSettings {
+            context_window: 100,
+            ..Default::default()
+        };
+        assert_eq!(effective_context(&tiny, None), 2048);
+        assert_eq!(estimate_tokens(""), 4);
+        assert_eq!(estimate_tokens(&"a".repeat(35)), 14);
     }
 }

@@ -3,8 +3,31 @@ import type { DownloadState } from '@buro/shared-types';
 
 export type SettingsSection = 'general' | 'models' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
 
+const PANEL_KEY = 'buro.panelOpen';
+
+function readPanelPref(): boolean {
+  try {
+    return localStorage.getItem(PANEL_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function writePanelPref(open: boolean) {
+  try {
+    localStorage.setItem(PANEL_KEY, open ? '1' : '0');
+  } catch {
+    // Storage may be unavailable; the panel still toggles for this session.
+  }
+}
+
 interface UiState {
   activeConversationId: string | null;
+  /** Model chosen in the chat header for the active conversation (null = auto). */
+  modelOverride: string | null;
+  panelOpen: boolean;
+  setModelOverride: (model: string | null) => void;
+  togglePanel: () => void;
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   setActiveConversation: (id: string | null) => void;
@@ -14,9 +37,17 @@ interface UiState {
 
 export const useUi = create<UiState>((set) => ({
   activeConversationId: null,
+  modelOverride: null,
+  panelOpen: readPanelPref(),
+  setModelOverride: (model) => set({ modelOverride: model }),
+  togglePanel: () =>
+    set((s) => {
+      writePanelPref(!s.panelOpen);
+      return { panelOpen: !s.panelOpen };
+    }),
   settingsOpen: false,
   settingsSection: 'general',
-  setActiveConversation: (id) => set({ activeConversationId: id }),
+  setActiveConversation: (id) => set({ activeConversationId: id, modelOverride: null }),
   openSettings: (section) => set((s) => ({ settingsOpen: true, settingsSection: section ?? s.settingsSection })),
   closeSettings: () => set({ settingsOpen: false }),
 }));

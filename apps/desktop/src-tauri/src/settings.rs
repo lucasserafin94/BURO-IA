@@ -26,7 +26,12 @@ pub struct AppSettings {
     pub show_details: bool,
     /// HTTPS URL of a newer curated registry. `None` = offline catalog only.
     pub registry_url: Option<String>,
+    /// Context window (tokens) requested from the runtime, capped by the
+    /// model's maximum. Larger windows use more VRAM.
+    pub context_window: u32,
 }
+
+pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 2048..=131_072;
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -37,12 +42,16 @@ impl Default for AppSettings {
             theme: Theme::System,
             show_details: false,
             registry_url: None,
+            context_window: 8192,
         }
     }
 }
 
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
+        if !CONTEXT_WINDOW_RANGE.contains(&self.context_window) {
+            return Err("A janela de contexto deve ficar entre 2.048 e 131.072 tokens.".into());
+        }
         if let Some(url) = &self.registry_url {
             if !url.trim().is_empty() && !url.trim().to_ascii_lowercase().starts_with("https://") {
                 return Err("A URL do catálogo precisa usar HTTPS.".into());
@@ -66,6 +75,17 @@ mod tests {
         let s: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(s.auto_mode);
         assert!(!s.onboarding_completed);
+        // Settings saved by 0.1.0 (no contextWindow) keep working.
+        assert_eq!(s.context_window, 8192);
+    }
+
+    #[test]
+    fn rejects_out_of_range_context() {
+        let s = AppSettings {
+            context_window: 100,
+            ..Default::default()
+        };
+        assert!(s.validate().is_err());
     }
 
     #[test]

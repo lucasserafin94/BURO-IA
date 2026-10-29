@@ -13,6 +13,8 @@ export const qk = {
   recommendations: (cap: string) => ['recommendations', cap] as const,
   appInfo: ['app-info'] as const,
   loaded: ['loaded-models'] as const,
+  context: (id: string, model: string | null) => ['context', id, model] as const,
+  outputs: (id: string) => ['outputs', id] as const,
 };
 
 function upsertMessage(list: Message[] | undefined, m: Message): Message[] {
@@ -69,5 +71,7 @@ export async function sendChat(
     useChat.getState().end(conversationId);
     await qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
     await qc.invalidateQueries({ queryKey: ['conversations'] });
+    await qc.invalidateQueries({ queryKey: ['context'] });
+    await qc.invalidateQueries({ queryKey: ['loaded-models'] });
   }
 }

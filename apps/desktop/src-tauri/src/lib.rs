@@ -3,6 +3,7 @@
 
 mod attachments;
 mod commands;
+mod dialogs;
 mod error;
 mod image;
 mod memory;
@@ -36,6 +37,13 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .on_webview_event(|webview, event| {
+            // Dropped paths are taken from the native event, never from the
+            // webview, so the UI cannot name arbitrary files to attach.
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                attachments::on_native_drop(webview.app_handle(), paths);
+            }
+        })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let log_dir = app.path().app_log_dir()?;
@@ -95,7 +103,8 @@ pub fn run() {
             commands::outputs::reveal_output,
             commands::outputs::get_asset_data,
             commands::outputs::save_asset_copy,
-            attachments::attach_files,
+            attachments::pick_attachments,
+            attachments::attach_dropped_files,
             attachments::remove_attachment,
             attachments::save_text_file,
             memory::get_memory_status,

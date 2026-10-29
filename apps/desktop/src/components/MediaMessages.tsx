@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { save } from '@tauri-apps/plugin-dialog';
 import type { CatalogEntry, Message, MessageMeta } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
@@ -207,12 +206,7 @@ export function ImageMessage({
   const assetId = meta.assetId;
   const download = async () => {
     try {
-      const path = await save({
-        defaultPath: `buro-imagem-${message.id.slice(0, 8)}.png`,
-        filters: [{ name: 'PNG', extensions: ['png'] }],
-      });
-      if (!path) return;
-      await api.saveAssetCopy(assetId, path);
+      if (!(await api.saveAssetCopy(assetId, `buro-imagem-${message.id.slice(0, 8)}.png`))) return;
       setStatus('Salva');
     } catch (e) {
       setStatus(errorMessage(e));

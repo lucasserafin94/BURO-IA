@@ -1,0 +1,45 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+  Channel: class {
+    onmessage: unknown = null;
+  },
+}));
+
+import { api } from './ipc';
+
+const mocked = vi.mocked(invoke);
+
+// The webview must never choose filesystem paths: file commands only send a
+// suggested file name and the backend opens the native dialog.
+describe('file commands send no paths', () => {
+  beforeEach(() => {
+    mocked.mockReset();
+    mocked.mockResolvedValue(true);
+  });
+
+  it('saveTextFile sends a suggested name', async () => {
+    await api.saveTextFile('codigo.py', 'print(1)');
+    expect(mocked).toHaveBeenCalledWith('save_text_file', { suggestedName: 'codigo.py', content: 'print(1)' });
+  });
+
+  it('saveAssetCopy sends a suggested name', async () => {
+    await api.saveAssetCopy('a1', 'img.png');
+    expect(mocked).toHaveBeenCalledWith('save_asset_copy', { id: 'a1', suggestedName: 'img.png' });
+  });
+
+  it('exportConversation sends no path', async () => {
+    await api.exportConversation('c1', 'markdown');
+    expect(mocked).toHaveBeenCalledWith('export_conversation', { id: 'c1', format: 'markdown' });
+  });
+
+  it('attachments are picked or dropped natively', async () => {
+    mocked.mockResolvedValue([]);
+    await api.pickAttachments();
+    await api.attachDroppedFiles();
+    expect(mocked).toHaveBeenNthCalledWith(1, 'pick_attachments');
+    expect(mocked).toHaveBeenNthCalledWith(2, 'attach_dropped_files');
+  });
+});

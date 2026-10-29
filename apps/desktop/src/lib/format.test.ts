@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { formatBytes, formatEta, formatMemory, formatParams } from './format';
+import { formatBytes, formatEta, formatMemory, formatParams, protectBareNumbers } from './format';
 
 describe('format', () => {
+  it('keeps a bare number answer visible', () => {
+    expect(protectBareNumbers('21.')).toBe('21\\.');
+    expect(protectBareNumbers('Total:\n391.')).toBe('Total:\n391\\.');
+    expect(protectBareNumbers('1. primeiro\n2. segundo')).toBe('1. primeiro\n2. segundo');
+    expect(protectBareNumbers('```\n1.\n```')).toBe('```\n1.\n```');
+  });
+
   it('formats decimal sizes', () => {
     expect(formatBytes(0)).toBe('0 B');
     expect(formatBytes(5_200_000_000)).toBe('5,2 GB');

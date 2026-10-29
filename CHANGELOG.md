@@ -37,6 +37,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Respostas inventadas: site que não abriu, links falsos, "criei o site"; quando todas as ferramentas do agente falham, a resposta é a falha real.
 - Prompt curto com blocos só quando a mensagem precisa: modelos de 3B pararam de narrar ações e colar HTML em respostas comuns.
 - Pedidos vagos ("quero que você crie") recebem uma pergunta com exemplos.
+- Contas simples ("quanto é 17 vezes 23?") são calculadas pelo BURO, exatas; resposta curta como "21." não some mais da tela.
 - Links sem http (www…, dominio.com) chegam à skill de página; falha de site explica o motivo (endereço não existe, fora do ar).
 - "abra o youtube" respeita a internet desligada.
 - Pastas ditas pelo nome ("Documentos") chegam à pasta real do sistema, inclusive no OneDrive.

@@ -605,6 +605,141 @@ pub fn clock_question(message: &str) -> Option<ClockQuestion> {
     }
 }
 
+/// "Quanto é 17 vezes 23?" → `("17 × 23", 391.0)`. Plain arithmetic has an
+/// exact answer, and small models get it wrong. Only messages that are an
+/// arithmetic question and nothing else.
+pub fn arithmetic(message: &str) -> Option<(String, f64)> {
+    let t = normalize(message);
+    let t = t.trim().trim_end_matches(['?', '!', '.', ' ']);
+    const LEADS: &[&str] = &[
+        "quanto e ",
+        "quanto da ",
+        "quanto que e ",
+        "quanto deu ",
+        "calcule ",
+        "calcula ",
+        "qual e o resultado de ",
+        "qual o resultado de ",
+        "resultado de ",
+        "what is ",
+        "whats ",
+        "calculate ",
+    ];
+    let expr = LEADS.iter().find_map(|l| t.strip_prefix(l))?;
+    // Words to symbols; anything left that is not a number or operator
+    // means it is not plain arithmetic.
+    let mut s = format!(" {expr} ");
+    for (w, op) in [
+        (" dividido por ", " / "),
+        (" divided by ", " / "),
+        (" multiplicado por ", " * "),
+        (" vezes ", " * "),
+        (" times ", " * "),
+        (" mais ", " + "),
+        (" plus ", " + "),
+        (" menos ", " - "),
+        (" minus ", " - "),
+        (" elevado a ", " ^ "),
+        (" x ", " * "),
+        ("×", "*"),
+        ("÷", "/"),
+    ] {
+        s = s.replace(w, op);
+    }
+    let s = s.replace(' ', "");
+    if !s.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '^')) {
+        return None;
+    }
+    if !s.chars().all(|c| {
+        c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | ',' | '.')
+    }) {
+        return None;
+    }
+    let mut p = Calc {
+        s: s.as_bytes(),
+        i: 0,
+    };
+    let v = p.expr()?;
+    if p.i != p.s.len() || !v.is_finite() {
+        return None;
+    }
+    let shown = s
+        .replace('*', " × ")
+        .replace('/', " ÷ ")
+        .replace('+', " + ")
+        .replace('^', " ^ ")
+        .replace('-', " − ");
+    Some((shown.trim().to_string(), v))
+}
+
+/// Recursive-descent calculator: + - * / ^ and parentheses. Numbers use
+/// "," or "." as the decimal separator (one of them, not grouping).
+struct Calc<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Calc<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+    fn expr(&mut self) -> Option<f64> {
+        let mut v = self.term()?;
+        while let Some(c @ (b'+' | b'-')) = self.peek() {
+            self.i += 1;
+            let r = self.term()?;
+            v = if c == b'+' { v + r } else { v - r };
+        }
+        Some(v)
+    }
+    fn term(&mut self) -> Option<f64> {
+        let mut v = self.power()?;
+        while let Some(c @ (b'*' | b'/')) = self.peek() {
+            self.i += 1;
+            let r = self.power()?;
+            if c == b'/' && r == 0.0 {
+                return None;
+            }
+            v = if c == b'*' { v * r } else { v / r };
+        }
+        Some(v)
+    }
+    fn power(&mut self) -> Option<f64> {
+        let base = self.atom()?;
+        if self.peek() == Some(b'^') {
+            self.i += 1;
+            let e = self.power()?;
+            return Some(base.powf(e));
+        }
+        Some(base)
+    }
+    fn atom(&mut self) -> Option<f64> {
+        match self.peek()? {
+            b'(' => {
+                self.i += 1;
+                let v = self.expr()?;
+                (self.peek() == Some(b')')).then(|| self.i += 1)?;
+                Some(v)
+            }
+            b'-' => {
+                self.i += 1;
+                Some(-self.atom()?)
+            }
+            _ => {
+                let start = self.i;
+                while matches!(self.peek(), Some(b'0'..=b'9' | b',' | b'.')) {
+                    self.i += 1;
+                }
+                std::str::from_utf8(&self.s[start..self.i])
+                    .ok()?
+                    .replace(',', ".")
+                    .parse()
+                    .ok()
+            }
+        }
+    }
+}
+
 /// Plan for an intent decided elsewhere (e.g. by the model arbiter).
 pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> ExecutionPlan {
     let input = RouterInput {
@@ -649,6 +784,24 @@ mod tests {
 
     fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
         caps.iter().copied().collect()
+    }
+
+    #[test]
+    fn plain_arithmetic_is_calculated() {
+        let v = |m: &str| arithmetic(m).map(|(_, v)| v);
+        assert_eq!(v("quanto é 17 vezes 23?"), Some(391.0));
+        assert_eq!(v("Quanto é 17 x 23"), Some(391.0));
+        assert_eq!(v("calcule (2 + 3) * 4"), Some(20.0));
+        assert_eq!(v("quanto é 10 dividido por 4?"), Some(2.5));
+        assert_eq!(v("quanto é 2,5 mais 1,5"), Some(4.0));
+        assert_eq!(v("quanto é 2 elevado a 10"), Some(1024.0));
+        assert_eq!(v("what is 7 - 10"), Some(-3.0));
+        assert_eq!(arithmetic("quanto é 17 vezes 23?").unwrap().0, "17 × 23");
+        assert_eq!(v("quanto é 1 dividido por 0"), None);
+        assert_eq!(v("quanto é o salário mínimo?"), None);
+        assert_eq!(v("quanto é 2 + gato"), None);
+        assert_eq!(v("qual a capital da França?"), None);
+        assert_eq!(v("quanto é 100"), None);
     }
 
     #[test]

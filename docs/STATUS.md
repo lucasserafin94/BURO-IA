@@ -102,9 +102,9 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 
 | Suite | Resultado |
 |---|---|
-| `cargo test --workspace --lib --tests` | 209 passaram (+ testes reais `--ignored`: navegador, YouTube, navegador após travamento, Menu Iniciar) |
+| `cargo test --workspace --lib --tests` | 211 passaram (+ testes reais `--ignored`: navegador, YouTube, navegador após travamento, Menu Iniciar) |
 | `cargo clippy -D warnings`, `cargo fmt --check` | ok |
-| Vitest | 25 passaram |
+| Vitest | 26 passaram |
 | ESLint, tsc, Prettier | ok |
 | Real: pesquisa Wikipedia | ok |
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |

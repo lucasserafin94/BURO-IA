@@ -96,3 +96,19 @@ export const CAPABILITY_LABEL: Record<Capability, string> = {
 export function formatParams(n: number): string {
   return n >= 1e9 ? `${(n / 1e9).toFixed(n >= 1e10 ? 0 : 1).replace('.', ',')}B` : `${Math.round(n / 1e6)}M`;
 }
+
+/**
+ * A line that is only "21." (or "3)") is an empty numbered-list item in
+ * Markdown, so a short answer like "21." rendered as nothing. Escape the
+ * marker outside code blocks so the number shows.
+ */
+export function protectBareNumbers(text: string): string {
+  let fenced = false;
+  return text
+    .split('\n')
+    .map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+      return fenced ? line : line.replace(/^(\s*)(\d+)([.)])\s*$/, '$1$2\\$3');
+    })
+    .join('\n');
+}

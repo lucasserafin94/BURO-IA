@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Icon } from './Icon';
 import { api, errorMessage } from '../lib/ipc';
+import { protectBareNumbers } from '../lib/format';
 
 const EXT: Record<string, string> = {
   python: 'py',
@@ -123,7 +124,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="markdown">
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {text}
+        {protectBareNumbers(text)}
       </ReactMarkdown>
     </div>
   );

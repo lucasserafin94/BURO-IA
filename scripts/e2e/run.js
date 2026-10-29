@@ -10,7 +10,7 @@ const filter = process.argv[4] ? new RegExp(process.argv[4], 'i') : null;
 
 const notInvented = (t) => !/(criei|abri o site|site criado|instalei|aqui está o site)/i.test(t);
 const JUNK = /(executou a ação|está abrindo|abrou|^Abra o |BURO aqui|estou desatualizado)/im;
-const CODE_OK = /codigo|imagem|site|arquivos/;
+const CODE_OK = /codigo|imagem|video|site|arquivos/;
 // [id, messages (same conversation), check(lastAnswerText, all) -> true|string]
 const OFF = [
   ['saudacao', ['oi, tudo bem?'], (t) => t.length > 3 && notInvented(t)],
@@ -46,6 +46,11 @@ const OFF = [
     'imagem',
     ['crie uma imagem de um gato astronauta'],
     (t, a) => a.some((m) => /img|imagem/i.test(m.kind + m.html)) || 'sem imagem',
+  ],
+  [
+    'video',
+    ['crie um vídeo de um cachorro correndo na praia'],
+    (t, a) => a.some((m) => /<video/.test(m.html)) || 'sem vídeo',
   ],
 ];
 const FULL = [

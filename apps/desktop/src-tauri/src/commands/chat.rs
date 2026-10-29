@@ -203,6 +203,17 @@ pub fn system_prompt_for(internet: bool, message: &str) -> String {
     )
 }
 
+/// 391 → "391", 2.5 → "2,5", 1/3 → "0,333333" (pt-BR decimal comma).
+pub fn format_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        return format!("{v:.0}");
+    }
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', ",")
+}
+
 /// "Hoje é quarta-feira, 29 de outubro de 2026." / "Agora são 19:42."
 pub fn clock_answer<Tz: chrono::TimeZone>(
     q: buro_capability_router::ClockQuestion,
@@ -723,6 +734,19 @@ pub async fn orchestrate(
             &conversation_id,
             Role::Notice,
             &clock_answer(q, chrono::Local::now()),
+            MessageStatus::Complete,
+        )?;
+        send(ChatEvent::Notice { message: m });
+        return Ok(());
+    }
+    // Plain arithmetic: exact, instead of a small model's guess.
+    if let Some((expr, value)) =
+        buro_capability_router::arithmetic(&text).filter(|_| files.is_empty())
+    {
+        let m = state.store()?.add_message(
+            &conversation_id,
+            Role::Notice,
+            &format!("**{expr} = {}**", format_number(value)),
             MessageStatus::Complete,
         )?;
         send(ChatEvent::Notice { message: m });
@@ -1505,6 +1529,14 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn numbers_use_the_decimal_comma() {
+        assert_eq!(format_number(391.0), "391");
+        assert_eq!(format_number(2.5), "2,5");
+        assert_eq!(format_number(1.0 / 3.0), "0,333333");
+        assert_eq!(format_number(-3.0), "-3");
+    }
 
     #[test]
     fn clock_answers_in_portuguese() {

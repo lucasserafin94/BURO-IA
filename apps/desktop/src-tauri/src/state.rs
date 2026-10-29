@@ -44,6 +44,7 @@ pub struct AppState {
     pub permissions: Mutex<buro_permissions::PermissionsEngine>,
     /// Approval cards waiting for the user's answer, by approval id.
     pub approvals: crate::agent::PendingApprovals,
+    pub telegram: crate::telegram::TelegramRuntime,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -111,6 +112,7 @@ impl AppState {
             staged: Mutex::new(HashMap::new()),
             permissions: Mutex::new(default_permissions()),
             approvals: Default::default(),
+            telegram: Default::default(),
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))

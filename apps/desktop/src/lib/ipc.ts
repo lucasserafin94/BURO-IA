@@ -26,6 +26,7 @@ import type {
   StagedAttachment,
   AuditEntry,
   Memory,
+  TelegramStatus,
 } from '@buro/shared-types';
 
 export function isCommandError(e: unknown): e is CommandError {
@@ -88,6 +89,12 @@ export const api = {
   attachFiles: (paths: string[]) => invoke<StagedAttachment[]>('attach_files', { paths }),
   removeAttachment: (id: string) => invoke<null>('remove_attachment', { id }),
   saveTextFile: (path: string, content: string) => invoke<null>('save_text_file', { path, content }),
+  telegramStatus: () => invoke<TelegramStatus>('telegram_status'),
+  telegramConnect: (token: string) => invoke<TelegramStatus>('telegram_connect', { token }),
+  telegramSetEnabled: (enabled: boolean) => invoke<TelegramStatus>('telegram_set_enabled', { enabled }),
+  telegramDisconnect: () => invoke<TelegramStatus>('telegram_disconnect'),
+  telegramStartPairing: () => invoke<TelegramStatus>('telegram_start_pairing'),
+  telegramRemoveChat: (chatId: number) => invoke<TelegramStatus>('telegram_remove_chat', { chatId }),
   listMemories: () => invoke<Memory[]>('list_memories'),
   addMemory: (content: string) => invoke<Memory>('add_memory', { content }),
   deleteMemory: (id: string) => invoke<boolean>('delete_memory', { id }),

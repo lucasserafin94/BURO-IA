@@ -9,9 +9,11 @@ mod error;
 mod image;
 mod memory;
 mod resume;
+mod secrets;
 mod settings;
 mod speech;
 mod state;
+mod telegram;
 mod user_memory;
 mod web;
 
@@ -74,6 +76,7 @@ pub fn run() {
             let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
             app.manage(AppState::new(paths, store, registry, installed_tx));
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
+            telegram::start_if_configured(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -121,6 +124,12 @@ pub fn run() {
             speech::transcribe_audio,
             agent::respond_approval,
             agent::list_audit_log,
+            telegram::telegram_status,
+            telegram::telegram_connect,
+            telegram::telegram_set_enabled,
+            telegram::telegram_disconnect,
+            telegram::telegram_start_pairing,
+            telegram::telegram_remove_chat,
             user_memory::list_memories,
             user_memory::add_memory,
             user_memory::delete_memory,

@@ -484,3 +484,21 @@ export interface AuditEntry {
   decision: string;
   details: string | null;
 }
+
+export interface PairedChat {
+  chatId: number;
+  name: string;
+  conversationId: string;
+  pairedAt: string;
+}
+
+export interface TelegramStatus {
+  configured: boolean;
+  enabled: boolean;
+  running: boolean;
+  botUsername: string | null;
+  chats: PairedChat[];
+  pairingCode: string | null;
+  pairingSecondsLeft: number | null;
+  lastError: string | null;
+}

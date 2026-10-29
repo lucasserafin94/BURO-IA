@@ -1,0 +1,996 @@
+//! Telegram connector. BURO talks to the Bot API with outbound HTTPS long
+//! polling only (no open port). The bot token lives in the OS credential
+//! store. Only chats paired with a one-time code are served; each paired
+//! chat is a BURO conversation, and agent approvals arrive as buttons.
+
+use crate::commands::chat::{orchestrate, strip_thinking, ChatEvent};
+use crate::error::{CmdResult, CommandError};
+use crate::state::AppState;
+use buro_agent::{AgentEvent, ApprovalAnswer};
+use buro_conversations::{MessageStatus, Role};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, State};
+use tokio_util::sync::CancellationToken;
+
+const SECRET_NAME: &str = "telegram-bot-token";
+const CONFIG_KEY: &str = "connections.telegram";
+const API: &str = "https://api.telegram.org";
+const POLL_TIMEOUT_SECS: u64 = 50;
+const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
+/// Telegram's limit is 4096; leave room for HTML tags.
+const CHUNK_CHARS: usize = 3500;
+const MAX_INPUT_CHARS: usize = 8000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairedChat {
+    pub chat_id: i64,
+    pub name: String,
+    pub conversation_id: String,
+    pub paired_at: String,
+}
+
+/// Non-secret connector state (the token is in the credential store).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TelegramConfig {
+    pub enabled: bool,
+    pub bot_username: Option<String>,
+    pub chats: Vec<PairedChat>,
+}
+
+/// Runtime state kept in `AppState`.
+#[derive(Default)]
+pub struct TelegramRuntime {
+    worker: std::sync::Mutex<Option<CancellationToken>>,
+    pairing: std::sync::Mutex<Option<(String, Instant)>>,
+    last_error: std::sync::Mutex<Option<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramStatus {
+    pub configured: bool,
+    pub enabled: bool,
+    pub running: bool,
+    pub bot_username: Option<String>,
+    pub chats: Vec<PairedChat>,
+    pub pairing_code: Option<String>,
+    pub pairing_seconds_left: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+// ------------------------------------------------------------------ Bot API
+
+#[derive(Debug, Deserialize)]
+struct Envelope<T> {
+    ok: bool,
+    result: Option<T>,
+    description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Update {
+    pub update_id: i64,
+    pub message: Option<TgMessage>,
+    pub callback_query: Option<CallbackQuery>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TgMessage {
+    pub message_id: i64,
+    pub chat: Chat,
+    pub from: Option<User>,
+    pub text: Option<String>,
+    pub caption: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub first_name: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct User {
+    pub first_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CallbackQuery {
+    pub id: String,
+    pub message: Option<TgMessage>,
+    pub data: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Me {
+    username: Option<String>,
+}
+
+#[derive(Clone)]
+struct Bot {
+    http: reqwest::Client,
+    token: String,
+}
+
+impl Bot {
+    fn new(token: String) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(POLL_TIMEOUT_SECS + 20))
+            .build()
+            .unwrap_or_default();
+        Self { http, token }
+    }
+
+    fn url(&self, method: &str) -> String {
+        format!("{API}/bot{}/{method}", self.token)
+    }
+
+    /// Calls a JSON method. Errors never contain the token (URLs are
+    /// stripped from reqwest errors).
+    async fn call<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: &str,
+        body: Value,
+    ) -> Result<T, String> {
+        let resp = self
+            .http
+            .post(self.url(method))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        let env: Envelope<T> = resp.json().await.map_err(|e| e.without_url().to_string())?;
+        match (env.ok, env.result) {
+            (true, Some(r)) => Ok(r),
+            _ => Err(env.description.unwrap_or_else(|| "erro do Telegram".into())),
+        }
+    }
+
+    async fn send_file(
+        &self,
+        method: &str,
+        field: &str,
+        chat_id: i64,
+        path: &std::path::Path,
+        caption: &str,
+    ) -> Result<(), String> {
+        let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "arquivo".into());
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("caption", truncate_chars(caption, 1000))
+            .part(
+                field.to_string(),
+                reqwest::multipart::Part::bytes(bytes).file_name(name),
+            );
+        let resp = self
+            .http
+            .post(self.url(method))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        let env: Envelope<Value> = resp.json().await.map_err(|e| e.without_url().to_string())?;
+        if env.ok {
+            Ok(())
+        } else {
+            Err(env.description.unwrap_or_default())
+        }
+    }
+
+    /// Sends text as Telegram HTML, falling back to plain text if the
+    /// markup is rejected. Long texts are split.
+    async fn send_text(
+        &self,
+        chat_id: i64,
+        text: &str,
+        keyboard: Option<Value>,
+    ) -> Result<i64, String> {
+        let chunks = split_chunks(text, CHUNK_CHARS);
+        let last = chunks.len().saturating_sub(1);
+        let mut last_id = 0;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let mut body = json!({
+                "chat_id": chat_id,
+                "text": markdown_to_html(chunk),
+                "parse_mode": "HTML",
+                "link_preview_options": { "is_disabled": true },
+            });
+            if i == last {
+                if let Some(k) = &keyboard {
+                    body["reply_markup"] = k.clone();
+                }
+            }
+            let sent: Result<TgMessage, String> = self.call("sendMessage", body.clone()).await;
+            let sent = match sent {
+                Ok(m) => m,
+                Err(_) => {
+                    body["text"] = json!(chunk);
+                    if let Some(o) = body.as_object_mut() {
+                        o.remove("parse_mode");
+                    }
+                    self.call("sendMessage", body).await?
+                }
+            };
+            last_id = sent.message_id;
+        }
+        Ok(last_id)
+    }
+}
+
+// ----------------------------------------------------------------- helpers
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// Splits on paragraph/line boundaries into chunks of at most `max` chars.
+pub fn split_chunks(text: &str, max: usize) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return vec!["(sem texto)".into()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in text.split_inclusive('\n') {
+        if cur.chars().count() + line.chars().count() > max && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur).trim_end().to_string());
+        }
+        if line.chars().count() > max {
+            let chars: Vec<char> = line.chars().collect();
+            for piece in chars.chunks(max) {
+                out.push(piece.iter().collect());
+            }
+        } else {
+            cur.push_str(line);
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim_end().to_string());
+    }
+    out
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Minimal Markdown → Telegram HTML: code blocks, inline code, bold,
+/// headings. Everything else is escaped text.
+pub fn markdown_to_html(md: &str) -> String {
+    let mut out = String::new();
+    let mut in_code = false;
+    for line in md.split('\n') {
+        if line.trim_start().starts_with("```") {
+            out.push_str(if in_code { "</pre>\n" } else { "<pre>" });
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            out.push_str(&escape_html(line));
+            out.push('\n');
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let heading = trimmed.starts_with('#');
+        let body = if heading {
+            trimmed.trim_start_matches('#').trim()
+        } else {
+            line
+        };
+        let mut html = String::new();
+        let parts: Vec<&str> = body.split('`').collect();
+        for (i, part) in parts.iter().enumerate() {
+            if i % 2 == 1 && i < parts.len() - 1 {
+                html.push_str(&format!("<code>{}</code>", escape_html(part)));
+            } else {
+                let esc = escape_html(part);
+                let bolds: Vec<&str> = esc.split("**").collect();
+                for (j, b) in bolds.iter().enumerate() {
+                    if j % 2 == 1 && j < bolds.len() - 1 {
+                        html.push_str(&format!("<b>{b}</b>"));
+                    } else {
+                        if j > 0 && j == bolds.len() - 1 && bolds.len() % 2 == 0 {
+                            html.push_str("**");
+                        }
+                        html.push_str(b);
+                    }
+                }
+            }
+        }
+        if heading {
+            html = format!("<b>{html}</b>");
+        }
+        out.push_str(&html);
+        out.push('\n');
+    }
+    if in_code {
+        out.push_str("</pre>");
+    }
+    out.trim_end().to_string()
+}
+
+/// `/start 123456` → `123456`.
+pub fn pairing_code_in(text: &str) -> Option<String> {
+    let t = text.trim();
+    let rest = t.strip_prefix("/start").unwrap_or(t).trim();
+    let code: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
+    (code.len() == 6 && code.chars().all(|c| c.is_ascii_digit())).then_some(code)
+}
+
+fn new_code() -> String {
+    let b = uuid::Uuid::new_v4().into_bytes();
+    let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) % 1_000_000;
+    format!("{n:06}")
+}
+
+fn chat_name(m: &TgMessage) -> String {
+    m.chat
+        .title
+        .clone()
+        .or_else(|| m.chat.first_name.clone())
+        .or_else(|| m.from.as_ref().map(|u| u.first_name.clone()))
+        .unwrap_or_else(|| format!("chat {}", m.chat.id))
+}
+
+fn config(state: &AppState) -> CmdResult<TelegramConfig> {
+    Ok(state
+        .store()?
+        .get_setting::<TelegramConfig>(CONFIG_KEY)?
+        .unwrap_or_default())
+}
+
+fn save_config(state: &AppState, c: &TelegramConfig) -> CmdResult<()> {
+    state.store()?.set_setting(CONFIG_KEY, c)?;
+    Ok(())
+}
+
+fn set_error(state: &AppState, e: Option<String>) {
+    if let Ok(mut l) = state.telegram.last_error.lock() {
+        *l = e;
+    }
+}
+
+fn audit(state: &AppState, action: &str, target: &str, decision: &str) {
+    if let Ok(store) = state.store() {
+        let _ = store.audit("telegram", action, Some(target), decision, None);
+    }
+}
+
+// ------------------------------------------------------------------ worker
+
+/// Starts the polling worker when enabled and a token is stored.
+pub fn start_if_configured(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let enabled = config(&state).map(|c| c.enabled).unwrap_or(false);
+    if !enabled {
+        return;
+    }
+    match crate::secrets::get(SECRET_NAME) {
+        Ok(Some(token)) => start_worker(app, token),
+        Ok(None) => {}
+        Err(e) => set_error(&state, Some(e.message)),
+    }
+}
+
+fn start_worker(app: &AppHandle, token: String) {
+    let state = app.state::<AppState>();
+    let cancel = CancellationToken::new();
+    if let Ok(mut w) = state.telegram.worker.lock() {
+        if let Some(prev) = w.replace(cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        poll_loop(app, Bot::new(token), cancel).await;
+    });
+}
+
+fn stop_worker(state: &AppState) {
+    if let Ok(mut w) = state.telegram.worker.lock() {
+        if let Some(c) = w.take() {
+            c.cancel();
+        }
+    }
+}
+
+async fn poll_loop(app: AppHandle, bot: Bot, cancel: CancellationToken) {
+    tracing::info!("telegram connector started");
+    let mut offset: i64 = 0;
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        let updates: Result<Vec<Update>, String> = tokio::select! {
+            _ = cancel.cancelled() => break,
+            r = bot.call("getUpdates", json!({
+                "offset": offset,
+                "timeout": POLL_TIMEOUT_SECS,
+                "allowed_updates": ["message", "callback_query"],
+            })) => r,
+        };
+        let state = app.state::<AppState>();
+        match updates {
+            Ok(list) => {
+                set_error(&state, None);
+                backoff = Duration::from_secs(2);
+                for u in list {
+                    offset = offset.max(u.update_id + 1);
+                    if let Some(q) = u.callback_query {
+                        handle_callback(&app, &bot, q).await;
+                    } else if let Some(m) = u.message {
+                        handle_message(&app, &bot, m).await;
+                    }
+                }
+            }
+            Err(e) => {
+                // A token revoked in @BotFather is permanent: stop polling.
+                let unauthorized = e.to_ascii_lowercase().contains("unauthorized");
+                tracing::warn!(error = %e, "telegram polling failed");
+                set_error(&state, Some(format!("Telegram: {e}")));
+                if unauthorized {
+                    break;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+    tracing::info!("telegram connector stopped");
+}
+
+async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage) {
+    let state = app.state::<AppState>();
+    let Ok(cfg) = config(&state) else { return };
+    let chat_id = m.chat.id;
+    let text = m
+        .text
+        .clone()
+        .or_else(|| m.caption.clone())
+        .unwrap_or_default();
+
+    let Some(paired) = cfg.chats.iter().find(|c| c.chat_id == chat_id).cloned() else {
+        // Pairing: only private chats, only with the current one-time code.
+        let code = pairing_code_in(&text);
+        let valid = state
+            .telegram
+            .pairing
+            .lock()
+            .ok()
+            .and_then(|p| p.clone())
+            .filter(|(c, at)| at.elapsed() < PAIRING_TTL && Some(c) == code.as_ref())
+            .is_some();
+        if valid && m.chat.kind == "private" {
+            if let Ok(mut p) = state.telegram.pairing.lock() {
+                *p = None;
+            }
+            let name = chat_name(&m);
+            let conv = match state
+                .store()
+                .and_then(|s| Ok(s.create_conversation(&format!("Telegram · {name}"))?))
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(error = %e.message, "telegram: could not create conversation");
+                    return;
+                }
+            };
+            let mut cfg = cfg;
+            cfg.chats.push(PairedChat {
+                chat_id,
+                name: name.clone(),
+                conversation_id: conv.id,
+                paired_at: chrono::Utc::now().to_rfc3339(),
+            });
+            let _ = save_config(&state, &cfg);
+            audit(&state, "telegram.pair", &name, "allowed");
+            let _ = bot
+                .send_text(
+                    chat_id,
+                    "Conectado ao **BURO**. Pode conversar por aqui: tudo roda no seu computador. \
+                     Ações no computador pedem sua autorização com botões.",
+                    None,
+                )
+                .await;
+        } else {
+            audit(
+                &state,
+                "telegram.message",
+                &chat_id.to_string(),
+                "denied_unpaired",
+            );
+            let _ = bot
+                .send_text(
+                    chat_id,
+                    "Este bot é privado. Para conectar, gere um código no BURO em \
+                     Configurações → Conexões e envie aqui.",
+                    None,
+                )
+                .await;
+        }
+        return;
+    };
+
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        let _ = bot
+            .send_text(
+                chat_id,
+                "Por enquanto eu entendo só mensagens de texto por aqui.",
+                None,
+            )
+            .await;
+        return;
+    }
+    if text == "/start" {
+        let _ = bot
+            .send_text(chat_id, "Já estamos conectados. É só escrever.", None)
+            .await;
+        return;
+    }
+    if text == "/parar" || text == "/stop" {
+        let token = state
+            .generations
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&paired.conversation_id).cloned());
+        if let Some(t) = token {
+            t.cancel();
+        }
+        let _ = bot.send_text(chat_id, "Parei.", None).await;
+        return;
+    }
+    audit(&state, "telegram.message", &paired.name, "allowed");
+    let app = app.clone();
+    let bot = bot.clone();
+    // Each message runs on its own task so the poller keeps reading
+    // (approval buttons must be handled while the agent waits).
+    tauri::async_runtime::spawn(async move {
+        answer(app, bot, paired, truncate_chars(&text, MAX_INPUT_CHARS)).await;
+    });
+}
+
+/// Outgoing items, sent in order by one task.
+enum Outgoing {
+    Text(String),
+    Approval {
+        id: String,
+        summary: String,
+        target: String,
+        can_conversation: bool,
+    },
+    File {
+        video: bool,
+        path: std::path::PathBuf,
+        caption: String,
+    },
+}
+
+async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
+    let state = app.state::<AppState>();
+    // The conversation may have been deleted in the app: start a new one.
+    let conversation_id = match state
+        .store()
+        .and_then(|s| Ok(s.get_conversation(&paired.conversation_id)?))
+    {
+        Ok(c) => c.id,
+        Err(_) => match state
+            .store()
+            .and_then(|s| Ok(s.create_conversation(&format!("Telegram · {}", paired.name))?))
+        {
+            Ok(c) => {
+                if let Ok(mut cfg) = config(&state) {
+                    for ch in cfg
+                        .chats
+                        .iter_mut()
+                        .filter(|ch| ch.chat_id == paired.chat_id)
+                    {
+                        ch.conversation_id = c.id.clone();
+                    }
+                    let _ = save_config(&state, &cfg);
+                }
+                c.id
+            }
+            Err(e) => {
+                let _ = bot
+                    .send_text(paired.chat_id, &format!("Erro: {}", e.message), None)
+                    .await;
+                return;
+            }
+        },
+    };
+    let user_message = match state.store().and_then(|s| {
+        Ok(s.add_message(&conversation_id, Role::User, &text, MessageStatus::Complete)?)
+    }) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = bot
+                .send_text(paired.chat_id, &format!("Erro: {}", e.message), None)
+                .await;
+            return;
+        }
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
+    let done = CancellationToken::new();
+    // Typing indicator while BURO works (Telegram shows it for ~5 s).
+    let typing = {
+        let bot = bot.clone();
+        let done = done.clone();
+        let chat_id = paired.chat_id;
+        tauri::async_runtime::spawn(async move {
+            loop {
+                let _: Result<bool, String> = bot
+                    .call(
+                        "sendChatAction",
+                        json!({"chat_id": chat_id, "action": "typing"}),
+                    )
+                    .await;
+                tokio::select! {
+                    _ = done.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                }
+            }
+        })
+    };
+    let sender = {
+        let bot = bot.clone();
+        let chat_id = paired.chat_id;
+        tauri::async_runtime::spawn(async move {
+            while let Some(item) = rx.recv().await {
+                let r = match item {
+                    Outgoing::Text(t) => bot.send_text(chat_id, &t, None).await.map(|_| ()),
+                    Outgoing::Approval {
+                        id,
+                        summary,
+                        target,
+                        can_conversation,
+                    } => {
+                        let mut row = vec![
+                            json!({"text": "Autorizar", "callback_data": format!("ap:{id}:once")}),
+                        ];
+                        if can_conversation {
+                            row.push(json!({"text": "Nesta conversa", "callback_data": format!("ap:{id}:conv")}));
+                        }
+                        row.push(
+                            json!({"text": "Negar", "callback_data": format!("ap:{id}:deny")}),
+                        );
+                        bot.send_text(
+                            chat_id,
+                            &format!("**Posso fazer isto?**\n{summary}\n`{target}`"),
+                            Some(json!({ "inline_keyboard": [row] })),
+                        )
+                        .await
+                        .map(|_| ())
+                    }
+                    Outgoing::File {
+                        video,
+                        path,
+                        caption,
+                    } => {
+                        let (method, field) = if video {
+                            ("sendVideo", "video")
+                        } else {
+                            ("sendPhoto", "photo")
+                        };
+                        bot.send_file(method, field, chat_id, &path, &caption).await
+                    }
+                };
+                if let Err(e) = r {
+                    tracing::warn!(error = %e, "telegram send failed");
+                }
+            }
+        })
+    };
+
+    let app_for_emit = app.clone();
+    let cid = conversation_id.clone();
+    let send = move |ev: ChatEvent| {
+        // Mirror everything to the desktop window.
+        crate::image::emit_global(&app_for_emit, &cid, ev.clone());
+        let state = app_for_emit.state::<AppState>();
+        match ev {
+            ChatEvent::Notice { message } => {
+                let _ = tx.send(Outgoing::Text(message.content));
+            }
+            ChatEvent::Agent {
+                event: AgentEvent::ApprovalRequired(a),
+                ..
+            } => {
+                let _ = tx.send(Outgoing::Approval {
+                    id: a.approval_id,
+                    summary: a.summary,
+                    target: a.target,
+                    can_conversation: a.can_allow_conversation,
+                });
+            }
+            ChatEvent::Finished { message }
+            | ChatEvent::Failed {
+                message: Some(message),
+                ..
+            } => {
+                let meta = message.meta.clone().unwrap_or(Value::Null);
+                let kind = meta.get("type").and_then(Value::as_str).unwrap_or("");
+                let asset = meta
+                    .get("assetId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| state.store().ok()?.get_asset(id).ok());
+                match (kind, asset) {
+                    ("image" | "video", Some(a)) => {
+                        let _ = tx.send(Outgoing::File {
+                            video: kind == "video",
+                            path: a.path.into(),
+                            caption: message.content.clone(),
+                        });
+                    }
+                    _ => {
+                        let body = strip_thinking(&message.content);
+                        if !body.is_empty() {
+                            let _ = tx.send(Outgoing::Text(body));
+                        } else if message.status != MessageStatus::Complete {
+                            let _ = tx.send(Outgoing::Text("A resposta foi interrompida.".into()));
+                        }
+                    }
+                }
+            }
+            ChatEvent::Failed {
+                error,
+                message: None,
+                ..
+            } => {
+                let _ = tx.send(Outgoing::Text(format!("Não deu certo: {error}")));
+            }
+            _ => {}
+        }
+    };
+    let res = orchestrate(&app, &state, conversation_id, user_message, None, &send).await;
+    if let Err(e) = res {
+        crate::image::emit_global(
+            &app,
+            &paired.conversation_id,
+            ChatEvent::Failed {
+                code: e.code.into(),
+                error: e.message.clone(),
+                message: None,
+            },
+        );
+        let _ = bot
+            .send_text(
+                paired.chat_id,
+                &format!("Não deu certo: {}", e.message),
+                None,
+            )
+            .await;
+    }
+    drop(send);
+    done.cancel();
+    let _ = typing.await;
+    let _ = sender.await;
+}
+
+async fn handle_callback(app: &AppHandle, bot: &Bot, q: CallbackQuery) {
+    let state = app.state::<AppState>();
+    let chat_id = q.message.as_ref().map(|m| m.chat.id);
+    let paired = config(&state)
+        .map(|c| c.chats.iter().any(|ch| Some(ch.chat_id) == chat_id))
+        .unwrap_or(false);
+    let data = q.data.clone().unwrap_or_default();
+    let mut reply = "Este pedido já não está esperando resposta.";
+    if paired {
+        if let Some((id, choice)) = data.strip_prefix("ap:").and_then(|r| r.rsplit_once(':')) {
+            let answer = match choice {
+                "once" => ApprovalAnswer::AllowOnce,
+                "conv" => ApprovalAnswer::AllowConversation,
+                _ => ApprovalAnswer::Deny,
+            };
+            let tx = state.approvals.lock().ok().and_then(|mut p| p.remove(id));
+            if let Some(tx) = tx {
+                if tx.send(answer).is_ok() {
+                    reply = if answer == ApprovalAnswer::Deny {
+                        "Negado."
+                    } else {
+                        "Autorizado."
+                    };
+                }
+            }
+        }
+    } else {
+        reply = "Chat não autorizado.";
+    }
+    let _: Result<bool, String> = bot
+        .call(
+            "answerCallbackQuery",
+            json!({"callback_query_id": q.id, "text": reply}),
+        )
+        .await;
+    if let Some(m) = q.message {
+        // Remove the buttons and note the decision.
+        let _: Result<Value, String> = bot
+            .call(
+                "editMessageReplyMarkup",
+                json!({"chat_id": m.chat.id, "message_id": m.message_id, "reply_markup": {"inline_keyboard": []}}),
+            )
+            .await;
+        let _ = bot.send_text(m.chat.id, reply, None).await;
+    }
+}
+
+// ---------------------------------------------------------------- commands
+
+#[tauri::command]
+pub fn telegram_status(state: State<'_, AppState>) -> CmdResult<TelegramStatus> {
+    let cfg = config(&state)?;
+    let running = state
+        .telegram
+        .worker
+        .lock()
+        .ok()
+        .map(|w| w.as_ref().is_some_and(|c| !c.is_cancelled()))
+        .unwrap_or(false);
+    let pairing = state
+        .telegram
+        .pairing
+        .lock()
+        .ok()
+        .and_then(|p| p.clone())
+        .filter(|(_, at)| at.elapsed() < PAIRING_TTL);
+    Ok(TelegramStatus {
+        configured: crate::secrets::get(SECRET_NAME)?.is_some(),
+        enabled: cfg.enabled,
+        running,
+        bot_username: cfg.bot_username,
+        chats: cfg.chats,
+        pairing_seconds_left: pairing
+            .as_ref()
+            .map(|(_, at)| PAIRING_TTL.saturating_sub(at.elapsed()).as_secs()),
+        pairing_code: pairing.map(|(c, _)| c),
+        last_error: state
+            .telegram
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|e| e.clone()),
+    })
+}
+
+/// Validates the token with `getMe`, stores it in the credential store and
+/// starts the connector.
+#[tauri::command]
+pub async fn telegram_connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+) -> CmdResult<TelegramStatus> {
+    let token = token.trim().to_string();
+    let looks_valid = token.split_once(':').is_some_and(|(id, secret)| {
+        !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) && secret.len() >= 30
+    });
+    if !looks_valid {
+        return Err(CommandError::invalid(
+            "Token inválido. Copie o token inteiro que o @BotFather enviou (números:letras).",
+        ));
+    }
+    let me: Me = Bot::new(token.clone())
+        .call("getMe", json!({}))
+        .await
+        .map_err(|e| CommandError::new("telegram", format!("O Telegram recusou o token: {e}")))?;
+    crate::secrets::set(SECRET_NAME, &token)?;
+    let mut cfg = config(&state)?;
+    cfg.enabled = true;
+    cfg.bot_username = me.username;
+    save_config(&state, &cfg)?;
+    audit(
+        &state,
+        "telegram.connect",
+        cfg.bot_username.as_deref().unwrap_or(""),
+        "allowed",
+    );
+    set_error(&state, None);
+    start_worker(&app, token);
+    telegram_status(state)
+}
+
+#[tauri::command]
+pub fn telegram_set_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<TelegramStatus> {
+    let mut cfg = config(&state)?;
+    cfg.enabled = enabled;
+    save_config(&state, &cfg)?;
+    if enabled {
+        start_if_configured(&app);
+    } else {
+        stop_worker(&state);
+    }
+    telegram_status(state)
+}
+
+/// Removes the token and every paired chat.
+#[tauri::command]
+pub fn telegram_disconnect(state: State<'_, AppState>) -> CmdResult<TelegramStatus> {
+    stop_worker(&state);
+    crate::secrets::delete(SECRET_NAME)?;
+    save_config(&state, &TelegramConfig::default())?;
+    audit(&state, "telegram.disconnect", "", "allowed");
+    telegram_status(state)
+}
+
+/// One-time pairing code, valid for 10 minutes.
+#[tauri::command]
+pub fn telegram_start_pairing(state: State<'_, AppState>) -> CmdResult<TelegramStatus> {
+    if let Ok(mut p) = state.telegram.pairing.lock() {
+        *p = Some((new_code(), Instant::now()));
+    }
+    telegram_status(state)
+}
+
+#[tauri::command]
+pub fn telegram_remove_chat(state: State<'_, AppState>, chat_id: i64) -> CmdResult<TelegramStatus> {
+    let mut cfg = config(&state)?;
+    cfg.chats.retain(|c| c.chat_id != chat_id);
+    save_config(&state, &cfg)?;
+    audit(&state, "telegram.unpair", &chat_id.to_string(), "allowed");
+    telegram_status(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_codes_are_six_digits() {
+        assert_eq!(pairing_code_in("/start 123456"), Some("123456".into()));
+        assert_eq!(pairing_code_in("123 456"), Some("123456".into()));
+        assert_eq!(pairing_code_in("/start"), None);
+        assert_eq!(pairing_code_in("12345a"), None);
+        let c = new_code();
+        assert_eq!(c.len(), 6);
+        assert!(c.chars().all(|x| x.is_ascii_digit()));
+    }
+
+    #[test]
+    fn markdown_becomes_safe_telegram_html() {
+        assert_eq!(markdown_to_html("**oi** <b>"), "<b>oi</b> &lt;b&gt;");
+        assert_eq!(markdown_to_html("use `a<b`"), "use <code>a&lt;b</code>");
+        assert_eq!(markdown_to_html("## Título"), "<b>Título</b>");
+        assert_eq!(markdown_to_html("```\nx < y\n```"), "<pre>x &lt; y\n</pre>");
+        assert_eq!(markdown_to_html("2 ** 3"), "2 ** 3");
+    }
+
+    #[test]
+    fn long_text_is_split_on_lines() {
+        let text = format!("{}\n{}", "a".repeat(30), "b".repeat(30));
+        let chunks = split_chunks(&text, 40);
+        assert_eq!(chunks, vec!["a".repeat(30), "b".repeat(30)]);
+        assert_eq!(split_chunks(&"x".repeat(90), 40).len(), 3);
+        assert_eq!(split_chunks("  ", 40), vec!["(sem texto)".to_string()]);
+    }
+
+    #[test]
+    fn updates_parse() {
+        let u: Update = serde_json::from_str(
+            r#"{"update_id":7,"message":{"message_id":1,"chat":{"id":42,"type":"private","first_name":"Lu"},"from":{"first_name":"Lu"},"text":"oi"}}"#,
+        )
+        .unwrap();
+        let m = u.message.unwrap();
+        assert_eq!(m.chat.id, 42);
+        assert_eq!(chat_name(&m), "Lu");
+    }
+}

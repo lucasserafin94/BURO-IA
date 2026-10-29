@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AppSettings, Capability, InstalledModelView, Theme } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
@@ -8,6 +8,7 @@ import { useUi, type SettingsSection } from '../store/ui';
 import { HardwareCard, ModelCard } from './models';
 import { Icon } from './Icon';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
+import { ConnectionsSettings } from './Connections';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
@@ -38,16 +39,6 @@ function useSettingsMutation() {
     mutationFn: api.updateSettings,
     onSuccess: (s) => qc.setQueryData(qk.settings, s),
   });
-}
-
-function NotImplemented({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <div className="not-impl">
-      <span className="badge muted-badge">Ainda não implementado</span>
-      <h3>{title}</h3>
-      <p>{children}</p>
-    </div>
-  );
 }
 
 function General({ settings }: { settings: AppSettings }) {
@@ -584,15 +575,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           {section === 'models' && <Models />}
           {section === 'memory' && <MemorySettings />}
           {section === 'agents' && <AgentSettings />}
-          {section === 'connections' && (
-            <div className="settings-body">
-              <h2>Conexões</h2>
-              <NotImplemented title="Conexões remotas">
-                Telegram, WhatsApp e Discord estão planejados para a Fase 4, com pareamento seguro e lista de
-                permissões. Nenhuma porta de rede é aberta pelo BURO.
-              </NotImplemented>
-            </div>
-          )}
+          {section === 'connections' && <ConnectionsSettings />}
           {section === 'audio' && <AudioSettings />}
           {section === 'privacy' && <Privacy settings={settings} />}
           {section === 'advanced' && <Advanced settings={settings} />}

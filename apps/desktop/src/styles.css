@@ -2359,3 +2359,44 @@ body {
   width: 100%;
   height: auto;
 }
+
+/* ------------------------------------------------------------ connections */
+.connector-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 14px 16px;
+  margin: 12px 0;
+  display: grid;
+  gap: 8px;
+}
+.connector-card.muted-card {
+  opacity: 0.75;
+}
+.connector-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.connector-title {
+  font-weight: 600;
+}
+.connector-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+}
+.pairing-code {
+  display: grid;
+  gap: 6px;
+}
+.pairing-digits {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 0.3em;
+  font-variant-numeric: tabular-nums;
+}
+.ghost-btn.danger {
+  color: var(--danger, #c0392b);
+}

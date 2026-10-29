@@ -36,3 +36,6 @@ desktop.ini
 
 # Installers copied for local use (published via GitHub Releases)
 /instaladores/
+
+# Local agent settings (machine-specific permissions)
+.claude/

@@ -1,0 +1,51 @@
+[package]
+name = "buro-desktop"
+description = "BURO AI desktop application (Tauri shell + command layer)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "buro_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+buro-capability-router.workspace = true
+buro-conversations.workspace = true
+buro-core.workspace = true
+buro-hardware.workspace = true
+buro-image.workspace = true
+buro-web.workspace = true
+buro-speech.workspace = true
+pdf-extract = "0.12"
+async-trait.workspace = true
+base64.workspace = true
+buro-model-manager.workspace = true
+buro-model-registry.workspace = true
+buro-recommendation.workspace = true
+buro-runtime.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

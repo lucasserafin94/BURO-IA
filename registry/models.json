@@ -1,0 +1,264 @@
+{
+  "schema": 1,
+  "version": 2026102903,
+  "updatedAt": "2026-10-29",
+  "models": [
+    {
+      "id": "llama3.2-1b", "name": "Llama 3.2 1B", "provider": "Meta", "source": "curated", "family": "llama3.2", "version": "3.2",
+      "description": "Muito pequeno e rápido. Bom para computadores modestos e respostas simples.",
+      "capabilities": ["CHAT", "TOOLS"],
+      "variants": [
+        { "id": "q8_0", "label": "Padrão", "quantization": "Q8_0", "downloadSize": 1300000000, "memoryRequired": 2200000000, "runtimeRefs": { "ollama": "llama3.2:1b" }, "default": true }
+      ],
+      "license": { "id": "llama3.2", "name": "Llama 3.2 Community License", "url": "https://www.llama.com/llama3_2/license/", "commercialUse": true },
+      "parameters": 1240000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 2200000000, "gpuRecommended": false },
+      "quality": 3, "trustLevel": "curated", "tags": ["small", "fast"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "llama3.2-3b", "name": "Llama 3.2 3B", "provider": "Meta", "source": "curated", "family": "llama3.2", "version": "3.2",
+      "description": "Compacto e equilibrado para conversa do dia a dia.",
+      "capabilities": ["CHAT", "TOOLS"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 2000000000, "memoryRequired": 3000000000, "runtimeRefs": { "ollama": "llama3.2:3b", "huggingFace": { "repo": "bartowski/Llama-3.2-3B-Instruct-GGUF", "file": "Llama-3.2-3B-Instruct-Q4_K_M.gguf" } }, "default": true }
+      ],
+      "license": { "id": "llama3.2", "name": "Llama 3.2 Community License", "url": "https://www.llama.com/llama3_2/license/", "commercialUse": true },
+      "parameters": 3210000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 3000000000, "gpuRecommended": false },
+      "quality": 5, "trustLevel": "curated", "tags": ["small"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "llama3.1-8b", "name": "Llama 3.1 8B", "provider": "Meta", "source": "curated", "family": "llama3.1", "version": "3.1",
+      "description": "Modelo geral sólido e amplamente testado.",
+      "capabilities": ["CHAT", "TOOLS"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 4900000000, "memoryRequired": 6500000000, "runtimeRefs": { "ollama": "llama3.1:8b" }, "default": true },
+        { "id": "q8_0", "label": "Alta fidelidade", "quantization": "Q8_0", "downloadSize": 8500000000, "memoryRequired": 10800000000, "runtimeRefs": { "ollama": "llama3.1:8b-instruct-q8_0" } }
+      ],
+      "license": { "id": "llama3.1", "name": "Llama 3.1 Community License", "url": "https://www.llama.com/llama3_1/license/", "commercialUse": true },
+      "parameters": 8030000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 6500000000, "gpuRecommended": true },
+      "quality": 6, "trustLevel": "curated", "tags": [], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen3-1.7b", "name": "Qwen3 1.7B", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen3", "version": "3",
+      "description": "Pequeno, rápido e com modo de raciocínio.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 1400000000, "memoryRequired": 2300000000, "runtimeRefs": { "ollama": "qwen3:1.7b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 2030000000, "activeParameters": null, "contextLength": 40960, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 2300000000, "gpuRecommended": false },
+      "quality": 4, "trustLevel": "curated", "tags": ["small", "fast"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen3-4b", "name": "Qwen3 4B", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen3", "version": "3",
+      "description": "Ótimo custo-benefício para máquinas sem GPU dedicada.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 2500000000, "memoryRequired": 3600000000, "runtimeRefs": { "ollama": "qwen3:4b" }, "default": true },
+        { "id": "q8_0", "label": "Alta fidelidade", "quantization": "Q8_0", "downloadSize": 4400000000, "memoryRequired": 5900000000, "runtimeRefs": { "ollama": "qwen3:4b-q8_0" } }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 4020000000, "activeParameters": null, "contextLength": 40960, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 3600000000, "gpuRecommended": false },
+      "quality": 6, "trustLevel": "curated", "tags": [], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen3-8b", "name": "Qwen3 8B", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen3", "version": "3",
+      "description": "Assistente versátil com raciocínio, bom em português.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS", "CODING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 5200000000, "memoryRequired": 6900000000, "runtimeRefs": { "ollama": "qwen3:8b", "huggingFace": { "repo": "Qwen/Qwen3-8B-GGUF", "file": "Qwen3-8B-Q4_K_M.gguf" } }, "default": true },
+        { "id": "q8_0", "label": "Alta fidelidade", "quantization": "Q8_0", "downloadSize": 8900000000, "memoryRequired": 11300000000, "runtimeRefs": { "ollama": "qwen3:8b-q8_0" } }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 8190000000, "activeParameters": null, "contextLength": 40960, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 6900000000, "gpuRecommended": true },
+      "quality": 7, "trustLevel": "curated", "tags": [], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen3-14b", "name": "Qwen3 14B", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen3", "version": "3",
+      "description": "Respostas mais profundas; ideal para GPUs de 12–16 GB.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS", "CODING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 9300000000, "memoryRequired": 11800000000, "runtimeRefs": { "ollama": "qwen3:14b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 14800000000, "activeParameters": null, "contextLength": 40960, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 11800000000, "gpuRecommended": true },
+      "quality": 8, "trustLevel": "curated", "tags": [], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen3-30b-a3b", "name": "Qwen3 30B (MoE)", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen3", "version": "3",
+      "description": "Mixture-of-experts: qualidade de modelo grande com velocidade de modelo pequeno.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS", "CODING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 19000000000, "memoryRequired": 23400000000, "runtimeRefs": { "ollama": "qwen3:30b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 30500000000, "activeParameters": 3300000000, "contextLength": 40960, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 23400000000, "gpuRecommended": true },
+      "quality": 8, "trustLevel": "curated", "tags": ["moe"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen3-32b", "name": "Qwen3 32B", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen3", "version": "3",
+      "description": "Modelo denso de alta qualidade para GPUs de 24 GB ou mais.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS", "CODING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 20000000000, "memoryRequired": 24600000000, "runtimeRefs": { "ollama": "qwen3:32b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 32800000000, "activeParameters": null, "contextLength": 40960, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 24600000000, "gpuRecommended": true },
+      "quality": 9, "trustLevel": "curated", "tags": [], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "gemma3-4b", "name": "Gemma 3 4B", "provider": "Google", "source": "curated", "family": "gemma3", "version": "3",
+      "description": "Compacto, multilíngue e entende imagens.",
+      "capabilities": ["CHAT", "VISION"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 3300000000, "memoryRequired": 4600000000, "runtimeRefs": { "ollama": "gemma3:4b" }, "default": true }
+      ],
+      "license": { "id": "gemma", "name": "Gemma Terms of Use", "url": "https://ai.google.dev/gemma/terms", "commercialUse": true },
+      "parameters": 4300000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 4600000000, "gpuRecommended": false },
+      "quality": 6, "trustLevel": "curated", "tags": ["vision"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "gemma3-12b", "name": "Gemma 3 12B", "provider": "Google", "source": "curated", "family": "gemma3", "version": "3",
+      "description": "Equilíbrio forte entre qualidade e tamanho, com visão.",
+      "capabilities": ["CHAT", "VISION"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 8100000000, "memoryRequired": 10300000000, "runtimeRefs": { "ollama": "gemma3:12b" }, "default": true }
+      ],
+      "license": { "id": "gemma", "name": "Gemma Terms of Use", "url": "https://ai.google.dev/gemma/terms", "commercialUse": true },
+      "parameters": 12200000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 10300000000, "gpuRecommended": true },
+      "quality": 8, "trustLevel": "curated", "tags": ["vision"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "gemma3-27b", "name": "Gemma 3 27B", "provider": "Google", "source": "curated", "family": "gemma3", "version": "3",
+      "description": "O maior Gemma 3: excelente escrita e visão.",
+      "capabilities": ["CHAT", "VISION"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 17000000000, "memoryRequired": 21000000000, "runtimeRefs": { "ollama": "gemma3:27b" }, "default": true }
+      ],
+      "license": { "id": "gemma", "name": "Gemma Terms of Use", "url": "https://ai.google.dev/gemma/terms", "commercialUse": true },
+      "parameters": 27400000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 21000000000, "gpuRecommended": true },
+      "quality": 9, "trustLevel": "curated", "tags": ["vision"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "mistral-small3.2-24b", "name": "Mistral Small 3.2", "provider": "Mistral AI", "source": "curated", "family": "mistral-small", "version": "3.2",
+      "description": "Modelo europeu de 24B com visão e ferramentas.",
+      "capabilities": ["CHAT", "VISION", "TOOLS"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 15000000000, "memoryRequired": 18600000000, "runtimeRefs": { "ollama": "mistral-small3.2:24b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 24000000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 18600000000, "gpuRecommended": true },
+      "quality": 8, "trustLevel": "curated", "tags": ["vision"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "deepseek-r1-8b", "name": "DeepSeek R1 8B", "provider": "DeepSeek", "source": "curated", "family": "deepseek-r1", "version": "0528",
+      "description": "Especialista em raciocínio passo a passo.",
+      "capabilities": ["CHAT", "REASONING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 5200000000, "memoryRequired": 6900000000, "runtimeRefs": { "ollama": "deepseek-r1:8b" }, "default": true }
+      ],
+      "license": { "id": "mit", "name": "MIT", "url": "https://opensource.org/license/mit", "commercialUse": true },
+      "parameters": 8190000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 6900000000, "gpuRecommended": true },
+      "quality": 7, "trustLevel": "curated", "tags": ["reasoning"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "deepseek-r1-14b", "name": "DeepSeek R1 14B", "provider": "DeepSeek", "source": "curated", "family": "deepseek-r1", "version": "1",
+      "description": "Raciocínio mais forte para GPUs de 12–16 GB.",
+      "capabilities": ["CHAT", "REASONING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 9000000000, "memoryRequired": 11400000000, "runtimeRefs": { "ollama": "deepseek-r1:14b" }, "default": true }
+      ],
+      "license": { "id": "mit", "name": "MIT", "url": "https://opensource.org/license/mit", "commercialUse": true },
+      "parameters": 14800000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 11400000000, "gpuRecommended": true },
+      "quality": 8, "trustLevel": "curated", "tags": ["reasoning"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen2.5-coder-7b", "name": "Qwen2.5 Coder 7B", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen2.5-coder", "version": "2.5",
+      "description": "Focado em programação: escrever, explicar e corrigir código.",
+      "capabilities": ["CHAT", "CODING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 4700000000, "memoryRequired": 6200000000, "runtimeRefs": { "ollama": "qwen2.5-coder:7b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 7620000000, "activeParameters": null, "contextLength": 32768, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 6200000000, "gpuRecommended": true },
+      "quality": 7, "trustLevel": "curated", "tags": ["code"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "qwen2.5-coder-14b", "name": "Qwen2.5 Coder 14B", "provider": "Alibaba Qwen", "source": "curated", "family": "qwen2.5-coder", "version": "2.5",
+      "description": "Programação de alta qualidade para GPUs de 12–16 GB.",
+      "capabilities": ["CHAT", "CODING"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 9000000000, "memoryRequired": 11400000000, "runtimeRefs": { "ollama": "qwen2.5-coder:14b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 14700000000, "activeParameters": null, "contextLength": 32768, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 11400000000, "gpuRecommended": true },
+      "quality": 8, "trustLevel": "curated", "tags": ["code"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "gpt-oss-20b", "name": "gpt-oss 20B", "provider": "OpenAI", "source": "curated", "family": "gpt-oss", "version": "1",
+      "description": "Modelo aberto MoE com raciocínio ajustável e uso de ferramentas.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS", "CODING"],
+      "variants": [
+        { "id": "mxfp4", "label": "Padrão", "quantization": "MXFP4", "downloadSize": 14000000000, "memoryRequired": 16000000000, "runtimeRefs": { "ollama": "gpt-oss:20b" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 21000000000, "activeParameters": 3600000000, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 16000000000, "gpuRecommended": true },
+      "quality": 8, "trustLevel": "curated", "tags": ["moe", "reasoning"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "phi4-mini", "name": "Phi-4 Mini", "provider": "Microsoft", "source": "curated", "family": "phi4", "version": "4",
+      "description": "Pequeno e eficiente, bom em lógica e matemática.",
+      "capabilities": ["CHAT", "REASONING", "TOOLS"],
+      "variants": [
+        { "id": "q4_k_m", "label": "Padrão", "quantization": "Q4_K_M", "downloadSize": 2500000000, "memoryRequired": 3600000000, "runtimeRefs": { "ollama": "phi4-mini:3.8b" }, "default": true }
+      ],
+      "license": { "id": "mit", "name": "MIT", "url": "https://opensource.org/license/mit", "commercialUse": true },
+      "parameters": 3840000000, "activeParameters": null, "contextLength": 131072, "supportedRuntimes": ["ollama", "llamaCpp"],
+      "hardwareRequirements": { "minMemory": 3600000000, "gpuRecommended": false },
+      "quality": 5, "trustLevel": "curated", "tags": ["small"], "lastUpdated": "2026-10-28"
+    },
+    {
+      "id": "nomic-embed-text", "name": "Nomic Embed Text", "provider": "Nomic AI", "source": "curated", "family": "nomic-embed", "version": "1.5",
+      "description": "Gera embeddings para busca semântica em documentos.",
+      "capabilities": ["EMBEDDINGS"],
+      "variants": [
+        { "id": "f16", "label": "Padrão", "quantization": "F16", "downloadSize": 274000000, "memoryRequired": 600000000, "runtimeRefs": { "ollama": "nomic-embed-text:latest" }, "default": true }
+      ],
+      "license": { "id": "apache-2.0", "name": "Apache 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0", "commercialUse": true },
+      "parameters": 137000000, "activeParameters": null, "contextLength": 2048, "supportedRuntimes": ["ollama"],
+      "hardwareRequirements": { "minMemory": 600000000, "gpuRecommended": false },
+      "quality": 6, "trustLevel": "curated", "tags": ["embedding"], "lastUpdated": "2026-10-28"
+    },
+    {"id":"z-image-turbo","name":"Z-Image Turbo","provider":"Tongyi-MAI (Alibaba)","source":"curated","family":"z-image","version":"turbo","description":"Gera imagens realistas e ilustrações em segundos. Entende pedidos em português.","capabilities":["IMAGE_GENERATION"],"variants":[{"id":"q4_k","label":"Padrão","quantization":"Q4_K","downloadSize":6696835812,"memoryRequired":8901361184,"runtimeRefs":{"ollama":null,"huggingFace":null,"sdCpp":{"files":[{"role":"diffusionModel","repo":"leejet/Z-Image-Turbo-GGUF","path":"z_image_turbo-Q4_K.gguf","size":3864250304,"sha256":"14b375ab4f226bc5378f68f37e899ef3c2242b8541e61e2bc1aff40976086fbd"},{"role":"llm","repo":"unsloth/Qwen3-4B-Instruct-2507-GGUF","path":"Qwen3-4B-Instruct-2507-Q4_K_M.gguf","size":2497281120,"sha256":"3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597"},{"role":"vae","repo":"Comfy-Org/Z-Image-Turbo","path":"split_files/vae/ae.safetensors","size":335304388,"sha256":"afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38"}],"steps":8,"cfgScale":"1.0","width":1024,"height":1024,"sampler":null,"extraArgs":[]}},"default":true},{"id":"q8_0","label":"Alta fidelidade","quantization":"Q8_0","downloadSize":11193150692,"memoryRequired":14072123296,"runtimeRefs":{"ollama":null,"huggingFace":null,"sdCpp":{"files":[{"role":"diffusionModel","repo":"leejet/Z-Image-Turbo-GGUF","path":"z_image_turbo-Q8_0.gguf","size":6577440704,"sha256":"df1c5baa86d1398c979495a6072dbcee79444fdb884a2445582ba0769c44e9a1"},{"role":"llm","repo":"unsloth/Qwen3-4B-Instruct-2507-GGUF","path":"Qwen3-4B-Instruct-2507-Q8_0.gguf","size":4280405600,"sha256":"391c1e410fd9f4cf2de2b510273b56a84c19ce18f4fa3bfb3774031dac4ef068"},{"role":"vae","repo":"Comfy-Org/Z-Image-Turbo","path":"split_files/vae/ae.safetensors","size":335304388,"sha256":"afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38"}],"steps":8,"cfgScale":"1.0","width":1024,"height":1024,"sampler":null,"extraArgs":[]}}}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":6000000000,"activeParameters":null,"contextLength":512,"supportedRuntimes":["sdCpp"],"hardwareRequirements":{"minMemory":8901361184,"gpuRecommended":true},"quality":8,"trustLevel":"curated","tags":["image","fast"],"lastUpdated":"2026-10-29"},
+    {"id":"flux1-schnell","name":"FLUX.1 schnell","provider":"Black Forest Labs","source":"curated","family":"flux","version":"1","description":"Modelo de imagem rápido (4 passos) com ótima composição e texto em imagens.","capabilities":["IMAGE_GENERATION"],"variants":[{"id":"q4_k","label":"Padrão","quantization":"Q4_K","downloadSize":17253896444,"memoryRequired":20841980911,"runtimeRefs":{"ollama":null,"huggingFace":null,"sdCpp":{"files":[{"role":"diffusionModel","repo":"leejet/FLUX.1-schnell-gguf","path":"flux1-schnell-q4_k.gguf","size":6884606880,"sha256":"619697cc4c2bf587416aa1afa98d474a44c80eb4e3a3f64ea8f99ab0ed9adb7a"},{"role":"clipL","repo":"comfyanonymous/flux_text_encoders","path":"clip_l.safetensors","size":246144152,"sha256":"660c6f5b1abae9dc498ac2d21e1347d2abdb0cf6c0c0c8576cd796491d9a6cdd"},{"role":"t5xxl","repo":"comfyanonymous/flux_text_encoders","path":"t5xxl_fp16.safetensors","size":9787841024,"sha256":"6e480b09fae049a72d2a8c5fbccb8d3e92febeb233bbe9dfe7256958a9167635"},{"role":"vae","repo":"Comfy-Org/Z-Image-Turbo","path":"split_files/vae/ae.safetensors","size":335304388,"sha256":"afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38"}],"steps":4,"cfgScale":"1.0","width":1024,"height":1024,"sampler":"euler","extraArgs":["--clip-on-cpu"]}},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":12000000000,"activeParameters":null,"contextLength":512,"supportedRuntimes":["sdCpp"],"hardwareRequirements":{"minMemory":20841980911,"gpuRecommended":true},"quality":7,"trustLevel":"curated","tags":["image"],"lastUpdated":"2026-10-29"},
+    {"id":"whisper-small","name":"Whisper Small","provider":"OpenAI (whisper.cpp)","source":"curated","family":"whisper","version":"small","description":"Transcreve sua voz com ótima precisão em português, rápido no processador.","capabilities":["SPEECH_TO_TEXT"],"variants":[{"id":"q8_0","label":"Padrão","quantization":"Q8_0","downloadSize":264464607,"memoryRequired":696696911,"runtimeRefs":{"ollama":null,"huggingFace":null,"sdCpp":null,"whisperCpp":{"file":{"role":"model","repo":"ggerganov/whisper.cpp","path":"ggml-small-q8_0.bin","size":264464607,"sha256":"49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f"}}},"default":true}],"license":{"id":"mit","name":"MIT","url":"https://opensource.org/license/mit","commercialUse":true},"parameters":244000000,"activeParameters":null,"contextLength":448,"supportedRuntimes":["whisperCpp"],"hardwareRequirements":{"minMemory":696696911,"gpuRecommended":false},"quality":7,"trustLevel":"curated","tags":["speech"],"lastUpdated":"2026-10-29"},
+    {"id":"whisper-base","name":"Whisper Base","provider":"OpenAI (whisper.cpp)","source":"curated","family":"whisper","version":"base","description":"O mais leve: bom para computadores modestos.","capabilities":["SPEECH_TO_TEXT"],"variants":[{"id":"q8_0","label":"Padrão","quantization":"Q8_0","downloadSize":81768585,"memoryRequired":422652878,"runtimeRefs":{"ollama":null,"huggingFace":null,"sdCpp":null,"whisperCpp":{"file":{"role":"model","repo":"ggerganov/whisper.cpp","path":"ggml-base-q8_0.bin","size":81768585,"sha256":"c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9"}}},"default":true}],"license":{"id":"mit","name":"MIT","url":"https://opensource.org/license/mit","commercialUse":true},"parameters":74000000,"activeParameters":null,"contextLength":448,"supportedRuntimes":["whisperCpp"],"hardwareRequirements":{"minMemory":422652878,"gpuRecommended":false},"quality":5,"trustLevel":"curated","tags":["speech"],"lastUpdated":"2026-10-29"},
+    {"id":"whisper-large-v3-turbo","name":"Whisper Large v3 Turbo","provider":"OpenAI (whisper.cpp)","source":"curated","family":"whisper","version":"large-v3-turbo","description":"O mais preciso, ideal para áudios longos ou com sotaque; mais lento.","capabilities":["SPEECH_TO_TEXT"],"variants":[{"id":"q5_0","label":"Padrão","quantization":"Q5_0","downloadSize":574041195,"memoryRequired":1161061793,"runtimeRefs":{"ollama":null,"huggingFace":null,"sdCpp":null,"whisperCpp":{"file":{"role":"model","repo":"ggerganov/whisper.cpp","path":"ggml-large-v3-turbo-q5_0.bin","size":574041195,"sha256":"394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"}}},"default":true}],"license":{"id":"mit","name":"MIT","url":"https://opensource.org/license/mit","commercialUse":true},"parameters":809000000,"activeParameters":null,"contextLength":448,"supportedRuntimes":["whisperCpp"],"hardwareRequirements":{"minMemory":1161061793,"gpuRecommended":false},"quality":7,"trustLevel":"curated","tags":["speech"],"lastUpdated":"2026-10-29"},
+    {"id":"qwen3.8-27b","name":"Qwen 3.8 27B","provider":"Alibaba Qwen","source":"curated","family":"qwen3.8","version":"3.8","description":"O mais capaz para GPUs de 24 GB: conversa, raciocínio, código e entende imagens.","capabilities":["CHAT","REASONING","TOOLS","VISION","CODING"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":17741200000,"memoryRequired":21602380000,"runtimeRefs":{"ollama":"qwen3.8:27b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":27300000000,"activeParameters":null,"contextLength":262144,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":21602380000,"gpuRecommended":true},"quality":10,"trustLevel":"curated","tags":["vision","new"],"lastUpdated":"2026-10-29"},
+    {"id":"qwen3.6-35b-a3b","name":"Qwen 3.6 35B (MoE)","provider":"Alibaba Qwen","source":"curated","family":"qwen3.6","version":"3.6","description":"Mixture-of-experts rápido com visão e ótimo em código.","capabilities":["CHAT","REASONING","TOOLS","VISION","CODING"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":22620000000,"memoryRequired":27213000000,"runtimeRefs":{"ollama":"qwen3.6:35b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":35500000000,"activeParameters":3000000000,"contextLength":262144,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":27213000000,"gpuRecommended":true},"quality":9,"trustLevel":"curated","tags":["moe","vision","new"],"lastUpdated":"2026-10-29"},
+    {"id":"gemma4-e2b","name":"Gemma 4 E2B","provider":"Google","source":"curated","family":"gemma4","version":"4","description":"Pequeno e eficiente, entende imagens. Bom para notebooks.","capabilities":["CHAT","VISION","TOOLS","REASONING"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":4590000000,"memoryRequired":6478500000,"runtimeRefs":{"ollama":"gemma4:e2b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":4600000000,"activeParameters":2000000000,"contextLength":131072,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":6478500000,"gpuRecommended":true},"quality":5,"trustLevel":"curated","tags":["vision","small","new"],"lastUpdated":"2026-10-29"},
+    {"id":"gemma4-e4b","name":"Gemma 4 E4B","provider":"Google","source":"curated","family":"gemma4","version":"4","description":"Compacto com visão e raciocínio; ótimo para máquinas sem GPU forte.","capabilities":["CHAT","VISION","TOOLS","REASONING"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":6580000000,"memoryRequired":8767000000,"runtimeRefs":{"ollama":"gemma4:e4b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":7500000000,"activeParameters":4500000000,"contextLength":131072,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":8767000000,"gpuRecommended":true},"quality":7,"trustLevel":"curated","tags":["vision","new"],"lastUpdated":"2026-10-29"},
+    {"id":"gemma4-12b","name":"Gemma 4 12B","provider":"Google","source":"curated","family":"gemma4","version":"4","description":"Equilíbrio entre qualidade e tamanho, com visão.","capabilities":["CHAT","VISION","TOOLS","REASONING"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":8020000000,"memoryRequired":10423000000,"runtimeRefs":{"ollama":"gemma4:12b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":11900000000,"activeParameters":null,"contextLength":262144,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":10423000000,"gpuRecommended":true},"quality":8,"trustLevel":"curated","tags":["vision","new"],"lastUpdated":"2026-10-29"},
+    {"id":"gemma4-26b-a4b","name":"Gemma 4 26B (MoE)","provider":"Google","source":"curated","family":"gemma4","version":"4","description":"MoE de alta qualidade e rápido, com visão.","capabilities":["CHAT","VISION","TOOLS","REASONING"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":18730000000,"memoryRequired":22739500000,"runtimeRefs":{"ollama":"gemma4:26b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":25200000000,"activeParameters":3800000000,"contextLength":262144,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":22739500000,"gpuRecommended":true},"quality":9,"trustLevel":"curated","tags":["moe","vision","new"],"lastUpdated":"2026-10-29"},
+    {"id":"gemma4-31b","name":"Gemma 4 31B","provider":"Google","source":"curated","family":"gemma4","version":"4","description":"O maior Gemma 4: escrita excelente e visão.","capabilities":["CHAT","VISION","TOOLS","REASONING"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":20390000000,"memoryRequired":24648500000,"runtimeRefs":{"ollama":"gemma4:31b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":30700000000,"activeParameters":null,"contextLength":262144,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":24648500000,"gpuRecommended":true},"quality":9,"trustLevel":"curated","tags":["vision","new"],"lastUpdated":"2026-10-29"},
+    {"id":"granite4.2-8b","name":"Granite 4.2 8B","provider":"IBM","source":"curated","family":"granite4.2","version":"4.2","description":"Modelo corporativo confiável para tarefas do dia a dia.","capabilities":["CHAT","TOOLS"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":5350000000,"memoryRequired":7352500000,"runtimeRefs":{"ollama":"granite4.2:8b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":8800000000,"activeParameters":null,"contextLength":131072,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":7352500000,"gpuRecommended":true},"quality":6,"trustLevel":"curated","tags":["new"],"lastUpdated":"2026-10-29"},
+    {"id":"granite4.2-3b","name":"Granite 4.2 3B","provider":"IBM","source":"curated","family":"granite4.2","version":"4.2","description":"Leve e rápido para computadores modestos.","capabilities":["CHAT","TOOLS"],"variants":[{"id":"q4_k_m","label":"Padrão","quantization":"Q4_K_M","downloadSize":2240000000,"memoryRequired":3776000000,"runtimeRefs":{"ollama":"granite4.2:3b","huggingFace":null,"sdCpp":null,"whisperCpp":null},"default":true}],"license":{"id":"apache-2.0","name":"Apache 2.0","url":"https://www.apache.org/licenses/LICENSE-2.0","commercialUse":true},"parameters":3700000000,"activeParameters":null,"contextLength":131072,"supportedRuntimes":["ollama"],"hardwareRequirements":{"minMemory":3776000000,"gpuRecommended":false},"quality":4,"trustLevel":"curated","tags":["small","new"],"lastUpdated":"2026-10-29"}
+  ]
+}

@@ -1,0 +1,167 @@
+import { create } from 'zustand';
+import type { DownloadState, StagedAttachment } from '@buro/shared-types';
+
+export type SettingsSection = 'general' | 'models' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
+
+const PANEL_KEY = 'buro.panelOpen';
+
+function readPanelPref(): boolean {
+  try {
+    return localStorage.getItem(PANEL_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function writePanelPref(open: boolean) {
+  try {
+    localStorage.setItem(PANEL_KEY, open ? '1' : '0');
+  } catch {
+    // Storage may be unavailable; the panel still toggles for this session.
+  }
+}
+
+interface UiState {
+  activeConversationId: string | null;
+  /** Model chosen in the chat header for the active conversation (null = auto). */
+  modelOverride: string | null;
+  panelOpen: boolean;
+  setModelOverride: (model: string | null) => void;
+  togglePanel: () => void;
+  settingsOpen: boolean;
+  settingsSection: SettingsSection;
+  setActiveConversation: (id: string | null) => void;
+  openSettings: (section?: SettingsSection) => void;
+  closeSettings: () => void;
+}
+
+export const useUi = create<UiState>((set) => ({
+  activeConversationId: null,
+  modelOverride: null,
+  panelOpen: readPanelPref(),
+  setModelOverride: (model) => set({ modelOverride: model }),
+  togglePanel: () =>
+    set((s) => {
+      writePanelPref(!s.panelOpen);
+      return { panelOpen: !s.panelOpen };
+    }),
+  settingsOpen: false,
+  settingsSection: 'general',
+  setActiveConversation: (id) => set({ activeConversationId: id, modelOverride: null }),
+  openSettings: (section) => set((s) => ({ settingsOpen: true, settingsSection: section ?? s.settingsSection })),
+  closeSettings: () => set({ settingsOpen: false }),
+}));
+
+export interface StreamState {
+  /** Text the user sent, shown until the backend confirms the message. */
+  pendingUserText: string | null;
+  assistantId: string | null;
+  model: string | null;
+  text: string;
+  error: string | null;
+  /** When the user sent the message (ms), for the elapsed timer. */
+  startedAt: number | null;
+  /** Runtime answering (`sdCpp` = image generation). */
+  runtime: string | null;
+  /** Step of a long-running message (image generation). */
+  progress: { label: string; current: number | null; total: number | null } | null;
+}
+
+interface ChatStore {
+  streams: Record<string, StreamState>;
+  begin: (conversationId: string, text: string) => void;
+  started: (conversationId: string, assistantId: string, model: string, runtime: string) => void;
+  delta: (conversationId: string, text: string) => void;
+  progress: (conversationId: string, label: string, current: number | null, total: number | null) => void;
+  fail: (conversationId: string, error: string) => void;
+  end: (conversationId: string) => void;
+  clearError: (conversationId: string) => void;
+}
+
+const empty: StreamState = {
+  pendingUserText: null,
+  assistantId: null,
+  model: null,
+  text: '',
+  error: null,
+  progress: null,
+  startedAt: null,
+  runtime: null,
+};
+
+function without<T>(record: Record<string, T>, key: string): Record<string, T> {
+  return Object.fromEntries(Object.entries(record).filter(([k]) => k !== key));
+}
+
+export const useChat = create<ChatStore>((set) => ({
+  streams: {},
+  begin: (cid, text) =>
+    set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: text, startedAt: Date.now() } } })),
+  started: (cid, assistantId, model, runtime) =>
+    set((s) => ({
+      streams: {
+        ...s.streams,
+        [cid]: { ...empty, assistantId, model, runtime, startedAt: s.streams[cid]?.startedAt ?? Date.now() },
+      },
+    })),
+  delta: (cid, text) =>
+    set((s) => {
+      const cur = s.streams[cid];
+      if (!cur) return s;
+      return { streams: { ...s.streams, [cid]: { ...cur, text: cur.text + text } } };
+    }),
+  progress: (cid, label, current, total) =>
+    set((s) => {
+      const cur = s.streams[cid];
+      if (!cur) return s;
+      // An empty label clears the step (back to the default activity).
+      const progress = label ? { label, current, total } : null;
+      return { streams: { ...s.streams, [cid]: { ...cur, progress } } };
+    }),
+  fail: (cid, error) => set((s) => ({ streams: { ...s.streams, [cid]: { ...(s.streams[cid] ?? empty), error } } })),
+  end: (cid) =>
+    set((s) => {
+      const cur = s.streams[cid];
+      if (!cur) return s;
+      // Keep only an error to show; drop the finished stream.
+      return {
+        streams: cur.error ? { ...s.streams, [cid]: { ...empty, error: cur.error } } : without(s.streams, cid),
+      };
+    }),
+  clearError: (cid) => set((s) => ({ streams: without(s.streams, cid) })),
+}));
+
+interface DownloadStore {
+  byId: Record<string, DownloadState>;
+  upsert: (d: DownloadState) => void;
+  setAll: (list: DownloadState[]) => void;
+}
+
+export const useDownloads = create<DownloadStore>((set) => ({
+  byId: {},
+  upsert: (d) => set((s) => ({ byId: { ...s.byId, [d.id]: d } })),
+  setAll: (list) => set({ byId: Object.fromEntries(list.map((d) => [d.id, d])) }),
+}));
+
+/** Latest download for a model reference, if any. */
+export function selectDownloadFor(byId: Record<string, DownloadState>, modelRef: string | null) {
+  if (!modelRef) return undefined;
+  return Object.values(byId)
+    .filter((d) => d.modelRef === modelRef)
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+}
+
+interface ComposerFiles {
+  files: StagedAttachment[];
+  add: (files: StagedAttachment[]) => void;
+  remove: (id: string) => void;
+  clear: () => void;
+}
+
+/** Files attached in the composer, waiting to be sent. */
+export const useComposerFiles = create<ComposerFiles>((set) => ({
+  files: [],
+  add: (files) => set((s) => ({ files: [...s.files, ...files] })),
+  remove: (id) => set((s) => ({ files: s.files.filter((f) => f.id !== id) })),
+  clear: () => set({ files: [] }),
+}));

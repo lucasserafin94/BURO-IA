@@ -1,0 +1,162 @@
+import { useState } from 'react';
+import type { Message } from '@buro/shared-types';
+import { Markdown } from './Markdown';
+import { Activity } from './Activity';
+import { MemorySplitCard } from './MemorySplit';
+import { ImageMessage, InstallCard } from './MediaMessages';
+import type { StreamState } from '../store/ui';
+import { Icon } from './Icon';
+import { splitThinking } from '../lib/think';
+import { formatDuration } from '../lib/format';
+
+interface Props {
+  message: Message;
+  /** Live text while streaming (overrides stored content). */
+  liveText?: string;
+  streaming?: boolean;
+  showDetails: boolean;
+  /** Stream state of the conversation (for progress of long jobs). */
+  stream?: StreamState;
+}
+
+function Thinking({ text, open }: { text: string; open: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!text) return null;
+  return (
+    <div className="thinking">
+      <button type="button" className="thinking-toggle" onClick={() => setExpanded((v) => !v)}>
+        <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={14} />
+        {open ? 'Pensando…' : 'Raciocínio'}
+      </button>
+      {expanded && <div className="thinking-body">{text}</div>}
+    </div>
+  );
+}
+
+function Details({ message }: { message: Message }) {
+  const e = message.execution;
+  if (!e) return null;
+  const tps =
+    e.completionTokens && e.latencyMs && e.latencyMs > 0
+      ? (e.completionTokens / (e.latencyMs / 1000)).toFixed(1)
+      : null;
+  return (
+    <dl className="msg-details">
+      {e.model && (
+        <>
+          <dt>Modelo</dt>
+          <dd>{e.model}</dd>
+        </>
+      )}
+      {e.runtime && (
+        <>
+          <dt>Runtime</dt>
+          <dd>{e.runtime}</dd>
+        </>
+      )}
+      <dt>Execução</dt>
+      <dd>
+        <span className="badge local">{e.locality === 'LOCAL' ? 'LOCAL' : 'CLOUD'}</span>
+      </dd>
+      {e.completionTokens !== null && (
+        <>
+          <dt>Tokens</dt>
+          <dd>
+            {e.promptTokens ?? '—'} entrada · {e.completionTokens} saída{tps ? ` · ${tps} tok/s` : ''}
+          </dd>
+        </>
+      )}
+      <dt>Latência</dt>
+      <dd>
+        {formatDuration(e.latencyMs)}
+        {e.firstTokenMs !== null ? ` (primeiro token ${formatDuration(e.firstTokenMs)})` : ''}
+      </dd>
+      {e.error && (
+        <>
+          <dt>Erro</dt>
+          <dd>{e.error}</dd>
+        </>
+      )}
+    </dl>
+  );
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+}
+
+export function MessageItem({ message, liveText, streaming, showDetails, stream }: Props) {
+  const meta = message.meta;
+  if (meta?.type === 'memorySplit') {
+    return <MemorySplitCard message={message} meta={meta} />;
+  }
+  if (meta?.type === 'installRequired') {
+    return <InstallCard message={message} meta={meta} />;
+  }
+  if (meta?.type === 'image') {
+    return <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
+  }
+  if (message.role === 'user') {
+    return (
+      <div className="msg user">
+        {message.meta?.type === 'attachments' && (
+          <div className="file-chips sent">
+            {message.meta.items.map((f) => (
+              <span key={f.id} className={`file-chip kind-${f.kind}`} title={f.name}>
+                <Icon name={f.kind === 'audio' ? 'mic' : 'file'} size={13} />
+                <span className="file-chip-name">{f.name}</span>
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="bubble">{message.content}</div>
+      </div>
+    );
+  }
+  if (message.role === 'notice') {
+    return (
+      <div className="msg notice">
+        <Icon name="info" size={16} />
+        <Markdown text={message.content} />
+      </div>
+    );
+  }
+  const content = liveText ?? message.content;
+  const { thinking, answer, thinkingOpen } = splitThinking(content);
+  return (
+    <div className="msg assistant">
+      {(!streaming || answer) && <Thinking text={thinking} open={false} />}
+      {streaming && !answer && (
+        <Activity
+          label={stream?.progress?.label || (thinkingOpen || thinking ? 'Pensando' : 'Preparando a resposta')}
+          since={stream?.startedAt ?? null}
+        />
+      )}
+      {answer && <Markdown text={answer} />}
+      {streaming && answer && <span className="cursor" aria-hidden="true" />}
+      {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
+      {!streaming && message.status === 'error' && <div className="msg-flag error">A resposta falhou</div>}
+      {meta?.type === 'answer' && meta.sources.length > 0 && !streaming && (
+        <div className="sources">
+          <div className="sources-title">
+            <Icon name="globe" size={13} /> Fontes
+          </div>
+          <ol>
+            {meta.sources.map((s) => (
+              <li key={s.index} title={s.url}>
+                <span className="source-idx">{s.index}</span>
+                <span className="source-title">{s.title}</span>
+                <span className="source-host">{hostOf(s.url)}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      {showDetails && !streaming && <Details message={message} />}
+    </div>
+  );
+}

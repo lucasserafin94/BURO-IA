@@ -1,0 +1,432 @@
+// IPC contract between the Rust core and the UI. These types mirror the
+// serde representation of the Rust structs (camelCase fields). When a Rust
+// type changes, update it here in the same commit.
+
+export type Capability =
+  | 'CHAT'
+  | 'REASONING'
+  | 'CODING'
+  | 'TOOLS'
+  | 'VISION'
+  | 'IMAGE_GENERATION'
+  | 'IMAGE_EDITING'
+  | 'SPEECH_TO_TEXT'
+  | 'TEXT_TO_SPEECH'
+  | 'VIDEO_GENERATION'
+  | 'EMBEDDINGS'
+  | 'RERANKING'
+  | 'BROWSER_AGENT'
+  | 'COMPUTER_USE'
+  | 'WEB_SEARCH';
+
+export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp' | 'whisperCpp';
+
+// ---------------------------------------------------------------- hardware
+
+export type OsFamily = 'windows' | 'linux' | 'macOs' | 'other';
+export type GpuVendor = 'nvidia' | 'amd' | 'intel' | 'apple' | 'other';
+export type Backend = 'cuda' | 'rocm' | 'vulkan' | 'metal' | 'directMl' | 'cpu';
+export type MachineTier = 'excellent' | 'good' | 'basic' | 'limited';
+
+export interface GpuInfo {
+  vendor: GpuVendor;
+  model: string;
+  vramTotal: number | null;
+  vramAvailable: number | null;
+  driver: string | null;
+  computeCapability: string | null;
+  unifiedMemory: boolean;
+  integrated: boolean;
+  backends: Backend[];
+}
+
+export interface StorageInfo {
+  name: string;
+  mountPoint: string;
+  total: number;
+  available: number;
+  removable: boolean;
+}
+
+export interface HardwareProfile {
+  os: { family: OsFamily; name: string; version: string };
+  architecture: string;
+  cpu: { brand: string; physicalCores: number | null; threads: number };
+  ramTotal: number;
+  ramAvailable: number;
+  gpus: GpuInfo[];
+  storage: StorageInfo[];
+  detectedAt: string;
+}
+
+export interface HardwareView {
+  profile: HardwareProfile;
+  tier: MachineTier;
+}
+
+// ---------------------------------------------------------------- runtimes
+
+export interface RuntimeStatus {
+  kind: RuntimeKind;
+  installed: boolean;
+  running: boolean;
+  version: string | null;
+  executable: string | null;
+  endpoint: string;
+  managed: boolean;
+}
+
+export interface LoadedModel {
+  name: string;
+  size: number;
+  sizeVram: number;
+  expiresAt: string | null;
+}
+
+// ---------------------------------------------------------------- registry
+
+export type TrustLevel = 'verified' | 'curated' | 'community';
+
+export interface ModelVariant {
+  id: string;
+  label: string;
+  quantization: string;
+  downloadSize: number;
+  memoryRequired: number;
+  runtimeRefs: {
+    ollama: string | null;
+    huggingFace: { repo: string; file: string } | null;
+  };
+  default: boolean;
+}
+
+export interface ModelDescriptor {
+  id: string;
+  name: string;
+  provider: string;
+  source: 'curated' | 'community';
+  family: string;
+  version: string;
+  description: string;
+  capabilities: Capability[];
+  variants: ModelVariant[];
+  license: { id: string; name: string; url: string | null; commercialUse: boolean };
+  parameters: number;
+  activeParameters: number | null;
+  contextLength: number;
+  supportedRuntimes: RuntimeKind[];
+  hardwareRequirements: { minMemory: number; gpuRecommended: boolean };
+  quality: number;
+  trustLevel: TrustLevel;
+  tags: string[];
+  lastUpdated: string;
+}
+
+export type Rating = 'excellent' | 'good' | 'compatible' | 'slow' | 'notRecommended' | 'incompatible';
+
+export type Placement = 'gpu' | 'hybrid' | 'cpu' | 'none';
+
+export type ReasonCode =
+  | 'fitsInGpu'
+  | 'partialGpuOffload'
+  | 'cpuOnly'
+  | 'tightMemory'
+  | 'insufficientMemory'
+  | 'insufficientDisk'
+  | 'runtimeUnavailable'
+  | 'alreadyInstalled'
+  | 'mixtureOfExperts';
+
+export interface Recommendation {
+  modelId: string;
+  modelName: string;
+  variantId: string;
+  variantLabel: string;
+  ollamaRef: string | null;
+  installRef: string | null;
+  rating: Rating;
+  placement: Placement;
+  score: number;
+  downloadSize: number;
+  memoryRequired: number;
+  installed: boolean;
+  reasons: ReasonCode[];
+}
+
+export interface CatalogEntry {
+  descriptor: ModelDescriptor;
+  recommendation: Recommendation;
+  unverified: boolean;
+}
+
+export interface RecommendationsView {
+  capability: Capability;
+  top: CatalogEntry | null;
+  others: CatalogEntry[];
+  freeDisk: number | null;
+}
+
+export interface InstalledModelView {
+  name: string;
+  runtime: RuntimeKind;
+  size: number;
+  displayName: string;
+  modelId: string | null;
+  description: string | null;
+  capabilities: Capability[];
+  quantization: string | null;
+  parameterSize: string | null;
+  curated: boolean;
+}
+
+// ---------------------------------------------------------------- downloads
+
+export type DownloadStatus = 'queued' | 'downloading' | 'verifying' | 'completed' | 'failed' | 'cancelled';
+
+export interface DownloadState {
+  id: string;
+  modelRef: string;
+  modelId: string | null;
+  status: DownloadStatus;
+  phase: string;
+  totalBytes: number;
+  completedBytes: number;
+  bytesPerSecond: number;
+  etaSeconds: number | null;
+  attempts: number;
+  error: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+// ---------------------------------------------------------------- settings
+
+export type Theme = 'system' | 'light' | 'dark';
+
+export interface AppSettings {
+  onboardingCompleted: boolean;
+  autoMode: boolean;
+  chatModel: string | null;
+  theme: Theme;
+  showDetails: boolean;
+  registryUrl: string | null;
+  contextWindow: number;
+  autoInstall: boolean;
+  imageModel: string | null;
+  speechModel: string | null;
+  internet: InternetAccess;
+  searxngUrl: string | null;
+  memoryMode: MemoryMode;
+  modelGpuPercent: Record<string, number>;
+}
+
+export type MemoryMode = 'ask' | 'allowRam' | 'gpuOnly';
+
+export interface GpuStatus {
+  name: string;
+  total: number;
+  free: number | null;
+  integrated: boolean;
+}
+
+export interface LoadedSplit {
+  name: string;
+  size: number;
+  sizeVram: number;
+  sizeRam: number;
+  gpuPercent: number;
+  chosenPercent: number | null;
+}
+
+export interface MemoryStatus {
+  gpus: GpuStatus[];
+  vramTotal: number;
+  ramTotal: number;
+  ramAvailable: number;
+  loaded: LoadedSplit[];
+  mode: MemoryMode;
+}
+
+export type InternetAccess = 'off' | 'limited' | 'full';
+
+export interface WebSource {
+  index: number;
+  title: string;
+  url: string;
+  provider: string;
+}
+
+export interface AppInfo {
+  version: string;
+  dataDir: string;
+  logDir: string;
+  dbPath: string;
+  modelsDir: string;
+  registryVersion: number;
+  registryUpdatedAt: string;
+  registryOrigin: 'bundled' | 'cached';
+  registryModels: number;
+}
+
+// ---------------------------------------------------------------- conversations
+
+export type Role = 'user' | 'assistant' | 'system' | 'notice';
+export type MessageStatus = 'complete' | 'streaming' | 'error' | 'cancelled';
+
+export interface Conversation {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Execution {
+  id: string;
+  messageId: string;
+  plan: unknown;
+  model: string | null;
+  runtime: string | null;
+  locality: 'LOCAL' | 'CLOUD';
+  promptTokens: number | null;
+  completionTokens: number | null;
+  latencyMs: number | null;
+  firstTokenMs: number | null;
+  error: string | null;
+  createdAt: string;
+}
+
+export interface Message {
+  id: string;
+  conversationId: string;
+  role: Role;
+  content: string;
+  status: MessageStatus;
+  createdAt: string;
+  execution: Execution | null;
+  meta: MessageMeta | null;
+}
+
+/** Structured payload of non-text messages. */
+export type MessageMeta =
+  | {
+      type: 'image';
+      status: 'generating' | 'done' | 'failed' | 'cancelled';
+      model?: string;
+      assetId?: string;
+      prompt?: string;
+      request?: string;
+      seed?: number;
+      width?: number;
+      height?: number;
+      steps?: number;
+      durationMs?: number;
+      freedModels?: string[];
+      error?: string;
+    }
+  | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
+  | { type: 'attachments'; items: StagedAttachment[] }
+  | {
+      type: 'memorySplit';
+      pendingId: string;
+      model: string;
+      neededBytes: number;
+      vramBytes: number;
+      ramAvailable: number;
+      suggestedPercent: number;
+      status: 'waiting' | 'resumed';
+      chosenPercent?: number;
+    }
+  | {
+      type: 'installRequired';
+      capability: Capability;
+      pendingId: string;
+      status: 'waiting' | 'resumed';
+      autoInstall: boolean;
+      installRef?: string;
+      modelName?: string;
+    };
+
+export type ExportFormat = 'markdown' | 'json' | 'html';
+
+export interface ContextUsage {
+  model: string | null;
+  runtime: RuntimeKind | null;
+  contextWindow: number;
+  modelMaxContext: number | null;
+  systemTokens: number;
+  messageTokens: number;
+  reservedTokens: number;
+  freeTokens: number;
+  messagesIncluded: number;
+  messagesTotal: number;
+  lastMeasuredPromptTokens: number | null;
+  estimated: boolean;
+}
+
+export interface OutputView {
+  id: string;
+  conversationId: string;
+  messageId: string | null;
+  kind: string;
+  path: string;
+  createdAt: string;
+  fileName: string;
+  size: number | null;
+  exists: boolean;
+}
+
+export interface ExecutionPlan {
+  intent: string;
+  requiredCapabilities: Capability[];
+  steps: { capability: Capability; available: boolean }[];
+  missing: Capability[];
+  primary: Capability;
+}
+
+export type ChatEvent =
+  | {
+      event: 'started';
+      data: {
+        userMessage: Message;
+        assistantMessageId: string;
+        model: string;
+        runtime: RuntimeKind;
+        plan: ExecutionPlan;
+      };
+    }
+  | { event: 'delta'; data: { text: string } }
+  | { event: 'notice'; data: { message: Message } }
+  | { event: 'finished'; data: { message: Message } }
+  | { event: 'failed'; data: { code: string; error: string; message: Message | null } }
+  | {
+      event: 'progress';
+      data: { messageId: string; label: string; current: number | null; total: number | null };
+    };
+
+export interface ChatEventEnvelope {
+  conversationId: string;
+  event: ChatEvent;
+}
+
+export type FileKind = 'text' | 'code' | 'pdf' | 'image' | 'audio' | 'other';
+
+export interface StagedAttachment {
+  id: string;
+  name: string;
+  kind: FileKind;
+  size: number;
+}
+
+export interface SpeechStatus {
+  supported: boolean;
+  ready: boolean;
+  installedRef: string | null;
+  recommendedRef: string | null;
+  recommendedName: string | null;
+  recommendedSize: number | null;
+}
+
+export interface CommandError {
+  code: string;
+  message: string;
+}

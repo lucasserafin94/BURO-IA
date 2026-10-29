@@ -1,0 +1,27 @@
+name: Bug
+description: Algo não funciona como esperado
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: O que aconteceu?
+      description: Passos para reproduzir e o que você esperava.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versão do BURO
+      placeholder: 'Configurações → Avançado (ex.: 0.1.0)'
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Sistema e hardware
+      description: Sistema operacional, GPU, RAM. Copie de Configurações → Avançado → Hardware.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Trechos relevantes do arquivo buro.log (pasta indicada em Configurações → Privacidade). Remova dados pessoais.
+      render: text

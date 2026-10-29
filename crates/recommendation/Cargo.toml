@@ -1,0 +1,19 @@
+[package]
+name = "buro-recommendation"
+description = "Ranks models by how well they fit the user's hardware and request"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+buro-core.workspace = true
+buro-hardware.workspace = true
+buro-model-registry.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+
+[lints]
+workspace = true

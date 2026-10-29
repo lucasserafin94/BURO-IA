@@ -1,0 +1,482 @@
+//! Capability router.
+//!
+//! Separates *what the user wants* (intent → required capabilities) from
+//! *which model executes it*. The router never names a model in the plan; it
+//! only states capabilities, which steps are executable with what is
+//! installed/implemented, and which are missing so the UI can offer to
+//! install them.
+//!
+//! Phase 1 classification is rule-based (pt-BR + en). It is deliberately
+//! conservative: when unsure, it routes to CHAT, which always works.
+
+use buro_core::Capability;
+use serde::Serialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    Document,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Intent {
+    Conversation,
+    Coding,
+    Reasoning,
+    ImageGeneration,
+    ImageEditing,
+    ImageUnderstanding,
+    AudioTranscription,
+    SpeechSynthesis,
+    VideoGeneration,
+    CurrentInformation,
+    BrowserTask,
+    ComputerTask,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStep {
+    pub capability: Capability,
+    /// Whether this step can run right now.
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionPlan {
+    pub intent: Intent,
+    pub required_capabilities: Vec<Capability>,
+    pub steps: Vec<PlanStep>,
+    /// Capabilities with no installed model / implemented pipeline.
+    pub missing: Vec<Capability>,
+    /// The capability whose model should generate the final answer text.
+    pub primary: Capability,
+}
+
+impl ExecutionPlan {
+    pub fn is_executable(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+pub struct RouterInput<'a> {
+    pub message: &'a str,
+    pub attachments: &'a [AttachmentKind],
+    /// Capabilities currently executable (installed model + implemented
+    /// pipeline).
+    pub available: &'a BTreeSet<Capability>,
+}
+
+fn normalize(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'ê' | 'è' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            other => other,
+        })
+        .collect()
+}
+
+fn any(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| text.contains(n))
+}
+
+const CREATE_VERBS: &[&str] = &[
+    "gere ",
+    "gera ",
+    "gerar ",
+    "crie ",
+    "cria ",
+    "criar ",
+    "desenhe ",
+    "desenha ",
+    "faca ",
+    "faça ",
+    "produza ",
+    "make ",
+    "generate ",
+    "create ",
+    "draw ",
+    "render ",
+    "paint ",
+    "pinte ",
+];
+const IMAGE_NOUNS: &[&str] = &[
+    "imagem",
+    "imagens",
+    "foto ",
+    "fotos",
+    "ilustracao",
+    "desenho",
+    "logotipo",
+    "wallpaper",
+    "image",
+    "picture",
+    "illustration",
+    "photo",
+    "retrato",
+    "poster",
+];
+const VIDEO_NOUNS: &[&str] = &["video", "animacao", "animation", "clip "];
+const SPEECH_OUT: &[&str] = &[
+    "leia em voz alta",
+    "fale isso",
+    "em audio",
+    "narre",
+    "read aloud",
+    "text to speech",
+    "say this",
+    "gere um audio",
+    "gere audio",
+];
+const CURRENT_INFO: &[&str] = &[
+    "pesquise",
+    "pesquisar",
+    "procure na internet",
+    "busque na web",
+    "na internet",
+    "atualmente",
+    "ultimas noticias",
+    "noticias de hoje",
+    "cotacao",
+    "preco atual",
+    "search the web",
+    "look up online",
+    "latest news",
+    "current price",
+    "quanto custa",
+    "qual o preco",
+    "previsao do tempo",
+    "clima em",
+    "quem ganhou",
+    "resultado do jogo",
+    "noticias sobre",
+    "ultima versao",
+    "acabou de lancar",
+    "busque ",
+    "procure sobre",
+    "weather in",
+    "who won",
+];
+const BROWSER: &[&str] = &[
+    "abra o site",
+    "abra esse site",
+    "abra este site",
+    "acesse o site",
+    "entre no site",
+    "navegue",
+    "open the website",
+    "open this site",
+    "go to the site",
+    "browse to",
+];
+const COMPUTER: &[&str] = &[
+    "no meu computador",
+    "no meu pc",
+    "clique em",
+    "controle o mouse",
+    "on my computer",
+    "click on",
+    "abra o programa",
+    "open the app",
+];
+const CODING: &[&str] = &[
+    "codigo",
+    "programa ",
+    "funcao",
+    "script",
+    "bug",
+    "compile",
+    "python",
+    "javascript",
+    "typescript",
+    "rust",
+    "java ",
+    "sql",
+    "regex",
+    "code",
+    "function",
+    "refactor",
+    "debug",
+    "```",
+    "stack trace",
+    "erro de compilacao",
+];
+const REASONING: &[&str] = &[
+    "passo a passo",
+    "raciocine",
+    "prove",
+    "demonstre",
+    "resolva",
+    "calcule",
+    "step by step",
+    "reason",
+    "solve",
+    "equacao",
+    "equation",
+    "logica",
+];
+
+/// Classifies the primary intent of a message.
+pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
+    let t = format!(" {} ", normalize(message));
+    let has_image = attachments.contains(&AttachmentKind::Image);
+    let has_audio = attachments.contains(&AttachmentKind::Audio);
+    let creating = any(&t, CREATE_VERBS);
+
+    if has_audio && t.trim().is_empty() {
+        return Intent::AudioTranscription;
+    }
+    if creating && any(&t, VIDEO_NOUNS) {
+        return Intent::VideoGeneration;
+    }
+    if creating && any(&t, IMAGE_NOUNS) {
+        return if has_image {
+            Intent::ImageEditing
+        } else {
+            Intent::ImageGeneration
+        };
+    }
+    if has_image
+        && any(
+            &t,
+            &[
+                "edite",
+                "edita",
+                "remova o fundo",
+                "edit ",
+                "remove the background",
+            ],
+        )
+    {
+        return Intent::ImageEditing;
+    }
+    if any(&t, SPEECH_OUT) {
+        return Intent::SpeechSynthesis;
+    }
+    if any(&t, COMPUTER) {
+        return Intent::ComputerTask;
+    }
+    if any(&t, BROWSER) || (t.contains("http") && any(&t, &["abra", "acesse", "open"])) {
+        return Intent::BrowserTask;
+    }
+    if any(&t, CURRENT_INFO) {
+        return Intent::CurrentInformation;
+    }
+    if has_image {
+        return Intent::ImageUnderstanding;
+    }
+    if has_audio {
+        return Intent::AudioTranscription;
+    }
+    if any(&t, CODING) {
+        return Intent::Coding;
+    }
+    if any(&t, REASONING) {
+        return Intent::Reasoning;
+    }
+    Intent::Conversation
+}
+
+/// Capability pipeline for an intent, in execution order.
+fn pipeline(intent: Intent) -> Vec<Capability> {
+    use Capability::*;
+    match intent {
+        Intent::Conversation => vec![Chat],
+        Intent::Coding => vec![Coding],
+        Intent::Reasoning => vec![Reasoning],
+        Intent::ImageGeneration => vec![ImageGeneration],
+        Intent::ImageEditing => vec![ImageEditing],
+        Intent::ImageUnderstanding => vec![Vision],
+        Intent::AudioTranscription => vec![SpeechToText, Chat],
+        Intent::SpeechSynthesis => vec![Chat, TextToSpeech],
+        Intent::VideoGeneration => vec![VideoGeneration],
+        Intent::CurrentInformation => vec![WebSearch, Chat],
+        Intent::BrowserTask => vec![BrowserAgent, Chat],
+        Intent::ComputerTask => vec![ComputerUse, Chat],
+    }
+}
+
+/// Some capabilities degrade gracefully to plain chat: a coding question can
+/// be answered by any chat model, just less well.
+fn fallback(cap: Capability) -> Option<Capability> {
+    match cap {
+        Capability::Coding | Capability::Reasoning | Capability::Tools => Some(Capability::Chat),
+        _ => None,
+    }
+}
+
+pub fn plan(input: &RouterInput<'_>) -> ExecutionPlan {
+    let intent = classify(input.message, input.attachments);
+    let mut steps = Vec::new();
+    let mut missing = Vec::new();
+    for cap in pipeline(intent) {
+        let effective = if input.available.contains(&cap) {
+            cap
+        } else {
+            match fallback(cap).filter(|f| input.available.contains(f)) {
+                Some(f) => f,
+                None => cap,
+            }
+        };
+        let available = input.available.contains(&effective);
+        if !available {
+            missing.push(effective);
+        }
+        steps.push(PlanStep {
+            capability: effective,
+            available,
+        });
+    }
+    let required_capabilities: Vec<Capability> = steps.iter().map(|s| s.capability).collect();
+    let primary = *required_capabilities.last().unwrap_or(&Capability::Chat);
+    ExecutionPlan {
+        intent,
+        required_capabilities,
+        steps,
+        missing,
+        primary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
+        caps.iter().copied().collect()
+    }
+
+    fn plan_for(msg: &str, caps: &[Capability]) -> ExecutionPlan {
+        plan(&RouterInput {
+            message: msg,
+            attachments: &[],
+            available: &avail(caps),
+        })
+    }
+
+    #[test]
+    fn greeting_is_chat() {
+        let p = plan_for("Olá", &[Capability::Chat]);
+        assert_eq!(p.intent, Intent::Conversation);
+        assert_eq!(p.required_capabilities, vec![Capability::Chat]);
+        assert!(p.is_executable());
+    }
+
+    #[test]
+    fn image_generation_detected_pt_and_en() {
+        for m in [
+            "Gere uma imagem de um carro futurista.",
+            "crie uma ilustração de um gato",
+            "Generate an image of a dog",
+        ] {
+            let p = plan_for(m, &[Capability::Chat]);
+            assert_eq!(p.intent, Intent::ImageGeneration, "{m}");
+            assert_eq!(p.missing, vec![Capability::ImageGeneration]);
+            assert!(!p.is_executable());
+        }
+    }
+
+    #[test]
+    fn image_generation_available_when_installed() {
+        let p = plan_for(
+            "Gere uma imagem de um cachorro",
+            &[Capability::Chat, Capability::ImageGeneration],
+        );
+        assert!(p.is_executable());
+    }
+
+    #[test]
+    fn current_info_requires_web_then_chat() {
+        let p = plan_for(
+            "Pesquise quanto custa uma RTX 6090 atualmente e faça um gráfico.",
+            &[Capability::Chat],
+        );
+        assert_eq!(p.intent, Intent::CurrentInformation);
+        assert_eq!(
+            p.required_capabilities,
+            vec![Capability::WebSearch, Capability::Chat]
+        );
+        assert_eq!(p.missing, vec![Capability::WebSearch]);
+    }
+
+    #[test]
+    fn browser_and_computer_tasks() {
+        assert_eq!(
+            plan_for("Abra esse site e faça isso por mim", &[]).intent,
+            Intent::BrowserTask
+        );
+        assert_eq!(
+            plan_for("clique em salvar no meu computador", &[]).intent,
+            Intent::ComputerTask
+        );
+    }
+
+    #[test]
+    fn coding_falls_back_to_chat() {
+        let p = plan_for(
+            "Escreva uma função em Python que ordena uma lista",
+            &[Capability::Chat],
+        );
+        assert_eq!(p.intent, Intent::Coding);
+        assert_eq!(p.required_capabilities, vec![Capability::Chat]);
+        assert!(p.is_executable());
+        let p2 = plan_for(
+            "Escreva uma função em Python",
+            &[Capability::Chat, Capability::Coding],
+        );
+        assert_eq!(p2.required_capabilities, vec![Capability::Coding]);
+    }
+
+    #[test]
+    fn audio_attachment_goes_to_stt_then_chat() {
+        let p = plan(&RouterInput {
+            message: "",
+            attachments: &[AttachmentKind::Audio],
+            available: &avail(&[Capability::Chat, Capability::SpeechToText]),
+        });
+        assert_eq!(
+            p.required_capabilities,
+            vec![Capability::SpeechToText, Capability::Chat]
+        );
+        assert!(p.is_executable());
+    }
+
+    #[test]
+    fn image_attachment_needs_vision() {
+        let p = plan(&RouterInput {
+            message: "o que tem nesta foto?",
+            attachments: &[AttachmentKind::Image],
+            available: &avail(&[Capability::Chat]),
+        });
+        assert_eq!(p.intent, Intent::ImageUnderstanding);
+        assert_eq!(p.missing, vec![Capability::Vision]);
+    }
+
+    #[test]
+    fn nothing_installed_marks_chat_missing() {
+        let p = plan_for("Olá", &[]);
+        assert_eq!(p.missing, vec![Capability::Chat]);
+    }
+
+    #[test]
+    fn talking_about_images_is_not_generation() {
+        let p = plan_for(
+            "Qual a diferença entre imagem raster e vetorial?",
+            &[Capability::Chat],
+        );
+        assert_eq!(p.intent, Intent::Conversation);
+        let p = plan_for("Como você está hoje?", &[Capability::Chat]);
+        assert_eq!(p.intent, Intent::Conversation);
+    }
+}

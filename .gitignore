@@ -1,0 +1,38 @@
+# Rust
+/target/
+**/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# Node
+node_modules/
+apps/desktop/dist/
+*.tsbuildinfo
+.vite/
+
+# Env / secrets — never commit keys or tokens
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+tauri-signing*.key
+
+# Local data
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+
+# Installers copied for local use (published via GitHub Releases)
+/instaladores/

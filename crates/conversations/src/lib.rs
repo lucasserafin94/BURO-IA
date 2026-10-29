@@ -1,0 +1,1044 @@
+//! Local persistence for BURO.
+//!
+//! A single SQLite file holds conversations, messages, execution metadata
+//! (model, runtime, tokens, latency — shown only in the details view),
+//! settings, hardware profiles and the audit log. Secrets never go here;
+//! they belong in the OS credential store.
+
+mod export;
+mod migrations;
+
+pub use export::{export_conversation, ExportFormat};
+
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("database schema {0} is newer than this build supports")]
+    FutureSchema(i64),
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+    System,
+    /// BURO's own informational message (e.g. "capability not installed").
+    Notice,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::System => "system",
+            Role::Notice => "notice",
+        }
+    }
+    fn parse(s: &str) -> Role {
+        match s {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "system" => Role::System,
+            _ => Role::Notice,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStatus {
+    Complete,
+    Streaming,
+    Error,
+    Cancelled,
+}
+
+impl MessageStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            MessageStatus::Complete => "complete",
+            MessageStatus::Streaming => "streaming",
+            MessageStatus::Error => "error",
+            MessageStatus::Cancelled => "cancelled",
+        }
+    }
+    fn parse(s: &str) -> MessageStatus {
+        match s {
+            "complete" => MessageStatus::Complete,
+            "streaming" => MessageStatus::Streaming,
+            "cancelled" => MessageStatus::Cancelled,
+            _ => MessageStatus::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Execution {
+    pub id: String,
+    pub message_id: String,
+    pub plan: serde_json::Value,
+    pub model: Option<String>,
+    pub runtime: Option<String>,
+    pub locality: String,
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub latency_ms: Option<i64>,
+    pub first_token_ms: Option<i64>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub id: String,
+    pub conversation_id: String,
+    pub role: Role,
+    pub content: String,
+    pub status: MessageStatus,
+    pub created_at: DateTime<Utc>,
+    pub execution: Option<Execution>,
+    /// Structured payload for non-text messages (generated image, install
+    /// card, …). `None` for plain text.
+    #[serde(default)]
+    pub meta: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PendingStatus {
+    Waiting,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl PendingStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            PendingStatus::Waiting => "waiting",
+            PendingStatus::Running => "running",
+            PendingStatus::Done => "done",
+            PendingStatus::Failed => "failed",
+            PendingStatus::Cancelled => "cancelled",
+        }
+    }
+    fn parse(s: &str) -> Self {
+        match s {
+            "waiting" => PendingStatus::Waiting,
+            "running" => PendingStatus::Running,
+            "done" => PendingStatus::Done,
+            "cancelled" => PendingStatus::Cancelled,
+            _ => PendingStatus::Failed,
+        }
+    }
+}
+
+/// A request that could not run because a capability was missing. It is
+/// resumed automatically once the capability is installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingExecution {
+    pub id: String,
+    pub conversation_id: String,
+    pub user_message_id: String,
+    pub notice_message_id: Option<String>,
+    pub capability: String,
+    pub text: String,
+    pub status: PendingStatus,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    pub actor: String,
+    pub action: String,
+    pub target: Option<String>,
+    pub decision: String,
+    pub details: Option<String>,
+}
+
+/// A file produced by BURO and tracked so the UI can list and open it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Asset {
+    pub id: String,
+    pub conversation_id: String,
+    pub message_id: Option<String>,
+    /// e.g. `export.markdown`, later `image`, `audio`.
+    pub kind: String,
+    pub path: String,
+    pub created_at: DateTime<Utc>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn ts(s: String) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(&s)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+impl Store {
+    pub fn open(path: &Path) -> StoreResult<Self> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> StoreResult<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> StoreResult<Self> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn schema_version(&self) -> StoreResult<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    fn migrate(&mut self) -> StoreResult<()> {
+        let current = self.schema_version()?;
+        let target = migrations::MIGRATIONS.len() as i64;
+        if current > target {
+            return Err(StoreError::FutureSchema(current));
+        }
+        for (i, sql) in migrations::MIGRATIONS
+            .iter()
+            .enumerate()
+            .skip(current as usize)
+        {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+            tx.commit()?;
+            tracing::info!(version = i + 1, "applied database migration");
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ conversations
+
+    pub fn create_conversation(&self, title: &str) -> StoreResult<Conversation> {
+        let c = Conversation {
+            id: new_id(),
+            title: title.to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        self.conn.execute(
+            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                c.id,
+                c.title,
+                c.created_at.to_rfc3339(),
+                c.updated_at.to_rfc3339()
+            ],
+        )?;
+        Ok(c)
+    }
+
+    fn row_conversation(r: &Row<'_>) -> rusqlite::Result<Conversation> {
+        Ok(Conversation {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            created_at: ts(r.get(2)?),
+            updated_at: ts(r.get(3)?),
+        })
+    }
+
+    pub fn get_conversation(&self, id: &str) -> StoreResult<Conversation> {
+        self.conn
+            .query_row(
+                "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?1",
+                [id],
+                Self::row_conversation,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("conversation {id}")))
+    }
+
+    pub fn list_conversations(&self) -> StoreResult<Vec<Conversation>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC",
+        )?;
+        let rows = st.query_map([], Self::row_conversation)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Matches titles and message content (case-insensitive).
+    pub fn search_conversations(&self, query: &str) -> StoreResult<Vec<Conversation>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.list_conversations();
+        }
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at
+             FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
+             WHERE c.title LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'
+             ORDER BY c.updated_at DESC",
+        )?;
+        let rows = st.query_map([pattern], Self::row_conversation)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn rename_conversation(&self, id: &str, title: &str) -> StoreResult<()> {
+        let n = self.conn.execute(
+            "UPDATE conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, title, now()],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("conversation {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> StoreResult<()> {
+        self.conn
+            .execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    fn touch(&self, id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE conversations SET updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- messages
+
+    pub fn add_message(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        status: MessageStatus,
+    ) -> StoreResult<Message> {
+        self.add_message_with_meta(conversation_id, role, content, status, None)
+    }
+
+    pub fn add_message_with_meta(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        status: MessageStatus,
+        meta: Option<serde_json::Value>,
+    ) -> StoreResult<Message> {
+        let m = Message {
+            id: new_id(),
+            conversation_id: conversation_id.to_string(),
+            role,
+            content: content.to_string(),
+            status,
+            created_at: Utc::now(),
+            execution: None,
+            meta,
+        };
+        let meta_json = m.meta.as_ref().map(serde_json::to_string).transpose()?;
+        self.conn.execute(
+            "INSERT INTO messages (id, conversation_id, role, content, status, created_at, meta)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                m.id,
+                m.conversation_id,
+                role.as_str(),
+                m.content,
+                status.as_str(),
+                m.created_at.to_rfc3339(),
+                meta_json
+            ],
+        )?;
+        self.touch(conversation_id)?;
+        Ok(m)
+    }
+
+    pub fn update_message(
+        &self,
+        id: &str,
+        content: &str,
+        status: MessageStatus,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE messages SET content = ?2, status = ?3 WHERE id = ?1",
+            params![id, content, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_message_meta(&self, id: &str, meta: &serde_json::Value) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE messages SET meta = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(meta)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_message(&self, conversation_id: &str, id: &str) -> StoreResult<Message> {
+        self.list_messages(conversation_id)?
+            .into_iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
+    }
+
+    // ------------------------------------------------------- pending executions
+
+    pub fn add_pending(
+        &self,
+        conversation_id: &str,
+        user_message_id: &str,
+        capability: &str,
+        text: &str,
+    ) -> StoreResult<PendingExecution> {
+        let p = PendingExecution {
+            id: new_id(),
+            conversation_id: conversation_id.into(),
+            user_message_id: user_message_id.into(),
+            notice_message_id: None,
+            capability: capability.into(),
+            text: text.into(),
+            status: PendingStatus::Waiting,
+            created_at: Utc::now(),
+        };
+        self.conn.execute(
+            "INSERT INTO pending_executions
+                (id, conversation_id, user_message_id, capability, text, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                p.id,
+                p.conversation_id,
+                p.user_message_id,
+                p.capability,
+                p.text,
+                p.status.as_str(),
+                p.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(p)
+    }
+
+    pub fn set_pending_notice(&self, id: &str, notice_message_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE pending_executions SET notice_message_id = ?2 WHERE id = ?1",
+            params![id, notice_message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_pending_status(&self, id: &str, status: PendingStatus) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE pending_executions SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Takes one waiting request by id (marks it running).
+    pub fn take_pending_by_id(&self, id: &str) -> StoreResult<Option<PendingExecution>> {
+        let p = self
+            .conn
+            .query_row(
+                "SELECT id, conversation_id, user_message_id, notice_message_id, capability, text,
+                        status, created_at
+                 FROM pending_executions WHERE id = ?1 AND status = 'waiting'",
+                [id],
+                |r| {
+                    Ok(PendingExecution {
+                        id: r.get(0)?,
+                        conversation_id: r.get(1)?,
+                        user_message_id: r.get(2)?,
+                        notice_message_id: r.get(3)?,
+                        capability: r.get(4)?,
+                        text: r.get(5)?,
+                        status: PendingStatus::parse(&r.get::<_, String>(6)?),
+                        created_at: ts(r.get(7)?),
+                    })
+                },
+            )
+            .optional()?;
+        if p.is_some() {
+            self.set_pending_status(id, PendingStatus::Running)?;
+        }
+        Ok(p)
+    }
+
+    /// Waiting requests for a capability, oldest first. Marks them
+    /// `running` in the same transaction so two completions never resume
+    /// the same request.
+    pub fn take_pending(&self, capability: &str) -> StoreResult<Vec<PendingExecution>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let list: Vec<PendingExecution> = {
+            let mut st = tx.prepare(
+                "SELECT id, conversation_id, user_message_id, notice_message_id, capability, text,
+                        status, created_at
+                 FROM pending_executions
+                 WHERE capability = ?1 AND status = 'waiting'
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = st.query_map([capability], |r| {
+                Ok(PendingExecution {
+                    id: r.get(0)?,
+                    conversation_id: r.get(1)?,
+                    user_message_id: r.get(2)?,
+                    notice_message_id: r.get(3)?,
+                    capability: r.get(4)?,
+                    text: r.get(5)?,
+                    status: PendingStatus::parse(&r.get::<_, String>(6)?),
+                    created_at: ts(r.get(7)?),
+                })
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        tx.execute(
+            "UPDATE pending_executions SET status = 'running'
+             WHERE capability = ?1 AND status = 'waiting'",
+            [capability],
+        )?;
+        tx.commit()?;
+        Ok(list)
+    }
+
+    /// Messages left `streaming` by a crash or forced quit are marked
+    /// cancelled at startup so the UI never shows a phantom spinner; resumed
+    /// requests interrupted mid-run go back to the queue.
+    pub fn recover_interrupted(&self) -> StoreResult<usize> {
+        let messages = self.conn.execute(
+            "UPDATE messages SET status = 'cancelled' WHERE status = 'streaming'",
+            [],
+        )?;
+        let pending = self.conn.execute(
+            "UPDATE pending_executions SET status = 'waiting' WHERE status = 'running'",
+            [],
+        )?;
+        Ok(messages + pending)
+    }
+
+    pub fn record_execution(&self, e: &Execution) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO executions (id, message_id, plan, model, runtime, locality, prompt_tokens,
+                completion_tokens, latency_ms, first_token_ms, error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                e.id,
+                e.message_id,
+                serde_json::to_string(&e.plan)?,
+                e.model,
+                e.runtime,
+                e.locality,
+                e.prompt_tokens,
+                e.completion_tokens,
+                e.latency_ms,
+                e.first_token_ms,
+                e.error,
+                e.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, conversation_id: &str) -> StoreResult<Vec<Message>> {
+        let mut st = self.conn.prepare(
+            "SELECT m.id, m.conversation_id, m.role, m.content, m.status, m.created_at,
+                    e.id, e.plan, e.model, e.runtime, e.locality, e.prompt_tokens, e.completion_tokens,
+                    e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta
+             FROM messages m LEFT JOIN executions e ON e.message_id = m.id
+             WHERE m.conversation_id = ?1
+             ORDER BY m.created_at ASC, m.rowid ASC",
+        )?;
+        let rows = st.query_map([conversation_id], |r| {
+            let exec_id: Option<String> = r.get(6)?;
+            let execution = match exec_id {
+                Some(id) => {
+                    let plan: String = r.get(7)?;
+                    Some(Execution {
+                        id,
+                        message_id: r.get(0)?,
+                        plan: serde_json::from_str(&plan).unwrap_or(serde_json::Value::Null),
+                        model: r.get(8)?,
+                        runtime: r.get(9)?,
+                        locality: r.get(10)?,
+                        prompt_tokens: r.get(11)?,
+                        completion_tokens: r.get(12)?,
+                        latency_ms: r.get(13)?,
+                        first_token_ms: r.get(14)?,
+                        error: r.get(15)?,
+                        created_at: ts(r.get(16)?),
+                    })
+                }
+                None => None,
+            };
+            Ok(Message {
+                id: r.get(0)?,
+                conversation_id: r.get(1)?,
+                role: Role::parse(&r.get::<_, String>(2)?),
+                content: r.get(3)?,
+                status: MessageStatus::parse(&r.get::<_, String>(4)?),
+                created_at: ts(r.get(5)?),
+                execution,
+                meta: r
+                    .get::<_, Option<String>>(17)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ----------------------------------------------------------------- settings
+
+    pub fn get_setting<T: DeserializeOwned>(&self, key: &str) -> StoreResult<Option<T>> {
+        let v: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match v {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- attachments
+
+    pub fn add_attachment(
+        &self,
+        message_id: &str,
+        kind: &str,
+        path: &str,
+        mime: Option<&str>,
+        size: u64,
+    ) -> StoreResult<String> {
+        let id = new_id();
+        self.conn.execute(
+            "INSERT INTO attachments (id, message_id, kind, path, mime, size, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, message_id, kind, path, mime, size as i64, now()],
+        )?;
+        Ok(id)
+    }
+
+    /// `(kind, path, mime)` of a message's attachments, in insertion order.
+    pub fn list_attachments(
+        &self,
+        message_id: &str,
+    ) -> StoreResult<Vec<(String, String, Option<String>)>> {
+        let mut st = self.conn.prepare(
+            "SELECT kind, path, mime FROM attachments WHERE message_id = ?1 ORDER BY rowid ASC",
+        )?;
+        let rows = st.query_map([message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ------------------------------------------------------------------ assets
+
+    /// Records a file BURO produced (export, and later generated media).
+    pub fn add_asset(
+        &self,
+        conversation_id: &str,
+        message_id: Option<&str>,
+        kind: &str,
+        path: &str,
+    ) -> StoreResult<Asset> {
+        let a = Asset {
+            id: new_id(),
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.map(String::from),
+            kind: kind.to_string(),
+            path: path.to_string(),
+            created_at: Utc::now(),
+        };
+        self.conn.execute(
+            "INSERT INTO generated_assets (id, conversation_id, message_id, kind, path, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                a.id,
+                a.conversation_id,
+                a.message_id,
+                a.kind,
+                a.path,
+                a.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(a)
+    }
+
+    fn row_asset(r: &Row<'_>) -> rusqlite::Result<Asset> {
+        Ok(Asset {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            message_id: r.get(2)?,
+            kind: r.get(3)?,
+            path: r.get(4)?,
+            created_at: ts(r.get(5)?),
+        })
+    }
+
+    /// Assets of one conversation, or of all conversations, newest first.
+    pub fn list_assets(&self, conversation_id: Option<&str>) -> StoreResult<Vec<Asset>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, conversation_id, message_id, kind, path, created_at FROM generated_assets
+             WHERE ?1 IS NULL OR conversation_id = ?1 ORDER BY created_at DESC LIMIT 200",
+        )?;
+        let rows = st.query_map([conversation_id], Self::row_asset)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn get_asset(&self, id: &str) -> StoreResult<Asset> {
+        self.conn
+            .query_row(
+                "SELECT id, conversation_id, message_id, kind, path, created_at FROM generated_assets WHERE id = ?1",
+                [id],
+                Self::row_asset,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("asset {id}")))
+    }
+
+    // ---------------------------------------------------------------- hardware
+
+    pub fn save_hardware_profile<T: Serialize>(&self, profile: &T) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO hardware_profiles (profile, detected_at) VALUES (?1, ?2)",
+            params![serde_json::to_string(profile)?, now()],
+        )?;
+        // Keep a short history for diagnostics only.
+        self.conn.execute(
+            "DELETE FROM hardware_profiles WHERE id NOT IN
+             (SELECT id FROM hardware_profiles ORDER BY id DESC LIMIT 5)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn latest_hardware_profile<T: DeserializeOwned>(&self) -> StoreResult<Option<T>> {
+        let v: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT profile FROM hardware_profiles ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match v {
+            Some(s) => Ok(serde_json::from_str(&s).ok()),
+            None => Ok(None),
+        }
+    }
+
+    // ---------------------------------------------------------------- audit log
+
+    pub fn audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target: Option<&str>,
+        decision: &str,
+        details: Option<&str>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO audit_log (at, actor, action, target, decision, details) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![now(), actor, action, target, decision, details],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit(&self, limit: u32) -> StoreResult<Vec<AuditEntry>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, at, actor, action, target, decision, details FROM audit_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map([limit], |r| {
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                at: ts(r.get(1)?),
+                actor: r.get(2)?,
+                action: r.get(3)?,
+                target: r.get(4)?,
+                decision: r.get(5)?,
+                details: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_apply_and_are_idempotent() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(
+            s.schema_version().unwrap(),
+            migrations::MIGRATIONS.len() as i64
+        );
+    }
+
+    #[test]
+    fn conversation_roundtrip_and_order() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("A").unwrap();
+        let b = s.create_conversation("B").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.add_message(&a.id, Role::User, "olá", MessageStatus::Complete)
+            .unwrap();
+        let list = s.list_conversations().unwrap();
+        assert_eq!(list[0].id, a.id, "most recently touched first");
+        assert_eq!(list[1].id, b.id);
+        s.rename_conversation(&b.id, "Renomeada").unwrap();
+        assert_eq!(s.get_conversation(&b.id).unwrap().title, "Renomeada");
+    }
+
+    #[test]
+    fn messages_with_execution() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        s.add_message(&c.id, Role::User, "Olá", MessageStatus::Complete)
+            .unwrap();
+        let m = s
+            .add_message(&c.id, Role::Assistant, "", MessageStatus::Streaming)
+            .unwrap();
+        s.update_message(&m.id, "Oi!", MessageStatus::Complete)
+            .unwrap();
+        s.record_execution(&Execution {
+            id: "e1".into(),
+            message_id: m.id.clone(),
+            plan: serde_json::json!({"intent":"conversation"}),
+            model: Some("qwen3:8b".into()),
+            runtime: Some("ollama".into()),
+            locality: "LOCAL".into(),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(2),
+            latency_ms: Some(1234),
+            first_token_ms: Some(200),
+            error: None,
+            created_at: Utc::now(),
+        })
+        .unwrap();
+        let msgs = s.list_messages(&c.id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1].content, "Oi!");
+        let e = msgs[1].execution.as_ref().unwrap();
+        assert_eq!(e.model.as_deref(), Some("qwen3:8b"));
+        assert_eq!(e.completion_tokens, Some(2));
+        assert!(msgs[0].execution.is_none());
+    }
+
+    #[test]
+    fn delete_cascades() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        s.add_message(&c.id, Role::User, "x", MessageStatus::Complete)
+            .unwrap();
+        s.delete_conversation(&c.id).unwrap();
+        assert!(s.list_messages(&c.id).unwrap().is_empty());
+        assert!(matches!(
+            s.get_conversation(&c.id),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn search_matches_title_and_content_and_escapes() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("Receitas").unwrap();
+        let b = s.create_conversation("Trabalho").unwrap();
+        s.add_message(
+            &b.id,
+            Role::User,
+            "relatório de 100% vendas",
+            MessageStatus::Complete,
+        )
+        .unwrap();
+        assert_eq!(s.search_conversations("receit").unwrap()[0].id, a.id);
+        assert_eq!(s.search_conversations("100%").unwrap()[0].id, b.id);
+        assert!(s.search_conversations("_x_").unwrap().is_empty());
+        assert_eq!(s.search_conversations("  ").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.get_setting::<bool>("auto").unwrap(), None);
+        s.set_setting("auto", &true).unwrap();
+        s.set_setting("auto", &false).unwrap();
+        assert_eq!(s.get_setting::<bool>("auto").unwrap(), Some(false));
+    }
+
+    #[test]
+    fn hardware_history_is_bounded() {
+        let s = Store::open_in_memory().unwrap();
+        for i in 0..8 {
+            s.save_hardware_profile(&serde_json::json!({"n": i}))
+                .unwrap();
+        }
+        let latest: serde_json::Value = s.latest_hardware_profile().unwrap().unwrap();
+        assert_eq!(latest["n"], 7);
+        let count: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM hardware_profiles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn interrupted_streams_recovered() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        s.add_message(&c.id, Role::Assistant, "parcial", MessageStatus::Streaming)
+            .unwrap();
+        assert_eq!(s.recover_interrupted().unwrap(), 1);
+        assert_eq!(
+            s.list_messages(&c.id).unwrap()[0].status,
+            MessageStatus::Cancelled
+        );
+    }
+
+    /// Acceptance: closing and reopening the app keeps history.
+    #[test]
+    fn history_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buro.db");
+        let id = {
+            let s = Store::open(&path).unwrap();
+            let c = s.create_conversation("Persistente").unwrap();
+            s.add_message(&c.id, Role::User, "Olá", MessageStatus::Complete)
+                .unwrap();
+            s.add_message(&c.id, Role::Assistant, "Oi!", MessageStatus::Complete)
+                .unwrap();
+            c.id
+        };
+        let s = Store::open(&path).unwrap();
+        let list = s.list_conversations().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Persistente");
+        assert_eq!(s.list_messages(&id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn assets_are_listed_per_conversation_and_cascade() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("A").unwrap();
+        let b = s.create_conversation("B").unwrap();
+        let x = s
+            .add_asset(&a.id, None, "export.markdown", "/tmp/a.md")
+            .unwrap();
+        s.add_asset(&b.id, None, "export.json", "/tmp/b.json")
+            .unwrap();
+        assert_eq!(s.list_assets(Some(&a.id)).unwrap().len(), 1);
+        assert_eq!(s.list_assets(None).unwrap().len(), 2);
+        assert_eq!(s.get_asset(&x.id).unwrap().path, "/tmp/a.md");
+        s.delete_conversation(&a.id).unwrap();
+        assert!(matches!(s.get_asset(&x.id), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn pending_executions_are_taken_once_and_recovered() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        let u = s
+            .add_message(
+                &c.id,
+                Role::User,
+                "gere uma imagem",
+                MessageStatus::Complete,
+            )
+            .unwrap();
+        let p = s
+            .add_pending(&c.id, &u.id, "IMAGE_GENERATION", "gere uma imagem")
+            .unwrap();
+        let n = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Notice,
+                "x",
+                MessageStatus::Complete,
+                Some(serde_json::json!({"type": "installRequired"})),
+            )
+            .unwrap();
+        s.set_pending_notice(&p.id, &n.id).unwrap();
+        let taken = s.take_pending("IMAGE_GENERATION").unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].notice_message_id.as_deref(), Some(n.id.as_str()));
+        assert!(s.take_pending("IMAGE_GENERATION").unwrap().is_empty());
+        // A crash while running puts it back in the queue.
+        s.recover_interrupted().unwrap();
+        assert_eq!(s.take_pending("IMAGE_GENERATION").unwrap().len(), 1);
+        let msgs = s.list_messages(&c.id).unwrap();
+        assert_eq!(msgs[1].meta.as_ref().unwrap()["type"], "installRequired");
+    }
+
+    #[test]
+    fn audit_log_append_only() {
+        let s = Store::open_in_memory().unwrap();
+        s.audit("agent", "filesystem.delete", Some("/tmp/x"), "denied", None)
+            .unwrap();
+        let log = s.list_audit(10).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].decision, "denied");
+    }
+}

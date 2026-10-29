@@ -1,0 +1,18 @@
+[package]
+name = "buro-hardware"
+description = "Hardware profiler: CPU, RAM, GPU, storage and compute backend detection"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

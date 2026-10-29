@@ -165,6 +165,8 @@ pub fn system_prompt_for(internet: bool) -> String {
          - Responda no idioma do usuário, de forma clara e direta. Use Markdown; código em blocos com a linguagem.\n\
          - Não invente. Se não souber ou não tiver certeza, diga isso.\n\
          - Quem executa as ações é o BURO (criar imagem, abrir site, ler vídeo), antes de você responder. Nunca diga que fez algo que não aparece na conversa.\n\
+         - Você não cria sites, arquivos nem links. Nunca escreva links, endereços ou nomes de arquivo que não estejam na conversa. Se pedirem um site, escreva o código HTML completo num bloco ```html e explique como salvar e abrir.\n\
+         - Se o pedido for vago (\"crie\", \"faça um teste\"), pergunte o que a pessoa quer em uma frase, com 2 ou 3 exemplos. Não escolha por ela.\n\
          {web}\n\
          Se perguntarem o que você faz, use esta lista (cada item já diz como pedir):\n\
          - Cria imagens novas com um modelo de imagem local. Peça: \"crie uma imagem de um gato astronauta\".\n\
@@ -621,6 +623,22 @@ pub async fn orchestrate(
         )?;
         drop(store);
         send(ChatEvent::Notice { message: m });
+    }
+    // "Quero que você crie" with no object: ask what, instead of letting
+    // the model invent something it did not make.
+    if files.is_empty() && memory_cmd.is_none() && buro_capability_router::vague_create(&text) {
+        let m = state.store()?.add_message(
+            &conversation_id,
+            Role::Notice,
+            "O que você quer que eu crie? Escreva o pedido completo, por exemplo:\n\
+             - **Imagem:** \"crie uma imagem de um gato astronauta\"\n\
+             - **Vídeo curto:** \"crie um vídeo de um cachorro correndo na praia\"\n\
+             - **Texto:** \"escreva um e-mail pedindo uma reunião na sexta\"\n\
+             - **Site ou código:** \"crie o código HTML de uma página para minha padaria\"",
+            MessageStatus::Complete,
+        )?;
+        send(ChatEvent::Notice { message: m });
+        return Ok(());
     }
     let mut exec_plan = plan(&RouterInput {
         message: &text,

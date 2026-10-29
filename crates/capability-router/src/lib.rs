@@ -437,6 +437,78 @@ pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool 
     any(&t, ACTION_HINTS)
 }
 
+/// Imperative "create" verbs. Infinitives ("criar", "fazer") are left out:
+/// they show up in questions ("o que você consegue fazer").
+const IMPERATIVE_CREATE: &[&str] = &[
+    "crie",
+    "cria",
+    "gere",
+    "gera",
+    "faca",
+    "monte",
+    "desenvolva",
+    "produza",
+    "create",
+    "make",
+    "generate",
+    "build",
+];
+
+/// Words that can follow a create verb without saying what to create.
+const VAGUE_TAIL: &[&str] = &[
+    "pra",
+    "para",
+    "mim",
+    "me",
+    "algo",
+    "alguma",
+    "coisa",
+    "ai",
+    "agora",
+    "por",
+    "favor",
+    "pf",
+    "pfv",
+    "isso",
+    "entao",
+    "ja",
+    "so",
+    "aqui",
+    "um",
+    "uma",
+    "teste",
+    "a",
+    "test",
+    "please",
+    "something",
+    "for",
+    "now",
+    "it",
+];
+
+const QUESTION_WORDS: &[&str] = &["como", "pode", "consegue", "sabe", "what", "how", "can"];
+
+/// Whether the message asks to create something without saying what
+/// ("quero que você crie"). Small models invent an answer here; the app
+/// asks instead.
+pub fn vague_create(message: &str) -> bool {
+    if message.contains('?') {
+        return false;
+    }
+    let n = normalize(message);
+    let words: Vec<&str> = n
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() > 14 || words.iter().any(|w| QUESTION_WORDS.contains(w)) {
+        return false;
+    }
+    match words.iter().rposition(|w| IMPERATIVE_CREATE.contains(w)) {
+        Some(pos) => words[pos + 1..].iter().all(|w| VAGUE_TAIL.contains(w)),
+        None => false,
+    }
+}
+
 /// Plan for an intent decided elsewhere (e.g. by the model arbiter).
 pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> ExecutionPlan {
     let input = RouterInput {
@@ -481,6 +553,20 @@ mod tests {
 
     fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
         caps.iter().copied().collect()
+    }
+
+    #[test]
+    fn vague_create_requests_are_detected() {
+        assert!(vague_create("quero fazer tenste quero que voce crie"));
+        assert!(vague_create("crie algo pra mim"));
+        assert!(vague_create("Faça isso"));
+        assert!(vague_create("quero testar, faça um teste"));
+        assert!(!vague_create("crie um teste de matemática"));
+        assert!(!vague_create("crie um site para minha padaria"));
+        assert!(!vague_create("crie uma imagem de um gato"));
+        assert!(!vague_create("o que você consegue fazer"));
+        assert!(!vague_create("você cria?"));
+        assert!(!vague_create("oi, tudo bem"));
     }
 
     fn plan_for(msg: &str, caps: &[Capability]) -> ExecutionPlan {

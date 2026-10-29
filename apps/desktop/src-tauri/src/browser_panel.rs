@@ -1,0 +1,190 @@
+//! The live browser panel: a view of the BURO browser window (frames as
+//! JPEG) with the user's own clicks, typing and navigation. These are the
+//! user's actions, so they need no agent permission; they are audited.
+
+use crate::error::{CmdResult, CommandError};
+use crate::state::AppState;
+use serde::Serialize;
+use tauri::State;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFrame {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub url: String,
+    pub title: String,
+}
+
+fn err(e: buro_browser::BrowserError) -> CommandError {
+    CommandError::new("browser", e.to_string())
+}
+
+fn to_frame(f: buro_browser::Frame) -> BrowserFrame {
+    use base64::Engine;
+    BrowserFrame {
+        data_url: format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&f.jpeg)
+        ),
+        width: f.width,
+        height: f.height,
+        url: f.url,
+        title: f.title,
+    }
+}
+
+/// Current frame, or `None` when the window is closed.
+#[tauri::command]
+pub async fn browser_frame(state: State<'_, AppState>) -> CmdResult<Option<BrowserFrame>> {
+    match state
+        .browser
+        .if_open(|b| Box::pin(async move { b.frame().await }))
+        .await
+    {
+        None => Ok(None),
+        Some(Ok(f)) => Ok(Some(to_frame(f))),
+        Some(Err(e)) => Err(err(e)),
+    }
+}
+
+/// Opens the window if needed and goes to `url` (a search when it is not
+/// an address).
+#[tauri::command]
+pub async fn browser_go(
+    state: State<'_, AppState>,
+    url: String,
+) -> CmdResult<Option<BrowserFrame>> {
+    let input = url.trim().to_string();
+    if input.is_empty() {
+        return Err(CommandError::invalid("Digite um endereço ou uma pesquisa."));
+    }
+    let target = if input.contains("://") {
+        input.clone()
+    } else if input.contains('.') && !input.contains(' ') {
+        format!("https://{input}")
+    } else {
+        format!(
+            "https://www.google.com/search?q={}",
+            input
+                .split_whitespace()
+                .map(urlencode)
+                .collect::<Vec<_>>()
+                .join("+")
+        )
+    };
+    let lower = target.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(CommandError::invalid("Só endereços http(s)."));
+    }
+    let t = target.clone();
+    state
+        .browser
+        .with(move |b| Box::pin(async move { b.navigate(&t).await }))
+        .await
+        .map_err(err)?;
+    if let Ok(store) = state.store() {
+        let _ = store.audit("user", "browser.open", Some(&target), "allowed", None);
+    }
+    browser_frame(state).await
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Click at a point of the page, in page (CSS) pixels.
+#[tauri::command]
+pub async fn browser_click(
+    state: State<'_, AppState>,
+    x: f64,
+    y: f64,
+) -> CmdResult<Option<BrowserFrame>> {
+    if !(x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0) {
+        return Err(CommandError::invalid("Posição inválida."));
+    }
+    if let Some(Err(e)) = state
+        .browser
+        .if_open(move |b| Box::pin(async move { b.click_at(x, y).await }))
+        .await
+    {
+        return Err(err(e));
+    }
+    browser_frame(state).await
+}
+
+/// Types text at the focused field, or presses a named key.
+#[tauri::command]
+pub async fn browser_input(
+    state: State<'_, AppState>,
+    text: Option<String>,
+    key: Option<String>,
+) -> CmdResult<Option<BrowserFrame>> {
+    let r = state
+        .browser
+        .if_open(move |b| {
+            Box::pin(async move {
+                if let Some(t) = text.filter(|t| !t.is_empty()) {
+                    b.insert_text(&t.chars().take(5000).collect::<String>())
+                        .await?;
+                }
+                if let Some(k) = key {
+                    b.press(&k).await?;
+                }
+                Ok(())
+            })
+        })
+        .await;
+    if let Some(Err(e)) = r {
+        return Err(err(e));
+    }
+    browser_frame(state).await
+}
+
+/// `back`, `forward`, `reload`, `up` or `down`.
+#[tauri::command]
+pub async fn browser_nav(
+    state: State<'_, AppState>,
+    action: String,
+) -> CmdResult<Option<BrowserFrame>> {
+    let r = state
+        .browser
+        .if_open(move |b| {
+            Box::pin(async move {
+                match action.as_str() {
+                    "back" => b.history(-1).await,
+                    "forward" => b.history(1).await,
+                    "reload" => b.reload().await,
+                    "up" => b.scroll(-600.0).await,
+                    _ => b.scroll(600.0).await,
+                }
+            })
+        })
+        .await;
+    if let Some(Err(e)) = r {
+        return Err(err(e));
+    }
+    browser_frame(state).await
+}
+
+#[tauri::command]
+pub async fn browser_close(state: State<'_, AppState>) -> CmdResult<()> {
+    state.browser.close().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn urlencode_escapes() {
+        assert_eq!(super::urlencode("preço é"), "pre%C3%A7o%20%C3%A9");
+    }
+}

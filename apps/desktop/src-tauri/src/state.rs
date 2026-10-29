@@ -45,6 +45,8 @@ pub struct AppState {
     /// Approval cards waiting for the user's answer, by approval id.
     pub approvals: crate::agent::PendingApprovals,
     pub telegram: crate::telegram::TelegramRuntime,
+    /// The BURO browser window (agent tools, skills and the panel).
+    pub browser: Arc<buro_browser::SharedBrowser>,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -98,6 +100,9 @@ impl AppState {
             .flatten();
         let image = Arc::new(SdCppEngine::new(paths.data_dir.join("image")));
         let speech = Arc::new(WhisperEngine::new(paths.data_dir.join("speech")));
+        let browser = Arc::new(buro_browser::SharedBrowser::new(
+            paths.data_dir.join("browser-profile"),
+        ));
         Self {
             image,
             speech,
@@ -113,6 +118,7 @@ impl AppState {
             permissions: Mutex::new(default_permissions()),
             approvals: Default::default(),
             telegram: Default::default(),
+            browser,
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))

@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import type { DownloadState, StagedAttachment, AgentEvent, AgentStep, ApprovalRequest } from '@buro/shared-types';
 
 export type SettingsSection =
-  'general' | 'models' | 'memory' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
+  'general' | 'models' | 'memory' | 'skills' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
 
 const PANEL_KEY = 'buro.panelOpen';
 
@@ -27,6 +27,9 @@ interface UiState {
   /** Model chosen in the chat header for the active conversation (null = auto). */
   modelOverride: string | null;
   panelOpen: boolean;
+  /** The live browser panel replaces the info panel while open. */
+  browserOpen: boolean;
+  setBrowserOpen: (open: boolean) => void;
   setModelOverride: (model: string | null) => void;
   togglePanel: () => void;
   settingsOpen: boolean;
@@ -40,6 +43,8 @@ export const useUi = create<UiState>((set) => ({
   activeConversationId: null,
   modelOverride: null,
   panelOpen: readPanelPref(),
+  browserOpen: false,
+  setBrowserOpen: (open) => set({ browserOpen: open }),
   setModelOverride: (model) => set({ modelOverride: model }),
   togglePanel: () =>
     set((s) => {

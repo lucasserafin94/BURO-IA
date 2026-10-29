@@ -331,7 +331,19 @@ export type MessageMeta =
       durationMs?: number;
       error?: string;
     }
-  | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
+  | {
+      type: 'answer';
+      web: boolean;
+      query: string;
+      sources: WebSource[];
+      searchErrors: string[];
+      /** Skill that produced this answer. */
+      skill?: string | null;
+      /** Files saved with the answer (e.g. a full transcript). */
+      files?: { assetId: string; name: string }[];
+    }
+  | { type: 'fix'; fix: 'internetFull'; retry: string; skill?: string }
+  | { type: 'browser'; url: string }
   | { type: 'attachments'; items: StagedAttachment[] }
   | {
       type: 'memorySplit';
@@ -501,4 +513,37 @@ export interface TelegramStatus {
   pairingCode: string | null;
   pairingSecondsLeft: number | null;
   lastError: string | null;
+}
+
+export interface BrowserFrame {
+  dataUrl: string;
+  width: number;
+  height: number;
+  url: string;
+  title: string;
+}
+
+export interface SkillView {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  builtin: 'youtubeSummary' | 'pageSummary' | 'openSite' | null;
+  instructions: string;
+  triggers: string[];
+  needsUrl: boolean;
+  needsDocument: boolean;
+  requires: ('internetFull' | 'browser')[];
+  examples: string[];
+  official: boolean;
+  enabled: boolean;
+  missing: string[];
+}
+
+export interface SkillDraft {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  triggers: string[];
 }

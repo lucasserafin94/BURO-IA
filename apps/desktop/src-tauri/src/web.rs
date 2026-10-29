@@ -25,6 +25,7 @@ pub struct Source {
     pub provider: String,
 }
 
+#[derive(Debug, Clone)]
 pub struct Research {
     pub query: String,
     pub sources: Vec<Source>,
@@ -43,6 +44,8 @@ async fn search_query(state: &AppState, settings: &AppSettings, text: &str) -> S
     let Ok(adapter) = state.adapter(model.runtime) else {
         return fallback;
     };
+    let (num_ctx, num_gpu) =
+        crate::commands::chat::aux_options(state, settings, &model.model.name).await;
     let req = ChatRequest {
         model: model.model.name,
         messages: vec![
@@ -59,10 +62,10 @@ async fn search_query(state: &AppState, settings: &AppSettings, text: &str) -> S
             },
         ],
         temperature: Some(0.0),
-        num_ctx: Some(2048),
+        num_ctx,
         think: Some(false),
         images: Vec::new(),
-        num_gpu: None,
+        num_gpu,
     };
     let fut = adapter.chat_stream(req, &|_| {}, CancellationToken::new());
     match tokio::time::timeout(Duration::from_secs(20), fut).await {

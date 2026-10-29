@@ -72,7 +72,8 @@ pub struct RouterInput<'a> {
     pub available: &'a BTreeSet<Capability>,
 }
 
-fn normalize(s: &str) -> String {
+/// Lowercase without Portuguese accents, for phrase matching.
+pub fn normalize(s: &str) -> String {
     s.to_lowercase()
         .chars()
         .map(|c| match c {

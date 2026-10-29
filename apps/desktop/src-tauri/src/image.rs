@@ -263,6 +263,8 @@ async fn craft_prompt(
     let Ok(adapter) = state.adapter(model.runtime) else {
         return fallback;
     };
+    let (num_ctx, num_gpu) =
+        crate::commands::chat::aux_options(state, &settings, &model.model.name).await;
     let mut req = ChatRequest {
         model: model.model.name.clone(),
         messages: vec![
@@ -293,10 +295,10 @@ async fn craft_prompt(
             },
         ],
         temperature: Some(0.6),
-        num_ctx: Some(2048),
+        num_ctx,
         think: Some(false),
         images: Vec::new(),
-        num_gpu: None,
+        num_gpu,
     };
     let run = |r: ChatRequest| {
         let adapter = adapter.clone();

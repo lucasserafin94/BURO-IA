@@ -27,6 +27,9 @@ import type {
   AuditEntry,
   Memory,
   TelegramStatus,
+  BrowserFrame,
+  SkillDraft,
+  SkillView,
 } from '@buro/shared-types';
 
 export function isCommandError(e: unknown): e is CommandError {
@@ -95,6 +98,30 @@ export const api = {
   telegramDisconnect: () => invoke<TelegramStatus>('telegram_disconnect'),
   telegramStartPairing: () => invoke<TelegramStatus>('telegram_start_pairing'),
   telegramRemoveChat: (chatId: number) => invoke<TelegramStatus>('telegram_remove_chat', { chatId }),
+  browserFrame: () => invoke<BrowserFrame | null>('browser_frame'),
+  browserGo: (url: string) => invoke<BrowserFrame | null>('browser_go', { url }),
+  browserClick: (x: number, y: number) => invoke<BrowserFrame | null>('browser_click', { x, y }),
+  browserInput: (text: string | null, key: string | null) =>
+    invoke<BrowserFrame | null>('browser_input', { text, key }),
+  browserNav: (action: 'back' | 'forward' | 'reload' | 'up' | 'down') =>
+    invoke<BrowserFrame | null>('browser_nav', { action }),
+  browserClose: () => invoke<null>('browser_close'),
+  listSkills: () => invoke<SkillView[]>('list_skills'),
+  setSkillEnabled: (id: string, enabled: boolean) => invoke<SkillView[]>('set_skill_enabled', { id, enabled }),
+  saveCustomSkill: (skill: SkillDraft) =>
+    invoke<SkillView[]>('save_custom_skill', {
+      skill: {
+        ...skill,
+        category: '',
+        builtin: null,
+        needsUrl: false,
+        needsDocument: false,
+        requires: [],
+        examples: [],
+        official: false,
+      },
+    }),
+  deleteCustomSkill: (id: string) => invoke<SkillView[]>('delete_custom_skill', { id }),
   listMemories: () => invoke<Memory[]>('list_memories'),
   addMemory: (content: string) => invoke<Memory>('add_memory', { content }),
   deleteMemory: (id: string) => invoke<boolean>('delete_memory', { id }),

@@ -23,6 +23,9 @@ pub enum Permission {
     BrowserNavigate,
     #[serde(rename = "browser.download")]
     BrowserDownload,
+    /// Clicking and typing in pages (forms, buttons).
+    #[serde(rename = "browser.input")]
+    BrowserInput,
     #[serde(rename = "software.install")]
     SoftwareInstall,
     #[serde(rename = "network.local")]
@@ -55,7 +58,9 @@ impl Permission {
         match self {
             FilesystemRead | NetworkLocal => RiskLevel::ReadOnly,
             BrowserNavigate | NetworkInternet => RiskLevel::SafeAction,
-            FilesystemWrite | BrowserDownload | Microphone | Camera => RiskLevel::Write,
+            FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera => {
+                RiskLevel::Write
+            }
             FilesystemDelete | ShellExecute => RiskLevel::Destructive,
             SoftwareInstall | Privileged | Payments => RiskLevel::Privileged,
         }

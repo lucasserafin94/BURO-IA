@@ -4,13 +4,16 @@
 mod agent;
 mod arbiter;
 mod attachments;
+mod browser_panel;
 mod commands;
 mod error;
 mod image;
+mod longtext;
 mod memory;
 mod resume;
 mod secrets;
 mod settings;
+mod skills;
 mod speech;
 mod state;
 mod telegram;
@@ -130,6 +133,16 @@ pub fn run() {
             telegram::telegram_disconnect,
             telegram::telegram_start_pairing,
             telegram::telegram_remove_chat,
+            browser_panel::browser_frame,
+            browser_panel::browser_go,
+            browser_panel::browser_click,
+            browser_panel::browser_input,
+            browser_panel::browser_nav,
+            browser_panel::browser_close,
+            skills::list_skills,
+            skills::set_skill_enabled,
+            skills::save_custom_skill,
+            skills::delete_custom_skill,
             user_memory::list_memories,
             user_memory::add_memory,
             user_memory::delete_memory,

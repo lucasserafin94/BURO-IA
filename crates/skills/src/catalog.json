@@ -1,0 +1,108 @@
+[
+  {
+    "id": "youtube-summary",
+    "name": "Vídeos do YouTube",
+    "description": "Resume, transcreve ou responde perguntas sobre um vídeo do YouTube a partir da transcrição dele.",
+    "category": "Internet",
+    "builtin": "youtubeSummary",
+    "needsUrl": true,
+    "requires": ["internetFull", "browser"],
+    "triggers": ["youtube.com/watch", "youtu.be/"],
+    "examples": ["https://www.youtube.com/watch?v=… resuma esse vídeo", "do que fala este vídeo? https://youtu.be/…"],
+    "official": true
+  },
+  {
+    "id": "page-summary",
+    "name": "Ler página da web",
+    "description": "Lê um link e resume, explica ou responde perguntas sobre o conteúdo da página.",
+    "category": "Internet",
+    "builtin": "pageSummary",
+    "needsUrl": true,
+    "requires": ["internetFull"],
+    "triggers": ["resum", "leia", "ler ", "explique", "explica", "do que fala", "o que diz", "analise", "analisa", "traduz", "summar", "read ", "what does"],
+    "examples": ["resuma https://…", "o que diz esta página? https://…"],
+    "official": true
+  },
+  {
+    "id": "open-site",
+    "name": "Abrir site",
+    "description": "Abre um site no navegador do BURO (uma janela do Edge/Chrome com perfil próprio) e mostra no painel Navegador.",
+    "category": "Internet",
+    "builtin": "openSite",
+    "requires": ["browser"],
+    "triggers": ["abra o site", "abre o site", "abrir o site", "abra o youtube", "abre o youtube", "abra o google", "abre o google", "abra o navegador", "abre o navegador", "abrir o navegador", "abra o gmail", "abra o whatsapp", "abre o whatsapp", "abra a pagina", "abre a pagina", "entre no site", "acesse o site", "open the website", "open youtube", "open the browser"],
+    "examples": ["abra o youtube", "abre o site g1.globo.com"],
+    "official": true
+  },
+  {
+    "id": "document-summary",
+    "name": "Resumo de documento",
+    "description": "Resume documentos anexados (texto, PDF, código) em tópicos claros, com os pontos principais e próximos passos.",
+    "category": "Produtividade",
+    "needsDocument": true,
+    "instructions": "Tarefa: resumir o documento anexado. Responda com: 1) uma frase dizendo do que se trata; 2) os pontos principais em tópicos curtos; 3) números, datas e nomes importantes; 4) o que o leitor precisa fazer, se houver. Use só o que está no documento; se algo não estiver claro, diga. Escreva no idioma do usuário.",
+    "triggers": ["resum", "resumo", "principais pontos", "do que se trata", "summar"],
+    "examples": ["(anexe um PDF) resuma esse documento"],
+    "official": true
+  },
+  {
+    "id": "translate",
+    "name": "Tradutor",
+    "description": "Traduz textos mantendo o tom e a formatação.",
+    "category": "Escrita",
+    "instructions": "Tarefa: traduzir. Identifique o idioma de destino pedido (se não houver, traduza para português do Brasil; se o texto já estiver em português, para inglês). Responda SOMENTE com a tradução, mantendo formatação, quebras de linha e tom. Não explique nada.",
+    "triggers": ["traduza", "traduz ", "traducao", "tradução", "translate", "em ingles", "para ingles", "para o ingles", "para espanhol", "em espanhol"],
+    "examples": ["traduza para inglês: bom dia, tudo bem?"],
+    "official": true
+  },
+  {
+    "id": "proofread",
+    "name": "Revisor de texto",
+    "description": "Corrige ortografia, gramática e clareza, e mostra o que mudou.",
+    "category": "Escrita",
+    "instructions": "Tarefa: revisar o texto do usuário. Primeiro mostre o texto corrigido completo. Depois, em até 5 tópicos curtos, diga o que mudou e por quê. Mantenha o sentido e o estilo do autor; não acrescente conteúdo.",
+    "triggers": ["corrija", "corrige", "revise", "revisa", "revisar", "erros de portugues", "gramatica", "proofread", "fix my text"],
+    "examples": ["corrija este texto: …"],
+    "official": true
+  },
+  {
+    "id": "email-writer",
+    "name": "Escritor de e-mails",
+    "description": "Escreve e-mails e mensagens profissionais prontos para enviar.",
+    "category": "Escrita",
+    "instructions": "Tarefa: escrever um e-mail ou mensagem. Responda com: Assunto (uma linha) e o corpo pronto para copiar, com saudação e despedida. Tom profissional e direto, a menos que o usuário peça outro. Se faltar um dado essencial (nome, data), use [colchetes] para o usuário preencher.",
+    "triggers": ["escreva um email", "escreve um email", "escreva um e-mail", "escreve um e-mail", "redija um email", "redija um e-mail", "mensagem para meu chefe", "mensagem para o cliente", "write an email"],
+    "examples": ["escreva um e-mail pedindo reunião na sexta"],
+    "official": true
+  },
+  {
+    "id": "social-posts",
+    "name": "Posts para redes sociais",
+    "description": "Cria posts para Instagram, LinkedIn e outras redes, com variações.",
+    "category": "Escrita",
+    "instructions": "Tarefa: criar posts para redes sociais. Entregue 3 variações curtas, cada uma com: gancho na primeira linha, texto, chamada para ação e até 5 hashtags relevantes. Adapte ao tom da rede citada (LinkedIn mais profissional, Instagram mais leve).",
+    "triggers": ["post para instagram", "post pro instagram", "post para o linkedin", "post pro linkedin", "legenda para", "post para redes", "crie um post", "cria um post", "caption for"],
+    "examples": ["crie um post para o Instagram sobre minha padaria"],
+    "official": true
+  },
+  {
+    "id": "explain-simple",
+    "name": "Explicar de forma simples",
+    "description": "Explica qualquer assunto em linguagem simples, com exemplo do dia a dia.",
+    "category": "Aprendizado",
+    "instructions": "Tarefa: explicar de forma simples. Use frases curtas e palavras do dia a dia. Estrutura: 1) a ideia em uma frase; 2) uma analogia com algo cotidiano; 3) um exemplo concreto; 4) um resumo de uma linha. Evite jargão; se usar um termo técnico, explique-o.",
+    "triggers": ["explique de forma simples", "explica de forma simples", "explique como se eu tivesse", "explica como se eu tivesse", "em termos simples", "para leigo", "eli5", "explain like"],
+    "examples": ["explique de forma simples o que é inflação"],
+    "official": true
+  },
+  {
+    "id": "code-review",
+    "name": "Revisor de código",
+    "description": "Revisa código procurando bugs, riscos de segurança e melhorias.",
+    "category": "Programação",
+    "instructions": "Tarefa: revisar código. Liste primeiro os bugs e riscos de segurança (com a linha ou trecho e a correção), depois melhorias de clareza e desempenho. Mostre o código corrigido quando ajudar. Não invente problemas: se o código estiver bom, diga.",
+    "triggers": ["revise este codigo", "revisa esse codigo", "revise meu codigo", "code review", "tem bug", "encontre o bug", "ache o erro no codigo", "review this code"],
+    "examples": ["revise este código: …"],
+    "official": true
+  }
+]

@@ -57,6 +57,7 @@ fn ctx(home: &std::path::Path) -> ToolContext {
         use_trash: false,
         artifacts_dir: home.join(".buro-artifacts"),
         vision: false,
+        browser: None,
     }
 }
 
@@ -267,12 +268,12 @@ async fn stops_at_max_steps() {
 }
 
 #[tokio::test]
-async fn screenshot_needs_full_internet() {
+async fn browser_needs_full_internet_and_clicks_ask() {
     let dir = tempfile::tempdir().unwrap();
     let allow = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
     let (r, _) = run(
         vec![
-            call("web_screenshot", json!({"url": "https://example.com"})),
+            call("browser_open", json!({"url": "https://example.com"})),
             answer("ok"),
         ],
         &allow,
@@ -282,24 +283,12 @@ async fn screenshot_needs_full_internet() {
     .await;
     assert!(!r.steps[0].ok && r.steps[0].decision == "invalid");
     assert_eq!(*allow.1.lock().unwrap(), 0);
-}
-
-/// Real browser run: `cargo test -p buro-agent -- --ignored screenshot_real`.
-#[tokio::test]
-#[ignore]
-async fn screenshot_real() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut c = ctx(dir.path());
-    c.internet = InternetLevel::Full;
-    let out = tools::WebScreenshot
-        .run(
-            &json!({"url": "https://example.com"}),
-            &c,
-            &CancellationToken::new(),
-        )
-        .await;
-    assert!(out.ok, "{}", out.summary);
-    let png = std::fs::read(&out.images[0]).unwrap();
-    assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
-    println!("screenshot {} bytes", png.len());
+    let mut p = buro_permissions::PermissionsEngine::new();
+    let req = PermissionRequest {
+        permission: Permission::BrowserInput,
+        conversation_id: Some("c".into()),
+        target: "x".into(),
+    };
+    assert_eq!(p.evaluate(&req), buro_permissions::Decision::Ask);
+    assert!(p.grant(&req, GrantScope::Conversation).is_ok());
 }

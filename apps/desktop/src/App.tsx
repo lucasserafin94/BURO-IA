@@ -11,6 +11,7 @@ import { Onboarding } from './components/Onboarding';
 import { SettingsDialog } from './components/Settings';
 import { Logo } from './components/Icon';
 import { InfoPanel } from './components/InfoPanel';
+import { BrowserPanel } from './components/BrowserPanel';
 
 function useTheme(theme: Theme | undefined) {
   useEffect(() => {
@@ -69,6 +70,7 @@ export function App() {
   const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const settingsOpen = useUi((s) => s.settingsOpen);
   const panelOpen = useUi((s) => s.panelOpen);
+  const browserOpen = useUi((s) => s.browserOpen);
   useTheme(settings.data?.theme);
   useDownloadEvents();
   useBackgroundChatEvents();
@@ -91,10 +93,10 @@ export function App() {
     return <Onboarding settings={settings.data} />;
   }
   return (
-    <div className={`shell${panelOpen ? ' with-panel' : ''}`}>
+    <div className={`shell${browserOpen ? ' with-browser' : panelOpen ? ' with-panel' : ''}`}>
       <Sidebar />
       <ChatView />
-      {panelOpen && <InfoPanel />}
+      {browserOpen ? <BrowserPanel /> : panelOpen && <InfoPanel />}
       {settingsOpen && <SettingsDialog settings={settings.data} />}
     </div>
   );

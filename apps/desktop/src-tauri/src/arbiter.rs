@@ -3,7 +3,7 @@
 //! chat model picks the intent from a closed list. Same `num_ctx`/GPU split
 //! as chat, so it never forces a model reload. Fails open to conversation.
 
-use crate::commands::chat::{effective_context, resolve_model, strip_thinking};
+use crate::commands::chat::{resolve_model, strip_thinking};
 use crate::settings::AppSettings;
 use crate::state::{AppState, RuntimeModel};
 use buro_capability_router::Intent;
@@ -65,8 +65,8 @@ pub async fn arbitrate(
         return None;
     }
     let adapter = state.adapter(model.runtime).ok()?;
-    let num_ctx = effective_context(settings, state.model_max_context(&model.model.name));
-    let num_gpu = crate::memory::gpu_layers_for(state, &model.model.name).await;
+    let (num_ctx, num_gpu) =
+        crate::commands::chat::aux_options(state, settings, &model.model.name).await;
     let mut req = ChatRequest {
         model: model.model.name.clone(),
         messages: std::iter::once(ChatMessage {
@@ -91,7 +91,7 @@ pub async fn arbitrate(
         }))
         .collect(),
         temperature: Some(0.0),
-        num_ctx: Some(num_ctx),
+        num_ctx,
         think: Some(false),
         images: Vec::new(),
         num_gpu,

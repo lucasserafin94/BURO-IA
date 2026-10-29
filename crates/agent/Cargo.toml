@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
+buro-browser.workspace = true
 buro-permissions.workspace = true
 buro-runtime.workspace = true
 buro-web.workspace = true

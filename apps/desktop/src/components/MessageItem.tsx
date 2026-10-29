@@ -8,7 +8,37 @@ import type { StreamState } from '../store/ui';
 import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
 import { formatDuration } from '../lib/format';
-import { api } from '../lib/ipc';
+import { api, errorMessage } from '../lib/ipc';
+import { useQueryClient } from '@tanstack/react-query';
+import { qk, sendChat } from '../lib/chat';
+import { useUi } from '../store/ui';
+
+/** One-click fix for a skill requirement, then the request runs again. */
+function FixAction({ retry, conversationId }: { retry: string; conversationId: string }) {
+  const qc = useQueryClient();
+  const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const go = async () => {
+    setState('busy');
+    try {
+      const s = await api.getSettings();
+      qc.setQueryData(qk.settings, await api.updateSettings({ ...s, internet: 'full' }));
+      setState('done');
+      await sendChat(qc, conversationId, retry, useUi.getState().modelOverride);
+    } catch (e) {
+      setError(errorMessage(e));
+      setState('idle');
+    }
+  };
+  return (
+    <div className="fix-action">
+      <button type="button" className="primary-btn small" disabled={state !== 'idle'} onClick={() => void go()}>
+        {state === 'done' ? 'Internet Total ligada' : 'Ligar internet Total e continuar'}
+      </button>
+      {error && <span className="error-text">{error}</span>}
+    </div>
+  );
+}
 import { speak, speechSupported, stopSpeaking } from '../lib/speak';
 
 /** Copy / read aloud under a finished answer. */
@@ -220,7 +250,15 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
     return (
       <div className="msg notice">
         <Icon name="info" size={16} />
-        <Markdown text={message.content} />
+        <div className="notice-body">
+          <Markdown text={message.content} />
+          {meta?.type === 'fix' && <FixAction retry={meta.retry} conversationId={message.conversationId} />}
+          {meta?.type === 'browser' && (
+            <button type="button" className="ghost-btn small" onClick={() => useUi.getState().setBrowserOpen(true)}>
+              <Icon name="globe" size={13} /> Mostrar navegador
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -259,6 +297,27 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
               </li>
             ))}
           </ol>
+        </div>
+      )}
+      {meta?.type === 'answer' && !streaming && (meta.files?.length ?? 0) > 0 && (
+        <div className="answer-files">
+          {meta.files?.map((f) => (
+            <span key={f.assetId} className="file-chip">
+              <Icon name="file" size={13} />
+              <span className="file-chip-name">{f.name}</span>
+              <button type="button" className="ghost-btn small" onClick={() => void api.openOutput(f.assetId)}>
+                Abrir
+              </button>
+              <button type="button" className="ghost-btn small" onClick={() => void api.revealOutput(f.assetId)}>
+                Pasta
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {meta?.type === 'answer' && meta.skill && !streaming && (
+        <div className="skill-tag muted small">
+          <Icon name="bolt" size={12} /> Skill: {meta.skill}
         </div>
       )}
       {!streaming && answer && message.status === 'complete' && <AnswerActions text={answer} />}

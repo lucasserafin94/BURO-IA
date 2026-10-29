@@ -95,6 +95,8 @@ export function ChatView() {
   const modelOverride = useUi((s) => s.modelOverride);
   const setModelOverride = useUi((s) => s.setModelOverride);
   const panelOpen = useUi((s) => s.panelOpen);
+  const browserOpen = useUi((s) => s.browserOpen);
+  const setBrowserOpen = useUi((s) => s.setBrowserOpen);
   const togglePanel = useUi((s) => s.togglePanel);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -181,8 +183,18 @@ export function ChatView() {
           )}
           <button
             type="button"
-            className={`icon-btn${panelOpen ? ' active' : ''}`}
-            onClick={togglePanel}
+            className={`icon-btn${browserOpen ? ' active' : ''}`}
+            onClick={() => setBrowserOpen(!browserOpen)}
+            aria-label={browserOpen ? 'Fechar navegador' : 'Abrir navegador'}
+            aria-pressed={browserOpen}
+            title="Navegador"
+          >
+            <Icon name="globe" />
+          </button>
+          <button
+            type="button"
+            className={`icon-btn${panelOpen && !browserOpen ? ' active' : ''}`}
+            onClick={() => (browserOpen ? setBrowserOpen(false) : togglePanel())}
             aria-label={panelOpen ? 'Ocultar painel' : 'Mostrar painel'}
             aria-pressed={panelOpen}
             title="Painel"

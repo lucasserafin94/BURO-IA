@@ -105,6 +105,20 @@ pub fn capability_label(c: Capability) -> &'static str {
     }
 }
 
+/// `num_ctx` and GPU layers for helper calls (query writing, prompt
+/// crafting, classification, condensing). They must equal the chat's, or
+/// the runtime reloads the whole model for each helper call.
+pub async fn aux_options(
+    state: &AppState,
+    settings: &AppSettings,
+    model: &str,
+) -> (Option<u32>, Option<u32>) {
+    (
+        Some(effective_context(settings, state.model_max_context(model))),
+        crate::memory::gpu_layers_for(state, model).await,
+    )
+}
+
 /// Short single-line title from the first message.
 pub fn derive_title(text: &str) -> String {
     let line = text
@@ -603,7 +617,14 @@ pub async fn orchestrate(
         attachments: &kinds,
         available: &available,
     });
-    if memory_cmd.is_some() {
+    // Skills are chosen by rules before anything else: they are the
+    // reliable path, whatever model is installed.
+    let skill = if memory_cmd.is_some() {
+        None
+    } else {
+        buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
+    };
+    if memory_cmd.is_some() || skill.is_some() {
         exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
     } else if buro_capability_router::needs_arbitration(&text, &kinds) {
         // The rules said "conversation" but the wording suggests an action:
@@ -614,7 +635,63 @@ pub async fn orchestrate(
             }
         }
     }
-    tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, "routed message");
+    tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, skill = ?skill.as_ref().map(|s| &s.skill.id), "routed message");
+
+    if let Some(sk) = &skill {
+        // A skill that cannot run says exactly what is missing, with a
+        // one-click fix when there is one, instead of a vague answer.
+        let missing = crate::skills::missing(&sk.skill, &settings);
+        if !missing.is_empty() {
+            let needs_internet = sk
+                .skill
+                .requires
+                .contains(&buro_skills::Requirement::InternetFull)
+                && settings.internet != crate::settings::InternetAccess::Full;
+            let content = format!(
+                "Para usar a skill **{}** preciso de {}.{}",
+                sk.skill.name,
+                missing.join(" e "),
+                if needs_internet {
+                    " Posso ligar a internet em \"Total\" e continuar seu pedido."
+                } else {
+                    ""
+                }
+            );
+            let meta = needs_internet.then(|| {
+                serde_json::json!({ "type": "fix", "fix": "internetFull", "retry": text, "skill": sk.skill.name })
+            });
+            let m = state.store()?.add_message_with_meta(
+                &conversation_id,
+                Role::Notice,
+                &content,
+                MessageStatus::Complete,
+                meta,
+            )?;
+            send(ChatEvent::Notice { message: m });
+            return Ok(());
+        }
+        if sk.skill.builtin == Some(buro_skills::Builtin::OpenSite) {
+            let (content, meta) = match crate::skills::open_site(state, &text).await {
+                Ok(url) => (
+                    format!(
+                        "Abri **{}** no navegador do BURO. Ele aparece numa janela própria e no painel **Navegador**; peça o que quiser fazer nele.",
+                        crate::skills::host(&url)
+                    ),
+                    Some(serde_json::json!({ "type": "browser", "url": url })),
+                ),
+                Err(e) => (format!("Não consegui abrir o navegador: {e}"), None),
+            };
+            let m = state.store()?.add_message_with_meta(
+                &conversation_id,
+                Role::Notice,
+                &content,
+                MessageStatus::Complete,
+                meta,
+            )?;
+            send(ChatEvent::Notice { message: m });
+            return Ok(());
+        }
+    }
 
     // Missing but installable (image model, vision, voice): offer or start
     // the install and park the request so it runs by itself afterwards.
@@ -806,7 +883,7 @@ pub async fn orchestrate(
     });
 
     // Web research (only when the plan asks for it and access is on).
-    let research = if internet_on
+    let mut research = if internet_on
         && exec_plan
             .required_capabilities
             .contains(&Capability::WebSearch)
@@ -851,6 +928,67 @@ pub async fn orchestrate(
     if !activity.is_empty() {
         system.push_str("\n\nAgora, em segundo plano: ");
         system.push_str(&activity);
+    }
+
+    // Skills: built-ins gather the material (transcript, page) themselves;
+    // instruction skills add focused instructions.
+    let mut skill_files: Vec<serde_json::Value> = Vec::new();
+    if let Some(sk) = &skill {
+        if sk.skill.builtin.is_some() {
+            let status = |label: String| {
+                send(ChatEvent::Progress {
+                    message_id: assistant.id.clone(),
+                    label,
+                    current: None,
+                    total: None,
+                })
+            };
+            let room =
+                num_ctx.saturating_sub(estimate_tokens(&system) + 2 * ANSWER_RESERVE) / 10 * 6;
+            match crate::skills::gather(
+                state,
+                &settings,
+                sk,
+                &text,
+                &conversation_id,
+                &assistant.id,
+                &chosen,
+                room.max(600),
+                &status,
+                &token,
+            )
+            .await
+            {
+                Ok(g) => {
+                    system.push_str("\n\n");
+                    system.push_str(&g.system);
+                    skill_files = g.files;
+                    research = Some(g.research);
+                }
+                Err(e) => {
+                    // Deterministic, friendly end: no model guesswork.
+                    if let Ok(mut g) = state.generations.lock() {
+                        g.remove(&conversation_id);
+                    }
+                    let store = state.store()?;
+                    store.update_message(
+                        &assistant.id,
+                        &format!("Não consegui usar a skill **{}**: {e}.", sk.skill.name),
+                        MessageStatus::Complete,
+                    )?;
+                    let m = store.get_message(&conversation_id, &assistant.id)?;
+                    drop(store);
+                    send(ChatEvent::Finished { message: m });
+                    return Ok(());
+                }
+            }
+            status(String::new());
+        } else {
+            system.push_str(&format!(
+                "\n\nSkill ativa: {}. {}",
+                sk.skill.name, sk.skill.instructions
+            ));
+        }
     }
 
     // Files: documents become quoted context, images go to the vision
@@ -1025,15 +1163,31 @@ pub async fn orchestrate(
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
-        if let Some(r) = &research {
+        if research.is_some() || skill.is_some() {
+            let (web, query, sources, errors) = match &research {
+                Some(r) => (
+                    true,
+                    r.query.clone(),
+                    serde_json::json!(r.sources),
+                    serde_json::json!(r.errors),
+                ),
+                None => (
+                    false,
+                    String::new(),
+                    serde_json::json!([]),
+                    serde_json::json!([]),
+                ),
+            };
             store.set_message_meta(
                 &assistant.id,
                 &serde_json::json!({
                     "type": "answer",
-                    "web": true,
-                    "query": r.query,
-                    "sources": r.sources,
-                    "searchErrors": r.errors,
+                    "web": web,
+                    "query": query,
+                    "sources": sources,
+                    "searchErrors": errors,
+                    "skill": skill.as_ref().map(|s| s.skill.name.clone()),
+                    "files": skill_files,
                 }),
             )?;
         }

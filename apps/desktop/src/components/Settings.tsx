@@ -9,10 +9,12 @@ import { HardwareCard, ModelCard } from './models';
 import { Icon } from './Icon';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
+import { SkillsSettings } from './SkillsSettings';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
   { id: 'models', label: 'Modelos' },
+  { id: 'skills', label: 'Skills' },
   { id: 'memory', label: 'Memória' },
   { id: 'agents', label: 'Agente' },
   { id: 'connections', label: 'Conexões' },
@@ -573,6 +575,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           </button>
           {section === 'general' && <General settings={settings} />}
           {section === 'models' && <Models />}
+          {section === 'skills' && <SkillsSettings />}
           {section === 'memory' && <MemorySettings />}
           {section === 'agents' && <AgentSettings />}
           {section === 'connections' && <ConnectionsSettings />}

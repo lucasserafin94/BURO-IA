@@ -394,6 +394,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "buro-browser",
  "buro-permissions",
  "buro-runtime",
  "buro-web",
@@ -460,6 +461,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "buro-agent",
+ "buro-browser",
  "buro-capability-router",
  "buro-conversations",
  "buro-core",
@@ -470,6 +472,7 @@ dependencies = [
  "buro-permissions",
  "buro-recommendation",
  "buro-runtime",
+ "buro-skills",
  "buro-speech",
  "buro-web",
  "chrono",
@@ -597,6 +600,15 @@ dependencies = [
  "tokio-util",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "buro-skills"
+version = "0.2.0"
+dependencies = [
+ "buro-capability-router",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

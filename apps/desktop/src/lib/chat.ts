@@ -1,7 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { ChatEvent, Message } from '@buro/shared-types';
 import { api, errorMessage } from './ipc';
-import { useChat } from '../store/ui';
+import { useChat, useUi } from '../store/ui';
 
 export const qk = {
   conversations: (q = '') => ['conversations', q] as const,
@@ -61,6 +61,7 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       break;
     case 'notice':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      if (e.data.message.meta?.type === 'browser') useUi.getState().setBrowserOpen(true);
       break;
     case 'finished':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
@@ -68,6 +69,10 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       break;
     case 'agent':
       chat.agent(conversationId, e.data.event);
+      // Show the window the agent is driving.
+      if (e.data.event.kind === 'stepStarted' && e.data.event.tool.startsWith('browser_')) {
+        useUi.getState().setBrowserOpen(true);
+      }
       break;
     case 'progress':
       chat.progress(conversationId, e.data.label, e.data.current, e.data.total);

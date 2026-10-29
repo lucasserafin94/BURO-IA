@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ContextUsage, LoadedSplit } from '@buro/shared-types';
+import type { ContextUsage, LoadedSplit, MemoryMode, MemoryStatus } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { formatBytes, formatMemory } from '../lib/format';
@@ -295,8 +295,107 @@ function ModelSplitRow({ m }: { m: LoadedSplit }) {
   );
 }
 
+const MODES: { value: MemoryMode; label: string; help: string }[] = [
+  { value: 'gpuOnly', label: 'Desligado', help: 'Modelos só na placa de vídeo (mais rápido).' },
+  { value: 'ask', label: 'Perguntar', help: 'Pergunta antes de usar a RAM quando um modelo não cabe.' },
+  { value: 'allowRam', label: 'Ligado', help: 'Usa a RAM sempre que o modelo não couber (mais lento).' },
+];
+
+/** VRAM ⇄ RAM connector: mode switch + split of the model in use. */
+function Connector({ status, currentModel }: { status: MemoryStatus; currentModel: string | null }) {
+  const qc = useQueryClient();
+  const setMode = useMutation({
+    mutationFn: api.setMemoryMode,
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.memory });
+      void qc.invalidateQueries({ queryKey: qk.settings });
+    },
+  });
+  const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
+  const chosen = currentModel ? (settings.data?.modelGpuPercent[currentModel] ?? null) : null;
+  const loaded = status.loaded.find((m) => m.name === currentModel);
+  const [pct, setPct] = useState<number>(chosen ?? loaded?.gpuPercent ?? 100);
+  useEffect(() => setPct(chosen ?? loaded?.gpuPercent ?? 100), [chosen, loaded?.gpuPercent, currentModel]);
+  const apply = useMutation({
+    mutationFn: (p: number | null) => api.setModelGpuSplit(currentModel ?? '', p),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.memory });
+      void qc.invalidateQueries({ queryKey: qk.settings });
+    },
+  });
+  const mode = status.mode;
+  const on = mode !== 'gpuOnly';
+  return (
+    <div className="connector">
+      <div className={`conn-diagram${on ? ' on' : ''}`}>
+        <span className="conn-node">
+          <Icon name="chip" size={14} /> Placa de vídeo
+          <small>{formatMemory(status.vramTotal)}</small>
+        </span>
+        <span className="conn-link" aria-hidden="true">
+          <i />
+        </span>
+        <span className="conn-node">
+          <Icon name="sidebar" size={14} /> RAM
+          <small>{formatMemory(status.ramTotal)}</small>
+        </span>
+      </div>
+      <div className="seg-control" role="radiogroup" aria-label="Conectar placa de vídeo e RAM">
+        {MODES.map((m) => (
+          <button
+            key={m.value}
+            type="button"
+            role="radio"
+            aria-checked={mode === m.value}
+            className={mode === m.value ? 'active' : ''}
+            title={m.help}
+            disabled={setMode.isPending}
+            onClick={() => setMode.mutate(m.value)}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+      <div className="mem-sub">{MODES.find((m) => m.value === mode)?.help}</div>
+      {on && currentModel && (
+        <div className="mem-edit">
+          <div className="ip-sub mem-sub">
+            Divisão de <strong>{currentModel}</strong>
+            {chosen === null ? ' · automática' : ''}
+          </div>
+          <SplitSlider value={pct} max={100} onChange={setPct} neededBytes={loaded?.size} />
+          <div className="install-actions">
+            <button
+              type="button"
+              className="primary-btn small-btn"
+              disabled={apply.isPending}
+              onClick={() => apply.mutate(pct)}
+            >
+              {apply.isPending ? 'Aplicando…' : 'Aplicar'}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn small"
+              disabled={apply.isPending}
+              onClick={() => apply.mutate(null)}
+            >
+              Automático
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Memory() {
   const { data } = useQuery({ queryKey: qk.memory, queryFn: api.getMemoryStatus, refetchInterval: 4000 });
+  const activeId = useUi((s) => s.activeConversationId);
+  const modelOverride = useUi((s) => s.modelOverride);
+  const usage = useQuery({
+    queryKey: qk.context(activeId ?? '', modelOverride),
+    queryFn: () => api.getContextUsage(activeId, modelOverride),
+  });
   if (!data)
     return (
       <Section title="Memória">
@@ -337,6 +436,7 @@ function Memory() {
         </div>
         <UsageBar used={ramUsed} total={data.ramTotal} />
       </div>
+      <Connector status={data} currentModel={usage.data?.runtime === 'ollama' ? usage.data.model : null} />
       {data.loaded.length === 0 ? (
         <div className="muted small">Nenhum modelo carregado. Eles são carregados quando você conversa.</div>
       ) : (

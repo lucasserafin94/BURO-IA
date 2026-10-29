@@ -333,7 +333,7 @@ export type MessageMeta =
       vramBytes: number;
       ramAvailable: number;
       suggestedPercent: number;
-      status: 'waiting' | 'resumed';
+      status: 'waiting' | 'resumed' | 'declined';
       chosenPercent?: number;
     }
   | {

@@ -80,7 +80,14 @@ export function MemorySplitCard({ message, meta }: { message: Message; meta: Spl
     },
     onError: (e) => setError(errorMessage(e)),
   });
+  const decline = useMutation({
+    mutationFn: (always: boolean) => api.declineMemorySplit(meta.pendingId, always),
+    onSuccess: () => void qc.invalidateQueries({ queryKey: qk.settings }),
+    onError: (e) => setError(errorMessage(e)),
+  });
+  const declined = meta.status === 'declined' || decline.isSuccess;
   const done = meta.status === 'resumed' || resolve.isSuccess;
+  const busy = resolve.isPending || decline.isPending;
   return (
     <div className="msg notice install-card">
       <Icon name="chip" size={16} />
@@ -92,7 +99,9 @@ export function MemorySplitCard({ message, meta }: { message: Message; meta: Spl
           <span>Placa de vídeo: {formatBytes(meta.vramBytes)}</span>
           <span>RAM livre: {formatBytes(meta.ramAvailable)}</span>
         </div>
-        {done ? (
+        {declined ? (
+          <div className="install-done-line muted-line">Sem RAM: o pedido foi cancelado.</div>
+        ) : done ? (
           <div className="install-done-line">
             <Icon name="check" size={14} /> Usando {meta.chosenPercent ?? pct}% na placa de vídeo e o resto na RAM.
           </div>
@@ -100,22 +109,26 @@ export function MemorySplitCard({ message, meta }: { message: Message; meta: Spl
           <>
             <SplitSlider value={pct} max={meta.suggestedPercent} onChange={setPct} neededBytes={meta.neededBytes} />
             <div className="install-actions">
-              <button
-                type="button"
-                className="primary-btn"
-                disabled={resolve.isPending}
-                onClick={() => resolve.mutate(false)}
-              >
+              <button type="button" className="primary-btn" disabled={busy} onClick={() => resolve.mutate(false)}>
                 Usar RAM também e continuar
               </button>
               <button
                 type="button"
                 className="ghost-btn"
-                disabled={resolve.isPending}
+                disabled={busy}
                 onClick={() => resolve.mutate(true)}
                 title="Não perguntar de novo: usar a RAM sempre que precisar"
               >
                 Sempre usar RAM se precisar
+              </button>
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={busy}
+                onClick={() => decline.mutate(false)}
+                title="Não colocar nada na RAM e sugerir um modelo que caiba na placa de vídeo"
+              >
+                Não usar RAM
               </button>
             </div>
           </>

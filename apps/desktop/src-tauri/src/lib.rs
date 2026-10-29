@@ -101,6 +101,8 @@ pub fn run() {
             memory::get_memory_status,
             memory::set_model_gpu_split,
             memory::resolve_memory_split,
+            memory::decline_memory_split,
+            memory::set_memory_mode,
             speech::get_speech_status,
             speech::prepare_speech,
             speech::transcribe_audio,

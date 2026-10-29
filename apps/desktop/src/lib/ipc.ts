@@ -15,6 +15,7 @@ import type {
   HardwareView,
   InstalledModelView,
   LoadedModel,
+  MemoryMode,
   MemoryStatus,
   Message,
   OutputView,
@@ -101,6 +102,9 @@ export const api = {
   setModelGpuSplit: (model: string, percent: number | null) => invoke<null>('set_model_gpu_split', { model, percent }),
   resolveMemorySplit: (pendingId: string, model: string, percent: number, neverAsk: boolean) =>
     invoke<null>('resolve_memory_split', { pendingId, model, percent, neverAsk }),
+  declineMemorySplit: (pendingId: string, gpuOnlyAlways: boolean) =>
+    invoke<null>('decline_memory_split', { pendingId, gpuOnlyAlways }),
+  setMemoryMode: (mode: MemoryMode) => invoke<null>('set_memory_mode', { mode }),
 
   // voice
   getSpeechStatus: () => invoke<SpeechStatus>('get_speech_status'),

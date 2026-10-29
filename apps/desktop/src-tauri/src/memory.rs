@@ -272,6 +272,75 @@ pub async fn set_model_gpu_split(
     Ok(())
 }
 
+/// "Não usar RAM": cancels the parked request and suggests a chat model
+/// that fits entirely in VRAM.
+#[tauri::command]
+pub async fn decline_memory_split(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    pending_id: String,
+    gpu_only_always: bool,
+) -> CmdResult<()> {
+    if gpu_only_always {
+        let mut s = state.settings()?;
+        s.memory_mode = MemoryMode::GpuOnly;
+        state.save_settings(&s)?;
+    }
+    let p = state
+        .store()?
+        .take_pending_by_id(&pending_id)?
+        .ok_or_else(|| CommandError::new("not_found", "Esse pedido já foi atendido."))?;
+    let cid = p.conversation_id.clone();
+    {
+        let store = state.store()?;
+        store.set_pending_status(&p.id, buro_conversations::PendingStatus::Cancelled)?;
+        if let Some(notice_id) = &p.notice_message_id {
+            if let Ok(mut n) = store.get_message(&cid, notice_id) {
+                let mut meta = n.meta.take().unwrap_or_else(|| serde_json::json!({}));
+                meta["status"] = serde_json::json!("declined");
+                store.set_message_meta(notice_id, &meta)?;
+                if let Ok(updated) = store.get_message(&cid, notice_id) {
+                    crate::image::emit_global(&app, &cid, ChatEvent::Notice { message: updated });
+                }
+            }
+        }
+    }
+    let suggestion = crate::commands::models::recommendations_for(&state, buro_core::Capability::Chat)
+        .await
+        .ok()
+        .and_then(|v| v.top)
+        .filter(|e| e.recommendation.placement == buro_recommendation::Placement::Gpu)
+        .map(|e| {
+            format!(
+                "Ok, nada vai para a RAM. Para rodar só na placa de vídeo, escolha um modelo que caiba nela, \
+                 como **{}** ({} de download) — em Configurações → Modelos ou no seletor de modelo no topo do chat.",
+                e.descriptor.name,
+                format_gb(e.recommendation.download_size)
+            )
+        })
+        .unwrap_or_else(|| {
+            "Ok, nada vai para a RAM. Escolha um modelo menor no seletor de modelo no topo do chat.".into()
+        });
+    let m = state
+        .store()?
+        .add_message(&cid, Role::Notice, &suggestion, MessageStatus::Complete)?;
+    crate::image::emit_global(&app, &cid, ChatEvent::Notice { message: m });
+    Ok(())
+}
+
+fn format_gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9).replace('.', ",")
+}
+
+/// Sets the memory mode from the side panel's connector switch.
+#[tauri::command]
+pub fn set_memory_mode(state: State<'_, AppState>, mode: MemoryMode) -> CmdResult<()> {
+    let mut s = state.settings()?;
+    s.memory_mode = mode;
+    state.save_settings(&s)?;
+    Ok(())
+}
+
 /// Answer to the "use RAM too?" card: saves the choice and runs the
 /// parked request.
 #[tauri::command]

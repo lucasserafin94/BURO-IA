@@ -88,17 +88,42 @@ pub fn default_enabled() -> Vec<String> {
     catalog().into_iter().map(|s| s.id).collect()
 }
 
-/// First http(s) link in the text.
+/// Endings that make a bare word a web address ("iptvburo.com"); file
+/// names ("notas.txt") never match.
+const WEB_TLDS: &[&str] = &[
+    "com", "net", "org", "br", "io", "dev", "app", "ai", "gov", "edu", "info", "tv", "me", "co",
+    "pt", "us", "uk", "de", "site", "online", "store", "tech", "xyz",
+];
+
+/// First link in the text: http(s), "www." or a bare domain with a known
+/// ending. Always returned with a scheme.
 pub fn first_url(text: &str) -> Option<String> {
     text.split_whitespace()
         .map(|w| {
-            w.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '"' | '\'' | ',' | '.'))
+            w.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '<' | '>' | '(' | ')' | '"' | '\'' | ',' | '.' | ';' | ':' | '!' | '?'
+                )
+            })
         })
-        .find(|w| {
+        .find_map(|w| {
             let l = w.to_ascii_lowercase();
-            (l.starts_with("https://") || l.starts_with("http://")) && w.len() > 10
+            if (l.starts_with("https://") || l.starts_with("http://")) && w.len() > 10 {
+                return Some(w.to_string());
+            }
+            if w.contains('@') || w.len() < 5 {
+                return None;
+            }
+            let host = l.split('/').next().unwrap_or_default();
+            let labels: Vec<&str> = host.split('.').collect();
+            let valid = labels.len() >= 2
+                && labels.iter().all(|p| {
+                    !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+                && labels.last().is_some_and(|t| WEB_TLDS.contains(t));
+            (valid || (l.starts_with("www.") && labels.len() >= 3)).then(|| format!("https://{w}"))
         })
-        .map(str::to_string)
 }
 
 pub fn is_youtube(url: &str) -> bool {
@@ -344,6 +369,23 @@ pub fn rank_apps(query: &AppQuery, names: &[String]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_without_scheme() {
+        assert_eq!(
+            first_url("abra site www.iptvburo.com e analise").as_deref(),
+            Some("https://www.iptvburo.com")
+        );
+        assert_eq!(
+            first_url("resuma g1.globo.com/economia.").as_deref(),
+            Some("https://g1.globo.com/economia")
+        );
+        assert!(first_url("leia o arquivo notas.txt").is_none());
+        assert!(first_url("meu email é ana@gmail.com").is_none());
+        assert!(first_url("ok. tudo bem").is_none());
+        let m = match_skill("abra site www.iptvburo.com e analise", &[], &enabled()).unwrap();
+        assert_eq!(m.skill.id, "page-summary");
+    }
 
     #[test]
     fn apps_are_found_by_name() {

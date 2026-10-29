@@ -831,6 +831,16 @@ mod tests {
     /// Real run: `cargo test -p buro-browser -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
+    async fn real_missing_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = BrowserSession::launch(dir.path(), false).await.unwrap();
+        let e = s.navigate("https://www.iptvburo.com").await.unwrap_err();
+        println!("missing domain: {e}");
+        s.close().await;
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn real_browser_session() {
         let dir = tempfile::tempdir().unwrap();
         let s = BrowserSession::launch(dir.path(), true).await.unwrap();

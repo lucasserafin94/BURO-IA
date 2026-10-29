@@ -167,6 +167,22 @@ pub async fn run_agent(
             });
         }
         if out.tool_calls.is_empty() {
+            // Every tool failed: anything the model writes now is a guess
+            // (small models describe pages they never opened). Report what
+            // happened instead.
+            if !steps.is_empty() && steps.iter().all(|s: &StepRecord| !s.ok) {
+                let answer = failure_answer(&steps);
+                emit(AgentEvent::TextReset);
+                emit(AgentEvent::Text {
+                    delta: answer.clone(),
+                });
+                return Ok(AgentRun {
+                    answer,
+                    steps,
+                    stopped_reason: Some("all_tools_failed".into()),
+                    cancelled: false,
+                });
+            }
             return Ok(AgentRun {
                 answer: out.content,
                 steps,
@@ -199,6 +215,26 @@ pub async fn run_agent(
         stopped_reason: Some("max_steps".into()),
         cancelled: false,
     })
+}
+
+/// The answer when no tool succeeded: what was tried and why it failed.
+fn failure_answer(steps: &[StepRecord]) -> String {
+    if steps.iter().all(|s| s.decision == "denied_by_user") {
+        return "Não fiz nada: você negou a ação. Se quiser, diga outro caminho ou peça de novo."
+            .into();
+    }
+    let mut seen = Vec::new();
+    for s in steps {
+        let line = format!("- {}", s.summary.trim());
+        if !seen.contains(&line) {
+            seen.push(line);
+        }
+    }
+    format!(
+        "Não consegui concluir o pedido, e não vou inventar um resultado. O que aconteceu:\n{}\n\n\
+         Confira o endereço ou o nome e tente de novo, ou diga outro caminho.",
+        seen.join("\n")
+    )
 }
 
 /// Executes one tool call through the permission gate. Returns the record

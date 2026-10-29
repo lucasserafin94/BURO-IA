@@ -127,7 +127,7 @@ async fn delete_without_confirmation_keeps_the_file() {
     assert_eq!(*deny.1.lock().unwrap(), 1, "user was asked");
     assert_eq!(r.steps[0].decision, "denied_by_user");
     assert!(events.iter().any(|e| matches!(e, AgentEvent::ApprovalRequired(a) if a.risk == RiskLevel::Destructive && !a.can_allow_conversation)));
-    assert_eq!(r.answer, "Ok, não apaguei.");
+    assert!(r.answer.starts_with("Não fiz nada"), "{}", r.answer);
 }
 
 #[tokio::test]
@@ -291,4 +291,26 @@ async fn browser_needs_full_internet_and_clicks_ask() {
     };
     assert_eq!(p.evaluate(&req), buro_permissions::Decision::Ask);
     assert!(p.grant(&req, GrantScope::Conversation).is_ok());
+}
+
+/// A small model that "analyses" a page it never opened: when every tool
+/// failed, the answer is the real failure, not the model's text.
+#[tokio::test]
+async fn failed_tools_never_get_an_invented_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let allow = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    let (r, events) = run(
+        vec![
+            call("web_fetch", json!({"url": "https://www.iptvburo.com"})),
+            answer("Análise do site: o site tem um design limpo."),
+        ],
+        &allow,
+        &ctx(dir.path()),
+        &engine(),
+    )
+    .await;
+    assert!(!r.answer.contains("design limpo"), "{}", r.answer);
+    assert!(r.answer.starts_with("Não consegui concluir"));
+    assert_eq!(r.stopped_reason.as_deref(), Some("all_tools_failed"));
+    assert!(matches!(events.last(), Some(AgentEvent::Text { .. })));
 }

@@ -330,9 +330,17 @@ pub async fn gather(
                 return Err("Só consigo abrir endereços públicos (http/https).".into());
             }
             status(format!("Lendo {}", host(&url)));
-            let text = buro_web::fetch_page_text(&buro_web::client(), &url, 60_000)
-                .await
-                .map_err(|e| format!("não consegui abrir a página: {e}"))?;
+            let text = match buro_web::fetch_page_text(&buro_web::client(), &url, 60_000).await {
+                Ok(t) => t,
+                // Sites that need JavaScript or block plain requests often
+                // open in a real browser; try it before giving up.
+                Err(first) => {
+                    status(format!("Abrindo {} no navegador do BURO", host(&url)));
+                    read_in_browser(state, &url)
+                        .await
+                        .map_err(|e| page_error(&url, &first.to_string(), &e))?
+                }
+            };
             if let Ok(store) = state.store() {
                 let _ = store.audit(
                     "agent",
@@ -385,6 +393,42 @@ pub async fn open_site(state: &AppState, message: &str) -> Result<String, String
         let _ = store.audit("user", "browser.open", Some(&url), "allowed", None);
     }
     Ok(url)
+}
+
+/// Page text read through the BURO browser.
+async fn read_in_browser(state: &AppState, url: &str) -> Result<String, String> {
+    let u = url.to_string();
+    let snap = state
+        .browser
+        .with(move |b| {
+            Box::pin(async move {
+                b.navigate(&u).await?;
+                b.snapshot().await
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    if snap.text.trim().len() < 40 {
+        return Err("a página abriu, mas não tem texto para ler".into());
+    }
+    Ok(format!("{}\n\n{}", snap.title, snap.text))
+}
+
+/// A failure the user can act on, from the fetch and browser errors.
+fn page_error(url: &str, fetch: &str, browser: &str) -> String {
+    let h = host(url);
+    let both = format!("{fetch} {browser}").to_lowercase();
+    if both.contains("name_not_resolved") || both.contains("dns") || both.contains("resolve") {
+        format!("o endereço **{h}** não foi encontrado na internet. Confira se está escrito certo; o site pode não existir ou estar fora do ar")
+    } else if both.contains("timed_out") || both.contains("timeout") {
+        format!("**{h}** demorou demais para responder; o site pode estar fora do ar. Tente de novo mais tarde")
+    } else if both.contains("connection_refused") || both.contains("connection_reset") {
+        format!("**{h}** recusou a conexão; o site pode estar fora do ar")
+    } else if both.contains("cert") || both.contains("ssl") {
+        format!("**{h}** tem um certificado de segurança inválido, então não abri a página")
+    } else {
+        format!("não consegui abrir **{h}** (nem direto, nem pelo navegador do BURO): {browser}")
+    }
 }
 
 pub fn host(url: &str) -> String {

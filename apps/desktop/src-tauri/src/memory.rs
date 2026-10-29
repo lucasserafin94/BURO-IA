@@ -83,6 +83,28 @@ fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
 }
 
 /// Largest GPU share (%) that fits, given the budget.
+/// Unloads the other Ollama models before `model` answers, so the active
+/// model has the whole GPU. Two chat models kept loaded together (e.g. a
+/// vision model and the chat model) left a 27B model sharing the VRAM and
+/// answering several times slower.
+pub async fn keep_only(state: &AppState, model: &str) {
+    let Ok(loaded) = state.ollama.loaded_models().await else {
+        return;
+    };
+    let target = buro_model_registry::normalize_ollama_ref(model);
+    for m in loaded
+        .iter()
+        .filter(|m| buro_model_registry::normalize_ollama_ref(&m.name) != target)
+    {
+        match state.ollama.unload_model(&m.name).await {
+            Ok(()) => {
+                tracing::info!(unloaded = %m.name, active = %model, "freed GPU for the active model")
+            }
+            Err(e) => tracing::warn!(model = %m.name, error = %e, "unload failed"),
+        }
+    }
+}
+
 pub fn fitting_percent(needed: u64, budget: u64) -> u8 {
     if needed == 0 || budget >= needed {
         return 100;

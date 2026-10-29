@@ -362,6 +362,7 @@ pub async fn run(
             let _ = store.audit("agent", permission, Some(target), decision, None);
         }
     };
+    crate::memory::keep_only(state, &chosen.model.name).await;
     let llm = OllamaLlm {
         adapter: state.ollama.clone(),
         model: chosen.model.name.clone(),

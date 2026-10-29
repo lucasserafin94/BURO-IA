@@ -40,7 +40,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Links sem http (www…, dominio.com) chegam à skill de página; falha de site explica o motivo (endereço não existe, fora do ar).
 - "abra o youtube" respeita a internet desligada.
 - Pastas ditas pelo nome ("Documentos") chegam à pasta real do sistema, inclusive no OneDrive.
-- Modelo de chat fica carregado por 30 min (antes 5): sem recarregar 20 GB após uma pausa curta.
+- Modelo de chat fica carregado por 30 min (antes 5) e sozinho na GPU: os outros modelos saem antes da resposta (pesquisa com 27B: 95 s → 17 s quando um segundo modelo estava carregado).
 - Chamadas auxiliares (pesquisa, prompt de imagem) recarregavam o modelo inteiro; agora usam as mesmas opções do chat.
 - Prompt de sistema reescrito para modelos pequenos; sem citações inventadas; limites honestos.
 

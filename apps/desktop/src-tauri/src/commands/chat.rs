@@ -1275,6 +1275,9 @@ pub async fn orchestrate(
             }
         }
     };
+    if chosen.runtime == RuntimeKind::Ollama {
+        crate::memory::keep_only(state, &chosen.model.name).await;
+    }
     let mut result = adapter
         .chat_stream(request.clone(), &on_delta, token.clone())
         .await;

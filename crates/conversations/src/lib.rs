@@ -25,6 +25,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("database schema {0} is newer than this build supports")]
     FutureSchema(i64),
+    #[error("invalid input: {0}")]
+    Invalid(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -161,6 +163,21 @@ impl PendingStatus {
 
 /// A request that could not run because a capability was missing. It is
 /// resumed automatically once the capability is installed.
+/// A fact the user asked BURO to remember across conversations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Memory {
+    pub id: String,
+    pub content: String,
+    pub source_conversation_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Longest memory kept, in characters.
+pub const MEMORY_MAX_CHARS: usize = 500;
+/// Most memories kept; the oldest are dropped first.
+pub const MEMORY_MAX_ITEMS: usize = 200;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingExecution {
@@ -561,6 +578,13 @@ impl Store {
             "UPDATE messages SET status = 'cancelled' WHERE status = 'streaming'",
             [],
         )?;
+        // Image, video and agent cards must not stay "generating" forever.
+        self.conn.execute(
+            "UPDATE messages SET meta = json_set(meta, '$.status', 'cancelled')
+             WHERE meta IS NOT NULL AND json_valid(meta)
+               AND json_extract(meta, '$.status') IN ('generating', 'running')",
+            [],
+        )?;
         let pending = self.conn.execute(
             "UPDATE pending_executions SET status = 'waiting' WHERE status = 'running'",
             [],
@@ -756,6 +780,81 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("asset {id}")))
+    }
+
+    // ---------------------------------------------------------------- memories
+
+    /// Stores a memory (trimmed, capped). An identical one is not duplicated.
+    pub fn add_memory(
+        &self,
+        content: &str,
+        source_conversation_id: Option<&str>,
+    ) -> StoreResult<Memory> {
+        let content: String = content.trim().chars().take(MEMORY_MAX_CHARS).collect();
+        if content.is_empty() {
+            return Err(StoreError::Invalid("memória vazia".into()));
+        }
+        if let Some(existing) = self
+            .list_memories()?
+            .into_iter()
+            .find(|m| m.content.eq_ignore_ascii_case(&content))
+        {
+            return Ok(existing);
+        }
+        let m = Memory {
+            id: new_id(),
+            content,
+            source_conversation_id: source_conversation_id.map(String::from),
+            created_at: Utc::now(),
+        };
+        self.conn.execute(
+            "INSERT INTO memories (id, content, source_conversation_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![m.id, m.content, m.source_conversation_id, m.created_at.to_rfc3339()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM memories WHERE id NOT IN
+               (SELECT id FROM memories ORDER BY created_at DESC LIMIT ?1)",
+            [MEMORY_MAX_ITEMS as i64],
+        )?;
+        Ok(m)
+    }
+
+    /// All memories, oldest first (the order they are given to the model).
+    pub fn list_memories(&self) -> StoreResult<Vec<Memory>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, content, source_conversation_id, created_at FROM memories ORDER BY created_at",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(Memory {
+                id: r.get(0)?,
+                content: r.get(1)?,
+                source_conversation_id: r.get(2)?,
+                created_at: ts(r.get(3)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_memory(&self, id: &str) -> StoreResult<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM memories WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    /// Deletes memories containing `needle` (case-insensitive). Returns how many.
+    pub fn forget_matching(&self, needle: &str) -> StoreResult<usize> {
+        let n = needle.trim().to_lowercase();
+        if n.is_empty() {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        for m in self.list_memories()? {
+            if m.content.to_lowercase().contains(&n) && self.delete_memory(&m.id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     // ---------------------------------------------------------------- hardware
@@ -1040,5 +1139,43 @@ mod tests {
         let log = s.list_audit(10).unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].decision, "denied");
+    }
+
+    #[test]
+    fn memories_dedupe_cap_and_forget() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.add_memory("  Meu nome é Lucas  ", None).unwrap();
+        assert_eq!(a.content, "Meu nome é Lucas");
+        let again = s.add_memory("meu nome é lucas", None).unwrap();
+        assert_eq!(a.id, again.id, "no duplicates");
+        s.add_memory("Prefiro respostas curtas", None).unwrap();
+        assert!(s.add_memory("   ", None).is_err());
+        assert_eq!(s.list_memories().unwrap().len(), 2);
+        assert_eq!(s.forget_matching("respostas").unwrap(), 1);
+        assert_eq!(s.list_memories().unwrap()[0].content, "Meu nome é Lucas");
+        let long = "x".repeat(MEMORY_MAX_CHARS + 50);
+        assert_eq!(
+            s.add_memory(&long, None).unwrap().content.chars().count(),
+            MEMORY_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn recovery_closes_generating_cards() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let m = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Assistant,
+                "",
+                MessageStatus::Streaming,
+                Some(serde_json::json!({"type": "image", "status": "generating"})),
+            )
+            .unwrap();
+        s.recover_interrupted().unwrap();
+        let got = s.get_message(&c.id, &m.id).unwrap();
+        assert_eq!(got.status, MessageStatus::Cancelled);
+        assert_eq!(got.meta.unwrap()["status"], "cancelled");
     }
 }

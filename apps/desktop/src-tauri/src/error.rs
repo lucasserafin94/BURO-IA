@@ -32,6 +32,7 @@ impl From<buro_conversations::StoreError> for CommandError {
     fn from(e: buro_conversations::StoreError) -> Self {
         match e {
             buro_conversations::StoreError::NotFound(m) => Self::new("not_found", m),
+            buro_conversations::StoreError::Invalid(m) => Self::new("invalid", m),
             other => {
                 tracing::error!(error = %other, "store error");
                 Self::new("storage", other.to_string())

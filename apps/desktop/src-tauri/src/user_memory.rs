@@ -1,0 +1,156 @@
+//! Long-term memory: facts the user explicitly asks BURO to keep ("lembre
+//! que…"). Stored locally, shown in Settings, given to every model as
+//! context. Nothing is memorized without an explicit request.
+
+use crate::error::{CmdResult, CommandError};
+use crate::state::AppState;
+use buro_conversations::Memory;
+use tauri::State;
+
+/// Most characters of memory given to a model.
+const PROMPT_BUDGET_CHARS: usize = 4000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryCommand {
+    Remember(String),
+    Forget(String),
+}
+
+const REMEMBER: &[&str] = &[
+    "lembre-se de que ",
+    "lembre-se que ",
+    "lembre de que ",
+    "lembre que ",
+    "lembra que ",
+    "guarde que ",
+    "guarde na memória que ",
+    "guarde na memoria que ",
+    "memorize que ",
+    "anote que ",
+    "grave que ",
+    "não esqueça que ",
+    "nao esqueca que ",
+    "remember that ",
+];
+const FORGET: &[&str] = &[
+    "esqueça o que eu disse sobre ",
+    "esqueca o que eu disse sobre ",
+    "esqueça que ",
+    "esqueca que ",
+    "forget that ",
+];
+
+/// Recognizes an explicit memory request at the start of the message.
+pub fn parse(text: &str) -> Option<MemoryCommand> {
+    let original = text.trim();
+    let lower = original.to_lowercase();
+    // Allow "BURO, lembre que…".
+    let (lower, skip) = match lower.strip_prefix("buro") {
+        Some(rest) => {
+            let rest_trim = rest.trim_start_matches([',', ' ', ':']);
+            (
+                rest_trim.to_string(),
+                lower.chars().count() - rest_trim.chars().count(),
+            )
+        }
+        None => (lower.clone(), 0),
+    };
+    let take = |prefix: &str| -> Option<String> {
+        if !lower.starts_with(prefix) {
+            return None;
+        }
+        let n = skip + prefix.chars().count();
+        let rest: String = original.chars().skip(n).collect();
+        let rest = rest.trim().trim_end_matches(['.', '!']).trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let mut c = rest.chars();
+        let first = c.next()?;
+        Some(first.to_uppercase().chain(c).collect())
+    };
+    REMEMBER
+        .iter()
+        .find_map(|p| take(p))
+        .map(MemoryCommand::Remember)
+        .or_else(|| {
+            FORGET
+                .iter()
+                .find_map(|p| take(p))
+                .map(MemoryCommand::Forget)
+        })
+}
+
+/// Memory block for system prompts; empty when there is none.
+pub fn prompt_section(state: &AppState) -> String {
+    let Ok(items) = state.store().and_then(|s| Ok(s.list_memories()?)) else {
+        return String::new();
+    };
+    if items.is_empty() {
+        return String::new();
+    }
+    // Newest first until the budget is used, then back in chronological order.
+    let mut used = 0;
+    let mut picked: Vec<&str> = Vec::new();
+    for m in items.iter().rev() {
+        used += m.content.len() + 3;
+        if used > PROMPT_BUDGET_CHARS {
+            break;
+        }
+        picked.push(&m.content);
+    }
+    picked.reverse();
+    format!(
+        "\n\nMemória de longo prazo (fatos que o usuário pediu para você lembrar; use quando \
+         for relevante, sem recitar a lista):\n- {}",
+        picked.join("\n- ")
+    )
+}
+
+#[tauri::command]
+pub fn list_memories(state: State<'_, AppState>) -> CmdResult<Vec<Memory>> {
+    Ok(state.store()?.list_memories()?)
+}
+
+#[tauri::command]
+pub fn add_memory(state: State<'_, AppState>, content: String) -> CmdResult<Memory> {
+    if content.trim().is_empty() {
+        return Err(CommandError::invalid("Escreva o que o BURO deve lembrar."));
+    }
+    let store = state.store()?;
+    let m = store.add_memory(&content, None)?;
+    let _ = store.audit("user", "memory.add", None, "allowed", None);
+    Ok(m)
+}
+
+#[tauri::command]
+pub fn delete_memory(state: State<'_, AppState>, id: String) -> CmdResult<bool> {
+    let store = state.store()?;
+    let removed = store.delete_memory(&id)?;
+    let _ = store.audit("user", "memory.delete", None, "allowed", None);
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_explicit_requests_only() {
+        assert_eq!(
+            parse("Lembre que meu nome é Lucas."),
+            Some(MemoryCommand::Remember("Meu nome é Lucas".into()))
+        );
+        assert_eq!(
+            parse("BURO, lembre-se de que eu uso Windows 11"),
+            Some(MemoryCommand::Remember("Eu uso Windows 11".into()))
+        );
+        assert_eq!(
+            parse("esqueça que eu moro em Curitiba"),
+            Some(MemoryCommand::Forget("Eu moro em Curitiba".into()))
+        );
+        assert_eq!(parse("você lembra que dia é hoje?"), None);
+        assert_eq!(parse("lembre que "), None);
+        assert_eq!(parse("oi"), None);
+    }
+}

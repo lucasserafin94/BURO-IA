@@ -2,6 +2,7 @@
 //! exposes typed commands; domain logic lives in `crates/*`.
 
 mod agent;
+mod arbiter;
 mod attachments;
 mod commands;
 mod error;
@@ -11,6 +12,7 @@ mod resume;
 mod settings;
 mod speech;
 mod state;
+mod user_memory;
 mod web;
 
 use buro_conversations::Store;
@@ -52,6 +54,16 @@ pub fn run() {
                 log_dir,
             };
             tracing::info!(version = env!("CARGO_PKG_VERSION"), data = %paths.data_dir.display(), "BURO starting");
+            // Panics in background tasks would otherwise vanish: log them.
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}", l.file(), l.line()))
+                    .unwrap_or_default();
+                tracing::error!(%location, panic = %info, "panic");
+                default_hook(info);
+            }));
 
             let store = Store::open(&paths.db_path)?;
             let recovered = store.recover_interrupted()?;
@@ -108,6 +120,9 @@ pub fn run() {
             speech::prepare_speech,
             speech::transcribe_audio,
             agent::respond_approval,
+            user_memory::list_memories,
+            user_memory::add_memory,
+            user_memory::delete_memory,
         ])
         .build(tauri::generate_context!());
 

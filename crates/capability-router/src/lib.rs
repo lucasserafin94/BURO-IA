@@ -361,7 +361,76 @@ fn fallback(cap: Capability) -> Option<Capability> {
 }
 
 pub fn plan(input: &RouterInput<'_>) -> ExecutionPlan {
-    let intent = classify(input.message, input.attachments);
+    plan_intent(classify(input.message, input.attachments), input.available)
+}
+
+/// Words that suggest an action the rules may have missed (typos,
+/// paraphrases). Only used to decide whether to ask the model.
+const ACTION_HINTS: &[&str] = &[
+    "imag",
+    "foto",
+    "desenh",
+    "ilustr",
+    "pint",
+    "retrat",
+    "logotipo",
+    "video",
+    "vide",
+    "vidio",
+    "anim",
+    "filme",
+    "clip",
+    "gif",
+    "arquiv",
+    "pasta",
+    "diretori",
+    "terminal",
+    "comando",
+    "powershell",
+    "cmd",
+    "site",
+    "pagina",
+    "navegador",
+    "browser",
+    "abra ",
+    "abre ",
+    "abrir",
+    "apag",
+    "exclu",
+    "renome",
+    "instal",
+    "picture",
+    "image",
+    "photo",
+    "draw",
+    "file",
+    "folder",
+    "website",
+    "open ",
+    "delete",
+    "run ",
+];
+
+/// Whether a message the rules classified as plain conversation might be
+/// a request for an action, so a model should confirm the intent.
+pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool {
+    if !attachments.is_empty() || message.chars().count() > 400 {
+        return false;
+    }
+    if classify(message, attachments) != Intent::Conversation {
+        return false;
+    }
+    let t = format!(" {} ", normalize(message));
+    any(&t, ACTION_HINTS)
+}
+
+/// Plan for an intent decided elsewhere (e.g. by the model arbiter).
+pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> ExecutionPlan {
+    let input = RouterInput {
+        message: "",
+        attachments: &[],
+        available,
+    };
     let mut steps = Vec::new();
     let mut missing = Vec::new();
     for cap in pipeline(intent) {
@@ -452,6 +521,24 @@ mod tests {
             vec![Capability::WebSearch, Capability::Chat]
         );
         assert_eq!(p.missing, vec![Capability::WebSearch]);
+    }
+
+    #[test]
+    fn arbitration_only_for_ambiguous_action_like_messages() {
+        assert!(needs_arbitration("faz um desenho de um gato", &[]));
+        assert!(needs_arbitration(
+            "me mostra as fotos que eu salvei ontem",
+            &[]
+        ));
+        assert!(!needs_arbitration("oi, tudo bem?", &[]));
+        assert!(
+            !needs_arbitration("crie uma imagem de um gato", &[]),
+            "rules already decided"
+        );
+        assert!(!needs_arbitration("imagem", &[AttachmentKind::Image]));
+        let p = plan_intent(Intent::VideoGeneration, &avail(&[Capability::Chat]));
+        assert_eq!(p.primary, Capability::VideoGeneration);
+        assert_eq!(p.missing, vec![Capability::VideoGeneration]);
     }
 
     #[test]

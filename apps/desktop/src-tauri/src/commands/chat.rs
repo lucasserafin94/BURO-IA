@@ -160,7 +160,10 @@ pub fn system_prompt_for(internet: bool) -> String {
          pedir com \"crie uma imagem de…\" ou \"crie um vídeo de…\". Quando não souber algo \
          ou não tiver certeza, diga isso com clareza em vez de inventar. Quando o usuário pede para mexer no \
          computador (arquivos, pastas, terminal, sites), o BURO usa o modo agente, que pede \
-         confirmação antes de alterar algo; fora dele, você só vê os arquivos anexados. {web} Data de hoje: {}.",
+         confirmação antes de alterar algo; fora dele, você só vê os arquivos anexados. \
+         O BURO tem memória entre conversas: quando o usuário diz \"lembre que…\", o fato é \
+         guardado e aparece abaixo nestas instruções; ele pode ver e apagar em Configurações → \
+         Memória. Nunca diga que esquece tudo entre conversas. {web} Data de hoje: {}.",
         chrono::Local::now().format("%Y-%m-%d")
     )
 }
@@ -566,11 +569,50 @@ pub async fn orchestrate(
     if internet_on {
         available.insert(Capability::WebSearch);
     }
-    let exec_plan = plan(&RouterInput {
+    // Explicit memory requests ("lembre que…") are stored, then answered
+    // as a normal conversation turn.
+    let memory_cmd = crate::user_memory::parse(&text);
+    if let Some(cmd) = &memory_cmd {
+        let store = state.store()?;
+        let content = match cmd {
+            crate::user_memory::MemoryCommand::Remember(fact) => {
+                let m = store.add_memory(fact, Some(&conversation_id))?;
+                format!(
+                    "Guardei na memória: **{}**. Vale para todas as conversas; veja ou apague em **Configurações → Memória**.",
+                    m.content
+                )
+            }
+            crate::user_memory::MemoryCommand::Forget(what) => match store.forget_matching(what)? {
+                0 => "Não encontrei nada parecido na memória.".to_string(),
+                n => format!("Apaguei {n} item(ns) da memória."),
+            },
+        };
+        let _ = store.audit("user", "memory.chat", None, "allowed", None);
+        let m = store.add_message(
+            &conversation_id,
+            Role::Notice,
+            &content,
+            MessageStatus::Complete,
+        )?;
+        drop(store);
+        send(ChatEvent::Notice { message: m });
+    }
+    let mut exec_plan = plan(&RouterInput {
         message: &text,
         attachments: &kinds,
         available: &available,
     });
+    if memory_cmd.is_some() {
+        exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
+    } else if buro_capability_router::needs_arbitration(&text, &kinds) {
+        // The rules said "conversation" but the wording suggests an action:
+        // let the loaded model decide from a closed list.
+        if let Some(intent) = crate::arbiter::arbitrate(state, &settings, &text, &installed).await {
+            if intent != Intent::Conversation {
+                exec_plan = buro_capability_router::plan_intent(intent, &available);
+            }
+        }
+    }
     tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, "routed message");
 
     // Missing but installable (image model, vision, voice): offer or start
@@ -790,6 +832,7 @@ pub async fn orchestrate(
 
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
     let mut system = system_prompt_for(internet_on);
+    system.push_str(&crate::user_memory::prompt_section(state));
     // Tell the model what is happening in the background (installs and
     // requests waiting for them) so it can answer naturally about it.
     let activity = state.background_activity();

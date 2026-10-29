@@ -104,4 +104,13 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_pending_capability ON pending_executions(capability, status);
     "#,
+    // 3 — long-term memory the user asked BURO to keep
+    r#"
+    CREATE TABLE memories (
+        id                      TEXT PRIMARY KEY,
+        content                 TEXT NOT NULL,
+        source_conversation_id  TEXT REFERENCES conversations(id) ON DELETE SET NULL,
+        created_at              TEXT NOT NULL
+    );
+    "#,
 ];

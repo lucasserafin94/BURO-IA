@@ -51,19 +51,25 @@ impl Llm for OllamaLlm {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome> {
-        self.adapter
-            .chat_tools(
-                ToolChatRequest {
-                    model: self.model.clone(),
-                    messages: messages.to_vec(),
-                    tools: tools.to_vec(),
-                    num_ctx: Some(self.num_ctx),
-                    num_gpu: self.num_gpu,
-                },
-                on_delta,
-                cancel,
-            )
-            .await
+        let request = ToolChatRequest {
+            model: self.model.clone(),
+            messages: messages.to_vec(),
+            tools: tools.to_vec(),
+            num_ctx: Some(self.num_ctx),
+            num_gpu: self.num_gpu,
+        };
+        let first = self
+            .adapter
+            .chat_tools(request.clone(), on_delta, cancel.clone())
+            .await;
+        // The runtime went away mid-task: restart it once and retry the step.
+        if matches!(first, Err(buro_runtime::RuntimeError::NotRunning)) {
+            tracing::warn!("ollama not reachable during agent step; restarting");
+            if self.adapter.start().await.is_ok() {
+                return self.adapter.chat_tools(request, on_delta, cancel).await;
+            }
+        }
+        first
     }
 }
 
@@ -231,7 +237,8 @@ pub async fn run(
     let home = home_dir();
     // Same window as chat, so switching between the two never reloads.
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
-    let system = system_prompt(&home, settings.internet);
+    let system =
+        system_prompt(&home, settings.internet) + &crate::user_memory::prompt_section(state);
     let budget = num_ctx
         .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
     let mut messages = vec![AgentMessage::new("system", system)];

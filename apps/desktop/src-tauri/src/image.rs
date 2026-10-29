@@ -35,6 +35,8 @@ pub const VIDEO_CAPABILITY: &str = "VIDEO_GENERATION";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Media {
     Image,
+    /// Edit an attached image (img2img) with the image model.
+    ImageEdit,
     Video,
 }
 
@@ -42,45 +44,47 @@ impl Media {
     pub fn for_capability(c: Capability) -> Option<Self> {
         match c {
             Capability::ImageGeneration => Some(Self::Image),
+            Capability::ImageEditing => Some(Self::ImageEdit),
             Capability::VideoGeneration => Some(Self::Video),
             _ => None,
         }
     }
+    /// Capability of the model that runs it.
     pub fn capability(self) -> Capability {
         match self {
-            Self::Image => Capability::ImageGeneration,
+            Self::Image | Self::ImageEdit => Capability::ImageGeneration,
             Self::Video => Capability::VideoGeneration,
         }
     }
     fn pending_key(self) -> &'static str {
         match self {
-            Self::Image => IMAGE_CAPABILITY,
+            Self::Image | Self::ImageEdit => IMAGE_CAPABILITY,
             Self::Video => VIDEO_CAPABILITY,
         }
     }
     /// `type` of the message meta and kind of the stored asset.
     fn kind(self) -> &'static str {
         match self {
-            Self::Image => "image",
+            Self::Image | Self::ImageEdit => "image",
             Self::Video => "video",
         }
     }
     fn extension(self) -> &'static str {
         match self {
-            Self::Image => "png",
+            Self::Image | Self::ImageEdit => "png",
             // WebM plays natively in the app's webview.
             Self::Video => "webm",
         }
     }
     fn noun(self) -> &'static str {
         match self {
-            Self::Image => "imagem",
+            Self::Image | Self::ImageEdit => "imagem",
             Self::Video => "vídeo",
         }
     }
     fn article(self) -> &'static str {
         match self {
-            Self::Image => "a",
+            Self::Image | Self::ImageEdit => "a",
             Self::Video => "o",
         }
     }
@@ -270,6 +274,11 @@ async fn craft_prompt(
                           lighting, composition), at most 70 words. Keep any text the user wants \
                           written in the image in its original language, in quotes. Reply with \
                           the prompt only.",
+                    Media::ImageEdit => "You write prompts for an image-to-image model that edits the \
+                          user's photo. Write one English prompt describing the FINAL image: the \
+                          same subject, composition and setting as the original, with the change \
+                          the user asked for clearly applied. At most 60 words. Reply with the \
+                          prompt only.",
                     Media::Video => "You write prompts for a text-to-video model that makes a clip of \
                           a few seconds. Rewrite the user's request as one concrete English prompt: \
                           the subject, what it does (one simple, continuous motion), the setting, \
@@ -407,9 +416,11 @@ fn random_seed() -> i64 {
 
 /// Runs one image or video request and posts the result into the
 /// conversation.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_image_generation(
     state: &AppState,
     media: Media,
+    init_image: Option<std::path::PathBuf>,
     conversation_id: &str,
     user_message: Message,
     plan: &ExecutionPlan,
@@ -478,14 +489,26 @@ pub async fn run_image_generation(
         .and_then(|h| h.best_gpu().map(|g| g.model.clone()));
     let device = buro_image::pick_device(&state.image.list_devices().await, gpu_name.as_deref());
     tracing::info!(?device, "image generation device");
+    // Editing keeps the photo's aspect ratio.
+    let init_image = init_image.filter(|_| media == Media::ImageEdit);
+    let (width, height) = match init_image.as_ref().and_then(|p| imagesize::size(p).ok()) {
+        Some(d) => {
+            let (w, h) =
+                buro_image::edit_size(d.width as u32, d.height as u32, spec.width.max(spec.height));
+            (Some(w), Some(h))
+        }
+        None => (None, None),
+    };
     let req = GenerateRequest {
         prompt: prompt.clone(),
         negative_prompt: None,
-        width: None,
-        height: None,
+        width,
+        height,
         seed: random_seed(),
         offload_to_cpu: offload,
         device,
+        strength: init_image.as_ref().map(|_| 0.65),
+        init_image,
     };
     progress(&format!("Carregando o modelo de {noun}"), None, None);
     let step_label = format!("Gerando {noun}");
@@ -542,6 +565,7 @@ pub async fn run_image_generation(
     let content = match status {
         MessageStatus::Complete => match media {
             Media::Image => format!("Imagem criada: {request_text}"),
+            Media::ImageEdit => format!("Imagem editada: {request_text}"),
             Media::Video => format!("Vídeo criado: {request_text}"),
         },
         MessageStatus::Cancelled => format!("Geração de {noun} interrompida."),
@@ -629,7 +653,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 &cid,
                 Role::Notice,
                 match media {
-                    Media::Image => "Pronto! O modelo de imagem terminou de instalar. **Criando sua imagem agora…**",
+                    Media::Image | Media::ImageEdit => "Pronto! O modelo de imagem terminou de instalar. **Criando sua imagem agora…**",
                     Media::Video => "Pronto! O modelo de vídeo terminou de instalar. **Criando seu vídeo agora…**",
                 },
                 MessageStatus::Complete,
@@ -637,11 +661,23 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 emit_global(&app, &cid, ChatEvent::Notice { message: m });
             }
         }
+        // An edit request keeps its attached photo across the install.
+        let files =
+            crate::attachments::load_for_message(&state, &p.user_message_id).unwrap_or_default();
+        let kinds: Vec<_> = files.iter().filter_map(|f| f.kind.router_kind()).collect();
         let plan = buro_capability_router::plan(&buro_capability_router::RouterInput {
             message: &p.text,
-            attachments: &[],
+            attachments: &kinds,
             available: &state.available_capabilities(&state.installed_models().await),
         });
+        let init = files
+            .iter()
+            .find(|f| f.kind == crate::attachments::FileKind::Image)
+            .map(|f| f.path.clone());
+        let media = match Media::for_capability(plan.primary) {
+            Some(Media::ImageEdit) if init.is_some() && media == Media::Image => Media::ImageEdit,
+            _ => media,
+        };
         let token = CancellationToken::new();
         if let Ok(mut g) = state.generations.lock() {
             g.insert(cid.clone(), token.clone());
@@ -650,7 +686,8 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| emit_global(&app_for_emit, &cid_for_emit, ev);
         let res =
-            run_image_generation(&state, media, &cid, user_message, &plan, &emit, token).await;
+            run_image_generation(&state, media, init, &cid, user_message, &plan, &emit, token)
+                .await;
         if let Ok(mut g) = state.generations.lock() {
             g.remove(&cid);
         }

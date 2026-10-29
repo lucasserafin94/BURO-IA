@@ -48,8 +48,8 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Anexos (texto, código, PDF, imagem, áudio) | ✅ | Arrastar e soltar; PDF via `pdf-extract` |
 | Visão (imagem anexada → modelo com visão) | ✅ | Sem modelo de visão → cartão "Instalar e continuar" |
 | Botão "Baixar" em blocos de código | ✅ | Recusa executáveis |
-| Edição de imagem | ⏳ | Roteada, ainda não executada |
-| Texto para voz (TTS) | ⏳ | |
+| Edição de imagem (img2img) | ✅ | Imagem anexada + pedido ("coloque uma capa nele") → modelo de imagem com `-i`/`--strength 0.65`, mantendo a proporção. Validado em máquina real: 12,8 s (Z-Image Turbo). O prompt é escrito pelo modelo de chat sem ver a foto |
+| Ler respostas em voz alta | ✅ | Botão "Ouvir" com as vozes do sistema (Web Speech, local); voz e velocidade em Configurações → Áudio |
 | Busca COMMUNITY no Hugging Face | ⏳ | |
 
 ## Internet
@@ -68,8 +68,10 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 
 | Item | Estado |
 |---|---|
+| Memória de longo prazo | ✅ | "lembre que…" / "esqueça que…"; tabela `memories` (migration 3), até 200 itens; entra no prompt do chat e do agente; Configurações → Memória |
+| Roteamento com árbitro | ✅ | Regras primeiro; mensagens ambíguas que parecem ação vão a um classificador com o modelo carregado (exemplos few-shot, mesmo `num_ctx`): 7 de 8 corretas no teste real, ~0,3 s |
 | Agente no PC: arquivos (listar, ler, buscar, criar, apagar → Lixeira), terminal (PowerShell/sh, 120 s), pesquisa e leitura de páginas | 🟡 Funciona com modelos Ollama que suportam ferramentas; todo passo passa pelo PermissionsEngine; escrever/executar pede aprovação (cartão Autorizar/Negar), apagar pede sempre; leitura liberada exceto pastas do sistema e de credenciais; auditoria em `audit_log`. Cenário E coberto por testes. Ainda não validado ponta a ponta no app |
-| Navegador com capturas de tela | ⏳ (hoje: `web_fetch` lê o texto da página) |
+| Navegador com capturas de tela | ✅ `web_screenshot`: Edge/Chrome headless com perfil descartável, só URLs públicas e internet "Total"; a captura aparece no cartão e vai para modelos com visão. Validado (7 s) |
 | MCP | ⏳ |
 | Acesso ao computador (computer use) | ⏳ |
 | Conectores (Telegram, WhatsApp…) | ⏳ |
@@ -97,5 +99,6 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 - ⚠️ macOS: não há binário oficial do whisper.cpp; é usado um `whisper-cli` no PATH (`brew install whisper-cpp`).
 - Transcrição na CPU (build oficial sem GPU); suficiente para ditado, lenta para áudios muito longos.
 - A estimativa de contexto não usa o tokenizer de cada modelo.
-- O classificador de intenção é por regras; frases ambíguas caem no chat.
+- O árbitro de intenção depende do modelo de chat instalado; sem ele, valem só as regras.
+- Recuperação: gerações e cartões interrompidos por travamento são fechados ao abrir; panics vão para o log; o agente reinicia o Ollama uma vez se ele cair.
 - Instaladores sem assinatura (SmartScreen avisa).

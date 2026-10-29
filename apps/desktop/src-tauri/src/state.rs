@@ -55,12 +55,13 @@ pub struct RuntimeModel {
 
 /// Capabilities BURO can execute end-to-end in this build. Others are routed
 /// and reported, but marked as not implemented.
-pub const IMPLEMENTED: [Capability; 10] = [
+pub const IMPLEMENTED: [Capability; 11] = [
     Capability::Chat,
     Capability::Reasoning,
     Capability::Coding,
     Capability::Tools,
     Capability::ImageGeneration,
+    Capability::ImageEditing,
     Capability::VideoGeneration,
     Capability::ComputerUse,
     Capability::BrowserAgent,
@@ -321,10 +322,15 @@ impl AppState {
 
     /// Capabilities executable right now (installed ∩ implemented).
     pub fn available_capabilities(&self, installed: &[RuntimeModel]) -> BTreeSet<Capability> {
-        installed
+        let mut caps: BTreeSet<Capability> = installed
             .iter()
             .flat_map(|m| self.capabilities_of(&m.model.name))
             .filter(|c| IMPLEMENTED.contains(c))
-            .collect()
+            .collect();
+        // Every stable-diffusion.cpp image model can also edit (img2img).
+        if caps.contains(&Capability::ImageGeneration) {
+            caps.insert(Capability::ImageEditing);
+        }
+        caps
     }
 }

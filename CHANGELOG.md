@@ -16,6 +16,12 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Catálogo com Qwen 3.8, Qwen 3.6, Gemma 4, Granite 4.2 e modelos Whisper.
 - Geração de vídeo curto com Wan 2.2 (5B), reprodução no chat e instalação automática.
 - Agente no PC (arquivos, terminal, web) com aprovação por ação e registro de auditoria.
+- Agente tira capturas de tela de páginas (Edge/Chrome invisível, perfil limpo).
+- Memória de longo prazo ("lembre que…"), com tela para ver e apagar.
+- Edição de imagem anexada (img2img).
+- Botões "Copiar" e "Ouvir" (voz do sistema) em cada resposta.
+- Árbitro de intenção: o modelo local confirma pedidos ambíguos (imagem, vídeo, ações no PC).
+- Configurações: telas Memória, Agente (com histórico de ações) e Áudio.
 
 ### Corrigido
 - Depois de gerar uma imagem, o modelo de chat volta a ficar carregado logo em seguida (sem espera na próxima mensagem).

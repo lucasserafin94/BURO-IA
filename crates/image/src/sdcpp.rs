@@ -133,6 +133,17 @@ fn flag_for(role: &str) -> Option<&'static str> {
     })
 }
 
+/// Output size for editing an image: keeps its aspect ratio with the long
+/// side at `long_side`, both sides multiples of 64 (what the models expect).
+pub fn edit_size(width: u32, height: u32, long_side: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (long_side, long_side);
+    }
+    let scale = f64::from(long_side) / f64::from(width.max(height));
+    let round = |v: u32| (((f64::from(v) * scale) / 64.0).round() as u32).max(4) * 64;
+    (round(width), round(height))
+}
+
 /// Parses `name<TAB>description` lines of `sd-cli --list-devices`.
 pub fn parse_devices(out: &str) -> Vec<(String, String)> {
     out.lines()
@@ -199,6 +210,10 @@ pub struct GenerateRequest {
     /// which on laptops can be the integrated GPU (it reports more
     /// "free" shared memory).
     pub device: Option<String>,
+    /// Image to edit (img2img); the prompt describes the desired result.
+    pub init_image: Option<std::path::PathBuf>,
+    /// How much of the original is replaced (0 keeps it, 1 ignores it).
+    pub strength: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -479,6 +494,15 @@ impl SdCppEngine {
             args.push("--backend".into());
             args.push(d.clone());
         }
+        if let Some(init) = &req.init_image {
+            args.push("-i".into());
+            args.push(init.display().to_string());
+            args.push("--strength".into());
+            args.push(format!(
+                "{:.2}",
+                req.strength.unwrap_or(0.65).clamp(0.05, 1.0)
+            ));
+        }
         args.extend(spec.extra_args.iter().cloned());
         Ok(args)
     }
@@ -712,6 +736,8 @@ mod tests {
             seed: 7,
             offload_to_cpu: true,
             device: None,
+            init_image: None,
+            strength: None,
         };
         let args = e
             .build_args(Path::new("/m"), &spec(), &req, Path::new("/out.png"))
@@ -787,5 +813,52 @@ mod tests {
         );
         e.remove_model("m", "v").unwrap();
         assert!(!e.model_installed("m", "v", &sp));
+    }
+
+    #[test]
+    fn edit_size_keeps_aspect_in_multiples_of_64() {
+        assert_eq!(edit_size(1024, 1024, 1024), (1024, 1024));
+        assert_eq!(edit_size(4000, 3000, 1024), (1024, 768));
+        assert_eq!(edit_size(1080, 1920, 1024), (576, 1024));
+        assert_eq!(edit_size(0, 10, 1024), (1024, 1024));
+    }
+
+    #[test]
+    fn init_image_adds_img2img_args() {
+        let e = SdCppEngine::new(std::path::PathBuf::from("root"));
+        let spec = buro_model_registry::SdCppRef {
+            files: vec![],
+            steps: 8,
+            cfg_scale: "1.0".into(),
+            width: 1024,
+            height: 1024,
+            sampler: None,
+            extra_args: vec![],
+        };
+        let req = GenerateRequest {
+            prompt: "p".into(),
+            negative_prompt: None,
+            width: None,
+            height: None,
+            seed: 1,
+            offload_to_cpu: false,
+            device: None,
+            init_image: Some("in.png".into()),
+            strength: Some(0.6),
+        };
+        let a = e
+            .build_args(
+                std::path::Path::new("m"),
+                &spec,
+                &req,
+                std::path::Path::new("o.png"),
+            )
+            .unwrap();
+        let i = a.iter().position(|x| x == "-i").unwrap();
+        assert_eq!(a[i + 1], "in.png");
+        assert_eq!(
+            a[a.iter().position(|x| x == "--strength").unwrap() + 1],
+            "0.60"
+        );
     }
 }

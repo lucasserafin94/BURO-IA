@@ -152,7 +152,7 @@ pub fn system_prompt_for(internet: bool) -> String {
          Responda no mesmo idioma do usuário, de forma clara e útil, usando Markdown quando \
          ajudar e blocos de código com a linguagem indicada. \
          O BURO é um sistema com vários modelos especializados que ele escolhe e instala \
-         sozinho: ele CRIA IMAGENS e VÍDEOS curtos, transcreve voz, lê arquivos anexados (texto, código, PDF), \
+         sozinho: ele CRIA e EDITA IMAGENS (com uma imagem anexada), cria VÍDEOS curtos, transcreve voz, lê arquivos anexados (texto, código, PDF), \
          entende imagens anexadas e pesquisa na web quando a internet está ligada. Nunca diga \
          que não consegue criar imagens ou vídeos: quando o usuário pede, o BURO gera \
          automaticamente com o modelo especializado (e o instala sozinho se faltar). Se um \
@@ -528,8 +528,9 @@ pub async fn send_message(
 }
 
 /// Capabilities BURO can install on demand and then resume the request.
-const INSTALLABLE: [Capability; 4] = [
+const INSTALLABLE: [Capability; 5] = [
     Capability::ImageGeneration,
+    Capability::ImageEditing,
     Capability::VideoGeneration,
     Capability::Vision,
     Capability::SpeechToText,
@@ -623,6 +624,12 @@ pub async fn orchestrate(
         .copied()
         .find(|c| INSTALLABLE.contains(c))
     {
+        // Editing runs on the image model.
+        let cap = if cap == Capability::ImageEditing {
+            Capability::ImageGeneration
+        } else {
+            cap
+        };
         let notice = offer_install(
             app,
             state,
@@ -643,9 +650,14 @@ pub async fn orchestrate(
                 prev.cancel();
             }
         }
+        let init = files
+            .iter()
+            .find(|f| f.kind == crate::attachments::FileKind::Image)
+            .map(|f| f.path.clone());
         let res = crate::image::run_image_generation(
             state,
             media,
+            init,
             &conversation_id,
             user_message,
             &exec_plan,

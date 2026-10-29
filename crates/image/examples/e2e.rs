@@ -89,6 +89,8 @@ async fn main() {
         seed: 1234,
         offload_to_cpu: false,
         device: args.get(5).cloned(),
+        init_image: None,
+        strength: None,
     };
     let step = |c: u32, t: u32| println!("step {c}/{t}");
     match engine

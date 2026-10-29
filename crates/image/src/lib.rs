@@ -10,6 +10,6 @@ pub use buro_model_manager::http as download;
 mod sdcpp;
 
 pub use sdcpp::{
-    parse_devices, parse_progress, pick_device, select_asset, GenerateOutcome, GenerateRequest,
-    ImageBackend, ReleaseAsset, SdCppEngine, SD_CPP_TAG,
+    edit_size, parse_devices, parse_progress, pick_device, select_asset, GenerateOutcome,
+    GenerateRequest, ImageBackend, ReleaseAsset, SdCppEngine, SD_CPP_TAG,
 };

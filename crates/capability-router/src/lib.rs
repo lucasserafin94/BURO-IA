@@ -298,8 +298,20 @@ pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
                 "edite",
                 "edita",
                 "remova o fundo",
+                "coloque",
+                "coloca",
+                "adicione",
+                "transforme",
+                "transforma",
+                "deixe ela",
+                "deixe ele",
+                "mude ",
+                "troque",
                 "edit ",
                 "remove the background",
+                "make it",
+                "turn it into",
+                "add a",
             ],
         )
     {
@@ -539,6 +551,25 @@ mod tests {
         let p = plan_intent(Intent::VideoGeneration, &avail(&[Capability::Chat]));
         assert_eq!(p.primary, Capability::VideoGeneration);
         assert_eq!(p.missing, vec![Capability::VideoGeneration]);
+    }
+
+    #[test]
+    fn edit_requests_with_an_attached_image() {
+        for m in [
+            "coloque uma capa vermelha nele",
+            "transforme em desenho animado",
+            "make it look like winter",
+        ] {
+            assert_eq!(
+                classify(m, &[AttachmentKind::Image]),
+                Intent::ImageEditing,
+                "{m}"
+            );
+        }
+        assert_eq!(
+            classify("o que tem nesta imagem?", &[AttachmentKind::Image]),
+            Intent::ImageUnderstanding
+        );
     }
 
     #[test]

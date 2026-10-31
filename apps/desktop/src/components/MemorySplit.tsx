@@ -96,7 +96,7 @@ export function MemorySplitCard({ message, meta }: { message: Message; meta: Spl
         <div className="split-facts">
           <span>Modelo: {meta.model}</span>
           <span>Precisa de ≈ {formatBytes(meta.neededBytes)}</span>
-          <span>Placa de vídeo: {formatBytes(meta.vramBytes)}</span>
+          <span>Livre na placa de vídeo: {formatBytes(meta.vramBytes)}</span>
           <span>RAM livre: {formatBytes(meta.ramAvailable)}</span>
         </div>
         {declined ? (

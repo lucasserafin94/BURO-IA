@@ -48,6 +48,7 @@ sha2 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+win32job = "2"
 base64 = "0.23"
 wiremock = "0.6"
 minisign-verify = "0.3"

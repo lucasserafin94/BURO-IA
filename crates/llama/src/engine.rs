@@ -129,6 +129,10 @@ pub struct LlamaEngine {
     devices: tokio::sync::OnceCell<Vec<(String, String)>>,
     info: std::sync::Mutex<HashMap<String, GgufInfo>>,
     stderr_tail: Arc<std::sync::Mutex<VecDeque<String>>>,
+    /// Windows job object that kills `llama-server` when BURO exits for any
+    /// reason (crash, Task Manager): the handle closes with the process.
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
 }
 
 impl LlamaEngine {
@@ -144,6 +148,8 @@ impl LlamaEngine {
             devices: tokio::sync::OnceCell::new(),
             info: std::sync::Mutex::new(HashMap::new()),
             stderr_tail: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            #[cfg(windows)]
+            job: kill_on_close_job(),
         }
     }
 
@@ -566,6 +572,12 @@ impl LlamaEngine {
         let mut child = cmd
             .spawn()
             .map_err(|e| RuntimeError::StartFailed(e.to_string()))?;
+        #[cfg(windows)]
+        if let (Some(job), Some(handle)) = (&self.job, child.raw_handle()) {
+            if let Err(e) = job.assign_process(handle as isize) {
+                tracing::warn!(error = %e, "llama-server not tied to BURO's lifetime");
+            }
+        }
         // Keep the end of the log in memory for error messages only.
         if let Ok(mut t) = self.stderr_tail.lock() {
             t.clear();
@@ -696,6 +708,19 @@ impl LlamaEngine {
                 f(api).await
             }
             other => other,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_on_close_job() -> Option<win32job::Job> {
+    let mut info = win32job::ExtendedLimitInfo::new();
+    info.limit_kill_on_job_close();
+    match win32job::Job::create_with_limit_info(&info) {
+        Ok(job) => Some(job),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not create the job object for llama-server");
+            None
         }
     }
 }

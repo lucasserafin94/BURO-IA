@@ -1,0 +1,8 @@
+# Only what `cargo build -p buro-relay` needs goes into the image context.
+**/node_modules
+**/target
+**/.expo
+apps/mobile/android
+apps/mobile/ios
+.git
+.claude

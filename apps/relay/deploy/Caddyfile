@@ -1,0 +1,5 @@
+# VPS: point your domain's DNS (A/AAAA) at the server, install Caddy and the
+# relay, then `caddy run`. Caddy gets and renews the TLS certificate.
+relay.seu-dominio.com {
+	reverse_proxy 127.0.0.1:8787
+}

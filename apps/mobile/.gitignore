@@ -39,3 +39,8 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Firebase / push credentials stay out of git
+google-services.json
+GoogleService-Info.plist
+*-service-account*.json

@@ -11,7 +11,7 @@ use buro_model_registry::normalize_ollama_ref;
 use buro_recommendation::{recommend, Preferences, RecommendationInput};
 use buro_runtime::{ChatMessage, ChatRequest, ChatRole, RuntimeError};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
@@ -200,6 +200,56 @@ pub fn system_prompt_for(internet: bool, message: &str) -> String {
          Limites reais: arquivos de vídeo anexados ainda não são assistidos nem transcritos (use o link do YouTube); \
          modelos maiores raciocinam melhor, e o usuário pode trocar de modelo em Configurações → Modelos.\n\
          Internet: liga e desliga no botão do globo, abaixo da caixa de mensagem."
+    )
+}
+
+/// What the model must know about the app it lives in: where things are,
+/// how the person changes them (BURO can change them on request, after a
+/// confirmation card), and the current state. Kept short: it goes into
+/// every answer.
+pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> String {
+    use crate::settings::{AgentPermissions, InternetAccess};
+    let internet = match settings.internet {
+        InternetAccess::Off => "desligada",
+        InternetAccess::Limited => "limitada (só pesquisa)",
+        InternetAccess::Full => "total (pesquisa e lê páginas)",
+    };
+    let perms = match settings.agent_permissions {
+        AgentPermissions::Ask => "perguntar sempre",
+        AgentPermissions::AllowEdits => "autorizar edições",
+        AgentPermissions::AllowAll => "autorizar tudo",
+    };
+    let has = |c: Capability| available.contains(&c);
+    let media: Vec<&str> = [
+        (Capability::ImageGeneration, "imagens"),
+        (Capability::VideoGeneration, "vídeos"),
+        (Capability::SpeechToText, "transcrição de voz"),
+        (Capability::TextToSpeech, "respostas em áudio"),
+        (Capability::Vision, "entender imagens"),
+    ]
+    .iter()
+    .filter(|(c, _)| !has(*c))
+    .map(|(_, n)| *n)
+    .collect();
+    let missing = if media.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Ainda não instalado (o BURO instala sozinho quando o usuário pedir, por exemplo \"crie uma imagem…\"): {}.",
+            media.join(", ")
+        )
+    };
+    format!(
+        "\n\nSobre o app BURO (use para orientar o usuário; não recite tudo):\n\
+         - Abaixo da caixa de mensagem: globo = internet (Desligada/Limitada/Total); cadeado = o que você faz no \
+         computador sem perguntar; clipe = anexar arquivos; microfone = falar. Em cada resposta há \"Ouvir\".\n\
+         - Barra lateral: conversas, Tarefas, Skills e Configurações (Modelos, Memória, Privacidade, Conexões: \
+         celular e Telegram; Avançado: janela de contexto). Painel à direita: ambiente, contexto e memória de vídeo/RAM.\n\
+         - Você pode mudar configurações do BURO pelo usuário, com a confirmação dele: diga o que mudaria e peça \
+         que ele escreva o pedido, como \"ative a internet\", \"aumente o contexto\", \"autorize edições\" ou \
+         \"pode usar a RAM\"; o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
+         - Estado agora: internet {internet}; ações no computador: {perms}; contexto de {} mil tokens.{missing}",
+        settings.context_window / 1024
     )
 }
 
@@ -751,6 +801,31 @@ pub async fn orchestrate(
             send(ChatEvent::Notice { message: notice });
             return Ok(());
         }
+        // "Ative a internet", "aumente o contexto": BURO changes its own
+        // settings, after the person confirms on the card.
+        let model_max = resolve_model(
+            state,
+            Capability::Chat,
+            &settings,
+            model.as_deref(),
+            &installed,
+        )
+        .and_then(|m| state.model_max_context(&m.model.name));
+        if let Some(action) = crate::app_actions::parse(&text, &settings, model_max) {
+            let m = state.store()?.add_message_with_meta(
+                &conversation_id,
+                Role::Notice,
+                &format!("{}\n\nQuer que eu mude agora?", action.explain),
+                MessageStatus::Complete,
+                Some(serde_json::json!({
+                    "type": "appAction",
+                    "patch": action.patch,
+                    "label": action.label,
+                })),
+            )?;
+            send(ChatEvent::Notice { message: m });
+            return Ok(());
+        }
     }
     let memory_cmd = crate::user_memory::parse(&text);
     if let Some(cmd) = &memory_cmd {
@@ -1187,6 +1262,7 @@ pub async fn orchestrate(
             "\nVocê está rodando com o modelo {name}, no motor de IA do BURO, neste computador."
         ));
     }
+    system.push_str(&app_guide(&settings, &available));
     system.push_str(&crate::user_memory::prompt_section(state));
     // Tell the model what is happening in the background (installs and
     // requests waiting for them) so it can answer naturally about it.

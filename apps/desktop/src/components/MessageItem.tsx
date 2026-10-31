@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { Message } from '@buro/shared-types';
+import type { AppSettings, Message } from '@buro/shared-types';
 import { Markdown } from './Markdown';
 import { Activity } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
@@ -12,6 +12,44 @@ import { api, errorMessage } from '../lib/ipc';
 import { useQueryClient } from '@tanstack/react-query';
 import { qk, sendChat } from '../lib/chat';
 import { useUi } from '../store/ui';
+
+/** A settings change asked in the chat: nothing changes until the person confirms. */
+function AppActionCard({ patch, label }: { patch: Partial<AppSettings>; label: string }) {
+  const qc = useQueryClient();
+  const [state, setState] = useState<'idle' | 'busy' | 'done' | 'no'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const apply = async () => {
+    setState('busy');
+    try {
+      const s = await api.getSettings();
+      qc.setQueryData(qk.settings, await api.updateSettings({ ...s, ...patch }));
+      void qc.invalidateQueries({ queryKey: ['context'] });
+      setState('done');
+    } catch (e) {
+      setError(errorMessage(e));
+      setState('idle');
+    }
+  };
+  if (state === 'done') {
+    return (
+      <div className="install-done-line">
+        <Icon name="check" size={14} /> Feito: {label.charAt(0).toLowerCase() + label.slice(1)}.
+      </div>
+    );
+  }
+  if (state === 'no') return <div className="muted small">Ok, nada mudou.</div>;
+  return (
+    <div className="fix-action">
+      <button type="button" className="primary-btn small" disabled={state === 'busy'} onClick={() => void apply()}>
+        {label}
+      </button>
+      <button type="button" className="ghost-btn small" disabled={state === 'busy'} onClick={() => setState('no')}>
+        Agora não
+      </button>
+      {error && <span className="error-text">{error}</span>}
+    </div>
+  );
+}
 
 /** One-click fix for a skill requirement, then the request runs again. */
 function FixAction({ retry, conversationId }: { retry: string; conversationId: string }) {
@@ -267,6 +305,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
         <div className="notice-body">
           <Markdown text={message.content} />
           {meta?.type === 'fix' && <FixAction retry={meta.retry} conversationId={message.conversationId} />}
+          {meta?.type === 'appAction' && <AppActionCard patch={meta.patch} label={meta.label} />}
           {meta?.type === 'task' && (
             <button type="button" className="ghost-btn small" onClick={() => useUi.getState().openSettings('tasks')}>
               <Icon name="bolt" size={13} /> Ver tarefas

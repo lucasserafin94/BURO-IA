@@ -2,6 +2,7 @@
 //! exposes typed commands; domain logic lives in `crates/*`.
 
 mod agent;
+mod app_actions;
 mod apps;
 mod arbiter;
 mod attachments;

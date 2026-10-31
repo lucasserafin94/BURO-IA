@@ -354,6 +354,8 @@ export type MessageMeta =
       files?: { assetId: string; name: string }[];
     }
   | { type: 'fix'; fix: 'internetFull'; retry: string; skill?: string }
+  /** A settings change the person asked for in the chat, applied on confirmation. */
+  | { type: 'appAction'; patch: Partial<AppSettings>; label: string }
   | { type: 'browser'; url: string }
   | { type: 'task'; taskId: string }
   | { type: 'attachments'; items: StagedAttachment[] }

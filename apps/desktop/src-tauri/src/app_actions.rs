@@ -1,0 +1,289 @@
+//! Changes to BURO's own settings asked in the chat ("ative a internet",
+//! "aumente o contexto", "autorize tudo"). Recognised by rules, so they work
+//! with any model, and never applied directly: the answer is a card the
+//! person confirms with a click (the frontend then saves the settings).
+
+use crate::settings::{AgentPermissions, AppSettings, InternetAccess, MemoryMode};
+use buro_capability_router::normalize;
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppAction {
+    /// Fields of `AppSettings` (camelCase) to set on confirmation.
+    pub patch: Value,
+    /// What will change, shown on the button ("Ligar a internet Total").
+    pub label: String,
+    /// The answer: where the setting lives and what it does.
+    pub explain: String,
+}
+
+/// Word-start match on normalized text (no accents, lowercase).
+fn has(t: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| {
+        t.match_indices(w)
+            .any(|(i, _)| !t[..i].ends_with(|c: char| c.is_alphanumeric()))
+    })
+}
+
+const ON: &[&str] = &[
+    "ative",
+    "ativa",
+    "ativar",
+    "ligue",
+    "liga",
+    "ligar",
+    "habilite",
+    "habilita",
+    "quero",
+    "coloque",
+    "como ativo",
+    "como ligo",
+    "pode ativar",
+    "pode ligar",
+];
+const OFF: &[&str] = &[
+    "desligue",
+    "desliga",
+    "desligar",
+    "desative",
+    "desativa",
+    "desativar",
+];
+const CHANGE: &[&str] = &[
+    "aumente", "aumenta", "aumentar", "diminua", "diminui", "diminuir", "reduza", "mude", "muda",
+    "coloque", "quero", "deixe",
+];
+
+/// "32k", "32 mil", "32768" → tokens.
+fn context_number(t: &str) -> Option<u32> {
+    let words: Vec<&str> = t.split_whitespace().collect();
+    for (i, w) in words.iter().enumerate() {
+        let digits: String = w.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(n) = digits.parse::<u32>() else {
+            continue;
+        };
+        let rest = &w[digits.len()..];
+        let next = words.get(i + 1).copied().unwrap_or("");
+        let v = if rest.starts_with('k') || next == "mil" || next.starts_with('k') {
+            n.saturating_mul(1024)
+        } else {
+            n
+        };
+        if (1024..=1_048_576).contains(&v) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub fn parse(text: &str, s: &AppSettings, model_max: Option<u32>) -> Option<AppAction> {
+    let t = normalize(text);
+    if t.len() > 200 {
+        return None;
+    }
+    if has(&t, &["internet"]) {
+        if has(&t, OFF) {
+            return (s.internet != InternetAccess::Off).then(|| AppAction {
+                patch: json!({ "internet": "off" }),
+                label: "Desligar a internet".into(),
+                explain: "A internet fica no botão do globo, abaixo da caixa de mensagem. Desligada, tudo \
+                          fica neste computador."
+                    .into(),
+            });
+        }
+        if has(&t, ON) {
+            let limited = has(&t, &["limitad", "so pesquisa", "apenas pesquisa"]);
+            let (level, name, what) = if limited {
+                (
+                    "limited",
+                    "Limitada",
+                    "pesquisa na Wikipedia (e no seu SearXNG), sem abrir sites",
+                )
+            } else {
+                (
+                    "full",
+                    "Total",
+                    "pesquisa e lê as páginas encontradas para responder",
+                )
+            };
+            return Some(AppAction {
+                patch: json!({ "internet": level }),
+                label: format!("Ligar a internet {name}"),
+                explain: format!(
+                    "A internet fica no botão do globo, abaixo da caixa de mensagem. No modo **{name}** o BURO {what}."
+                ),
+            });
+        }
+    }
+    if has(&t, &["contexto", "janela de contexto"]) && has(&t, CHANGE) {
+        let max = model_max.unwrap_or(131_072).min(131_072);
+        let target = context_number(&t).unwrap_or(if has(&t, &["diminu", "reduz"]) {
+            s.context_window / 2
+        } else {
+            s.context_window.saturating_mul(2)
+        });
+        let v = target.clamp(2048, max);
+        if v == s.context_window {
+            return None;
+        }
+        return Some(AppAction {
+            patch: json!({ "contextWindow": v }),
+            label: format!("Usar contexto de {} mil tokens", v / 1024),
+            explain: format!(
+                "A janela de contexto (quanto da conversa o modelo lê de uma vez) fica em **Configurações → \
+                 Avançado**. Hoje está em {} mil tokens; mais contexto usa mais memória de vídeo.",
+                s.context_window / 1024
+            ),
+        });
+    }
+    let perm = |mode: AgentPermissions, name: &str, what: &str| {
+        AppAction {
+        patch: json!({ "agentPermissions": mode }),
+        label: format!("Mudar para \"{name}\""),
+        explain: format!(
+            "Isso fica no botão do cadeado, abaixo da caixa de mensagem. Em **{name}**, {what} Pastas do \
+             sistema, senhas e as pastas principais continuam protegidas."
+        ),
+    }
+    };
+    if has(
+        &t,
+        &[
+            "autorize tudo",
+            "autorizar tudo",
+            "nao pergunte mais",
+            "sem perguntar",
+        ],
+    ) {
+        return (s.agent_permissions != AgentPermissions::AllowAll).then(|| {
+            perm(
+                AgentPermissions::AllowAll,
+                "Autorizar tudo",
+                "eu ajo no computador sem pedir confirmação, inclusive para apagar e rodar comandos.",
+            )
+        });
+    }
+    if has(&t, &["autorize edicoes", "autorizar edicoes"]) {
+        return (s.agent_permissions != AgentPermissions::AllowEdits).then(|| {
+            perm(
+                AgentPermissions::AllowEdits,
+                "Autorizar edições",
+                "crio e edito arquivos e uso sites sem perguntar; apagar e comandos continuam pedindo.",
+            )
+        });
+    }
+    if has(
+        &t,
+        &["pergunte sempre", "sempre pergunte", "peca autorizacao"],
+    ) {
+        return (s.agent_permissions != AgentPermissions::Ask).then(|| {
+            perm(
+                AgentPermissions::Ask,
+                "Perguntar sempre",
+                "toda ação que muda algo no computador pede sua autorização.",
+            )
+        });
+    }
+    if has(
+        &t,
+        &[
+            "use a ram",
+            "usar a ram",
+            "pode usar a ram",
+            "usar memoria ram",
+            "use a memoria ram",
+        ],
+    ) {
+        return (s.memory_mode != MemoryMode::AllowRam).then(|| AppAction {
+            patch: json!({ "memoryMode": "allowRam" }),
+            label: "Usar a RAM quando o modelo não couber".into(),
+            explain: "Isso fica no painel **Memória**, à direita (Desligado / Perguntar / Ligado). Com a RAM, \
+                      modelos maiores rodam, só que mais devagar."
+                .into(),
+        });
+    }
+    if has(
+        &t,
+        &["so placa de video", "nao use a ram", "nunca use a ram"],
+    ) {
+        return (s.memory_mode != MemoryMode::GpuOnly).then(|| AppAction {
+            patch: json!({ "memoryMode": "gpuOnly" }),
+            label: "Usar só a placa de vídeo".into(),
+            explain: "Isso fica no painel **Memória**, à direita. Só na placa de vídeo, modelos que não cabem \
+                      nela não rodam, mas as respostas ficam sempre rápidas."
+                .into(),
+        });
+    }
+    if has(
+        &t,
+        &[
+            "instale automaticamente",
+            "instalar automaticamente",
+            "instala sozinho",
+        ],
+    ) {
+        return (!s.auto_install).then(|| AppAction {
+            patch: json!({ "autoInstall": true }),
+            label: "Instalar sozinho o que faltar".into(),
+            explain: "Isso fica em **Configurações → Modelos**. Ligado, quando um pedido precisa de um modelo \
+                      (imagem, voz…), eu instalo o recomendado sem perguntar."
+                .into(),
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s() -> AppSettings {
+        AppSettings::default()
+    }
+
+    #[test]
+    fn internet_requests() {
+        let a = parse("ative a internet pra mim", &s(), None).unwrap();
+        assert_eq!(a.patch, json!({ "internet": "full" }));
+        let a = parse("pode ligar a internet limitada?", &s(), None).unwrap();
+        assert_eq!(a.patch, json!({ "internet": "limited" }));
+        let on = AppSettings {
+            internet: InternetAccess::Full,
+            ..s()
+        };
+        assert_eq!(
+            parse("desligue a internet", &on, None).unwrap().patch,
+            json!({ "internet": "off" })
+        );
+        // Talking about the internet is not a request.
+        assert!(parse("o que é a internet?", &s(), None).is_none());
+        assert!(parse("desligue a internet", &s(), None).is_none());
+    }
+
+    #[test]
+    fn context_requests() {
+        let a = parse("aumente o contexto", &s(), Some(40_960)).unwrap();
+        assert_eq!(a.patch, json!({ "contextWindow": 16_384 }));
+        let a = parse("quero contexto de 32k", &s(), Some(40_960)).unwrap();
+        assert_eq!(a.patch, json!({ "contextWindow": 32_768 }));
+        let a = parse("mude o contexto para 64 mil", &s(), Some(40_960)).unwrap();
+        assert_eq!(a.patch, json!({ "contextWindow": 40_960 }));
+        assert!(parse("o que é contexto?", &s(), None).is_none());
+    }
+
+    #[test]
+    fn permission_and_memory_requests() {
+        assert_eq!(
+            parse("autorize tudo, não pergunte mais", &s(), None)
+                .unwrap()
+                .patch,
+            json!({ "agentPermissions": "allowAll" })
+        );
+        assert_eq!(
+            parse("pode usar a RAM", &s(), None).unwrap().patch,
+            json!({ "memoryMode": "allowRam" })
+        );
+        assert!(parse("qual a capital da França?", &s(), None).is_none());
+        assert!(parse("crie uma imagem de um gato", &s(), None).is_none());
+    }
+}

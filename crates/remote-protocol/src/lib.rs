@@ -15,10 +15,12 @@
 //!   the host. Everything is a `TurnRequest` that goes through the router,
 //!   agents and the permissions engine.
 
+pub mod calls;
 mod order;
 pub mod pairing;
 pub mod relay;
 
+pub use calls::{RemoteMethod, RemoteScope};
 pub use order::{IdempotencyCache, ReorderBuffer};
 
 use chrono::{DateTime, Utc};
@@ -328,6 +330,16 @@ pub enum Message {
         seq: u64,
     },
     Ping,
+    /// Calls one app function (see [`RemoteMethod`]); answered by `CallResult`.
+    Call {
+        call_id: String,
+        method: RemoteMethod,
+        #[serde(default)]
+        args: serde_json::Value,
+        /// The phone confirmed the person (Face ID / biometrics).
+        #[serde(default)]
+        user_verified: bool,
+    },
 
     // ---- host → device ------------------------------------------------
     Welcome {
@@ -492,6 +504,17 @@ pub enum Message {
     MessageReset {
         message_id: String,
     },
+    CallResult {
+        call_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        /// `permission_denied`, `verification_required`, `invalid`…
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 impl Message {
@@ -510,6 +533,7 @@ impl Message {
                 | Message::UploadChunk { .. }
                 | Message::GetAsset { .. }
                 | Message::Ack { .. }
+                | Message::Call { .. }
                 | Message::Ping
         )
     }

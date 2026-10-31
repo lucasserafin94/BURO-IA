@@ -139,6 +139,25 @@ fn fixtures() -> Vec<(&'static str, Envelope)> {
         ),
         ("ping", env(Message::Ping)),
         (
+            "call",
+            env(Message::Call {
+                call_id: "c-9".into(),
+                method: RemoteMethod::UpdateSettings,
+                args: serde_json::json!({ "internet": "full" }),
+                user_verified: true,
+            }),
+        ),
+        (
+            "call_result",
+            env(Message::CallResult {
+                call_id: "c-9".into(),
+                ok: false,
+                result: None,
+                code: Some("permission_denied".into()),
+                error: Some("Permita em Configurações → Conexões no computador.".into()),
+            }),
+        ),
+        (
             "pairing_status",
             env(Message::PairingStatus {
                 state: PairingState::Waiting,

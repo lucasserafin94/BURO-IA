@@ -18,6 +18,37 @@ export const AttachmentKind = z.enum(['text', 'code', 'pdf', 'image', 'audio', '
 export const RiskLevel = z.enum(['READ_ONLY', 'SAFE_ACTION', 'WRITE', 'DESTRUCTIVE', 'PRIVILEGED']);
 export const ApprovalDecision = z.enum(['allow', 'deny']);
 export const PairingState = z.enum(['waiting', 'accepted', 'rejected', 'unauthorized']);
+export const RemoteScope = z.enum(['conversations', 'settings', 'models', 'tasks', 'memory', 'skills']);
+/** Mirrors Rust `RemoteMethod`: the closed list of app functions a phone may call. */
+export const RemoteMethod = z.enum([
+  'getPermissions',
+  'getAppInfo',
+  'getHardwareProfile',
+  'getRuntimeStatus',
+  'getSettings',
+  'updateSettings',
+  'listAuditLog',
+  'listInstalledModels',
+  'getRecommendations',
+  'startModelDownload',
+  'cancelDownload',
+  'listDownloads',
+  'deleteModel',
+  'getLoadedModels',
+  'unloadModel',
+  'renameConversation',
+  'deleteConversation',
+  'listTasks',
+  'createTask',
+  'setTaskEnabled',
+  'deleteTask',
+  'runTaskNow',
+  'listSkills',
+  'setSkillEnabled',
+  'listMemories',
+  'addMemory',
+  'deleteMemory',
+]);
 export const ToolKind = z.enum(['browser', 'computer', 'terminal', 'filesystem', 'http', 'search', 'mcp', 'other']);
 
 export const ChatMessage = z.object({
@@ -94,6 +125,12 @@ const bodies = {
   }),
   GetAsset: z.object({ assetId: id, offset: z.number().int().nonnegative(), length: z.number().int().positive() }),
   Ack: z.object({ conversationId: id, seq: z.number().int().nonnegative() }),
+  Call: z.object({
+    callId: id,
+    method: RemoteMethod,
+    args: z.unknown().default(null),
+    userVerified: z.boolean().default(false),
+  }),
   // host → device
   Welcome: z.object({ version: z.number().int(), host: HostInfo }),
   VersionMismatch: z.object({ supported: z.array(z.number().int()) }),
@@ -160,6 +197,13 @@ const bodies = {
   PairingStatus: z.object({ state: PairingState, detail: opt(z.string()) }),
   ApprovalResolved: z.object({ approvalId: id, allowed: z.boolean() }),
   MessageReset: z.object({ messageId: id }),
+  CallResult: z.object({
+    callId: id,
+    ok: z.boolean(),
+    result: z.unknown().optional(),
+    code: opt(z.string()),
+    error: opt(z.string()),
+  }),
 } as const;
 
 /** Types without a payload (`{"type":"Ping"}`). */
@@ -209,6 +253,8 @@ export type HostInfo = z.infer<typeof HostInfo>;
 export type InstallOption = z.infer<typeof InstallOption>;
 export type RiskLevel = z.infer<typeof RiskLevel>;
 export type PairingState = z.infer<typeof PairingState>;
+export type RemoteScope = z.infer<typeof RemoteScope>;
+export type RemoteMethod = z.infer<typeof RemoteMethod>;
 
 export * from './relay';
 export * from './pairing';

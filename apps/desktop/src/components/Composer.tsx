@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import type { InternetAccess } from '@buro/shared-types';
+import type { AgentPermissions, InternetAccess } from '@buro/shared-types';
 import { Icon } from './Icon';
 import { MicButton, Waveform, useVoice } from './MicButton';
 import { api, errorMessage } from '../lib/ipc';
@@ -66,8 +66,72 @@ function InternetControl({ value, onChange }: { value: InternetAccess; onChange:
   );
 }
 
+const PERMISSION_OPTIONS: { value: AgentPermissions; label: string; help: string }[] = [
+  { value: 'ask', label: 'Perguntar sempre', help: 'Toda ação que muda algo no PC pede sua autorização.' },
+  {
+    value: 'allowEdits',
+    label: 'Autorizar edições',
+    help: 'Cria e edita arquivos e usa sites sem perguntar. Apagar e comandos continuam pedindo.',
+  },
+  {
+    value: 'allowAll',
+    label: 'Autorizar tudo',
+    help: 'Não pergunta nada, nem para apagar ou rodar comandos. Instalar programas e pagar sempre pedem.',
+  },
+];
+
+function PermissionsControl({ value, onChange }: { value: AgentPermissions; onChange: (v: AgentPermissions) => void }) {
+  const [open, setOpen] = useState(false);
+  const current = PERMISSION_OPTIONS.find((o) => o.value === value) ?? PERMISSION_OPTIONS[0];
+  return (
+    <div className="menu-wrap">
+      <button
+        type="button"
+        className={`icon-btn internet-btn${value !== 'ask' ? ' on warn' : ''}`}
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="menu"
+        aria-label={`Permissões: ${current?.label}`}
+        title={`Permissões do agente: ${current?.label}`}
+      >
+        <Icon name="lock" />
+        {value !== 'ask' && <span className="internet-label">{current?.label}</span>}
+      </button>
+      {open && (
+        <div className="menu up" role="menu" onMouseLeave={() => setOpen(false)}>
+          <div className="menu-title">Ações no computador</div>
+          {PERMISSION_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              role="menuitemradio"
+              aria-checked={o.value === value}
+              className={o.value === value ? 'checked' : ''}
+              onClick={() => {
+                onChange(o.value);
+                setOpen(false);
+              }}
+            >
+              <span className="menu-check">{o.value === value && <Icon name="check" size={14} />}</span>
+              <span>
+                <strong>{o.label}</strong>
+                <small>{o.help}</small>
+              </span>
+            </button>
+          ))}
+          <div className="menu-foot">
+            Pastas do sistema, senhas e as pastas principais inteiras (Documentos, Área de Trabalho…) ficam protegidas
+            em qualquer modo. Tudo fica na auditoria.
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface Props {
   busy: boolean;
+  permissions?: AgentPermissions;
+  onPermissionsChange?: (v: AgentPermissions) => void;
   internet?: InternetAccess;
   onInternetChange?: (v: InternetAccess) => void;
   disabled?: boolean;
@@ -76,7 +140,17 @@ interface Props {
   onStop: () => void;
 }
 
-export function Composer({ busy, disabled, placeholder, onSend, onStop, internet, onInternetChange }: Props) {
+export function Composer({
+  busy,
+  disabled,
+  placeholder,
+  onSend,
+  onStop,
+  internet,
+  onInternetChange,
+  permissions,
+  onPermissionsChange,
+}: Props) {
   const [text, setText] = useState('');
   const files = useComposerFiles((st) => st.files);
   const addFiles = useComposerFiles((st) => st.add);
@@ -185,6 +259,9 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
       <div className="composer-bar">
         <div className="composer-tools">
           {internet && onInternetChange && <InternetControl value={internet} onChange={onInternetChange} />}
+          {permissions && onPermissionsChange && (
+            <PermissionsControl value={permissions} onChange={onPermissionsChange} />
+          )}
           <button
             type="button"
             className="icon-btn"

@@ -130,6 +130,26 @@ async fn delete_without_confirmation_keeps_the_file() {
     assert!(r.answer.starts_with("Não fiz nada"), "{}", r.answer);
 }
 
+/// The user's permission mode approves without a card; the audit says so.
+#[tokio::test]
+async fn permission_mode_approves_and_is_audited() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("novo.txt");
+    let auto = Fixed(ApprovalAnswer::AllowedByMode, StdMutex::new(0));
+    let (r, _) = run(
+        vec![
+            call("fs_write", json!({"path": f.display().to_string(), "content": "oi"})),
+            answer("Criei."),
+        ],
+        &auto,
+        &ctx(dir.path()),
+        &engine(),
+    )
+    .await;
+    assert!(f.exists());
+    assert_eq!(r.steps[0].decision, "approved_by_mode");
+}
+
 /// After a "no", the agent stops instead of trying the same thing another
 /// way (a small model answered a denied folder delete with "let's delete the
 /// files one by one").

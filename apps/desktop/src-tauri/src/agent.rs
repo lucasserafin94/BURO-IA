@@ -77,11 +77,16 @@ impl Llm for RuntimeLlm {
 /// Waits for the user's answer on the approval card.
 struct UiApprover {
     pending: PendingApprovals,
+    /// Highest risk the user's permission mode approves without asking.
+    auto_up_to: Option<buro_permissions::RiskLevel>,
 }
 
 #[async_trait]
 impl Approver for UiApprover {
     async fn approve(&self, request: ApprovalRequest) -> ApprovalAnswer {
+        if self.auto_up_to.is_some_and(|max| request.risk <= max) {
+            return ApprovalAnswer::AllowedByMode;
+        }
         let (tx, rx) = oneshot::channel();
         if let Ok(mut p) = self.pending.lock() {
             p.insert(request.approval_id.clone(), tx);
@@ -333,6 +338,7 @@ pub async fn run(
     let tools = default_tools();
     let approver = UiApprover {
         pending: state.approvals.clone(),
+        auto_up_to: settings.agent_permissions.auto_up_to(),
     };
     let message_id = assistant.id.clone();
     let on_event = |e: AgentEvent| match e {

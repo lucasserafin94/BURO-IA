@@ -285,6 +285,11 @@ export function ChatView() {
             if (settings)
               void api.updateSettings({ ...settings, internet }).then((s) => qc.setQueryData(qk.settings, s));
           }}
+          permissions={settings?.agentPermissions ?? 'ask'}
+          onPermissionsChange={(agentPermissions) => {
+            if (settings)
+              void api.updateSettings({ ...settings, agentPermissions }).then((s) => qc.setQueryData(qk.settings, s));
+          }}
         />
         <div className="composer-hint">
           <Icon name="lock" size={11} />{' '}

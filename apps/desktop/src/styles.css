@@ -1698,6 +1698,18 @@ h3 {
   color: var(--accent-strong);
   background: var(--accent-soft);
 }
+.internet-btn.on.warn {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+.menu-foot {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  padding: 6px 10px 4px;
+  max-width: 300px;
+  border-top: 1px solid var(--border);
+  margin-top: 4px;
+}
 .internet-label {
   font-size: 12px;
   font-weight: 600;

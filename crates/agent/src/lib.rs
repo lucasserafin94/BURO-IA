@@ -48,6 +48,8 @@ pub struct ApprovalRequest {
 pub enum ApprovalAnswer {
     AllowOnce,
     AllowConversation,
+    /// Allowed without asking by the user's permission mode.
+    AllowedByMode,
     Deny,
 }
 
@@ -407,7 +409,11 @@ async fn run_call(
                             );
                         }
                     }
-                    "approved_by_user"
+                    if a == ApprovalAnswer::AllowedByMode {
+                        "approved_by_mode"
+                    } else {
+                        "approved_by_user"
+                    }
                 }
             }
         }

@@ -222,6 +222,7 @@ export interface AppSettings {
   internet: InternetAccess;
   searxngUrl: string | null;
   memoryMode: MemoryMode;
+  agentPermissions: AgentPermissions;
   modelGpuPercent: Record<string, number>;
 }
 
@@ -253,6 +254,9 @@ export interface MemoryStatus {
 }
 
 export type InternetAccess = 'off' | 'limited' | 'full';
+
+/** What the agent may do on the PC without asking. */
+export type AgentPermissions = 'ask' | 'allowEdits' | 'allowAll';
 
 export interface WebSource {
   index: number;

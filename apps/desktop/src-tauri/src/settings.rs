@@ -27,6 +27,34 @@ pub enum InternetAccess {
     Full,
 }
 
+/// How much the agent may do without asking. Policy blocks (system folders,
+/// credentials, the user's main folders) apply in every mode, and
+/// installing software or paying always asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentPermissions {
+    /// Every action that changes something asks first.
+    #[default]
+    Ask,
+    /// Creating and editing files and using sites run without asking;
+    /// deleting and terminal commands still ask.
+    AllowEdits,
+    /// Everything runs without asking, deleting and commands included.
+    AllowAll,
+}
+
+impl AgentPermissions {
+    /// Highest risk approved without asking in this mode.
+    pub fn auto_up_to(self) -> Option<buro_permissions::RiskLevel> {
+        use buro_permissions::RiskLevel;
+        match self {
+            AgentPermissions::Ask => None,
+            AgentPermissions::AllowEdits => Some(RiskLevel::Write),
+            AgentPermissions::AllowAll => Some(RiskLevel::Destructive),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -63,6 +91,8 @@ pub struct AppSettings {
     /// Local SearXNG instance (JSON enabled), e.g. `http://localhost:8888`.
     pub searxng_url: Option<String>,
     pub memory_mode: MemoryMode,
+    /// What the agent may do without asking.
+    pub agent_permissions: AgentPermissions,
     /// Share (5–100%) of each model kept on the GPU; the rest runs from RAM.
     pub model_gpu_percent: std::collections::BTreeMap<String, u8>,
 }
@@ -84,6 +114,7 @@ impl Default for AppSettings {
             internet: InternetAccess::Off,
             searxng_url: None,
             memory_mode: MemoryMode::Ask,
+            agent_permissions: AgentPermissions::Ask,
             model_gpu_percent: std::collections::BTreeMap::new(),
         }
     }
@@ -125,6 +156,19 @@ mod tests {
         assert!(!s.onboarding_completed);
         // Settings saved by 0.1.0 (no contextWindow) keep working.
         assert_eq!(s.context_window, 8192);
+    }
+
+    #[test]
+    fn permission_modes() {
+        use buro_permissions::RiskLevel;
+        let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.agent_permissions, AgentPermissions::Ask);
+        let s: AppSettings = serde_json::from_str(r#"{"agentPermissions":"allowEdits"}"#).unwrap();
+        assert_eq!(s.agent_permissions.auto_up_to(), Some(RiskLevel::Write));
+        assert_eq!(
+            AgentPermissions::AllowAll.auto_up_to(),
+            Some(RiskLevel::Destructive)
+        );
     }
 
     #[test]

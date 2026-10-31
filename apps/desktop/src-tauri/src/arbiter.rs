@@ -7,7 +7,7 @@ use crate::commands::chat::{resolve_model, strip_thinking};
 use crate::settings::AppSettings;
 use crate::state::{AppState, RuntimeModel};
 use buro_capability_router::Intent;
-use buro_core::{Capability, RuntimeKind};
+use buro_core::Capability;
 use buro_runtime::{ChatMessage, ChatRequest, ChatRole, RuntimeError};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -61,9 +61,6 @@ pub async fn arbitrate(
     installed: &[RuntimeModel],
 ) -> Option<Intent> {
     let model = resolve_model(state, Capability::Chat, settings, None, installed)?;
-    if model.runtime != RuntimeKind::Ollama {
-        return None;
-    }
     let adapter = state.adapter(model.runtime).ok()?;
     let (num_ctx, num_gpu) =
         crate::commands::chat::aux_options(state, settings, &model.model.name).await;

@@ -66,7 +66,6 @@ export function contextSegments(u: ContextUsage) {
 }
 
 function Environment() {
-  const qc = useQueryClient();
   const modelOverride = useUi((s) => s.modelOverride);
   const activeId = useUi((s) => s.activeConversationId);
   const runtimes = useQuery({ queryKey: qk.runtimes, queryFn: api.getRuntimeStatus, refetchInterval: 15_000 });
@@ -76,17 +75,7 @@ function Environment() {
     queryKey: qk.context(activeId ?? '', modelOverride),
     queryFn: () => api.getContextUsage(activeId, modelOverride),
   });
-  const start = useMutation({
-    mutationFn: () => api.startRuntime('ollama'),
-    onSettled: () => {
-      void qc.invalidateQueries({ queryKey: qk.runtimes });
-      void qc.invalidateQueries({ queryKey: ['context'] });
-    },
-  });
-  const ollama = runtimes.data?.find((r) => r.kind === 'ollama');
-  const llama = runtimes.data?.find((r) => r.kind === 'llamaCpp');
-  // Ollama when present; otherwise BURO's own engine.
-  const ownEngine = !ollama?.installed && !!llama;
+  const engine = runtimes.data?.find((r) => r.kind === 'llamaCpp');
   const gpu = hw.data?.profile.gpus.find((g) => !g.integrated) ?? hw.data?.profile.gpus[0];
 
   return (
@@ -104,33 +93,9 @@ function Environment() {
         icon="bolt"
         label="Motor"
         value={
-          ownEngine
-            ? llama?.installed
-              ? `BURO · llama.cpp${llama.running ? '' : ' (inicia ao conversar)'}`
-              : 'Instalado com o 1º modelo'
-            : ollama?.running
-              ? `Ollama ${ollama.version ?? ''}`.trim()
-              : ollama?.installed
-                ? 'Ollama parado'
-                : 'Não instalado'
+          engine?.installed ? `BURO${engine.running ? '' : ' (inicia ao conversar)'}` : 'Instalado com o 1º modelo'
         }
-        action={
-          ownEngine ? (
-            <span className={`ip-dot${llama?.running ? ' on' : ''}`} aria-hidden="true" />
-          ) : ollama && !ollama.running ? (
-            ollama.installed ? (
-              <button type="button" className="ip-link" onClick={() => start.mutate()} disabled={start.isPending}>
-                {start.isPending ? 'Iniciando…' : 'Iniciar'}
-              </button>
-            ) : (
-              <button type="button" className="ip-link" onClick={() => void api.openRuntimeDownload('ollama')}>
-                Baixar
-              </button>
-            )
-          ) : (
-            <span className={`ip-dot${ollama?.running ? ' on' : ''}`} aria-hidden="true" />
-          )
-        }
+        action={<span className={`ip-dot${engine?.running ? ' on' : ''}`} aria-hidden="true" />}
       />
       <Row
         icon="sidebar"
@@ -156,7 +121,6 @@ function Environment() {
           value={`${gpu.model.replace(/^NVIDIA |GeForce /g, '')} · ${formatMemory(gpu.vramTotal)}`}
         />
       )}
-      {start.error && <div className="error-text">{errorMessage(start.error)}</div>}
     </Section>
   );
 }

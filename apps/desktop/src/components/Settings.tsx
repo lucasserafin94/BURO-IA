@@ -347,11 +347,6 @@ function Advanced({ settings }: { settings: AppSettings }) {
   const hw = useQuery({ queryKey: qk.hardware, queryFn: () => api.getHardwareProfile(false) });
   const [msg, setMsg] = useState<string | null>(null);
 
-  const start = useMutation({
-    mutationFn: api.startRuntime,
-    onSettled: () => qc.invalidateQueries({ queryKey: qk.runtimes }),
-    onError: (e) => setMsg(errorMessage(e)),
-  });
   const redetect = useMutation({
     mutationFn: () => api.getHardwareProfile(true),
     onSuccess: (h) => qc.setQueryData(qk.hardware, h),
@@ -370,37 +365,19 @@ function Advanced({ settings }: { settings: AppSettings }) {
     <div className="settings-body">
       <h2>Avançado</h2>
       {msg && <div className="notice-card">{msg}</div>}
-      <h3 className="sub">Motores de IA</h3>
+      <h3 className="sub">Motor de IA</h3>
       {runtimes.data?.map((r) => (
         <div key={r.kind} className="installed-row">
           <div>
-            <div className="model-name">{r.kind === 'ollama' ? 'Ollama' : 'Motor do BURO (llama.cpp)'}</div>
+            <div className="model-name">Motor do BURO (llama.cpp, embutido)</div>
             <div className="model-desc">
-              {r.kind === 'llamaCpp'
-                ? r.running
-                  ? `Em execução · ${r.version ?? ''} · ${r.endpoint}`
-                  : r.installed
-                    ? `Instalado · ${r.version ?? ''} · inicia com a primeira mensagem`
-                    : 'Instalado junto com o primeiro modelo, quando o Ollama não estiver presente'
-                : `${
-                    r.running
-                      ? `Em execução${r.version ? ` · v${r.version}` : ''}`
-                      : r.installed
-                        ? 'Instalado, parado'
-                        : 'Não encontrado'
-                  } · ${r.endpoint}`}
+              {r.running
+                ? `Em execução · ${r.version ?? ''} · ${r.endpoint}`
+                : r.installed
+                  ? `Instalado · ${r.version ?? ''} · inicia com a primeira mensagem`
+                  : 'Instalado junto com o primeiro modelo'}
             </div>
           </div>
-          {r.kind === 'ollama' && !r.running && r.installed && (
-            <button type="button" className="ghost-btn small" onClick={() => start.mutate('ollama')}>
-              Iniciar
-            </button>
-          )}
-          {r.kind === 'ollama' && !r.installed && (
-            <button type="button" className="ghost-btn small" onClick={() => void api.openRuntimeDownload(r.kind)}>
-              Baixar
-            </button>
-          )}
         </div>
       ))}
 

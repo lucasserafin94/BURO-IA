@@ -1,13 +1,11 @@
 use crate::error::{CmdResult, CommandError};
 use crate::settings::AppSettings;
 use crate::state::AppState;
-use buro_core::RuntimeKind;
 use buro_hardware::{HardwareProfile, MachineTier};
 use buro_model_registry::CatalogOrigin;
 use buro_runtime::RuntimeStatus;
 use serde::Serialize;
 use tauri::State;
-use tauri_plugin_opener::OpenerExt;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,43 +26,12 @@ pub async fn get_hardware_profile(
     })
 }
 
+/// BURO's own chat engine: installed or not, running a model or idle.
 #[tauri::command]
 pub async fn get_runtime_status(state: State<'_, AppState>) -> CmdResult<Vec<RuntimeStatus>> {
-    let (a, b) = tokio::join!(state.ollama_status(), state.llamacpp_status());
-    Ok(vec![a, b])
-}
-
-impl AppState {
-    async fn ollama_status(&self) -> RuntimeStatus {
-        buro_runtime::RuntimeAdapter::detect(self.ollama.as_ref()).await
-    }
-    async fn llamacpp_status(&self) -> RuntimeStatus {
-        buro_runtime::RuntimeAdapter::detect(self.llamacpp.as_ref()).await
-    }
-}
-
-#[tauri::command]
-pub async fn start_runtime(
-    state: State<'_, AppState>,
-    kind: RuntimeKind,
-) -> CmdResult<RuntimeStatus> {
-    let adapter = state.adapter(kind)?;
-    adapter.start().await?;
-    Ok(adapter.detect().await)
-}
-
-/// Opens the runtime's official download page in the system browser. The
-/// URL comes from the adapter, never from the frontend.
-#[tauri::command]
-pub async fn open_runtime_download(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    kind: RuntimeKind,
-) -> CmdResult<()> {
-    let url = state.adapter(kind)?.install_url();
-    app.opener()
-        .open_url(url, None::<&str>)
-        .map_err(|e| CommandError::internal(e.to_string()))
+    Ok(vec![
+        buro_runtime::RuntimeAdapter::detect(state.llamacpp.as_ref()).await,
+    ])
 }
 
 #[derive(Serialize)]
@@ -95,7 +62,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
         data_dir: state.paths.data_dir.display().to_string(),
         log_dir: state.paths.log_dir.display().to_string(),
         db_path: state.paths.db_path.display().to_string(),
-        models_dir: AppState::ollama_models_dir().display().to_string(),
+        models_dir: state.llamacpp.root().join("models").display().to_string(),
         registry_version: reg.version(),
         registry_updated_at: reg.updated_at().to_string(),
         registry_origin: reg.origin(),

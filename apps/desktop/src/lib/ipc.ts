@@ -48,10 +48,6 @@ export const api = {
   // system
   getHardwareProfile: (refresh = false) => invoke<HardwareView>('get_hardware_profile', { refresh }),
   getRuntimeStatus: () => invoke<RuntimeStatus[]>('get_runtime_status'),
-  startRuntime: (kind: RuntimeKind) => invoke<RuntimeStatus>('start_runtime', { kind }),
-  openRuntimeDownload: (kind: RuntimeKind) => invoke<null>('open_runtime_download', { kind }),
-  /** Windows only: downloads, verifies and silently installs Ollama. */
-  installRuntime: () => invoke<RuntimeStatus>('install_runtime'),
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
   updateRegistry: () => invoke<boolean>('update_registry'),
   getSettings: () => invoke<AppSettings>('get_settings'),

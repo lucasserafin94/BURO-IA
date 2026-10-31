@@ -7,7 +7,7 @@ use buro_image::SdCppEngine;
 use buro_llama::LlamaEngine;
 use buro_model_manager::DownloadManager;
 use buro_model_registry::ModelRegistry;
-use buro_runtime::{InstalledModel, OllamaAdapter, RuntimeAdapter};
+use buro_runtime::{InstalledModel, RuntimeAdapter};
 use buro_speech::WhisperEngine;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -30,8 +30,8 @@ pub struct AppState {
     pub image: Arc<SdCppEngine>,
     /// Speech-to-text engine (whisper.cpp).
     pub speech: Arc<WhisperEngine>,
-    pub ollama: Arc<OllamaAdapter>,
-    /// BURO's own chat engine (llama.cpp), used when Ollama is absent.
+    /// BURO's own chat engine (llama.cpp): the only chat runtime. It is
+    /// installed with the first model and runs as a hidden child process.
     pub llamacpp: Arc<LlamaEngine>,
     pub downloads: DownloadManager,
     /// Cancellation tokens of in-flight generations, by conversation id.
@@ -92,12 +92,6 @@ fn default_permissions() -> buro_permissions::PermissionsEngine {
     p
 }
 
-///  behaves as if Ollama were not installed
-/// (tests of the first run on machines that have it).
-pub fn ollama_disabled() -> bool {
-    std::env::var("BURO_CHAT_RUNTIME").ok().as_deref() == Some("llamacpp")
-}
-
 impl AppState {
     pub fn new(
         paths: AppPaths,
@@ -131,7 +125,6 @@ impl AppState {
             store: Mutex::new(store),
             hardware: RwLock::new(hardware),
             registry,
-            ollama: Arc::new(OllamaAdapter::from_env()),
             llamacpp,
             downloads: DownloadManager::new(),
             generations: Mutex::new(HashMap::new()),
@@ -167,41 +160,14 @@ impl AppState {
         Ok(())
     }
 
-    /// Text runtime adapter. Image runtimes are not `RuntimeAdapter`s.
+    /// Text runtime adapter. BURO runs chat only on its own engine; image
+    /// and speech engines are not `RuntimeAdapter`s.
     pub fn adapter(&self, kind: RuntimeKind) -> CmdResult<Arc<dyn RuntimeAdapter>> {
         match kind {
-            RuntimeKind::Ollama => Ok(self.ollama.clone()),
             RuntimeKind::LlamaCpp => Ok(self.llamacpp.clone()),
-            RuntimeKind::SdCpp | RuntimeKind::WhisperCpp => Err(CommandError::new(
-                "unsupported",
-                "Operação não disponível para este motor.",
-            )),
-        }
-    }
-
-    /// Runtime that runs chat models: Ollama when it is installed (it may
-    /// already hold the user's models), otherwise BURO's own llama.cpp
-    /// engine. `BURO_CHAT_RUNTIME=llamacpp|ollama` forces one.
-    pub async fn chat_runtime(&self) -> RuntimeKind {
-        if ollama_disabled() {
-            return RuntimeKind::LlamaCpp;
-        }
-        if std::env::var("BURO_CHAT_RUNTIME").ok().as_deref() == Some("ollama") {
-            return RuntimeKind::Ollama;
-        }
-        if self.ollama.detect().await.installed {
-            RuntimeKind::Ollama
-        } else {
-            RuntimeKind::LlamaCpp
-        }
-    }
-
-    /// Text runtime serving an installed model, from its name.
-    pub fn text_adapter_for(&self, name: &str) -> Arc<dyn RuntimeAdapter> {
-        if buro_llama::parse_ref(name).is_some() {
-            self.llamacpp.clone()
-        } else {
-            self.ollama.clone()
+            RuntimeKind::Ollama | RuntimeKind::SdCpp | RuntimeKind::WhisperCpp => Err(
+                CommandError::new("unsupported", "Operação não disponível para este motor."),
+            ),
         }
     }
 
@@ -235,18 +201,6 @@ impl AppState {
         Ok(profile)
     }
 
-    /// Directory where Ollama stores model blobs.
-    pub fn ollama_models_dir() -> PathBuf {
-        if let Some(dir) = std::env::var_os("OLLAMA_MODELS").filter(|d| !d.is_empty()) {
-            return PathBuf::from(dir);
-        }
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join(".ollama").join("models")
-    }
-
     /// Free bytes on the volume holding `path`.
     pub async fn free_disk_at(&self, path: &std::path::Path) -> Option<u64> {
         let profile = self.hardware(false).await.ok()?;
@@ -256,41 +210,20 @@ impl AppState {
     }
 
     pub async fn free_disk_for_models(&self) -> Option<u64> {
-        if self.chat_runtime().await == RuntimeKind::LlamaCpp {
-            return self.free_disk_at(self.llamacpp.root()).await;
-        }
-        let profile = self.hardware(false).await.ok()?;
-        let dir = Self::ollama_models_dir();
-        profile
-            .storage_for_path(&dir.to_string_lossy())
-            .map(|s| s.available)
+        self.free_disk_at(self.llamacpp.root()).await
     }
 
-    /// Lists models from every runtime that is currently reachable.
+    /// Installed models: chat models of BURO's engine (usable once the
+    /// engine is installed), then image and speech models.
     pub async fn installed_models(&self) -> Vec<RuntimeModel> {
         let mut out = Vec::new();
-        for (kind, adapter) in [
-            (
-                RuntimeKind::Ollama,
-                self.ollama.clone() as Arc<dyn RuntimeAdapter>,
-            ),
-            (
-                RuntimeKind::LlamaCpp,
-                self.llamacpp.clone() as Arc<dyn RuntimeAdapter>,
-            ),
-        ] {
-            if kind == RuntimeKind::Ollama && ollama_disabled() {
-                continue;
-            }
-            if !adapter.health_check().await {
-                continue;
-            }
-            match adapter.list_models().await {
+        if self.llamacpp.runtime_installed() {
+            match self.llamacpp.list_models().await {
                 Ok(models) => out.extend(models.into_iter().map(|model| RuntimeModel {
-                    runtime: kind,
+                    runtime: RuntimeKind::LlamaCpp,
                     model,
                 })),
-                Err(e) => tracing::warn!(runtime = %kind, error = %e, "listing models failed"),
+                Err(e) => tracing::warn!(error = %e, "listing chat models failed"),
             }
         }
         out.extend(self.installed_image_models());

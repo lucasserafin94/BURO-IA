@@ -1,9 +1,7 @@
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use buro_core::{Capability, RuntimeKind};
-use buro_model_manager::{
-    DownloadRequest, DownloadState, DownloadStatus, Puller, RuntimePuller, UpdateSink,
-};
+use buro_model_manager::{DownloadRequest, DownloadState, DownloadStatus, Puller, UpdateSink};
 use buro_model_registry::{ModelDescriptor, TrustLevel};
 use buro_recommendation::{recommend, top_pick, Preferences, Recommendation, RecommendationInput};
 use buro_runtime::LoadedModel;
@@ -105,7 +103,6 @@ pub async fn recommendations_for(
         .into_iter()
         .map(|m| m.model.name)
         .collect();
-    let text_runtime = state.chat_runtime().await;
     let reg = state
         .registry
         .read()
@@ -117,7 +114,7 @@ pub async fn recommendations_for(
         installed: &installed,
         free_disk,
         available_runtimes: None,
-        text_runtime: Some(text_runtime),
+        text_runtime: Some(RuntimeKind::LlamaCpp),
         preferences: Preferences::default(),
     });
     let top_id = top_pick(&recs).map(|r| r.model_id.clone());
@@ -130,7 +127,11 @@ pub async fn recommendations_for(
     };
     let mut top = None;
     let mut others = Vec::new();
-    for r in recs {
+    // Models BURO's engine cannot run (no GGUF in the catalog) are not offered.
+    for r in recs.into_iter().filter(|r| {
+        !r.reasons
+            .contains(&buro_recommendation::ReasonCode::RuntimeUnavailable)
+    }) {
         if Some(&r.model_id) == top_id.as_ref() && top.is_none() {
             top = to_entry(r);
         } else if let Some(e) = to_entry(r) {
@@ -155,8 +156,8 @@ pub async fn start_model_download(
     start_download(&app, &state, model_ref, model_id).await
 }
 
-/// Queues the installation of one model reference (Ollama tag,
-/// `llamacpp:<model>/<variant>` or `sdcpp:<model>/<variant>`). Progress is broadcast as `buro://download`;
+/// Queues the installation of one model reference
+/// (`llamacpp:<model>/<variant>`, `sdcpp:…` or `whisper:…`). Progress is broadcast as `buro://download`;
 /// when an image model completes, waiting image requests are resumed.
 pub async fn start_download(
     app: &AppHandle,
@@ -286,35 +287,11 @@ pub async fn start_download(
             state.free_disk_at(&state.paths.data_dir).await,
         )
     } else {
-        let ollama = state.ollama.clone();
-        if !buro_runtime::RuntimeAdapter::health_check(ollama.as_ref()).await {
-            buro_runtime::RuntimeAdapter::start(ollama.as_ref()).await?;
-        }
-        // Prefer the authoritative size from the registry manifest; fall
-        // back to the catalog estimate when offline.
-        let catalog_size = {
-            let reg = state
-                .registry
-                .read()
-                .map_err(|_| CommandError::internal("registry lock"))?;
-            reg.match_ollama(&model_ref).map(|(_, v)| v.download_size)
-        };
-        let size_hint = match ollama.remote_model_size(&model_ref).await {
-            Ok(Some(s)) => Some(s),
-            Ok(None) => catalog_size,
-            Err(buro_runtime::RuntimeError::ModelNotFound(_)) => {
-                return Err(CommandError::new(
-                    "model_not_found",
-                    format!("O modelo {model_ref} não existe no registro do Ollama."),
-                ));
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "manifest size lookup failed; using catalog estimate");
-                catalog_size
-            }
-        };
-        let puller: Arc<dyn Puller> = Arc::new(RuntimePuller(ollama));
-        (puller, size_hint, state.free_disk_for_models().await)
+        // Chat models run only on BURO's engine (`llamacpp:` references).
+        return Err(CommandError::new(
+            "unsupported",
+            format!("O modelo {model_ref} não está disponível para o motor de IA do BURO."),
+        ));
     };
 
     let sink_app = app.clone();
@@ -401,14 +378,10 @@ pub async fn delete_model(
     Ok(())
 }
 
-/// Models in memory in every chat runtime (Ollama and BURO's engine).
+/// Chat model in memory (BURO's engine runs one at a time).
 pub async fn loaded_text_models(state: &AppState) -> Vec<LoadedModel> {
     use buro_runtime::RuntimeAdapter;
-    let mut out = state.llamacpp.loaded_models().await.unwrap_or_default();
-    if !crate::state::ollama_disabled() && state.ollama.health_check().await {
-        out.extend(state.ollama.loaded_models().await.unwrap_or_default());
-    }
-    out
+    state.llamacpp.loaded_models().await.unwrap_or_default()
 }
 
 #[tauri::command]
@@ -418,5 +391,5 @@ pub async fn get_loaded_models(state: State<'_, AppState>) -> CmdResult<Vec<Load
 
 #[tauri::command]
 pub async fn unload_model(state: State<'_, AppState>, name: String) -> CmdResult<()> {
-    Ok(state.text_adapter_for(&name).unload_model(&name).await?)
+    Ok(buro_runtime::RuntimeAdapter::unload_model(state.llamacpp.as_ref(), &name).await?)
 }

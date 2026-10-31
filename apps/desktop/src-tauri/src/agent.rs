@@ -171,8 +171,7 @@ fn system_prompt(home: &std::path::Path, internet: InternetAccess) -> String {
     )
 }
 
-/// An installed chat model (Ollama or BURO's engine) that supports function
-/// calling: the one the chat would use when it can, otherwise the best
+/// An installed chat model that supports function calling: the one the chat would use when it can, otherwise the best
 /// other one.
 pub async fn pick_tools_model(
     state: &AppState,
@@ -182,12 +181,12 @@ pub async fn pick_tools_model(
 ) -> Option<RuntimeModel> {
     let text: Vec<RuntimeModel> = installed
         .iter()
-        .filter(|m| matches!(m.runtime, RuntimeKind::Ollama | RuntimeKind::LlamaCpp))
+        .filter(|m| m.runtime == RuntimeKind::LlamaCpp)
         .cloned()
         .collect();
     let has_tools = |name: String| async move {
         state
-            .text_adapter_for(&name)
+            .llamacpp
             .model_capabilities(&name)
             .await
             .map(|c| c.iter().any(|x| x == "tools"))
@@ -301,7 +300,7 @@ pub async fn run(
         use_trash: true,
         artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
         vision: state
-            .text_adapter_for(&chosen.model.name)
+            .llamacpp
             .model_capabilities(&chosen.model.name)
             .await
             .map(|c| c.iter().any(|x| x == "vision"))
@@ -366,7 +365,7 @@ pub async fn run(
     };
     crate::memory::keep_only(state, &chosen.model.name).await;
     let llm = RuntimeLlm {
-        adapter: state.text_adapter_for(&chosen.model.name),
+        adapter: state.llamacpp.clone(),
         model: chosen.model.name.clone(),
         num_ctx,
         num_gpu,

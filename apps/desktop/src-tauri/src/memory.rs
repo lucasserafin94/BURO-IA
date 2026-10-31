@@ -1,8 +1,8 @@
 //! Memory connector: how a chat model is split between GPU memory (fast)
 //! and system RAM (slower). BURO measures what fits, asks before spilling
 //! into RAM (unless told not to), and applies the chosen split through the
-//! runtime's GPU-layer control (`num_gpu` in Ollama, `-ngl` in llama.cpp).
-//! Several GPUs are pooled by the runtime; BURO budgets their combined VRAM.
+//! engine's GPU-layer control (`-ngl` of llama.cpp). Without a chosen
+//! split, llama.cpp's `--fit` places as many layers as the free VRAM holds.
 
 use crate::commands::chat::ChatEvent;
 use crate::error::{CmdResult, CommandError};
@@ -10,13 +10,17 @@ use crate::settings::MemoryMode;
 use crate::state::{AppState, RuntimeModel};
 use buro_conversations::{Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
-use buro_runtime::RuntimeAdapter;
+use buro_runtime::{LoadedModel, RuntimeAdapter};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
 pub const MEMORY_CAPABILITY: &str = "MEMORY_SPLIT";
 /// VRAM kept free for the desktop and the runtime's own buffers.
 const VRAM_HEADROOM: f64 = 0.92;
+/// Kept free on top of the VRAM the driver reports free right now.
+const LIVE_VRAM_RESERVE: u64 = 512 * 1024 * 1024;
+/// Context length the catalog's `memoryRequired` estimates assume.
+const CATALOG_CONTEXT: u32 = 4096;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,11 +73,15 @@ fn vram_budget(state: &AppState) -> u64 {
         .unwrap_or(0)
 }
 
-/// Estimated memory to run a model: catalog estimate, else size + 20%.
-/// llama.cpp allocates the KV cache for the whole context window up front,
-/// so there the window is budgeted too (a 32k window can need more than the
-/// weights).
-async fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
+/// Estimated memory to run a model at `num_ctx`: catalog estimate (else
+/// size + 20%) plus the KV cache of the context beyond what the estimate
+/// already covers. llama.cpp allocates the whole window up front.
+fn needed_bytes(
+    state: &AppState,
+    model: &RuntimeModel,
+    kv_per_token: Option<u64>,
+    num_ctx: u32,
+) -> u64 {
     let base = state
         .registry
         .read()
@@ -83,51 +91,50 @@ async fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
                 .map(|(_, v)| v.memory_required)
         })
         .unwrap_or(model.model.size / 10 * 12);
-    if model.runtime != RuntimeKind::LlamaCpp {
-        return base;
-    }
-    let kv = state
-        .llamacpp
-        .kv_bytes_per_token(&model.model.name)
-        .await
-        .ok()
-        .flatten();
-    let ctx = state.settings().ok().map(|s| {
-        crate::commands::chat::effective_context(&s, state.model_max_context(&model.model.name))
-    });
-    match (kv, ctx) {
-        (Some(kv), Some(ctx)) => base.max(model.model.size + kv * u64::from(ctx)),
-        _ => base,
-    }
+    base + context_bytes(kv_per_token, num_ctx)
 }
 
-/// Unloads the other chat models (in either runtime) before `model`
-/// answers, so the active model has the whole GPU. Two chat models kept
-/// loaded together (e.g. a vision model and the chat model) left a 27B
-/// model sharing the VRAM and answering several times slower.
+/// KV cache for the tokens of `num_ctx` beyond [`CATALOG_CONTEXT`].
+pub fn context_bytes(kv_per_token: Option<u64>, num_ctx: u32) -> u64 {
+    kv_per_token.unwrap_or(0) * u64::from(num_ctx.saturating_sub(CATALOG_CONTEXT))
+}
+
+/// VRAM `model` can use right now: what the drivers report free plus what
+/// the loaded model holds (it is replaced before the answer), capped by the
+/// static budget. `None` without a live counter (only NVIDIA reports one).
+pub fn live_vram_budget(
+    static_budget: u64,
+    live: &[buro_hardware::GpuMemory],
+    loaded: &[LoadedModel],
+) -> Option<u64> {
+    if live.is_empty() {
+        return None;
+    }
+    let free: u64 = live.iter().map(|g| g.free).sum();
+    let held: u64 = loaded.iter().map(|m| m.size_vram).sum();
+    Some(
+        (free + held)
+            .saturating_sub(LIVE_VRAM_RESERVE)
+            .min(static_budget),
+    )
+}
+
+/// RAM free for a model: available now plus what loaded models hold there.
+pub fn ram_free(ram_available: u64, loaded: &[LoadedModel]) -> u64 {
+    ram_available
+        + loaded
+            .iter()
+            .map(|m| m.size.saturating_sub(m.size_vram))
+            .sum::<u64>()
+}
+
+/// Stops the engine's server when it holds another model, so the active
+/// model has the whole GPU (the engine runs one model at a time).
 pub async fn keep_only(state: &AppState, model: &str) {
     if let Some((active, _)) = state.llamacpp.active_model().await {
         if active != model {
             state.llamacpp.stop_server().await;
             tracing::info!(unloaded = %active, active = %model, "freed GPU for the active model");
-        }
-    }
-    if crate::state::ollama_disabled() || !state.ollama.health_check().await {
-        return;
-    }
-    let Ok(loaded) = state.ollama.loaded_models().await else {
-        return;
-    };
-    let target = buro_model_registry::normalize_ollama_ref(model);
-    for m in loaded
-        .iter()
-        .filter(|m| buro_model_registry::normalize_ollama_ref(&m.name) != target)
-    {
-        match state.ollama.unload_model(&m.name).await {
-            Ok(()) => {
-                tracing::info!(unloaded = %m.name, active = %model, "freed GPU for the active model")
-            }
-            Err(e) => tracing::warn!(model = %m.name, error = %e, "unload failed"),
         }
     }
 }
@@ -155,18 +162,15 @@ pub async fn gpu_layers_for(state: &AppState, name: &str) -> Option<u32> {
         .model_gpu_percent
         .get(name)
         .copied()?;
-    let layers = state
-        .text_adapter_for(name)
-        .layer_count(name)
-        .await
-        .ok()
-        .flatten()?;
+    let layers = state.llamacpp.layer_count(name).await.ok().flatten()?;
     Some(layers_for(pct, layers))
 }
 
 pub enum Decision {
     /// Run with this many GPU layers (`None` = runtime default).
     Run(Option<u32>),
+    /// Run, telling the user first why it will be slower.
+    RunWithNotice(Option<u32>, String),
     /// Ask the user first (card posted, request parked).
     Asked(Box<Message>),
     /// GPU-only mode and the model does not fit.
@@ -180,24 +184,62 @@ pub async fn decide(
     conversation_id: &str,
     user_message: &Message,
 ) -> CmdResult<Decision> {
-    if !matches!(model.runtime, RuntimeKind::Ollama | RuntimeKind::LlamaCpp) {
+    if model.runtime != RuntimeKind::LlamaCpp {
         return Ok(Decision::Run(None));
     }
     let settings = state.settings()?;
-    let layers = state
-        .adapter(model.runtime)?
-        .layer_count(&model.model.name)
-        .await
-        .ok()
-        .flatten();
-    if let Some(pct) = settings.model_gpu_percent.get(&model.model.name).copied() {
+    let name = &model.model.name;
+    let layers = state.llamacpp.layer_count(name).await.ok().flatten();
+    if let Some(pct) = settings.model_gpu_percent.get(name).copied() {
         return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
     }
-    let budget = vram_budget(state);
-    let needed = needed_bytes(state, model).await;
+    let num_ctx =
+        crate::commands::chat::effective_context(&settings, state.model_max_context(name));
+    let kv = state.llamacpp.kv_bytes_per_token(name).await.ok().flatten();
+    let needed = needed_bytes(state, model, kv, num_ctx);
+    let loaded = state.llamacpp.loaded_models().await.unwrap_or_default();
+    let already_loaded = loaded.iter().any(|m| &m.name == name);
+    let static_budget = vram_budget(state);
+    let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
+        .await
+        .unwrap_or_default();
+    let budget = live_vram_budget(static_budget, &live, &loaded).unwrap_or(static_budget);
+
+    let free_ram = ram_free(buro_hardware::live_ram().1, &loaded);
+    if !already_loaded && needed.saturating_sub(budget) > free_ram {
+        return Ok(Decision::Refused(format!(
+            "O modelo precisa de cerca de {:.1} GB com o contexto de {} mil tokens, mas agora há \
+             {:.1} GB livres na placa de vídeo e {:.1} GB na memória RAM. Feche programas pesados, \
+             diminua o contexto em Configurações → Avançado ou escolha um modelo menor.",
+            needed as f64 / 1e9,
+            num_ctx / 1024,
+            budget as f64 / 1e9,
+            free_ram as f64 / 1e9
+        )));
+    }
+
     let fit = fitting_percent(needed, budget);
-    if budget == 0 || fit >= 100 {
+    // No GPU at all: the model runs on the CPU, nothing to ask.
+    if static_budget == 0 || fit >= 100 {
         return Ok(Decision::Run(None));
+    }
+    // Fits when the GPU is idle: other programs are using it right now.
+    // Not a reason to save a permanent split; llama.cpp fits what it can
+    // and the user is told why it is slower.
+    if fitting_percent(needed, static_budget) >= 100 {
+        let busy = format!(
+            "A placa de vídeo está com cerca de {:.1} GB ocupados por outros programas, então parte \
+             do modelo vai para a memória RAM e as respostas ficam mais lentas. Feche jogos ou \
+             programas pesados para voltar à velocidade normal.",
+            static_budget.saturating_sub(budget) as f64 / 1e9
+        );
+        return Ok(match settings.memory_mode {
+            MemoryMode::GpuOnly => Decision::Refused(format!(
+                "{busy} (O modo \"só placa de vídeo\" está ligado, por isso o pedido não foi feito.)"
+            )),
+            _ if already_loaded => Decision::Run(None),
+            _ => Decision::RunWithNotice(None, busy),
+        });
     }
     match settings.memory_mode {
         MemoryMode::AllowRam => Ok(Decision::Run(None)),
@@ -312,7 +354,7 @@ pub async fn set_model_gpu_split(
     // Apply now if loaded: unload, then load with the new split.
     let loaded = crate::commands::models::loaded_text_models(&state).await;
     if loaded.iter().any(|m| m.name == model) {
-        let adapter = state.text_adapter_for(&model);
+        let adapter = state.llamacpp.clone();
         adapter.unload_model(&model).await?;
         let num_gpu = match percent {
             Some(p) => adapter.layer_count(&model).await?.map(|l| layers_for(p, l)),
@@ -481,5 +523,52 @@ mod tests {
         assert_eq!(layers_for(73, 49), 36);
         assert_eq!(layers_for(100, 49), 49);
         assert_eq!(layers_for(5, 10), 1);
+    }
+
+    const GB: u64 = 1_000_000_000;
+
+    fn loaded(size: u64, size_vram: u64) -> LoadedModel {
+        LoadedModel {
+            name: "m".into(),
+            size,
+            size_vram,
+            expires_at: None,
+        }
+    }
+
+    #[test]
+    fn context_beyond_the_catalog_estimate_is_added() {
+        assert_eq!(context_bytes(Some(100), 4096), 0);
+        assert_eq!(context_bytes(Some(100), 2048), 0);
+        assert_eq!(context_bytes(Some(100), 8192), 409_600);
+        assert_eq!(context_bytes(None, 32_768), 0);
+    }
+
+    #[test]
+    fn live_budget_counts_free_and_reclaimable_vram() {
+        let gpu = |free| buro_hardware::GpuMemory {
+            name: "g".into(),
+            total: 24 * GB,
+            free,
+        };
+        assert_eq!(live_vram_budget(22 * GB, &[], &[]), None);
+        assert_eq!(
+            live_vram_budget(22 * GB, &[gpu(14 * GB)], &[]),
+            Some(14 * GB - LIVE_VRAM_RESERVE)
+        );
+        assert_eq!(
+            live_vram_budget(22 * GB, &[gpu(4 * GB)], &[loaded(12 * GB, 10 * GB)]),
+            Some(14 * GB - LIVE_VRAM_RESERVE)
+        );
+        assert_eq!(
+            live_vram_budget(22 * GB, &[gpu(24 * GB)], &[]),
+            Some(22 * GB)
+        );
+    }
+
+    #[test]
+    fn ram_held_by_loaded_models_is_free_for_the_next() {
+        assert_eq!(ram_free(8 * GB, &[loaded(12 * GB, 10 * GB)]), 10 * GB);
+        assert_eq!(ram_free(8 * GB, &[]), 8 * GB);
     }
 }

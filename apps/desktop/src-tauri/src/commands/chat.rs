@@ -348,8 +348,8 @@ pub fn select_model(
         .cloned()
 }
 
-/// Hardware fit score of every catalog model, keyed by its Ollama tag and
-/// its install reference (`llamacpp:…` for BURO's engine).
+/// Hardware fit score of every catalog model, keyed by its install
+/// reference (`llamacpp:<model>/<variant>`).
 fn fit_scores(state: &AppState, installed: &[RuntimeModel]) -> HashMap<String, f64> {
     match (state.cached_hardware(), state.registry.read()) {
         (Some(hw), Ok(reg)) => {
@@ -361,7 +361,7 @@ fn fit_scores(state: &AppState, installed: &[RuntimeModel]) -> HashMap<String, f
                 installed: &names,
                 free_disk: None,
                 available_runtimes: None,
-                text_runtime: None,
+                text_runtime: Some(RuntimeKind::LlamaCpp),
                 preferences: Preferences::default(),
             })
             .into_iter()
@@ -373,10 +373,7 @@ fn fit_scores(state: &AppState, installed: &[RuntimeModel]) -> HashMap<String, f
                         .find(|v| v.id == r.variant_id)
                         .and_then(|v| v.llamacpp_ref(&m.id))
                 });
-                r.ollama_ref
-                    .into_iter()
-                    .chain(llama)
-                    .map(move |k| (normalize_ollama_ref(&k), score))
+                llama.map(move |k| (normalize_ollama_ref(&k), score))
             })
             .collect()
         }
@@ -522,7 +519,7 @@ async fn offer_install(
         other => capability_label(other),
     };
     // Without any chat model nothing can answer, so the first one is
-    // installed right away (with BURO's engine when Ollama is absent).
+    // installed right away (with BURO's engine the first time).
     let top = if settings.auto_install || capability == Capability::Chat {
         crate::commands::models::recommendations_for(state, capability)
             .await
@@ -694,19 +691,7 @@ pub async fn orchestrate(
 
     // 2. Route.
     let settings = state.settings()?;
-    let mut installed = state.installed_models().await;
-    if installed.is_empty()
-        && !crate::state::ollama_disabled()
-        && !buro_runtime::RuntimeAdapter::health_check(state.ollama.as_ref()).await
-    {
-        // Lazy start: the runtime only runs when it is needed.
-        if buro_runtime::RuntimeAdapter::start(state.ollama.as_ref())
-            .await
-            .is_ok()
-        {
-            installed = state.installed_models().await;
-        }
-    }
+    let installed = state.installed_models().await;
     let mut available = state.available_capabilities(&installed);
     let internet_on = settings.internet != crate::settings::InternetAccess::Off;
     if internet_on {
@@ -971,9 +956,7 @@ pub async fn orchestrate(
         let Some(chosen) =
             crate::agent::pick_tools_model(state, &settings, model.as_deref(), &installed).await
         else {
-            let has_text_model = installed
-                .iter()
-                .any(|m| matches!(m.runtime, RuntimeKind::Ollama | RuntimeKind::LlamaCpp));
+            let has_text_model = installed.iter().any(|m| m.runtime == RuntimeKind::LlamaCpp);
             let notice = offer_install(
                 app,
                 state,
@@ -1471,6 +1454,16 @@ async fn memory_gate(
 ) -> CmdResult<Option<Option<u32>>> {
     match crate::memory::decide(state, chosen, conversation_id, user_message).await? {
         crate::memory::Decision::Run(n) => Ok(Some(n)),
+        crate::memory::Decision::RunWithNotice(n, reason) => {
+            let m = state.store()?.add_message(
+                conversation_id,
+                Role::Notice,
+                &reason,
+                MessageStatus::Complete,
+            )?;
+            send(ChatEvent::Notice { message: m });
+            Ok(Some(n))
+        }
         crate::memory::Decision::Asked(notice) => {
             send(ChatEvent::Notice { message: *notice });
             Ok(None)

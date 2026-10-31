@@ -13,7 +13,6 @@ mod image;
 mod longtext;
 mod memory;
 mod resume;
-mod runtime_install;
 mod secrets;
 mod settings;
 mod skills;
@@ -102,9 +101,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::system::get_hardware_profile,
             commands::system::get_runtime_status,
-            commands::system::start_runtime,
-            commands::system::open_runtime_download,
-            runtime_install::install_runtime,
             commands::system::get_app_info,
             commands::system::update_registry,
             commands::system::get_settings,
@@ -183,12 +179,10 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
-            // Stop only runtimes BURO itself started; keep the app light.
+            // Stop the chat engine (llama-server) with the app.
             if let Some(state) = handle.try_state::<AppState>() {
-                let ollama = state.ollama.clone();
                 let llamacpp = state.llamacpp.clone();
                 tauri::async_runtime::block_on(async move {
-                    let _ = buro_runtime::RuntimeAdapter::stop(ollama.as_ref()).await;
                     llamacpp.stop_server().await;
                 });
             }

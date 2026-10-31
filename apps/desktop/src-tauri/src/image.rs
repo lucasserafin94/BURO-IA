@@ -15,7 +15,9 @@ use buro_image::{select_asset, GenerateRequest, ImageBackend, ReleaseAsset, SdCp
 use buro_model_manager::Puller;
 use buro_model_registry::{ModelRegistry, SdCppRef, SD_CPP_REF_PREFIX};
 use buro_recommendation::{recommend, Preferences, RecommendationInput};
-use buro_runtime::{ChatMessage, ChatRequest, ChatRole, PullProgress, RuntimeError, RuntimeResult};
+use buro_runtime::{
+    ChatMessage, ChatRequest, ChatRole, PullProgress, RuntimeAdapter, RuntimeError, RuntimeResult,
+};
 use serde::Serialize;
 use serde_json::json;
 use std::sync::{Arc, RwLock};
@@ -355,7 +357,7 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
     }
     let mut freed = Vec::new();
     for m in loaded.iter().filter(|m| m.size_vram > 0) {
-        match state.text_adapter_for(&m.name).unload_model(&m.name).await {
+        match state.llamacpp.unload_model(&m.name).await {
             Ok(()) => freed.push(m.name.clone()),
             Err(e) => tracing::warn!(model = %m.name, error = %e, "unload failed"),
         }
@@ -381,7 +383,7 @@ async fn restore_models(state: &AppState, freed: &[String]) {
     }
     let mut plan = Vec::new();
     for name in freed {
-        let adapter = state.text_adapter_for(name);
+        let adapter = state.llamacpp.clone();
         let num_ctx = state
             .settings()
             .ok()

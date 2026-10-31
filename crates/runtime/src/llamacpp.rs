@@ -267,6 +267,43 @@ async fn read_sse(
     }
 }
 
+/// Chat templates such as Gemma's accept system text only first and need
+/// user/assistant turns to alternate; anything else makes llama-server
+/// answer 400 ("Unable to generate parser for this template"). Later
+/// system messages (web results, notes) are folded into the next user
+/// turn, and consecutive turns of the same role are joined.
+pub fn normalize_turns(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    let mut pending_context: Vec<&str> = Vec::new();
+    for m in messages {
+        match m.role {
+            ChatRole::System if out.is_empty() => out.push(m.clone()),
+            ChatRole::System => pending_context.push(&m.content),
+            role => {
+                let mut content = m.content.clone();
+                if role == ChatRole::User && !pending_context.is_empty() {
+                    content = format!("{}\n\n{content}", pending_context.join("\n\n"));
+                    pending_context.clear();
+                }
+                match out.last_mut() {
+                    Some(last) if last.role == role => {
+                        last.content.push_str("\n\n");
+                        last.content.push_str(&content);
+                    }
+                    _ => out.push(ChatMessage { role, content }),
+                }
+            }
+        }
+    }
+    if !pending_context.is_empty() {
+        out.push(ChatMessage {
+            role: ChatRole::User,
+            content: pending_context.join("\n\n"),
+        });
+    }
+    out
+}
+
 impl LlamaCppAdapter {
     /// Streams a chat completion (see [`RuntimeAdapter::chat_stream`]).
     /// `num_ctx` / `num_gpu` are process settings in llama.cpp and are
@@ -277,12 +314,9 @@ impl LlamaCppAdapter {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome> {
-        let last_user = request
-            .messages
-            .iter()
-            .rposition(|m| m.role == ChatRole::User);
-        let messages: Vec<serde_json::Value> = request
-            .messages
+        let turns = normalize_turns(&request.messages);
+        let last_user = turns.iter().rposition(|m| m.role == ChatRole::User);
+        let messages: Vec<serde_json::Value> = turns
             .iter()
             .enumerate()
             .map(|(i, m)| {
@@ -573,6 +607,36 @@ mod tests {
         );
         assert_eq!(msgs[2]["tool_call_id"], "call_1_0");
         assert_eq!(msgs[3]["tool_call_id"], "call_1_1");
+    }
+
+    #[test]
+    fn turns_fit_strict_templates() {
+        let m = |role, c: &str| ChatMessage {
+            role,
+            content: c.into(),
+        };
+        let out = normalize_turns(&[
+            m(ChatRole::System, "regras"),
+            m(ChatRole::User, "oi"),
+            m(ChatRole::Assistant, "olá"),
+            m(ChatRole::System, "resultados da web"),
+            m(ChatRole::User, "e hoje?"),
+            m(ChatRole::User, "responda curto"),
+        ]);
+        let roles: Vec<ChatRole> = out.iter().map(|x| x.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                ChatRole::System,
+                ChatRole::User,
+                ChatRole::Assistant,
+                ChatRole::User
+            ]
+        );
+        assert_eq!(
+            out[3].content,
+            "resultados da web\n\ne hoje?\n\nresponda curto"
+        );
     }
 
     #[test]

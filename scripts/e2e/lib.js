@@ -8,7 +8,9 @@ const path = require('path');
 const ROOT = process.env.BURO_E2E_DIR || path.join(require('os').tmpdir(), 'buro-e2e');
 const EXE =
   process.env.BURO_E2E_EXE || path.join(process.env.LOCALAPPDATA, 'buro-target', 'release', 'buro-desktop.exe');
-const PORT = 9333;
+// Not WebView2's usual 9333: another test window on the same port would be
+// driven by this script (and its approval cards clicked).
+const PORT = Number(process.env.BURO_E2E_PORT || 9533);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function launch({ dataDir = path.join(ROOT, 'data'), env = {} } = {}) {
@@ -71,6 +73,12 @@ async function launch({ dataDir = path.join(ROOT, 'data'), env = {} } = {}) {
     if (await evaluate('!!window.__TAURI_INTERNALS__ && !!document.querySelector("#root > *")').catch(() => false))
       break;
     await sleep(500);
+  }
+  // Make sure the page is this test's own window (its data folder).
+  const info = await evaluate("window.__TAURI_INTERNALS__.invoke('get_app_info')").catch(() => null);
+  if (!info || path.resolve(info.dataDir).toLowerCase() !== path.resolve(dataDir).toLowerCase()) {
+    child.kill();
+    throw new Error(`A janela na porta ${PORT} não é a deste teste (${info && info.dataDir}).`);
   }
   return {
     child,

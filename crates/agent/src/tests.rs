@@ -130,6 +130,34 @@ async fn delete_without_confirmation_keeps_the_file() {
     assert!(r.answer.starts_with("Não fiz nada"), "{}", r.answer);
 }
 
+/// After a "no", the agent stops instead of trying the same thing another
+/// way (a small model answered a denied folder delete with "let's delete the
+/// files one by one").
+#[tokio::test]
+async fn a_denied_action_ends_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, b"x").unwrap();
+    std::fs::write(&b, b"y").unwrap();
+    let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
+    let (r, _) = run(
+        vec![
+            call("fs_delete", json!({"path": a.display().to_string()})),
+            call("fs_delete", json!({"path": b.display().to_string()})),
+            answer("Apaguei um por um."),
+        ],
+        &deny,
+        &ctx(dir.path()),
+        &engine(),
+    )
+    .await;
+    assert_eq!(*deny.1.lock().unwrap(), 1, "asked once, then stopped");
+    assert!(a.exists() && b.exists());
+    assert_eq!(r.stopped_reason.as_deref(), Some("denied_by_user"));
+    assert!(r.answer.starts_with("Não fiz nada"), "{}", r.answer);
+}
+
 #[tokio::test]
 async fn delete_with_confirmation_removes_and_asks_every_time() {
     let dir = tempfile::tempdir().unwrap();

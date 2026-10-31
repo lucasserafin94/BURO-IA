@@ -151,6 +151,44 @@ pub fn is_protected(p: &Path) -> bool {
         || deny_part.iter().any(|d| s.contains(d))
 }
 
+/// The user's main folders (Documents, Desktop, Downloads, …, also inside
+/// OneDrive, and the OneDrive root). The agent may change what is inside
+/// them, never remove the folder itself: one mistaken "apague a pasta
+/// Documentos" would take everything.
+pub fn is_main_folder(p: &Path, home: &Path) -> bool {
+    const NAMES: [&str; 8] = [
+        "documents",
+        "desktop",
+        "downloads",
+        "pictures",
+        "music",
+        "videos",
+        "onedrive",
+        "favorites",
+    ];
+    let mut roots: Vec<PathBuf> = vec![home.to_path_buf()];
+    roots.extend(
+        [
+            dirs::document_dir(),
+            dirs::desktop_dir(),
+            dirs::download_dir(),
+            dirs::picture_dir(),
+            dirs::audio_dir(),
+            dirs::video_dir(),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    for base in [home.to_path_buf(), home.join("OneDrive")] {
+        roots.extend(NAMES.iter().map(|n| base.join(n)));
+    }
+    let target = lower(p);
+    let target = target.trim_end_matches('/');
+    roots
+        .iter()
+        .any(|r| lower(r).trim_end_matches('/') == target)
+}
+
 pub fn inside(p: &Path, root: &Path) -> bool {
     let (p, r) = (lower(p), lower(root));
     let r = r.trim_end_matches('/');
@@ -198,6 +236,17 @@ mod tests {
         assert_eq!(resolve("~/a/./b", &h).unwrap(), h.join("a").join("b"));
         assert_eq!(resolve("a/../b", &h).unwrap(), h.join("b"));
         assert!(resolve("", &h).is_err());
+    }
+
+    #[test]
+    fn main_folders_are_recognised() {
+        let h = home();
+        assert!(is_main_folder(&h.join("Documents"), &h));
+        assert!(is_main_folder(&h.join("OneDrive").join("Documents"), &h));
+        assert!(is_main_folder(&h.join("OneDrive"), &h));
+        assert!(is_main_folder(&h.join("DOWNLOADS"), &h));
+        assert!(!is_main_folder(&h.join("Documents").join("notas"), &h));
+        assert!(!is_main_folder(&h.join("projetos"), &h));
     }
 
     #[test]

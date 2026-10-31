@@ -88,8 +88,15 @@ pub fn normalize(s: &str) -> String {
         .collect()
 }
 
+/// A needle matches only where a word starts ("edita" is not in
+/// "acreditar", "revisa" is not in "previsao").
 fn any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| text.contains(n))
+    needles.iter().any(|n| {
+        text.match_indices(n).any(|(i, _)| {
+            n.starts_with(|c: char| !c.is_alphanumeric())
+                || !text[..i].ends_with(|c: char| c.is_alphanumeric())
+        })
+    })
 }
 
 const CREATE_VERBS: &[&str] = &[
@@ -1024,6 +1031,24 @@ mod tests {
         });
         assert_eq!(p.intent, Intent::ImageUnderstanding);
         assert_eq!(p.missing, vec![Capability::Vision]);
+    }
+
+    #[test]
+    fn keywords_match_at_word_starts() {
+        // "acreditar" contains "edita": with a photo it is a question, not an edit.
+        assert_ne!(
+            classify(
+                "você acredita que essa foto é real?",
+                &[AttachmentKind::Image]
+            ),
+            Intent::ImageEditing
+        );
+        let p = plan_for(
+            "qual a previsão do tempo para amanhã em São Paulo?",
+            &[Capability::Chat],
+        );
+        assert_eq!(p.intent, Intent::CurrentInformation);
+        assert_eq!(p.missing, vec![Capability::WebSearch]);
     }
 
     #[test]

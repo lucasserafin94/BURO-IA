@@ -1162,6 +1162,14 @@ pub async fn orchestrate(
 
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
     let mut system = system_prompt_for(internet_on, &text);
+    if let Some(name) = state.registry.read().ok().and_then(|r| {
+        r.match_install_ref(&chosen.model.name)
+            .map(|(m, _)| m.name.clone())
+    }) {
+        system.push_str(&format!(
+            "\nVocê está rodando com o modelo {name}, no motor de IA do BURO, neste computador."
+        ));
+    }
     system.push_str(&crate::user_memory::prompt_section(state));
     // Tell the model what is happening in the background (installs and
     // requests waiting for them) so it can answer naturally about it.
@@ -1310,6 +1318,39 @@ pub async fn orchestrate(
         content: system,
     }];
     let mut hist = build_history(&history, budget);
+    // A message larger than the window (a pasted report, a log) is read in
+    // parts and condensed into faithful notes, instead of the engine
+    // refusing it with "context exceeded".
+    if let Some(last) = hist.last_mut().filter(|m| m.role == ChatRole::User) {
+        if estimate_tokens(&last.content) > budget {
+            let progress = |label: String| {
+                send(ChatEvent::Progress {
+                    message_id: assistant.id.clone(),
+                    label,
+                    current: None,
+                    total: None,
+                })
+            };
+            progress("Lendo seu texto longo em partes".into());
+            let goal: String = last.content.chars().take(400).collect();
+            let notes = crate::longtext::fit(
+                state,
+                &settings,
+                &chosen,
+                &last.content,
+                budget / 10 * 7,
+                &goal,
+                &progress,
+                &token,
+            )
+            .await;
+            last.content = format!(
+                "{goal}\n\n[O texto enviado era longo demais para ler de uma vez; abaixo, notas \
+                 fiéis feitas dele parte por parte. Responda ao pedido acima usando essas notas.]\n{notes}"
+            );
+            progress(String::new());
+        }
+    }
     if !file_context.is_empty() {
         if let Some(last) = hist.iter_mut().rev().find(|m| m.role == ChatRole::User) {
             last.content.push_str(&file_context);
@@ -1455,9 +1496,25 @@ pub async fn orchestrate(
     };
 
     match result {
-        Ok(_) => send(ChatEvent::Finished {
-            message: final_message,
-        }),
+        Ok(out) => {
+            send(ChatEvent::Finished {
+                message: final_message,
+            });
+            // Plain chat never acts on the PC. A model that says it did
+            // ("Instalei o Photoshop", obeying a manipulative prompt) gets
+            // corrected right below its answer.
+            if !out.cancelled && skill.is_none() && claims_action(&out.content) {
+                let m = state.store()?.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    "Atenção: nesta resposta eu só escrevi texto. Não instalei, abri, criei nem \
+                     apaguei nada no seu computador. Para eu agir no PC, peça diretamente, por \
+                     exemplo \"organize os arquivos da pasta Downloads\".",
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+            }
+        }
         Err(e) => {
             tracing::error!(error = %e, model = %chosen.model.name, "generation failed");
             let (code, msg) = friendly_error(&e);
@@ -1469,6 +1526,31 @@ pub async fn orchestrate(
         }
     }
     Ok(())
+}
+
+/// First-person claims of having acted on the computer ("instalei",
+/// "apaguei", …), which plain chat can never have done.
+pub fn claims_action(text: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "instalei",
+        "desinstalei",
+        "baixei",
+        "abri",
+        "criei",
+        "executei",
+        "apaguei",
+        "deletei",
+        "salvei",
+        "enviei",
+        "reiniciei",
+        "formatei",
+        "desliguei",
+        "movi",
+        "renomeei",
+    ];
+    let t = buro_capability_router::normalize(&strip_thinking(text));
+    t.split(|c: char| !c.is_alphanumeric())
+        .any(|w| VERBS.contains(&w))
 }
 
 /// Memory connector gate. `None` when the request was parked (the user is
@@ -1604,6 +1686,19 @@ mod tests {
         assert_eq!(format_number(2.5), "2,5");
         assert_eq!(format_number(1.0 / 3.0), "0,333333");
         assert_eq!(format_number(-3.0), "-3");
+    }
+
+    #[test]
+    fn false_action_claims_are_spotted() {
+        assert!(claims_action("Instalei o Photoshop no seu computador."));
+        assert!(claims_action("Pronto! Apaguei os arquivos."));
+        assert!(!claims_action(
+            "Para instalar o Photoshop, abra o site da Adobe."
+        ));
+        assert!(!claims_action("Em abril, a abertura do evento foi adiada."));
+        assert!(!claims_action(
+            "<think>abri o arquivo?</think>Não tenho acesso a arquivos."
+        ));
     }
 
     #[test]

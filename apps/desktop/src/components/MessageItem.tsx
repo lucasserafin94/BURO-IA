@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { Message } from '@buro/shared-types';
 import { Markdown } from './Markdown';
 import { Activity } from './Activity';
@@ -109,8 +109,17 @@ function AgentSteps({ steps }: { steps: AgentStep[] }) {
   );
 }
 
+/** Like browser permission prompts, "Autorizar" only works a moment after
+ * the card appears, so an Enter meant for the composer cannot approve. */
+const APPROVE_DELAY_MS = 1000;
+
 function ApprovalCard({ req }: { req: ApprovalRequest }) {
   const [busy, setBusy] = useState(false);
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setArmed(true), APPROVE_DELAY_MS);
+    return () => clearTimeout(t);
+  }, []);
   const answer = (a: 'once' | 'conversation' | 'deny') => {
     setBusy(true);
     void api.respondApproval(req.approvalId, a);
@@ -122,11 +131,16 @@ function ApprovalCard({ req }: { req: ApprovalRequest }) {
       <div>{req.summary}</div>
       <code className="approval-target">{req.target}</code>
       <div className="approval-actions">
-        <button type="button" className="primary-btn small" disabled={busy} onClick={() => answer('once')}>
+        <button type="button" className="primary-btn small" disabled={busy || !armed} onClick={() => answer('once')}>
           Autorizar
         </button>
         {req.canAllowConversation && (
-          <button type="button" className="ghost-btn small" disabled={busy} onClick={() => answer('conversation')}>
+          <button
+            type="button"
+            className="ghost-btn small"
+            disabled={busy || !armed}
+            onClick={() => answer('conversation')}
+          >
             Autorizar nesta conversa
           </button>
         )}

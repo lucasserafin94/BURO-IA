@@ -140,11 +140,20 @@ pub fn is_youtube(url: &str) -> bool {
         || host == "youtu.be"
 }
 
+/// True when `needle` occurs in `hay` starting at a word: "revisa" matches
+/// "revisar" but not "previsao".
+pub fn contains_at_word(hay: &str, needle: &str) -> bool {
+    !needle.trim().is_empty()
+        && hay.match_indices(needle).any(|(i, _)| {
+            needle.starts_with(|c: char| !c.is_alphanumeric())
+                || !hay[..i].ends_with(|c: char| c.is_alphanumeric())
+        })
+}
+
 fn has_any(normalized: &str, phrases: &[String]) -> bool {
-    phrases.iter().any(|p| {
-        let p = normalize(p);
-        !p.trim().is_empty() && normalized.contains(p.as_str())
-    })
+    phrases
+        .iter()
+        .any(|p| contains_at_word(normalized, normalize(p).as_str()))
 }
 
 /// Picks the skill for a message among the enabled ones. Built-ins whose
@@ -192,7 +201,7 @@ pub fn match_skill(
         let longest = s
             .triggers
             .iter()
-            .filter(|p| t.contains(normalize(p).as_str()))
+            .filter(|p| contains_at_word(&t, normalize(p).as_str()))
             .map(|p| p.len())
             .max()
             .unwrap_or(0);
@@ -417,6 +426,17 @@ mod tests {
 
     fn enabled() -> Vec<Skill> {
         catalog()
+    }
+
+    #[test]
+    fn triggers_match_whole_words_only() {
+        let c = catalog();
+        // "previsao" contains "revisa": it must not open the proofreader.
+        assert!(match_skill("qual a previsão do tempo para amanhã?", &[], &c).is_none());
+        let m = match_skill("revise este texto: eu vai na escola", &[], &c).map(|m| m.skill.id);
+        assert_eq!(m.as_deref(), Some("proofread"));
+        assert!(contains_at_word(" revisar o texto ", "revisa"));
+        assert!(!contains_at_word(" previsao ", "revisa"));
     }
 
     #[test]

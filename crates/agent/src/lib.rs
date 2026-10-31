@@ -198,6 +198,7 @@ pub async fn run_agent(
             tool_name: None,
             images: Vec::new(),
         });
+        let batch_start = steps.len();
         for call in out.tool_calls {
             let record = run_call(&ctx, &call, &cancel).await;
             let mut result = AgentMessage::tool_result(&call.name, record.1);
@@ -206,6 +207,40 @@ pub async fn run_agent(
             }
             messages.push(result);
             steps.push(record.0);
+        }
+        // The user said no: stop here. Small models otherwise look for
+        // another way to do the same thing ("vamos apagar um por um").
+        if steps[batch_start..]
+            .iter()
+            .any(|s| s.decision == "denied_by_user")
+        {
+            let done: Vec<String> = steps
+                .iter()
+                .filter(|s| s.ok)
+                .map(|s| format!("- {}", s.summary.trim()))
+                .collect();
+            let answer = if done.is_empty() {
+                failure_answer(&steps[batch_start..])
+            } else {
+                format!(
+                    "Parei porque você negou a última ação. Antes disso eu fiz:
+{}",
+                    done.join(
+                        "
+"
+                    )
+                )
+            };
+            emit(AgentEvent::TextReset);
+            emit(AgentEvent::Text {
+                delta: answer.clone(),
+            });
+            return Ok(AgentRun {
+                answer,
+                steps,
+                stopped_reason: Some("denied_by_user".into()),
+                cancelled: false,
+            });
         }
     }
     Ok(AgentRun {

@@ -12,6 +12,13 @@ const PORT = 9333;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function launch({ dataDir = path.join(ROOT, 'data'), env = {} } = {}) {
+  // Two test windows on one DevTools port drive each other: one script's
+  // Enter landed on the other's "Autorizar" button. Refuse to start then.
+  const busy = await fetch(`http://127.0.0.1:${PORT}/json`).then(
+    () => true,
+    () => false,
+  );
+  if (busy) throw new Error(`Já há um BURO de teste aberto na porta ${PORT}; feche-o antes.`);
   const child = spawn(EXE, [], {
     env: {
       ...process.env,

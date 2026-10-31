@@ -383,6 +383,13 @@ impl Tool for FsDelete {
         if !p.exists() {
             return Err(format!("{} não existe", p.display()));
         }
+        if crate::paths::is_main_folder(&p, &ctx.home) {
+            return Err(format!(
+                "{} é uma pasta principal do usuário e não pode ser excluída inteira. \
+                 Exclua só os arquivos ou subpastas que o usuário indicar.",
+                p.display()
+            ));
+        }
         Ok(Intent {
             permission: Permission::FilesystemDelete,
             target: p.display().to_string(),

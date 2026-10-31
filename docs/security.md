@@ -9,10 +9,10 @@ Princípio: **defense-in-depth, local-first, nada silencioso.**
 | WebView (UI) | XSS via saída de modelo → acesso a comandos | CSP restrita (`script-src 'self'`, sem eval). O Markdown é renderizado por `react-markdown` sem HTML bruto. Links e imagens de saída de modelo **não** são navegáveis nem buscados |
 | Comandos IPC | Entrada maliciosa | Toda entrada é validada em Rust (tamanho de mensagem, referência de modelo, nome de arquivo). Nenhum comando aceita caminho de arquivo vindo do frontend |
 | Permissões Tauri | Frontend com poder demais | Capabilities: só `core:default`. Sem shell, sem fs, sem diálogo, sem opener no frontend |
-| Abertura de URLs | Abrir URL arbitrária | Só o backend abre URLs, e apenas as páginas oficiais de download fixas em cada adapter |
-| Processos | Execução arbitrária | Só `ollama serve` é iniciado, sem argumentos vindos da UI. Os probes de hardware são fixos (`nvidia-smi`, `powershell` com script embutido, `system_profiler`) |
-| Rede | Exfiltração | Sem telemetria. Conexões: Ollama local, `registry.ollama.ai` (manifestos) e o catálogo oficial assinado, só quando uma chave estiver configurada no binário |
-| Downloads de modelos | Arquivo adulterado / disco cheio | HTTPS via Ollama, verificação sha256 pelo runtime, checagem de espaço antes de iniciar, origem registrada no audit log |
+| Abertura de URLs | Abrir URL arbitrária | Só o backend abre URLs |
+| Processos | Execução arbitrária | O motor de IA (`llama-server` fixado) roda sem janela, com argumentos montados pelo backend (nenhum vindo da UI), escuta só em 127.0.0.1 numa porta livre e exige uma chave aleatória por processo; no Windows fica num Job Object e morre com o BURO. Os probes de hardware são fixos (`nvidia-smi`, `powershell` com script embutido, `system_profiler`) |
+| Rede | Exfiltração | Sem telemetria. Conexões: downloads fixados (GitHub releases do llama.cpp, stable-diffusion.cpp e whisper.cpp; Hugging Face para pesos) e o catálogo oficial assinado, só quando uma chave estiver configurada no binário |
+| Downloads de modelos | Arquivo adulterado / disco cheio | HTTPS, tamanho e sha256 fixados no catálogo (ou na tabela de releases) e conferidos antes de usar; retomada via `Range`; checagem de espaço antes de iniciar; origem registrada no audit log |
 | Exportação | Path traversal | O diálogo nativo é aberto pelo backend; o caminho escolhido ainda precisa ser absoluto, sem `..` e com a extensão do formato |
 | Banco local | Vazamento de segredos | Nenhum segredo no SQLite. Segredos futuros vão para o keychain do SO |
 | Agentes (Fase 3) | Ações destrutivas pedidas pelo LLM | `PermissionsEngine` (abaixo) |
@@ -41,9 +41,10 @@ Na Fase 3, toda ação agentic será registrada com a decisão tomada.
 
 ## Sidecars / runtimes
 
-O BURO não embute o Ollama. Ele usa a instalação oficial do usuário, sem privilégios
-elevados. A instalação é **guiada** (abre a página oficial), não silenciosa: instalar
-software de sistema exige ação explícita do usuário.
+O BURO não depende de nenhum programa externo. Os motores (llama.cpp para conversa,
+stable-diffusion.cpp para imagem, whisper.cpp para voz) são builds oficiais fixados por
+versão e sha256, baixados para a pasta de dados do BURO (sem instalador, sem privilégios
+elevados) e executados como processos filhos sem janela.
 
 ## Pendências de segurança conhecidas
 

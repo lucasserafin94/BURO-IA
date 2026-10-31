@@ -3,9 +3,10 @@
 **Você diz o que quer fazer. O BURO encontra, instala e usa a IA certa para fazer — no seu computador.**
 
 BURO é um app desktop de IA *local-first*. Por fora, é um chat simples. Por dentro, ele
-detecta o hardware, escolhe e baixa o modelo certo, gerencia os runtimes e roteia cada
-pedido para a capacidade adequada. O usuário não precisa saber o que é CUDA, GGUF,
-quantização ou Ollama.
+detecta o hardware, escolhe e baixa o modelo certo, roda tudo dentro dele mesmo e roteia cada
+pedido para a capacidade adequada. **Sem dependências externas: o motor de IA vem embutido**
+— nenhum outro programa precisa ser instalado ou aberto. O usuário não precisa saber o que é
+CUDA, GGUF ou quantização.
 
 > Status: **0.2.0 (em desenvolvimento)** — chat, imagem, voz, arquivos e internet. Veja o que
 > funciona e o que falta em [docs/STATUS.md](docs/STATUS.md).
@@ -14,6 +15,8 @@ quantização ou Ollama.
 
 - Detecção real de hardware (GPU/VRAM/backends, CPU, RAM, disco) e classificação da máquina.
 - Recomendação de modelos com base no encaixe real de memória (*Excelente → Incompatível*).
+- Motor de IA próprio (llama.cpp): a primeira mensagem instala o motor e o modelo recomendado
+  sozinha e responde; o motor roda escondido, só neste computador, e fecha junto com o BURO.
 - Instalação de modelos pela interface, com progresso, velocidade, tempo restante e cancelamento.
 - Chat com respostas em streaming, raciocínio recolhível, Markdown e blocos de código.
 - Modo automático (o BURO escolhe o modelo) ou seleção manual.
@@ -29,8 +32,8 @@ quantização ou Ollama.
 ## Rodando
 
 Pré-requisitos: Rust stable, Node 20+ e as dependências do Tauri para o seu SO (veja
-[CONTRIBUTING.md](CONTRIBUTING.md)). Para conversar, você também precisa do
-[Ollama](https://ollama.com/download); o próprio app guia a instalação.
+[CONTRIBUTING.md](CONTRIBUTING.md)). Nada mais: o app baixa o motor de IA e os modelos
+sozinho, com verificação sha256.
 
 ```bash
 npm install
@@ -58,7 +61,8 @@ crates/core              vocabulário compartilhado (Capability, RuntimeKind)
 crates/hardware          HardwareProfiler
 crates/model-registry    catálogo de modelos (CURATED, offline, update remoto assinado)
 crates/recommendation    ModelRecommendationEngine
-crates/runtime           RuntimeAdapter + Ollama + llama.cpp
+crates/runtime           RuntimeAdapter + cliente do llama-server
+crates/llama             motor de IA embutido (llama.cpp: instalação, GGUF, processo)
 crates/model-manager     fila de downloads
 crates/capability-router intenção → ExecutionPlan
 crates/conversations     SQLite, migrations, exportação

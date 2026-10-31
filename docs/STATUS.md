@@ -1,6 +1,6 @@
 # STATUS
 
-Última atualização: 2026-10-29 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
+Última atualização: 2026-10-31 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
 
 Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ problema conhecido
 
@@ -21,11 +21,12 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Item | Estado | Notas |
 |---|---|---|
 | HardwareProfiler | ✅ | Validado em máquina real (RTX 5090 Laptop 24 GB, CUDA CC 12.0, Vulkan) |
-| Catálogo CURATED | ✅ | 34 modelos: chat, visão, código, imagem, voz. Tags/tamanhos/licenças dos novos verificados no registro Ollama |
-| Recomendação por hardware | ✅ | Ciente de Vulkan para motores de imagem; MoE por parâmetros ativos |
-| OllamaAdapter (chat, pull, delete, ps, load/unload, imagens) | ✅ | |
-| LlamaCppAdapter | 🟡 | Só chat via `llama-server` em execução |
-| Downloads (progresso, ETA, retry, cancelamento, disco) | ✅ | Para Ollama e para arquivos (sha256 + retomada via `Range`) |
+| Catálogo CURATED | ✅ | 34 modelos: chat, visão, código, imagem, voz. 22 variantes de chat com GGUF fixado (tamanho + sha256, e `mmproj` para visão). Modelos ainda sem GGUF no catálogo (Gemma 4, Qwen 3.6/3.8, Granite 4.2) não são oferecidos |
+| Recomendação por hardware | ✅ | Ciente de Vulkan (imagem e chat no llama.cpp: AMD e Intel Arc contam como GPU); MoE por parâmetros ativos; só variantes que o motor embutido roda |
+| Motor de IA embutido (llama.cpp, `crates/llama`) | ✅ | **Único motor de conversa; sem dependências externas.** `llama-server` b12007 fixado (CUDA 13/12, Vulkan, Metal, CPU, escolhido pelo hardware) + GGUF do Hugging Face, tudo com sha256 e retomada. Processo filho sem janela, só em 127.0.0.1, chave por processo, Job Object no Windows (morre junto com o BURO, validado com `taskkill /F`); troca de modelo, descarregar, reinício se cair. Streaming, raciocínio, ferramentas (agente) e visão; divisão GPU/RAM com `-ngl`; camadas e KV do cabeçalho GGUF. Validado em máquina real (Windows, RTX 5090, CUDA 13) |
+| Primeira mensagem sem nenhum modelo | ✅ | "olá" instala o motor e o modelo recomendado (sem perguntar, mesmo com instalação automática desligada) e responde quando termina |
+| Downloads (progresso, ETA, retry, cancelamento, disco) | ✅ | Arquivos com sha256 + retomada via `Range` |
+| Ollama | ❌ removido | Saiu do produto em 2026-10-31: o app não detecta, não inicia nem instala o Ollama. O `OllamaAdapter` ainda existe em `crates/runtime`, sem nenhum caminho do app até ele |
 | Chat com streaming, raciocínio recolhível, parar | ✅ | |
 | Conversas, busca, exportação, histórico | ✅ | |
 | Painel lateral (Ambiente, Contexto, Memória, Saídas) | ✅ | Contexto é estimado (≈3,5 caracteres/token) e mostra o medido pelo motor |
@@ -77,7 +78,6 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Discord | ⏳ | |
 | Navegador do BURO (DevTools) | ✅ | Janela visível do Edge/Chrome com perfil próprio, porta de controle só em 127.0.0.1. Ler (texto + elementos numerados), clicar e digitar de verdade, rolar, voltar. Validado em página real e no YouTube |
 | Painel Navegador | ✅ código | Visão ao vivo da janela, barra de endereço, cliques e digitação do usuário; abre sozinho quando o agente ou uma skill usa o navegador |
-| Instalar o Ollama com um clique | ✅ Windows | Baixa o instalador oficial (ollama.com), executa só com assinatura digital válida da Ollama Inc. (conferida; arquivo sem assinatura é recusado) e instala em silêncio, com progresso. Mac/Linux: página oficial de download |
 | Abrir programas instalados | ✅ | "abra o app NVIDIA", "abra a calculadora": busca no Menu Iniciar (Get-StartApps) e abre pela entrada do menu, por regras, sem shell. Validado com o NVIDIA App. Só Windows |
 | Agente no PC | 🟡 | Arquivos (listar, ler, buscar, criar, apagar → Lixeira), terminal (120 s), web e navegador; tudo pelo PermissionsEngine; clicar/digitar em sites e escrever/executar pedem aprovação; apagar pede sempre; auditoria. Modelos pequenos usam ferramentas com menos precisão |
 | Memória de longo prazo | ✅ | "lembre que…" / "esqueça que…"; Configurações → Memória |
@@ -109,6 +109,8 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Real: pesquisa Wikipedia | ok |
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |
 | Real: instalação stable-diffusion.cpp | ok (Vulkan, detecta a RTX 5090) |
+| Real, na janela: primeira mensagem (`scripts/e2e/first-chat.js`, 2026-10-31) | ok: pasta de dados vazia, "olá" → cartão em 1,2 s instalando o motor CUDA (589 MB) + Gemma 3 12B (8,2 GB); resposta em streaming ao terminar; `taskkill /F` no BURO derruba o `llama-server` junto |
+| Real: motor próprio (`cargo test -p buro-llama --test engine -- --ignored`, 2026-10-31) | ok: escolheu CUDA 13 na RTX 5090; motor (589 MB) + Llama 3.2 1B Q8 (1,3 GB) em 146 s; "olá" respondido em streaming (18 pedaços; 23 s na primeira execução, que inclui a compilação única dos kernels CUDA pelo driver; depois o servidor fica pronto em 1,5 s e responde em 0,08 s, 277 tokens/s); processo morto à força reiniciado na mensagem seguinte; descarregar libera o processo |
 | Real: geração de imagem | ver seção abaixo |
 | **Real, na janela do app** (DevTools do WebView2 + `BURO_DATA_DIR`) | 25 pedidos reais digitados no chat: conversa, conta, código, tradução, revisão, e-mail, memória, lembretes, tarefas, pedido vago, data, avisos de internet, pasta Documentos (OneDrive), imagem anexada, geração de imagem, página real, site inexistente, YouTube, pesquisa |
 | — Llama 3.2 3B, internet desligada | 21/21 (limite do modelo: erra fatos que não sabe, com aviso de que pode estar desatualizado) |
@@ -125,6 +127,10 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 - Transcrição na CPU (build oficial sem GPU); suficiente para ditado, lenta para áudios muito longos.
 - A estimativa de contexto não usa o tokenizer de cada modelo.
 - O árbitro de intenção depende do modelo de chat instalado; sem ele, valem só as regras.
-- Recuperação: gerações e cartões interrompidos por travamento são fechados ao abrir; panics vão para o log; o agente reinicia o Ollama uma vez se ele cair.
+- Recuperação: gerações e cartões interrompidos por travamento são fechados ao abrir; panics vão para o log; o motor de IA é reiniciado se cair (na mensagem seguinte; uma nova tentativa automática se cair antes de responder).
+- ⚠️ Motor embutido: no Linux/macOS não há Job Object; se o BURO travar, o `llama-server` pode continuar rodando até ser fechado (no encerramento normal ele é parado). Builds de Linux/macOS e Vulkan em placas AMD/Intel ainda não foram testados em máquina real (só a seleção, por testes).
+- ⚠️ Modelos sem GGUF fixado no catálogo (Gemma 4, Qwen 3.6/3.8, Granite 4.2) não são oferecidos até alguém fixar os arquivos.
+- O motor embutido usa a primeira GPU dedicada; várias GPUs dedicadas não são somadas.
+- Downloads longos do Hugging Face às vezes ficam lentos na mesma conexão (de ~40 MB/s para < 1 MB/s); reabrir retoma numa conexão nova e rápida. Ainda não há troca automática de conexão.
 - Instaladores sem assinatura (SmartScreen avisa).
 - Atualização remota do catálogo desligada até o mantenedor configurar a chave minisign e a URL oficial (`docs/security.md`).

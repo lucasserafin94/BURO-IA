@@ -20,8 +20,8 @@ roteamento e permissões. Este documento descreve como essas peças se encaixam.
    capability-router  recommendation  model-manager  conversations (SQLite)
          │              │              │
          │        model-registry   runtime (RuntimeAdapter)
-         │              │              ├── OllamaAdapter  → HTTP localhost:11434
-         │          hardware           └── LlamaEngine (buro-llama) → llama-server próprio
+         │              │              └── LlamaEngine (buro-llama) → llama-server embutido
+         │          hardware
          │                                    (127.0.0.1, porta livre, chave por processo)
        core (Capability, RuntimeKind, Locality)          permissions (motor de decisão)
 ```
@@ -38,7 +38,7 @@ filesystem; a única permissão de plugin é o diálogo nativo "Salvar como" usa
 | `buro-hardware` | `HardwareProfiler`: SO, arquitetura, CPU, RAM, GPUs, VRAM, discos, backends | sysinfo |
 | `buro-model-registry` | `ModelDescriptor`, catálogo CURATED embutido, cache offline e atualização remota assinada (minisign) | core |
 | `buro-recommendation` | `ModelRecommendationEngine`: pontua modelos contra o hardware real | core, hardware, registry |
-| `buro-runtime` | Trait `RuntimeAdapter` + `OllamaAdapter` + `LlamaCppAdapter` (cliente HTTP do `llama-server`) | core |
+| `buro-runtime` | Trait `RuntimeAdapter` + `LlamaCppAdapter` (cliente HTTP do `llama-server`). O `OllamaAdapter` ainda existe no crate, mas nenhum caminho do app o usa | core |
 | `buro-llama` | Motor de chat próprio: `llama-server` fixado e verificado, GGUF do Hugging Face, processo supervisionado; implementa `RuntimeAdapter` | runtime, model-manager, registry, hardware |
 | `buro-model-manager` | Fila de downloads: progresso, velocidade/ETA, retry, cancelamento, checagem de disco | runtime |
 | `buro-capability-router` | Mensagem → `ExecutionPlan` (capabilities, passos, faltantes) | core |
@@ -56,21 +56,23 @@ vazias): `agents`, `connectors`, `updater`. Elas entram nas fases 3–5 (ver `do
 1. `get_settings` → `onboardingCompleted = false` → tela de onboarding.
 2. `get_hardware_profile(refresh=true)` → `HardwareProfiler::detect()` (em `spawn_blocking`)
    → persistido na tabela `hardware_profiles`.
-3. `get_runtime_status` → `OllamaAdapter::detect()` procura o executável (PATH + locais
-   conhecidos por SO) e testa `GET /api/version`.
-   - não instalado → botão abre a página oficial de download (URL fixa no adapter);
-   - instalado e parado → `start_runtime` executa `ollama serve` sem janela e aguarda saúde.
-4. `get_recommendations(CHAT)` → engine retorna o recomendado + outras opções.
-5. `start_model_download` → tamanho real via manifesto do registro Ollama → checagem de disco
-   → `DownloadManager` → `POST /api/pull` em streaming → eventos `buro://download`.
-6. Concluído → "Começar a conversar" grava `onboardingCompleted = true`.
+3. `get_recommendations(CHAT)` → engine retorna o recomendado + outras opções (só modelos
+   que o motor embutido roda, isto é, com GGUF fixado no catálogo).
+4. `start_model_download(llamacpp:…)` → checagem de disco → `DownloadManager` →
+   `LlamaPuller`: na primeira vez baixa o `llama-server` da máquina, depois o GGUF →
+   eventos `buro://download`.
+5. Concluído → "Começar a conversar" grava `onboardingCompleted = true`.
+
+Sem onboarding, a primeira mensagem faz o mesmo: sem nenhum modelo de conversa, o pedido fica
+pendente, o modelo recomendado é instalado (com o motor) e a mensagem é respondida ao fim.
 
 ### Mensagem de chat
 
 ```
 send_message(conversationId, text, model?, Channel)
   ├─ grava mensagem do usuário (e título da conversa)
-  ├─ installed_models() em todos os runtimes ativos (inicia o Ollama sob demanda)
+  ├─ installed_models(): GGUF instalados (motor embutido), imagem e voz
+  │    └─ nenhum modelo de conversa → instala o recomendado e responde quando terminar
   ├─ available = capabilities dos modelos instalados ∩ capabilities implementadas
   ├─ CapabilityRouter::plan() → ExecutionPlan
   │    ├─ faltando algo não implementado → mensagem "notice" honesta, nada é executado
@@ -98,13 +100,7 @@ loaded_models / pull_model / delete_model / load_model / unload_model / chat_str
 capabilities`. Os métodos que um runtime não suporta retornam `RuntimeError::Unsupported`,
 e a UI consulta `capabilities()` antes de oferecer a ação.
 
-- **OllamaAdapter**: API HTTP documentada (`/api/version`, `/api/tags`, `/api/ps`,
-  `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate` com `keep_alive` para
-  carregar/descarregar). Respeita `OLLAMA_HOST`. Modelos de raciocínio: o campo `thinking`
-  é convertido em blocos `<think>…</think>`, que a UI recolhe.
-- **LlamaEngine** (`buro-llama`), o motor próprio, usado quando o Ollama não está instalado
-  (`BURO_CHAT_RUNTIME=ollama` força o Ollama; `=llamacpp` faz o app agir como se o Ollama não
-  existisse, para testar a primeira execução):
+- **LlamaEngine** (`buro-llama`), o motor embutido e único motor de conversa:
   - instala sob demanda um `llama-server` fixado (tag `b12007`): CUDA 13 (driver ≥ 580),
     CUDA 12 (drivers antigos, GPUs anteriores à Blackwell), Vulkan (AMD, Intel Arc e NVIDIA sem
     driver conhecido), Metal (Apple Silicon) ou CPU. Cada arquivo é conferido por tamanho e
@@ -117,14 +113,15 @@ e a UI consulta `capabilities()` antes de oferecer a ação.
     só quando o usuário escolheu a divisão GPU/RAM (senão o `--fit` do llama.cpp decide) e
     `--device` na GPU dedicada quando a integrada também aparece. Pedido com outro modelo,
     contexto ou camadas reinicia o processo; processo morto é reiniciado na mensagem seguinte;
+  - o processo roda sem janela de console e, no Windows, dentro de um Job Object com
+    "matar ao fechar": se o BURO terminar por qualquer motivo (inclusive travamento ou
+    Gerenciador de Tarefas), o `llama-server` termina junto;
   - camadas e custo do KV cache vêm do cabeçalho do GGUF (`buro_llama::gguf`), sem carregar
     o modelo;
   - **LlamaCppAdapter** (`buro-runtime`) é o cliente HTTP usado por ele: SSE OpenAI-compatível,
     `reasoning_content` → `<think>`, ferramentas no formato OpenAI, imagens como data URL.
 
-O `stop()` só encerra servidores que **o BURO iniciou**; o Ollama do usuário nunca é morto.
-Ao sair do app, os servidores gerenciados (Ollama iniciado pelo BURO e `llama-server`) são
-encerrados, para o app continuar leve.
+Ao sair do app, o `llama-server` é encerrado, para o computador ficar leve.
 
 ## Recomendação
 
@@ -197,11 +194,11 @@ mensagem (+ anexos) ──► orchestrate()
    │     → PendingExecution + mensagem "installRequired" (cartão com recomendado e opções)
    │     → instalação automática se "Instalar automaticamente" estiver ligado
    ├─ IMAGE_GENERATION → image::run_image_generation
-   │     prompt reescrito pelo LLM → libera VRAM do Ollama se não couber (Cenário D)
+   │     prompt reescrito pelo LLM → libera a VRAM do motor de conversa se não couber (Cenário D)
    │     → sd-cli (processo filho; VRAM é devolvida ao terminar) → AssetStore → mensagem "image"
    └─ chat
          WEB_SEARCH (internet ligada) → web::research → contexto delimitado + fontes [n]
-         anexos: texto/código/PDF → contexto; imagem → `images` do Ollama; áudio → whisper
+         anexos: texto/código/PDF → contexto; imagem → `image_url` (data URL) no motor embutido; áudio → whisper
 ```
 
 **Retomada.** Quando um download termina, o *sink* do `DownloadManager` só envia a referência

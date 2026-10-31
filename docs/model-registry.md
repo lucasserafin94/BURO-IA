@@ -70,15 +70,17 @@ Um teste unitário garante que o catálogo embutido é sempre válido.
 
 ## Tamanhos e integridade
 
-Os tamanhos do catálogo são **estimativas**. Antes de cada download, o BURO consulta o
-manifesto real em `registry.ollama.ai/v2/<repo>/manifests/<tag>` e usa a soma das camadas
-para checar o espaço em disco. Se o manifesto não existir, o download é recusado com uma
-mensagem clara. A integridade é verificada pelo Ollama (sha256 de cada blob, fase
-"Verificando integridade" na UI).
+Modelos de conversa são arquivos GGUF do Hugging Face em `runtimeRefs.huggingFace`
+(`repo`, `file`, `size`, `sha256` e, para visão, `mmproj`). O motor embutido só baixa
+arquivos fixados: o tamanho exato serve para checar o espaço em disco e o sha256 é conferido
+durante o download (fase "Verificando integridade" na UI). `runtimeRefs.ollama` continua no
+catálogo, mas o app não o usa mais.
 
 ## Como adicionar um modelo
 
-1. Confirme a tag no Ollama Library e a licença na página oficial do modelo.
+1. Escolha o GGUF no Hugging Face e copie `size` e `sha256` de
+   `https://huggingface.co/api/models/<repo>/tree/main` (`lfs.size`, `lfs.oid`); confira a
+   licença na página oficial do modelo. Modelos com visão precisam também do `mmproj`.
 2. Adicione a entrada em `registry/models.json`. Para `memoryRequired`, use ≈ `downloadSize × 1,2 + 0,6 GB`.
 3. Incremente `version`.
 4. Rode `cargo test -p buro-model-registry -p buro-recommendation`.

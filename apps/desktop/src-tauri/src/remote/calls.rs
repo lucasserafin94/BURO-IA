@@ -6,7 +6,7 @@
 
 use super::{config, PairedDevice};
 use crate::error::{CmdResult, CommandError};
-use crate::settings::{AppSettings, InternetAccess};
+use crate::settings::{AgentPermissions, AppSettings, InternetAccess};
 use crate::state::AppState;
 use buro_remote_protocol::{RemoteMethod, RemoteScope};
 use serde::de::DeserializeOwned;
@@ -25,6 +25,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "internet",
     "searxngUrl",
     "memoryMode",
+    "agentPermissions",
 ];
 
 pub struct CallError {
@@ -87,14 +88,22 @@ pub fn merge_settings(current: &AppSettings, patch: &Value) -> Result<AppSetting
     serde_json::from_value(v).map_err(|_| err("invalid", "Configurações inválidas."))
 }
 
-/// Widens access: internet turned on/up, or automatic installs turned on.
+/// Widens access: internet turned on/up, automatic installs turned on, or
+/// the agent allowed to do more without asking.
 pub fn widens(old: &AppSettings, new: &AppSettings) -> bool {
     let rank = |i: InternetAccess| match i {
         InternetAccess::Off => 0,
         InternetAccess::Limited => 1,
         InternetAccess::Full => 2,
     };
-    rank(new.internet) > rank(old.internet) || (new.auto_install && !old.auto_install)
+    let agent = |a: AgentPermissions| match a {
+        AgentPermissions::Ask => 0,
+        AgentPermissions::AllowEdits => 1,
+        AgentPermissions::AllowAll => 2,
+    };
+    rank(new.internet) > rank(old.internet)
+        || (new.auto_install && !old.auto_install)
+        || agent(new.agent_permissions) > agent(old.agent_permissions)
 }
 
 pub async fn call(
@@ -305,6 +314,14 @@ mod tests {
         assert!(!widens(&new, &back));
         assert!(merge_settings(&old, &json!({ "theme": "dark" })).is_err());
         assert!(merge_settings(&old, &json!({ "internet": "everything" })).is_err());
+        let all = merge_settings(&old, &json!({ "agentPermissions": "allowAll" }))
+            .ok()
+            .unwrap();
+        assert!(widens(&old, &all));
+        let ask = merge_settings(&all, &json!({ "agentPermissions": "ask" }))
+            .ok()
+            .unwrap();
+        assert!(!widens(&all, &ask));
         let auto = merge_settings(&old, &json!({ "autoInstall": true }))
             .ok()
             .unwrap();

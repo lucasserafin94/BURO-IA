@@ -303,6 +303,10 @@ async function ensureModel(app) {
     check(off.ok && off.result.internet === 'off', 'turning it off needs no biometrics');
     const theme = await call('updateSettings', { theme: 'dark' });
     check(!theme.ok && theme.code === 'invalid', 'settings outside the allowed list are refused');
+    const agentAll = await call('updateSettings', { agentPermissions: 'allowAll' });
+    check(agentAll.code === 'verification_required', 'letting the agent act without asking needs biometrics');
+    const agentAsk = await call('updateSettings', { agentPermissions: 'ask' });
+    check(agentAsk.ok && agentAsk.result.agentPermissions === 'ask', 'back to "ask" needs no biometrics');
     await app.invoke('remote_set_device_scope', { deviceId: p1.identity.id, scope: 'memory', allowed: false });
     const blocked = await call('listMemories');
     check(blocked.code === 'permission_denied', 'memory blocked on the computer → permission_denied');

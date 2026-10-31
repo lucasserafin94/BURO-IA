@@ -1,6 +1,6 @@
 import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text } from 'react-native';
 import { router } from 'expo-router';
-import type { AppSettings, InstalledModelView, InternetAccess } from '@buro/shared-types';
+import type { AgentPermissions, AppSettings, InstalledModelView, InternetAccess } from '@buro/shared-types';
 import { useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
 import { Btn, Label, Row, Section, Segmented, Status, Toggle, useAction, useCallData } from '../components/ui';
@@ -103,6 +103,26 @@ export default function Settings() {
                   { value: 'off', label: 'Desligada' },
                   { value: 'limited', label: 'Limitada' },
                   { value: 'full', label: 'Total' },
+                ]}
+              />
+            </Row>
+          </Section>
+
+          <Section title="Agente no computador">
+            <Row last>
+              <Label
+                title="O que o agente faz sem perguntar"
+                detail="Perguntar: toda ação pede autorização. Edições: cria e edita arquivos sozinho; apagar e comandos ainda perguntam. Tudo: nada pergunta (instalar e pagar sempre perguntam). Liberar mais pede biometria."
+              />
+            </Row>
+            <Row last>
+              <Segmented<AgentPermissions>
+                value={s.agentPermissions}
+                onChange={(v) => void update({ agentPermissions: v })}
+                options={[
+                  { value: 'ask', label: 'Perguntar' },
+                  { value: 'allowEdits', label: 'Edições' },
+                  { value: 'allowAll', label: 'Tudo' },
                 ]}
               />
             </Row>

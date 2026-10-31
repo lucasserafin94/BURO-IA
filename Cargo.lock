@@ -623,6 +623,7 @@ dependencies = [
 name = "buro-remote-protocol"
 version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "serde",
  "serde_json",

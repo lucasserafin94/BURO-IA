@@ -16,6 +16,8 @@
 //!   agents and the permissions engine.
 
 mod order;
+pub mod pairing;
+pub mod relay;
 
 pub use order::{IdempotencyCache, ReorderBuffer};
 
@@ -194,6 +196,18 @@ impl RiskLevel {
     pub fn requires_biometrics(self) -> bool {
         self >= RiskLevel::Destructive
     }
+}
+
+/// Where a device stands with the host after the encrypted handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairingState {
+    /// The person must confirm the 6-digit code on the computer.
+    Waiting,
+    Accepted,
+    Rejected,
+    /// Unknown or revoked device.
+    Unauthorized,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +442,9 @@ pub enum Message {
         action: String,
         target: String,
         risk: RiskLevel,
+        /// What the agent wants to do, in plain words.
+        #[serde(default)]
+        summary: String,
         expires_at: DateTime<Utc>,
     },
     AssetCreated {
@@ -460,6 +477,21 @@ pub enum Message {
         message: String,
     },
     Pong,
+    /// First message after the handshake; `Accepted` lets the device `Hello`.
+    PairingStatus {
+        state: PairingState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// An approval was answered (here or on the computer) or expired.
+    ApprovalResolved {
+        approval_id: String,
+        allowed: bool,
+    },
+    /// The streamed text of a message was discarded (the agent called a tool).
+    MessageReset {
+        message_id: String,
+    },
 }
 
 impl Message {
@@ -499,6 +531,8 @@ impl Message {
                 | Message::FileChanged { .. }
                 | Message::InstallRequired { .. }
                 | Message::ApprovalRequired { .. }
+                | Message::ApprovalResolved { .. }
+                | Message::MessageReset { .. }
                 | Message::AssetCreated { .. }
                 | Message::TurnCompleted { .. }
                 | Message::TurnFailed { .. }

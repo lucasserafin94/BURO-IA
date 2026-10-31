@@ -17,6 +17,7 @@ export const MessageStatus = z.enum(['complete', 'streaming', 'error', 'cancelle
 export const AttachmentKind = z.enum(['text', 'code', 'pdf', 'image', 'audio', 'video', 'other']);
 export const RiskLevel = z.enum(['READ_ONLY', 'SAFE_ACTION', 'WRITE', 'DESTRUCTIVE', 'PRIVILEGED']);
 export const ApprovalDecision = z.enum(['allow', 'deny']);
+export const PairingState = z.enum(['waiting', 'accepted', 'rejected', 'unauthorized']);
 export const ToolKind = z.enum(['browser', 'computer', 'terminal', 'filesystem', 'http', 'search', 'mcp', 'other']);
 
 export const ChatMessage = z.object({
@@ -135,6 +136,7 @@ const bodies = {
     action: z.string(),
     target: z.string(),
     risk: RiskLevel,
+    summary: z.string().default(''),
     expiresAt: ts,
   }),
   AssetCreated: z.object({
@@ -155,6 +157,9 @@ const bodies = {
   TurnCompleted: z.object({ message: ChatMessage }),
   TurnFailed: z.object({ code: z.string(), error: z.string(), message: opt(ChatMessage) }),
   Error: z.object({ code: z.string(), message: z.string() }),
+  PairingStatus: z.object({ state: PairingState, detail: opt(z.string()) }),
+  ApprovalResolved: z.object({ approvalId: id, allowed: z.boolean() }),
+  MessageReset: z.object({ messageId: id }),
 } as const;
 
 /** Types without a payload (`{"type":"Ping"}`). */
@@ -203,6 +208,11 @@ export type ConversationSummary = z.infer<typeof ConversationSummary>;
 export type HostInfo = z.infer<typeof HostInfo>;
 export type InstallOption = z.infer<typeof InstallOption>;
 export type RiskLevel = z.infer<typeof RiskLevel>;
+export type PairingState = z.infer<typeof PairingState>;
+
+export * from './relay';
+export * from './pairing';
+export * from './base64';
 
 export class ProtocolError extends Error {
   constructor(

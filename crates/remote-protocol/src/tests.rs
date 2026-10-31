@@ -121,6 +121,7 @@ fn fixtures() -> Vec<(&'static str, Envelope)> {
                 action: "filesystem.delete".into(),
                 target: "C:\\Users\\Lucas\\arquivo.zip".into(),
                 risk: RiskLevel::Destructive,
+                summary: "Apagar o arquivo arquivo.zip".into(),
                 expires_at: ts(),
             })
             .in_conversation("c-1", Some("t-3"))
@@ -137,6 +138,30 @@ fn fixtures() -> Vec<(&'static str, Envelope)> {
             .with_seq(55),
         ),
         ("ping", env(Message::Ping)),
+        (
+            "pairing_status",
+            env(Message::PairingStatus {
+                state: PairingState::Waiting,
+                detail: None,
+            }),
+        ),
+        (
+            "approval_resolved",
+            env(Message::ApprovalResolved {
+                approval_id: "ap-1".into(),
+                allowed: true,
+            })
+            .in_conversation("c-1", Some("t-3"))
+            .with_seq(61),
+        ),
+        (
+            "message_reset",
+            env(Message::MessageReset {
+                message_id: "a-m".into(),
+            })
+            .in_conversation("c-1", Some("t-3"))
+            .with_seq(62),
+        ),
     ]
 }
 

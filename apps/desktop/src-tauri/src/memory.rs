@@ -1,8 +1,8 @@
 //! Memory connector: how a chat model is split between GPU memory (fast)
 //! and system RAM (slower). BURO measures what fits, asks before spilling
 //! into RAM (unless told not to), and applies the chosen split through the
-//! runtime's GPU-layer control (`num_gpu` in Ollama / llama.cpp). Several
-//! GPUs are pooled by the runtime; BURO budgets their combined VRAM.
+//! runtime's GPU-layer control (`num_gpu` in Ollama, `-ngl` in llama.cpp).
+//! Several GPUs are pooled by the runtime; BURO budgets their combined VRAM.
 
 use crate::commands::chat::ChatEvent;
 use crate::error::{CmdResult, CommandError};
@@ -70,8 +70,10 @@ fn vram_budget(state: &AppState) -> u64 {
 }
 
 /// Estimated memory to run a model: catalog estimate, else size + 20%.
-fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
-    state
+/// When the runtime knows the KV-cache cost, the chosen context window is
+/// budgeted too (a 32k window can need more than the weights).
+async fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
+    let base = state
         .registry
         .read()
         .ok()
@@ -79,15 +81,34 @@ fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
             r.match_install_ref(&model.model.name)
                 .map(|(_, v)| v.memory_required)
         })
-        .unwrap_or(model.model.size / 10 * 12)
+        .unwrap_or(model.model.size / 10 * 12);
+    let kv = match state.adapter(model.runtime) {
+        Ok(a) => a.kv_bytes_per_token(&model.model.name).await.ok().flatten(),
+        Err(_) => None,
+    };
+    let ctx = state.settings().ok().map(|s| {
+        crate::commands::chat::effective_context(&s, state.model_max_context(&model.model.name))
+    });
+    match (kv, ctx) {
+        (Some(kv), Some(ctx)) => base.max(model.model.size + kv * u64::from(ctx)),
+        _ => base,
+    }
 }
 
-/// Largest GPU share (%) that fits, given the budget.
-/// Unloads the other Ollama models before `model` answers, so the active
-/// model has the whole GPU. Two chat models kept loaded together (e.g. a
-/// vision model and the chat model) left a 27B model sharing the VRAM and
-/// answering several times slower.
+/// Unloads the other chat models (in either runtime) before `model`
+/// answers, so the active model has the whole GPU. Two chat models kept
+/// loaded together (e.g. a vision model and the chat model) left a 27B
+/// model sharing the VRAM and answering several times slower.
 pub async fn keep_only(state: &AppState, model: &str) {
+    if let Some((active, _)) = state.llamacpp.active_model().await {
+        if active != model {
+            state.llamacpp.stop_server().await;
+            tracing::info!(unloaded = %active, active = %model, "freed GPU for the active model");
+        }
+    }
+    if !state.ollama.health_check().await {
+        return;
+    }
     let Ok(loaded) = state.ollama.loaded_models().await else {
         return;
     };
@@ -105,6 +126,7 @@ pub async fn keep_only(state: &AppState, model: &str) {
     }
 }
 
+/// Largest GPU share (%) that fits, given the budget.
 pub fn fitting_percent(needed: u64, budget: u64) -> u8 {
     if needed == 0 || budget >= needed {
         return 100;
@@ -119,7 +141,7 @@ pub fn layers_for(percent: u8, total_layers: u32) -> u32 {
     ((total_layers as f64) * f64::from(percent) / 100.0).round() as u32
 }
 
-/// GPU layers the user chose for an Ollama model (`None` = runtime default).
+/// GPU layers the user chose for a model (`None` = runtime default).
 pub async fn gpu_layers_for(state: &AppState, name: &str) -> Option<u32> {
     let pct = state
         .settings()
@@ -127,7 +149,12 @@ pub async fn gpu_layers_for(state: &AppState, name: &str) -> Option<u32> {
         .model_gpu_percent
         .get(name)
         .copied()?;
-    let layers = state.ollama.layer_count(name).await.ok().flatten()?;
+    let layers = state
+        .text_adapter_for(name)
+        .layer_count(name)
+        .await
+        .ok()
+        .flatten()?;
     Some(layers_for(pct, layers))
 }
 
@@ -147,12 +174,12 @@ pub async fn decide(
     conversation_id: &str,
     user_message: &Message,
 ) -> CmdResult<Decision> {
-    if model.runtime != RuntimeKind::Ollama {
+    if !matches!(model.runtime, RuntimeKind::Ollama | RuntimeKind::LlamaCpp) {
         return Ok(Decision::Run(None));
     }
     let settings = state.settings()?;
     let layers = state
-        .ollama
+        .adapter(model.runtime)?
         .layer_count(&model.model.name)
         .await
         .ok()
@@ -161,7 +188,7 @@ pub async fn decide(
         return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
     }
     let budget = vram_budget(state);
-    let needed = needed_bytes(state, model);
+    let needed = needed_bytes(state, model).await;
     let fit = fitting_percent(needed, budget);
     if budget == 0 || fit >= 100 {
         return Ok(Decision::Run(None));
@@ -228,11 +255,7 @@ pub async fn get_memory_status(state: State<'_, AppState>) -> CmdResult<MemorySt
         })
         .unwrap_or_default();
     let (ram_total, ram_available) = buro_hardware::live_ram();
-    let loaded = if state.ollama.health_check().await {
-        state.ollama.loaded_models().await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let loaded = crate::commands::models::loaded_text_models(&state).await;
     Ok(MemoryStatus {
         vram_total: vram_budget(&state),
         gpus,
@@ -281,26 +304,19 @@ pub async fn set_model_gpu_split(
     }
     state.save_settings(&s)?;
     // Apply now if loaded: unload, then load with the new split.
-    if state.ollama.health_check().await {
-        let loaded = state.ollama.loaded_models().await.unwrap_or_default();
-        if loaded.iter().any(|m| m.name == model) {
-            state.ollama.unload_model(&model).await?;
-            let num_gpu = match percent {
-                Some(p) => state
-                    .ollama
-                    .layer_count(&model)
-                    .await?
-                    .map(|l| layers_for(p, l)),
-                None => None,
-            };
-            let num_ctx = state.settings().ok().map(|s| {
-                crate::commands::chat::effective_context(&s, state.model_max_context(&model))
-            });
-            state
-                .ollama
-                .load_model_with(&model, num_gpu, num_ctx)
-                .await?;
-        }
+    let loaded = crate::commands::models::loaded_text_models(&state).await;
+    if loaded.iter().any(|m| m.name == model) {
+        let adapter = state.text_adapter_for(&model);
+        adapter.unload_model(&model).await?;
+        let num_gpu = match percent {
+            Some(p) => adapter.layer_count(&model).await?.map(|l| layers_for(p, l)),
+            None => None,
+        };
+        let num_ctx = state
+            .settings()
+            .ok()
+            .map(|s| crate::commands::chat::effective_context(&s, state.model_max_context(&model)));
+        adapter.load_model_with(&model, num_gpu, num_ctx).await?;
     }
     state.store()?.audit(
         "user",

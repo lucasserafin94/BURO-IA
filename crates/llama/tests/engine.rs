@@ -16,6 +16,13 @@ fn sha(data: &[u8]) -> String {
 
 /// Catalog with one chat model whose GGUF (and projector) are `gguf`/`mm`.
 fn registry(gguf: &[u8], mm: &[u8]) -> Arc<RwLock<ModelRegistry>> {
+    try_registry(gguf, mm).unwrap_or_else(|e| panic!("test catalog: {e}"))
+}
+
+fn try_registry(
+    gguf: &[u8],
+    mm: &[u8],
+) -> Result<Arc<RwLock<ModelRegistry>>, buro_model_registry::RegistryError> {
     let json = format!(
         r#"{{"schema":1,"version":1,"updatedAt":"2026-10-31","models":[{{
         "id":"tiny","name":"Tiny","provider":"p","source":"curated","family":"tiny","version":"1",
@@ -32,9 +39,9 @@ fn registry(gguf: &[u8], mm: &[u8]) -> Arc<RwLock<ModelRegistry>> {
         mm.len(),
         sha(mm)
     );
-    Arc::new(RwLock::new(ModelRegistry::from_document(
-        RegistryDocument::parse(&json).unwrap(),
-    )))
+    Ok(Arc::new(RwLock::new(ModelRegistry::from_document(
+        RegistryDocument::parse(&json)?,
+    ))))
 }
 
 /// A tiny but valid GGUF header (llama architecture, 2 blocks).
@@ -174,18 +181,17 @@ async fn unknown_or_uninstalled_models_fail_cleanly() {
     assert!(!engine.health_check().await);
 }
 
-fn zip_with(files: &[(&str, &[u8])]) -> Vec<u8> {
+fn zip_with(files: &[(&str, &[u8])]) -> Result<Vec<u8>, zip::result::ZipError> {
     let mut buf = std::io::Cursor::new(Vec::new());
     {
         let mut z = zip::ZipWriter::new(&mut buf);
         for (name, data) in files {
-            z.start_file(*name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            z.write_all(data).unwrap();
+            z.start_file(*name, zip::write::SimpleFileOptions::default())?;
+            z.write_all(data)?;
         }
-        z.finish().unwrap();
+        z.finish()?;
     }
-    buf.into_inner()
+    Ok(buf.into_inner())
 }
 
 #[tokio::test]
@@ -195,8 +201,8 @@ async fn installs_a_pinned_build_with_its_runtime_libraries() {
     } else {
         "llama-server"
     };
-    let main = zip_with(&[(server_name, b"bin"), ("ggml.dll", b"lib")]);
-    let cudart = zip_with(&[("cudart64.dll", b"cuda")]);
+    let main = zip_with(&[(server_name, b"bin"), ("ggml.dll", b"lib")]).unwrap();
+    let cudart = zip_with(&[("cudart64.dll", b"cuda")]).unwrap();
     let s = MockServer::start().await;
     for (name, body) in [("main.zip", &main), ("cudart.zip", &cudart)] {
         Mock::given(method("GET"))

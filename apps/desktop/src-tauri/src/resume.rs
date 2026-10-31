@@ -36,6 +36,7 @@ pub async fn worker(app: AppHandle, mut rx: UnboundedReceiver<String>) {
             }
         }
         for cap in [
+            Capability::Chat,
             Capability::Vision,
             Capability::SpeechToText,
             Capability::Tools,

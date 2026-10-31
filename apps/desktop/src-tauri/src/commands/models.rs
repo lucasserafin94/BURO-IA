@@ -105,6 +105,7 @@ pub async fn recommendations_for(
         .into_iter()
         .map(|m| m.model.name)
         .collect();
+    let text_runtime = state.chat_runtime().await;
     let reg = state
         .registry
         .read()
@@ -116,6 +117,7 @@ pub async fn recommendations_for(
         installed: &installed,
         free_disk,
         available_runtimes: None,
+        text_runtime: Some(text_runtime),
         preferences: Preferences::default(),
     });
     let top_id = top_pick(&recs).map(|r| r.model_id.clone());
@@ -153,8 +155,8 @@ pub async fn start_model_download(
     start_download(&app, &state, model_ref, model_id).await
 }
 
-/// Queues the installation of one model reference (Ollama tag or
-/// `sdcpp:<model>/<variant>`). Progress is broadcast as `buro://download`;
+/// Queues the installation of one model reference (Ollama tag,
+/// `llamacpp:<model>/<variant>` or `sdcpp:<model>/<variant>`). Progress is broadcast as `buro://download`;
 /// when an image model completes, waiting image requests are resumed.
 pub async fn start_download(
     app: &AppHandle,
@@ -174,7 +176,46 @@ pub async fn start_download(
 
     let is_image = crate::image::parse_sd_ref(&model_ref).is_some();
     let is_speech = crate::speech::parse_whisper_ref(&model_ref).is_some();
-    let (puller, size_hint, free_disk): (Arc<dyn Puller>, Option<u64>, Option<u64>) = if is_speech {
+    let is_llama = buro_llama::parse_ref(&model_ref).is_some();
+    let (puller, size_hint, free_disk): (Arc<dyn Puller>, Option<u64>, Option<u64>) = if is_llama {
+        let catalog_size = {
+            let reg = state
+                .registry
+                .read()
+                .map_err(|_| CommandError::internal("registry lock"))?;
+            reg.match_install_ref(&model_ref)
+                .and_then(|(_, v)| v.runtime_refs.hugging_face.as_ref())
+                .map(|hf| hf.total_size())
+        }
+        .ok_or_else(|| {
+            CommandError::new(
+                "model_not_found",
+                format!("O modelo {model_ref} não está no catálogo."),
+            )
+        })?;
+        let package = state.llama_package();
+        let runtime_installed = state.llamacpp.runtime_installed();
+        if package.is_none() && !runtime_installed {
+            return Err(CommandError::new(
+                "unsupported",
+                "Ainda não há motor de conversa para esta plataforma.",
+            ));
+        }
+        let runtime_size = if runtime_installed {
+            0
+        } else {
+            package.map(|p| p.download_size()).unwrap_or(0)
+        };
+        let puller: Arc<dyn Puller> = Arc::new(buro_llama::LlamaPuller {
+            engine: state.llamacpp.clone(),
+            package,
+        });
+        (
+            puller,
+            Some(catalog_size + runtime_size),
+            state.free_disk_at(state.llamacpp.root()).await,
+        )
+    } else if is_speech {
         let catalog_size = {
             let reg = state
                 .registry
@@ -360,15 +401,22 @@ pub async fn delete_model(
     Ok(())
 }
 
+/// Models in memory in every chat runtime (Ollama and BURO's engine).
+pub async fn loaded_text_models(state: &AppState) -> Vec<LoadedModel> {
+    use buro_runtime::RuntimeAdapter;
+    let mut out = state.llamacpp.loaded_models().await.unwrap_or_default();
+    if state.ollama.health_check().await {
+        out.extend(state.ollama.loaded_models().await.unwrap_or_default());
+    }
+    out
+}
+
 #[tauri::command]
 pub async fn get_loaded_models(state: State<'_, AppState>) -> CmdResult<Vec<LoadedModel>> {
-    if !buro_runtime::RuntimeAdapter::health_check(state.ollama.as_ref()).await {
-        return Ok(Vec::new());
-    }
-    Ok(buro_runtime::RuntimeAdapter::loaded_models(state.ollama.as_ref()).await?)
+    Ok(loaded_text_models(&state).await)
 }
 
 #[tauri::command]
 pub async fn unload_model(state: State<'_, AppState>, name: String) -> CmdResult<()> {
-    Ok(buro_runtime::RuntimeAdapter::unload_model(state.ollama.as_ref(), &name).await?)
+    Ok(state.text_adapter_for(&name).unload_model(&name).await?)
 }

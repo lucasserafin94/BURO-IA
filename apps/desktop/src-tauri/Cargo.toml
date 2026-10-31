@@ -24,6 +24,7 @@ buro-conversations.workspace = true
 buro-core.workspace = true
 buro-hardware.workspace = true
 buro-image.workspace = true
+buro-llama.workspace = true
 buro-web.workspace = true
 buro-speech.workspace = true
 pdf-extract = "0.12"

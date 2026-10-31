@@ -186,8 +186,10 @@ pub fn run() {
             // Stop only runtimes BURO itself started; keep the app light.
             if let Some(state) = handle.try_state::<AppState>() {
                 let ollama = state.ollama.clone();
+                let llamacpp = state.llamacpp.clone();
                 tauri::async_runtime::block_on(async move {
                     let _ = buro_runtime::RuntimeAdapter::stop(ollama.as_ref()).await;
+                    llamacpp.stop_server().await;
                 });
             }
         }

@@ -348,7 +348,8 @@ pub fn select_model(
         .cloned()
 }
 
-/// Hardware fit score of every catalog model, keyed by Ollama reference.
+/// Hardware fit score of every catalog model, keyed by its Ollama tag and
+/// its install reference (`llamacpp:…` for BURO's engine).
 fn fit_scores(state: &AppState, installed: &[RuntimeModel]) -> HashMap<String, f64> {
     match (state.cached_hardware(), state.registry.read()) {
         (Some(hw), Ok(reg)) => {
@@ -360,10 +361,23 @@ fn fit_scores(state: &AppState, installed: &[RuntimeModel]) -> HashMap<String, f
                 installed: &names,
                 free_disk: None,
                 available_runtimes: None,
+                text_runtime: None,
                 preferences: Preferences::default(),
             })
             .into_iter()
-            .filter_map(|r| r.ollama_ref.map(|o| (normalize_ollama_ref(&o), r.score)))
+            .flat_map(|r| {
+                let score = r.score;
+                let llama = reg.get(&r.model_id).and_then(|m| {
+                    m.variants
+                        .iter()
+                        .find(|v| v.id == r.variant_id)
+                        .and_then(|v| v.llamacpp_ref(&m.id))
+                });
+                r.ollama_ref
+                    .into_iter()
+                    .chain(llama)
+                    .map(move |k| (normalize_ollama_ref(&k), score))
+            })
             .collect()
         }
         _ => HashMap::new(),
@@ -499,6 +513,7 @@ async fn offer_install(
         text,
     )?;
     let label = match capability {
+        Capability::Chat => "conversar",
         Capability::ImageGeneration => "criar imagens",
         Capability::VideoGeneration => "criar vídeos",
         Capability::Tools => "agir no seu computador",
@@ -506,7 +521,9 @@ async fn offer_install(
         Capability::SpeechToText => "entender áudio",
         other => capability_label(other),
     };
-    let top = if settings.auto_install {
+    // Without any chat model nothing can answer, so the first one is
+    // installed right away (with BURO's engine when Ollama is absent).
+    let top = if settings.auto_install || capability == Capability::Chat {
         crate::commands::models::recommendations_for(state, capability)
             .await
             .ok()
@@ -538,10 +555,24 @@ async fn offer_install(
                     meta["autoInstall"] = serde_json::json!(true);
                     meta["installRef"] = serde_json::json!(install_ref);
                     meta["modelName"] = serde_json::json!(entry.descriptor.name);
-                    content = format!(
-                        "Instalando **{}**, o modelo recomendado para o seu computador. Quando terminar, seu pedido é feito automaticamente.",
-                        entry.descriptor.name
-                    );
+                    content = if capability == Capability::Chat {
+                        format!(
+                            "Para conversar preciso de um modelo de IA no seu computador. Estou instalando **{}**, o recomendado para ele{} — só desta vez. Quando terminar, respondo sua mensagem automaticamente.",
+                            entry.descriptor.name,
+                            if install_ref.starts_with(buro_model_registry::LLAMACPP_REF_PREFIX)
+                                && !state.llamacpp.runtime_installed()
+                            {
+                                ", junto com o motor de IA do BURO"
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        format!(
+                            "Instalando **{}**, o modelo recomendado para o seu computador. Quando terminar, seu pedido é feito automaticamente.",
+                            entry.descriptor.name
+                        )
+                    };
                 }
                 Err(e) => tracing::warn!(error = %e.message, "auto-install could not start"),
             }
@@ -561,8 +592,12 @@ async fn offer_install(
 
 fn friendly_error(e: &RuntimeError) -> (String, String) {
     let (code, msg) = match e {
-        RuntimeError::NotInstalled => ("runtime_not_installed", "O Ollama não está instalado. Instale-o em Configurações → Avançado.".to_string()),
-        RuntimeError::NotRunning | RuntimeError::StartFailed(_) => ("runtime_not_running", "Não foi possível falar com o Ollama. Verifique se ele está em execução.".to_string()),
+        RuntimeError::NotInstalled => ("runtime_not_installed", "O motor de IA não está instalado. Instale um modelo em Configurações → Modelos.".to_string()),
+        RuntimeError::Remote(m) | RuntimeError::StartFailed(m) if m.to_ascii_lowercase().contains("memory") => (
+            "out_of_memory",
+            "O modelo não coube na memória disponível. Feche outros programas ou escolha um modelo menor.".to_string(),
+        ),
+        RuntimeError::NotRunning | RuntimeError::StartFailed(_) => ("runtime_not_running", "Não foi possível iniciar o motor de IA. Tente de novo; se continuar, reinicie o BURO.".to_string()),
         RuntimeError::ModelNotFound(_) => ("model_not_found", "O modelo selecionado não está instalado.".to_string()),
         RuntimeError::Remote(m) if m.to_ascii_lowercase().contains("memory") => (
             "out_of_memory",
@@ -935,23 +970,20 @@ pub async fn orchestrate(
         let Some(chosen) =
             crate::agent::pick_tools_model(state, &settings, model.as_deref(), &installed).await
         else {
-            if !installed.iter().any(|m| m.runtime == RuntimeKind::Ollama) {
-                let m = state.store()?.add_message(
-                    &conversation_id,
-                    Role::Notice,
-                    "Nenhum modelo de conversa está instalado ainda. Abra **Configurações → Modelos** para instalar o modelo recomendado para o seu computador.",
-                    MessageStatus::Complete,
-                )?;
-                send(ChatEvent::Notice { message: m });
-                return Ok(());
-            }
+            let has_text_model = installed
+                .iter()
+                .any(|m| matches!(m.runtime, RuntimeKind::Ollama | RuntimeKind::LlamaCpp));
             let notice = offer_install(
                 app,
                 state,
                 &conversation_id,
                 &user_message,
                 &text,
-                Capability::Tools,
+                if has_text_model {
+                    Capability::Tools
+                } else {
+                    Capability::Chat
+                },
                 &settings,
             )
             .await?;
@@ -977,6 +1009,22 @@ pub async fn orchestrate(
 
     let web_only_missing = exec_plan.intent == Intent::CurrentInformation
         && exec_plan.missing == vec![Capability::WebSearch];
+    if exec_plan.missing.contains(&Capability::Chat) {
+        // No chat model at all: install the recommended one and answer
+        // this message when it is ready.
+        let notice = offer_install(
+            app,
+            state,
+            &conversation_id,
+            &user_message,
+            &text,
+            Capability::Chat,
+            &settings,
+        )
+        .await?;
+        send(ChatEvent::Notice { message: notice });
+        return Ok(());
+    }
     if !exec_plan.missing.is_empty() && !web_only_missing {
         let content = if exec_plan.missing.contains(&Capability::Chat) {
             "Nenhum modelo de conversa está instalado ainda. Abra **Configurações → Modelos** para instalar o modelo recomendado para o seu computador.".to_string()
@@ -1299,15 +1347,13 @@ pub async fn orchestrate(
             }
         }
     };
-    if chosen.runtime == RuntimeKind::Ollama {
-        crate::memory::keep_only(state, &chosen.model.name).await;
-    }
+    crate::memory::keep_only(state, &chosen.model.name).await;
     let mut result = adapter
         .chat_stream(request.clone(), &on_delta, token.clone())
         .await;
     // Runtime failure recovery: if the server went away, restart once and retry.
-    if matches!(result, Err(RuntimeError::NotRunning)) && chosen.runtime == RuntimeKind::Ollama {
-        tracing::warn!("ollama not reachable mid-chat; restarting and retrying once");
+    if matches!(result, Err(RuntimeError::NotRunning)) {
+        tracing::warn!(runtime = %chosen.runtime, "runtime not reachable mid-chat; restarting and retrying once");
         if adapter.start().await.is_ok() {
             result = adapter.chat_stream(request, &on_delta, token.clone()).await;
         }

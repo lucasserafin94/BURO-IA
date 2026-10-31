@@ -140,6 +140,7 @@ async fn recommended(state: &AppState) -> Option<(String, String, u64)> {
         installed: &[],
         free_disk: None,
         available_runtimes: None,
+        text_runtime: None,
         preferences: Preferences::default(),
     });
     let top = top_pick(&recs)?;

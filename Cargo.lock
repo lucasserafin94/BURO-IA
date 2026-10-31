@@ -468,6 +468,7 @@ dependencies = [
  "buro-core",
  "buro-hardware",
  "buro-image",
+ "buro-llama",
  "buro-model-manager",
  "buro-model-registry",
  "buro-permissions",

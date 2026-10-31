@@ -4,9 +4,10 @@ use buro_conversations::Store;
 use buro_core::{Capability, RuntimeKind};
 use buro_hardware::{HardwareProfile, HardwareProfiler};
 use buro_image::SdCppEngine;
+use buro_llama::LlamaEngine;
 use buro_model_manager::DownloadManager;
 use buro_model_registry::ModelRegistry;
-use buro_runtime::{InstalledModel, LlamaCppAdapter, OllamaAdapter, RuntimeAdapter};
+use buro_runtime::{InstalledModel, OllamaAdapter, RuntimeAdapter};
 use buro_speech::WhisperEngine;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -30,7 +31,8 @@ pub struct AppState {
     /// Speech-to-text engine (whisper.cpp).
     pub speech: Arc<WhisperEngine>,
     pub ollama: Arc<OllamaAdapter>,
-    pub llamacpp: Arc<LlamaCppAdapter>,
+    /// BURO's own chat engine (llama.cpp), used when Ollama is absent.
+    pub llamacpp: Arc<LlamaEngine>,
     pub downloads: DownloadManager,
     /// Cancellation tokens of in-flight generations, by conversation id.
     pub generations: Mutex<HashMap<String, CancellationToken>>,
@@ -106,15 +108,25 @@ impl AppState {
         let browser = Arc::new(buro_browser::SharedBrowser::new(
             paths.data_dir.join("browser-profile"),
         ));
+        let registry = Arc::new(RwLock::new(registry));
+        let llamacpp = Arc::new(LlamaEngine::new(
+            paths.data_dir.join("llama"),
+            registry.clone(),
+        ));
+        llamacpp.set_gpu_hint(
+            hardware
+                .as_ref()
+                .and_then(|h| h.best_gpu().map(|g| g.model.clone())),
+        );
         Self {
             image,
             speech,
             paths,
             store: Mutex::new(store),
             hardware: RwLock::new(hardware),
-            registry: Arc::new(RwLock::new(registry)),
+            registry,
             ollama: Arc::new(OllamaAdapter::from_env()),
-            llamacpp: Arc::new(LlamaCppAdapter::from_env()),
+            llamacpp,
             downloads: DownloadManager::new(),
             generations: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
@@ -161,6 +173,36 @@ impl AppState {
         }
     }
 
+    /// Runtime that runs chat models: Ollama when it is installed (it may
+    /// already hold the user's models), otherwise BURO's own llama.cpp
+    /// engine. `BURO_CHAT_RUNTIME=llamacpp|ollama` forces one.
+    pub async fn chat_runtime(&self) -> RuntimeKind {
+        match std::env::var("BURO_CHAT_RUNTIME").ok().as_deref() {
+            Some("llamacpp") => return RuntimeKind::LlamaCpp,
+            Some("ollama") => return RuntimeKind::Ollama,
+            _ => {}
+        }
+        if self.ollama.detect().await.installed {
+            RuntimeKind::Ollama
+        } else {
+            RuntimeKind::LlamaCpp
+        }
+    }
+
+    /// Text runtime serving an installed model, from its name.
+    pub fn text_adapter_for(&self, name: &str) -> Arc<dyn RuntimeAdapter> {
+        if buro_llama::parse_ref(name).is_some() {
+            self.llamacpp.clone()
+        } else {
+            self.ollama.clone()
+        }
+    }
+
+    /// llama.cpp build for this machine.
+    pub fn llama_package(&self) -> Option<&'static buro_llama::Package> {
+        buro_llama::package_for(self.cached_hardware().as_ref())
+    }
+
     pub fn cached_hardware(&self) -> Option<HardwareProfile> {
         self.hardware.read().ok().and_then(|h| h.clone())
     }
@@ -178,6 +220,8 @@ impl AppState {
             .await
             .map_err(|e| CommandError::internal(e.to_string()))?;
         self.store()?.save_hardware_profile(&profile)?;
+        self.llamacpp
+            .set_gpu_hint(profile.best_gpu().map(|g| g.model.clone()));
         if let Ok(mut w) = self.hardware.write() {
             *w = Some(profile.clone());
         }
@@ -205,6 +249,9 @@ impl AppState {
     }
 
     pub async fn free_disk_for_models(&self) -> Option<u64> {
+        if self.chat_runtime().await == RuntimeKind::LlamaCpp {
+            return self.free_disk_at(self.llamacpp.root()).await;
+        }
         let profile = self.hardware(false).await.ok()?;
         let dir = Self::ollama_models_dir();
         profile

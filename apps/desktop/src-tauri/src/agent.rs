@@ -19,8 +19,8 @@ use buro_conversations::{Execution, Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
 use buro_permissions::{GrantScope, Permission, PermissionRequest};
 use buro_runtime::{
-    AgentMessage, ChatRole, OllamaAdapter, RuntimeAdapter, RuntimeResult, ToolChatOutcome,
-    ToolChatRequest, ToolSpec,
+    AgentMessage, ChatRole, RuntimeAdapter, RuntimeResult, ToolChatOutcome, ToolChatRequest,
+    ToolSpec,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -35,15 +35,16 @@ const APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub type PendingApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalAnswer>>>>;
 
-struct OllamaLlm {
-    adapter: Arc<OllamaAdapter>,
+/// The agent's model, in whichever runtime serves it.
+struct RuntimeLlm {
+    adapter: Arc<dyn RuntimeAdapter>,
     model: String,
     num_ctx: u32,
     num_gpu: Option<u32>,
 }
 
 #[async_trait]
-impl Llm for OllamaLlm {
+impl Llm for RuntimeLlm {
     async fn step(
         &self,
         messages: &[AgentMessage],
@@ -64,7 +65,7 @@ impl Llm for OllamaLlm {
             .await;
         // The runtime went away mid-task: restart it once and retry the step.
         if matches!(first, Err(buro_runtime::RuntimeError::NotRunning)) {
-            tracing::warn!("ollama not reachable during agent step; restarting");
+            tracing::warn!("runtime not reachable during agent step; restarting");
             if self.adapter.start().await.is_ok() {
                 return self.adapter.chat_tools(request, on_delta, cancel).await;
             }
@@ -170,22 +171,23 @@ fn system_prompt(home: &std::path::Path, internet: InternetAccess) -> String {
     )
 }
 
-/// An installed Ollama model that supports function calling: the one the
-/// chat would use when it can, otherwise the best other one.
+/// An installed chat model (Ollama or BURO's engine) that supports function
+/// calling: the one the chat would use when it can, otherwise the best
+/// other one.
 pub async fn pick_tools_model(
     state: &AppState,
     settings: &crate::settings::AppSettings,
     explicit: Option<&str>,
     installed: &[RuntimeModel],
 ) -> Option<RuntimeModel> {
-    let ollama: Vec<RuntimeModel> = installed
+    let text: Vec<RuntimeModel> = installed
         .iter()
-        .filter(|m| m.runtime == RuntimeKind::Ollama)
+        .filter(|m| matches!(m.runtime, RuntimeKind::Ollama | RuntimeKind::LlamaCpp))
         .cloned()
         .collect();
     let has_tools = |name: String| async move {
         state
-            .ollama
+            .text_adapter_for(&name)
             .model_capabilities(&name)
             .await
             .map(|c| c.iter().any(|x| x == "tools"))
@@ -196,13 +198,13 @@ pub async fn pick_tools_model(
         buro_core::Capability::Chat,
         settings,
         explicit,
-        &ollama,
+        &text,
     ) {
         if has_tools(first.model.name.clone()).await {
             return Some(first);
         }
     }
-    let mut rest = ollama;
+    let mut rest = text;
     while let Some(m) = resolve_model(state, buro_core::Capability::Tools, settings, None, &rest) {
         if has_tools(m.model.name.clone()).await {
             return Some(m);
@@ -299,7 +301,7 @@ pub async fn run(
         use_trash: true,
         artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
         vision: state
-            .ollama
+            .text_adapter_for(&chosen.model.name)
             .model_capabilities(&chosen.model.name)
             .await
             .map(|c| c.iter().any(|x| x == "vision"))
@@ -363,8 +365,8 @@ pub async fn run(
         }
     };
     crate::memory::keep_only(state, &chosen.model.name).await;
-    let llm = OllamaLlm {
-        adapter: state.ollama.clone(),
+    let llm = RuntimeLlm {
+        adapter: state.text_adapter_for(&chosen.model.name),
         model: chosen.model.name.clone(),
         num_ctx,
         num_gpu,

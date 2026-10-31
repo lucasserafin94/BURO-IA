@@ -15,9 +15,7 @@ use buro_image::{select_asset, GenerateRequest, ImageBackend, ReleaseAsset, SdCp
 use buro_model_manager::Puller;
 use buro_model_registry::{ModelRegistry, SdCppRef, SD_CPP_REF_PREFIX};
 use buro_recommendation::{recommend, Preferences, RecommendationInput};
-use buro_runtime::{
-    ChatMessage, ChatRequest, ChatRole, PullProgress, RuntimeAdapter, RuntimeError, RuntimeResult,
-};
+use buro_runtime::{ChatMessage, ChatRequest, ChatRole, PullProgress, RuntimeError, RuntimeResult};
 use serde::Serialize;
 use serde_json::json;
 use std::sync::{Arc, RwLock};
@@ -236,6 +234,7 @@ fn choose_model(state: &AppState, media: Media) -> Option<String> {
         installed: &installed,
         free_disk: None,
         available_runtimes: None,
+        text_runtime: None,
         preferences: Preferences::default(),
     })
     .into_iter()
@@ -349,19 +348,14 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
     else {
         return Vec::new();
     };
-    if !state.ollama.health_check().await {
-        return Vec::new();
-    }
-    let Ok(loaded) = state.ollama.loaded_models().await else {
-        return Vec::new();
-    };
+    let loaded = crate::commands::models::loaded_text_models(state).await;
     let used: u64 = loaded.iter().map(|m| m.size_vram).sum();
     if used == 0 || used + needed <= total / 100 * 95 {
         return Vec::new();
     }
     let mut freed = Vec::new();
     for m in loaded.iter().filter(|m| m.size_vram > 0) {
-        match state.ollama.unload_model(&m.name).await {
+        match state.text_adapter_for(&m.name).unload_model(&m.name).await {
             Ok(()) => freed.push(m.name.clone()),
             Err(e) => tracing::warn!(model = %m.name, error = %e, "unload failed"),
         }
@@ -387,21 +381,22 @@ async fn restore_models(state: &AppState, freed: &[String]) {
     }
     let mut plan = Vec::new();
     for name in freed {
+        let adapter = state.text_adapter_for(name);
         let num_ctx = state
             .settings()
             .ok()
             .map(|s| crate::commands::chat::effective_context(&s, state.model_max_context(name)));
         plan.push((
+            adapter,
             name.clone(),
             crate::memory::gpu_layers_for(state, name).await,
             num_ctx,
         ));
     }
-    let ollama = state.ollama.clone();
     tokio::spawn(async move {
-        for (name, num_gpu, num_ctx) in plan {
+        for (adapter, name, num_gpu, num_ctx) in plan {
             let started = std::time::Instant::now();
-            match ollama.load_model_with(&name, num_gpu, num_ctx).await {
+            match adapter.load_model_with(&name, num_gpu, num_ctx).await {
                 Ok(()) => {
                     tracing::info!(model = %name, ms = started.elapsed().as_millis() as u64, "chat model restored after image")
                 }

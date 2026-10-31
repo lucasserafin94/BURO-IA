@@ -5,7 +5,15 @@ import { create } from 'zustand';
 import { Platform } from 'react-native';
 import * as Device from 'expo-device';
 import { DeviceIdentity, RemoteClient, hostFromLink, type ClientState, type PairedHost } from '@buro/remote-client';
-import { fromBase64, parsePairingLink, toBase64, type ConversationSummary, type Envelope } from '@buro/protocol';
+import {
+  fromBase64,
+  parsePairingLink,
+  toBase64,
+  type AttachmentRef,
+  type ConversationSummary,
+  type Envelope,
+  type RemoteMethod,
+} from '@buro/protocol';
 import { applyEvent, emptyConversation, type ConversationState } from './chat';
 import { getItem, removeItem, setItem } from './storage';
 
@@ -40,7 +48,11 @@ interface Store {
   unpair: () => Promise<void>;
   refreshConversations: () => void;
   openConversation: (id: string) => void;
-  sendText: (conversationId: string | null, text: string) => string | null;
+  sendText: (conversationId: string | null, text: string, attachments?: AttachmentRef[]) => string | null;
+  /** Calls one app function on the computer (see `RemoteMethod`). */
+  call: <T = unknown>(method: RemoteMethod, args?: Record<string, unknown>, userVerified?: boolean) => Promise<T>;
+  /** Sends a file to the computer; resolves when the last chunk is out. */
+  upload: (bytes: Uint8Array, name: string, kind: AttachmentRef['kind']) => Promise<AttachmentRef>;
   cancel: (turnId: string) => void;
   answerApproval: (conversationId: string, approvalId: string, allow: boolean, userVerified: boolean) => boolean;
   loadAsset: (assetId: string, kind: string, name: string) => void;
@@ -49,6 +61,23 @@ interface Store {
 let client: RemoteClient | null = null;
 let identity: DeviceIdentity | null = null;
 const assetParts = new Map<string, Uint8Array[]>();
+const CALL_TIMEOUT = 60_000;
+const pendingCalls = new Map<
+  string,
+  { resolve: (v: unknown) => void; reject: (e: CallError) => void; timer: ReturnType<typeof setTimeout> }
+>();
+
+/** An app function the computer refused or that failed there. */
+export class CallError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function deviceName(): string {
   const n = Device.deviceName ?? Device.modelName;
@@ -115,6 +144,15 @@ export const useRemote = create<Store>((set, get) => {
       case 'Error':
         set({ notice: env.payload.message });
         return;
+      case 'CallResult': {
+        const p = pendingCalls.get(env.payload.callId);
+        if (!p) return;
+        pendingCalls.delete(env.payload.callId);
+        clearTimeout(p.timer);
+        if (env.payload.ok) p.resolve(env.payload.result);
+        else p.reject(new CallError(env.payload.code ?? 'error', env.payload.error ?? 'Não deu certo.'));
+        return;
+      }
       default:
         break;
     }
@@ -230,11 +268,43 @@ export const useRemote = create<Store>((set, get) => {
       client?.send({ type: 'GetMessages', payload: { conversationId: id } });
     },
 
-    sendText: (conversationId, text) => {
+    call: <T>(method: RemoteMethod, args: Record<string, unknown> = {}, userVerified = false) =>
+      new Promise<T>((resolve, reject) => {
+        const callId = newId();
+        const sent = client?.send({ type: 'Call', payload: { callId, method, args, userVerified } });
+        if (!sent) {
+          reject(new CallError('offline', 'Sem conexão com o computador.'));
+          return;
+        }
+        const timer = setTimeout(() => {
+          pendingCalls.delete(callId);
+          reject(new CallError('timeout', 'O computador não respondeu.'));
+        }, CALL_TIMEOUT);
+        pendingCalls.set(callId, { resolve: (v) => resolve(v as T), reject, timer });
+      }),
+
+    upload: async (bytes, name, kind) => {
+      const uploadId = newId();
+      for (let offset = 0; offset < bytes.length || offset === 0; offset += ASSET_CHUNK) {
+        const chunk = bytes.subarray(offset, offset + ASSET_CHUNK);
+        const last = offset + ASSET_CHUNK >= bytes.length;
+        const sent = client?.send({
+          type: 'UploadChunk',
+          payload: { uploadId, name, kind, totalSize: bytes.length, offset, data: toBase64(chunk), last },
+        });
+        if (!sent) throw new CallError('offline', 'Sem conexão com o computador.');
+        // Stays under the relay's rate limit for big files.
+        if (!last) await sleep(120);
+        if (last) break;
+      }
+      return { uploadId, name, kind, size: bytes.length };
+    },
+
+    sendText: (conversationId, text, attachments = []) => {
       const clientTurnId = newId();
       const sent = client?.send({
         type: 'TurnRequest',
-        payload: { clientTurnId, text, attachments: [], ...(conversationId ? { conversationId } : {}) },
+        payload: { clientTurnId, text, attachments, ...(conversationId ? { conversationId } : {}) },
       });
       if (!sent) return null;
       if (conversationId) {

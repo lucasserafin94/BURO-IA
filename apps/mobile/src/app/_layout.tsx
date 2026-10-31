@@ -34,6 +34,10 @@ export default function RootLayout() {
         <Stack.Screen name="pair" options={{ title: 'Parear com o computador' }} />
         <Stack.Screen name="chat/[id]" options={{ title: 'Conversa' }} />
         <Stack.Screen name="settings" options={{ title: 'Ajustes' }} />
+        <Stack.Screen name="tasks" options={{ title: 'Tarefas e lembretes' }} />
+        <Stack.Screen name="memory" options={{ title: 'Memória' }} />
+        <Stack.Screen name="models" options={{ title: 'Modelos' }} />
+        <Stack.Screen name="skills" options={{ title: 'Skills' }} />
       </Stack>
     </>
   );

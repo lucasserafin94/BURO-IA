@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { FlatList, KeyboardAvoidingView, Platform, StyleSheet, Text, View } from 'react-native';
 import { Stack, router, useLocalSearchParams } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { ChatMessage } from '@buro/protocol';
+import type { AttachmentRef, ChatMessage } from '@buro/protocol';
 import { emptyConversation, visibleText, type Approval, type ToolStep } from '../../lib/chat';
 import { useRemote } from '../../lib/remote';
 import { useTheme } from '../../lib/theme';
@@ -10,6 +9,7 @@ import { ApprovalCard } from '../../components/ApprovalCard';
 import { AssetView } from '../../components/AssetView';
 import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
+import { Composer } from '../../components/Composer';
 
 type Row =
   | { kind: 'message'; key: string; message: ChatMessage }
@@ -25,10 +25,8 @@ export default function Chat() {
   const title = useRemote((s) => s.conversations.find((c) => c.id === id)?.title);
   const { connection, host, openConversation, sendText, answerApproval, cancel, notice } = useRemote();
   const lastAccepted = useRemote((s) => s.lastAccepted);
-  const [text, setText] = useState('');
   const [pendingTurn, setPendingTurn] = useState<string | null>(null);
   const list = useRef<FlatList<Row>>(null);
-  const insets = useSafeAreaInsets();
   const lastTurnText = useRef('');
 
   useEffect(() => {
@@ -57,14 +55,12 @@ export default function Chat() {
     return out;
   }, [conv, isNew, pendingTurn]);
 
-  const send = () => {
-    const body = text.trim();
-    if (!body) return;
-    const turn = sendText(isNew ? null : id, body);
-    if (!turn) return;
-    lastTurnText.current = body;
+  const send = (body: string, attachments: AttachmentRef[]): boolean => {
+    const turn = sendText(isNew ? null : id, body, attachments);
+    if (!turn) return false;
+    lastTurnText.current = body || attachments.map((a) => a.name).join(', ');
     if (isNew) setPendingTurn(turn);
-    setText('');
+    return true;
   };
 
   const renderRow = ({ item }: { item: Row }) => {
@@ -158,44 +154,12 @@ export default function Chat() {
       />
       {conv.error ? <Text style={[styles.err, { color: t.danger }]}>{conv.error}</Text> : null}
       {notice ? <Text style={[styles.err, { color: t.textSoft }]}>{notice}</Text> : null}
-      <View
-        style={[
-          styles.composer,
-          { borderColor: t.border, backgroundColor: t.bgElev, paddingBottom: 8 + insets.bottom },
-        ]}
-      >
-        <TextInput
-          value={text}
-          onChangeText={setText}
-          placeholder={connected ? 'Mensagem para o BURO' : 'Sem conexão com o computador'}
-          placeholderTextColor={t.textFaint}
-          editable={connected}
-          multiline
-          style={[styles.input, { color: t.text }]}
-          accessibilityLabel="Mensagem"
-          onSubmitEditing={send}
-          blurOnSubmit={false}
-        />
-        {conv.busy && conv.turnId ? (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => cancel(conv.turnId ?? '')}
-            style={[styles.send, { borderColor: t.border, borderWidth: 1 }]}
-          >
-            <Text style={{ color: t.text }}>Parar</Text>
-          </Pressable>
-        ) : (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Enviar"
-            disabled={!connected || !text.trim()}
-            onPress={send}
-            style={[styles.send, { backgroundColor: connected && text.trim() ? t.accent : t.bgSunken }]}
-          >
-            <Text style={{ color: t.accentText, fontWeight: '600' }}>Enviar</Text>
-          </Pressable>
-        )}
-      </View>
+      <Composer
+        connected={connected}
+        busy={conv.busy && !!conv.turnId}
+        onSend={send}
+        onStop={() => cancel(conv.turnId ?? '')}
+      />
     </KeyboardAvoidingView>
   );
 }
@@ -203,14 +167,5 @@ export default function Chat() {
 const styles = StyleSheet.create({
   bubble: { maxWidth: '88%', padding: 12, borderRadius: 14, gap: 4 },
   steps: { borderLeftWidth: 2, paddingLeft: 10, gap: 3 },
-  composer: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    padding: 8,
-    gap: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  input: { flex: 1, maxHeight: 140, fontSize: 15, paddingHorizontal: 8, paddingVertical: 8 },
-  send: { paddingVertical: 10, paddingHorizontal: 16, borderRadius: 10 },
   err: { paddingHorizontal: 12, paddingBottom: 4, fontSize: 13 },
 });

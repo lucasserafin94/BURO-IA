@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
-import * as LocalAuthentication from 'expo-local-authentication';
 import { requiresBiometrics } from '@buro/protocol';
 import type { Approval } from '../lib/chat';
 import { useTheme } from '../lib/theme';
+import { BIOMETRY, verifyUser } from '../lib/verify';
 
 const RISK: Record<Approval['risk'], string> = {
   READ_ONLY: 'Só leitura',
@@ -12,23 +12,6 @@ const RISK: Record<Approval['risk'], string> = {
   DESTRUCTIVE: 'Arriscado',
   PRIVILEGED: 'Administrador',
 };
-
-const BIOMETRY = Platform.OS === 'ios' ? 'Face ID' : 'biometria';
-
-/** Face ID / fingerprint before risky approvals; the reason when it can't. */
-async function verifyUser(): Promise<string | null> {
-  if (Platform.OS === 'web') return `Esta ação exige ${BIOMETRY}; autorize no celular ou no computador.`;
-  const has = await LocalAuthentication.hasHardwareAsync();
-  const enrolled = has && (await LocalAuthentication.isEnrolledAsync());
-  if (!enrolled) {
-    return 'Este celular não tem biometria nem bloqueio de tela configurado. Configure no Android/iOS ou autorize no computador.';
-  }
-  const r = await LocalAuthentication.authenticateAsync({
-    promptMessage: 'Confirme para autorizar a ação no computador',
-    disableDeviceFallback: false,
-  });
-  return r.success ? null : 'Não foi possível confirmar sua identidade.';
-}
 
 export function ApprovalCard({
   approval,
@@ -46,7 +29,7 @@ export function ApprovalCard({
     setErr(null);
     let verified = false;
     if (risky) {
-      const problem = await verifyUser();
+      const problem = await verifyUser('Confirme para autorizar a ação no computador');
       if (problem) {
         setErr(problem);
         return;

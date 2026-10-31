@@ -36,6 +36,7 @@ interface Store {
 
   init: () => Promise<void>;
   pair: (link: string) => Promise<string | null>;
+  wake: () => void;
   unpair: () => Promise<void>;
   refreshConversations: () => void;
   openConversation: (id: string) => void;
@@ -119,6 +120,10 @@ export const useRemote = create<Store>((set, get) => {
     }
     const cid = env.conversationId;
     if (!cid) return;
+    // A conversation started on the computer: show it in the list.
+    if (env.type === 'TurnStarted' && !get().conversations.some((c) => c.id === cid)) {
+      get().refreshConversations();
+    }
     if (env.type === 'Messages' || env.seq !== undefined) {
       const { state, gap } = applyEvent(chat(cid), env);
       set((s) => ({ chats: { ...s.chats, [cid]: state } }));
@@ -195,6 +200,8 @@ export const useRemote = create<Store>((set, get) => {
       set({ ready: true, host });
       if (host) connect(host);
     },
+
+    wake: () => client?.wake(),
 
     pair: async (link) => {
       const parsed = parsePairingLink(link);

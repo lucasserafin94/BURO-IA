@@ -78,3 +78,22 @@ describe('applyEvent', () => {
     expect(visibleText('<think>still thinking')).toBe('');
   });
 });
+
+describe('markdown', () => {
+  it('parses what models write', async () => {
+    const { parseMarkdown } = await import('./markdown');
+    const b = parseMarkdown('# Título\n\nUm **forte** e `x`.\n- item *a*\n2. dois\n```\ncode()\n```');
+    expect(b.map((x) => x.kind)).toEqual(['h', 'p', 'li', 'li', 'code']);
+    expect(b[1]).toMatchObject({
+      inline: [
+        { text: 'Um ' },
+        { text: 'forte', bold: true },
+        { text: ' e ' },
+        { text: 'x', code: true },
+        { text: '.' },
+      ],
+    });
+    expect(b[3]).toMatchObject({ marker: '2.' });
+    expect(b[4]).toMatchObject({ text: 'code()' });
+  });
+});

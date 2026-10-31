@@ -94,6 +94,19 @@ export class RemoteClient {
     this.open();
   }
 
+  /** The app came back to the foreground: reconnect now instead of
+   * waiting for the backoff (phones drop sockets in the background). */
+  wake(): void {
+    if (this.closed || this.state.kind === 'failed') return;
+    if (this.ws && this.ws.readyState <= 1 && this.state.kind !== 'connecting') return;
+    if (this.timer) clearTimeout(this.timer);
+    this.retry = 0;
+    const old = this.ws;
+    this.ws = null;
+    old?.close();
+    this.open();
+  }
+
   close(): void {
     this.closed = true;
     if (this.timer) clearTimeout(this.timer);

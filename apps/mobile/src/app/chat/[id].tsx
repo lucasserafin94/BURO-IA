@@ -8,6 +8,7 @@ import { useTheme } from '../../lib/theme';
 import { ApprovalCard } from '../../components/ApprovalCard';
 import { AssetView } from '../../components/AssetView';
 import { ConnectionBanner } from '../../components/ConnectionBanner';
+import { Markdown } from '../../components/Markdown';
 
 type Row =
   | { kind: 'message'; key: string; message: ChatMessage }
@@ -82,7 +83,9 @@ export default function Chat() {
                   },
             ]}
           >
-            {body ? (
+            {body && !mine ? (
+              <Markdown text={body} />
+            ) : body ? (
               <Text style={{ color: t.text, fontSize: 15, lineHeight: 21 }} selectable>
                 {body}
               </Text>

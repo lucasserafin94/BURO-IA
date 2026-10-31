@@ -1,5 +1,6 @@
 import '../lib/polyfills';
 import { useEffect } from 'react';
+import { AppState } from 'react-native';
 import { Stack } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useRemote } from '../lib/remote';
@@ -8,9 +9,16 @@ import { useTheme } from '../lib/theme';
 export default function RootLayout() {
   const init = useRemote((s) => s.init);
   const t = useTheme();
+  const wake = useRemote((s) => s.wake);
   useEffect(() => {
     void init();
   }, [init]);
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') wake();
+    });
+    return () => sub.remove();
+  }, [wake]);
   return (
     <>
       <StatusBar style="auto" />

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from 'expo-camera';
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { isPairingLink, useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
 import { connectionLabel } from '../components/ConnectionBanner';
@@ -11,6 +11,7 @@ export default function Pair() {
   const { pair, connection, host } = useRemote();
   const [permission, requestPermission] = useCameraPermissions();
   const [scanning, setScanning] = useState(false);
+  const { d } = useLocalSearchParams<{ d?: string }>();
   const [link, setLink] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
@@ -25,6 +26,16 @@ export default function Pair() {
     setError(e);
     if (!e) setStarted(true);
   };
+
+  useEffect(() => {
+    if (d && !started) {
+      const fromUrl = `buro://pair?d=${d}`;
+      setLink(fromUrl);
+      void start(fromUrl);
+    }
+    // Only when the app is opened by a pairing link.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [d]);
 
   const onScan = (r: BarcodeScanningResult) => {
     if (isPairingLink(r.data)) void start(r.data);

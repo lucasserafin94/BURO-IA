@@ -32,7 +32,7 @@ pub struct Upload {
     total: u64,
     received: u64,
     /// Attachment id once the last chunk arrived.
-    staged: Option<String>,
+    pub(super) staged: Option<String>,
 }
 const RESUME_LIMIT: u32 = 2000;
 

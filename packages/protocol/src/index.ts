@@ -25,6 +25,9 @@ export const RemoteMethod = z.enum([
   'getAppInfo',
   'getHardwareProfile',
   'getRuntimeStatus',
+  'transcribeUpload',
+  'getSpeechStatus',
+  'prepareSpeech',
   'getSettings',
   'updateSettings',
   'listAuditLog',
@@ -248,6 +251,8 @@ export type Envelope =
 export type EnvelopeOf<K extends MessageType> = Extract<Envelope, { type: K }>;
 export type PayloadOf<K extends keyof Bodies> = z.infer<Bodies[K]>;
 export type ChatMessage = z.infer<typeof ChatMessage>;
+export type AttachmentRef = z.infer<typeof AttachmentRef>;
+export type AttachmentKind = z.infer<typeof AttachmentKind>;
 export type ConversationSummary = z.infer<typeof ConversationSummary>;
 export type HostInfo = z.infer<typeof HostInfo>;
 export type InstallOption = z.infer<typeof InstallOption>;

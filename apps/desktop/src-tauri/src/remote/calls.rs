@@ -131,6 +131,44 @@ pub async fn call(
         M::GetAppInfo => to_value(system::get_app_info(s())),
         M::GetHardwareProfile => to_value(system::get_hardware_profile(s(), false).await),
         M::GetRuntimeStatus => to_value(system::get_runtime_status(s()).await),
+        M::TranscribeUpload => {
+            let upload_id: String = arg(args, "uploadId")?;
+            let staged_id = super::lock(&state.remote.uploads)
+                .get(&format!("{peer}/{upload_id}"))
+                .and_then(|u| u.staged.clone())
+                .ok_or_else(|| {
+                    err(
+                        "upload_missing",
+                        "O áudio não chegou inteiro. Grave de novo.",
+                    )
+                })?;
+            let path = state
+                .staged
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&staged_id).map(|a| a.path.clone()))
+                .ok_or_else(|| {
+                    err(
+                        "upload_missing",
+                        "O áudio não chegou inteiro. Grave de novo.",
+                    )
+                })?;
+            let text = crate::speech::transcribe_path(&state, &path).await;
+            // A voice message is dictation: the file is not kept.
+            if let Some(a) = state
+                .staged
+                .lock()
+                .ok()
+                .and_then(|mut s| s.remove(&staged_id))
+            {
+                if let Some(dir) = a.path.parent() {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+            Ok(json!({ "text": text? }))
+        }
+        M::GetSpeechStatus => to_value(crate::speech::get_speech_status(s()).await),
+        M::PrepareSpeech => to_value(crate::speech::prepare_speech(app.clone(), s()).await),
         M::GetSettings => to_value(system::get_settings(s())),
         M::UpdateSettings => {
             let old = system::get_settings(s())?;
@@ -204,6 +242,8 @@ pub async fn call(
             | M::GetAppInfo
             | M::GetHardwareProfile
             | M::GetRuntimeStatus
+            | M::GetSpeechStatus
+            | M::TranscribeUpload
             | M::GetSettings
             | M::ListAuditLog
             | M::ListInstalledModels

@@ -50,6 +50,11 @@ pub enum RemoteMethod {
     GetAppInfo,
     GetHardwareProfile,
     GetRuntimeStatus,
+    /// Speech to text of a voice message sent with `UploadChunk`.
+    TranscribeUpload,
+    GetSpeechStatus,
+    /// Installs voice recognition on the computer (first voice message).
+    PrepareSpeech,
     // settings
     GetSettings,
     UpdateSettings,
@@ -85,10 +90,13 @@ impl RemoteMethod {
     pub fn scope(self) -> Option<RemoteScope> {
         use RemoteMethod::*;
         Some(match self {
-            GetPermissions | GetAppInfo | GetHardwareProfile | GetRuntimeStatus => return None,
+            GetPermissions | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
+            | TranscribeUpload | GetSpeechStatus => return None,
             GetSettings | UpdateSettings | ListAuditLog => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
-            | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel => RemoteScope::Models,
+            | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel | PrepareSpeech => {
+                RemoteScope::Models
+            }
             RenameConversation | DeleteConversation => RemoteScope::Conversations,
             ListTasks | CreateTask | SetTaskEnabled | DeleteTask | RunTaskNow => RemoteScope::Tasks,
             ListSkills | SetSkillEnabled => RemoteScope::Skills,

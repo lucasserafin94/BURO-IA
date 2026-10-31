@@ -39,6 +39,7 @@ pub async fn worker(app: AppHandle, mut rx: UnboundedReceiver<String>) {
             Capability::Chat,
             Capability::Vision,
             Capability::SpeechToText,
+            Capability::TextToSpeech,
             Capability::Tools,
         ] {
             if caps.contains(&cap) {

@@ -1268,8 +1268,10 @@ pub async fn orchestrate(
     let spoken_answer = exec_plan.intent == Intent::SpeechSynthesis;
     if spoken_answer {
         system.push_str(
-            "\n\nEsta resposta vai virar um áudio com a sua voz: escreva como quem fala, em frases curtas, \
-             sem listas, títulos, tabelas, código, links ou emojis. Não diga que não consegue mandar áudio.",
+            "\n\nO BURO transforma a sua resposta em áudio sozinho. Escreva só o que deve ser dito ao \
+             usuário, falando direto com ele, em frases curtas: sem listas, títulos, código, links ou \
+             emojis, e sem comentar o áudio. Exemplo: pedido \"me mande um áudio dizendo bom dia\" → \
+             resposta \"Bom dia! Que seu dia seja ótimo.\"",
         );
     }
     system.push_str(&crate::user_memory::prompt_section(state));

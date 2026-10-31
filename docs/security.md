@@ -123,3 +123,24 @@ só é aceito com assinatura **minisign** (Ed25519) da chave pública embutida n
 
 Os testes geram chaves efêmeras em memória (crate `minisign`, só em dev-dependencies);
 nenhuma chave, pública ou secreta, de teste fica no repositório.
+
+## App no celular (BURO Remote)
+
+- **Sem porta aberta no PC.** O BURO conecta por saída ao BURO Relay (`apps/relay`); o celular
+  também. O relay autentica cada ponta por desafio assinado (Ed25519) e deriva o id da chave.
+- **Cifrado de ponta a ponta.** `Noise_XX_25519_ChaChaPoly_SHA256` entre o PC (`snow`) e o celular
+  (`@noble/*`). O relay só vê ids, tamanhos e horários. A chave Noise do PC vai no QR e o celular
+  recusa qualquer outra.
+- **Pareamento.** Token de uso único (5 min) no QR + código de 6 dígitos derivado do hash do
+  handshake, conferido nas duas telas e confirmado no PC. Máximo de 8 celulares. Remover um
+  celular o desconecta na hora (o relay derruba a conexão e o PC esquece as chaves).
+- **Chaves.** PC: cofre do sistema (`remote-host-identity`). Celular: Keychain/Keystore via
+  `expo-secure-store` (`WHEN_UNLOCKED_THIS_DEVICE_ONLY`); a versão web do app é só para testes.
+- **Nenhum comando de shell no protocolo.** O celular manda `TurnRequest`, que segue o mesmo caminho
+  da janela (`orchestrate` → roteador → agente → PermissionsEngine). Mensagens que não são comandos
+  de aparelho são recusadas.
+- **Aprovações.** Nonce de uso único por cartão; a resposta é assinada com a chave Ed25519 do
+  celular; `DESTRUCTIVE`/`PRIVILEGED` exigem `userVerified` (Face ID). A decisão final é do
+  PermissionsEngine. Tudo vai para o audit log (`remote`).
+- **Não implementado:** revisão externa da implementação Noise em TS (antes de produção), relay
+  público com TLS (use `wss://`), push.

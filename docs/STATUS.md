@@ -10,7 +10,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 |---|---|---|
 | Monorepo (Cargo workspace + npm workspaces) | ✅ | 12 crates + app |
 | Tauri 2 + React 19 + TS strict + Vite 7 | ✅ | |
-| SQLite com migrations | ✅ | 2 migrations (meta de mensagens, pedidos pendentes) |
+| SQLite com migrations | ✅ | 6 migrations (inclui tarefas e o event log do celular) |
 | Logging estruturado (`tracing`, JSON) | ✅ | |
 | IPC tipado | ✅ | `shared-types` espelhado à mão |
 | CI e release workflows | 🟡 | Escritos, **nunca executados** (push ao GitHub pendente) |
@@ -73,6 +73,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | YouTube: resumo e transcrição | ✅ | Navegador do BURO abre o vídeo, recusa cookies, abre "Mostrar transcrição" com cliques reais e lê o texto (validado: 34 mil caracteres). Transcrição completa salva em arquivo junto da resposta; sem legendas → resposta pelo título/descrição avisando |
 | Textos longos em janelas pequenas | ✅ | Leitura em partes (anotações por parte, depois resumo), mesmo `num_ctx` do chat. Validado com Llama 3.2 3B em 8k: resumo correto de um vídeo de 34 mil caracteres em ~13 s |
 | Tarefas e lembretes | ✅ | Criados por regras no chat ou na tela Tarefas ("me lembre amanhã às 9h…", "todo dia às 8h…", "a cada 2 horas…", "dias úteis"); agendador com notificação, mensagem na conversa e Telegram. Pedidos agendados passam pelo fluxo normal. O BURO precisa estar aberto |
+| App BURO no celular | 🟡 | Ver seção "App no celular" abaixo |
 | Telegram | ✅ código / ⏳ validação | Token no cofre de senhas do sistema; só conexões de saída; pareamento por código de 6 dígitos (10 min); aprovações do agente por botões; imagens/vídeos como mídia. Não testado com um bot real (precisa do token do usuário) |
 | WhatsApp | ❌ não planejado como está | API oficial exige servidor público e conta empresarial; alternativas violam os termos |
 | Discord | ⏳ | |
@@ -87,6 +88,55 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | MCP | ⏳ | |
 | Transcrever arquivos de vídeo anexados | ⏳ | Precisa extrair o áudio (ffmpeg); hoje só links do YouTube |
 | Updater assinado, assinatura de código | ⏳ | |
+
+## App no celular (BURO Remote) — 2026-10-31
+
+O celular conversa com a IA local do PC e manda ela trabalhar lá. O PC é o host: toda inferência
+e toda ação acontecem nele, por `orchestrate`, agente e PermissionsEngine. O celular e o relay
+não fazem inferência nem executam nada. Desenho em `docs/remote/PROPOSAL.md`.
+
+| Item | Estado | Notas |
+|---|---|---|
+| Protocolo v1 (`crates/remote-protocol` + `packages/protocol`) | ✅ | Envelope versionado, `seq` por conversa, idempotência por `clientTurnId`; frames do relay e payloads do pareamento. Rust e TS testados contra os mesmos fixtures |
+| Criptografia (`crates/remote-crypto` + `packages/remote-client`) | ✅ | Noise XX (25519/ChaChaPoly/SHA256): `snow` no PC, `@noble/*` no celular. Uma transcrição com chaves fixas gerada pelo `snow` é reproduzida byte a byte pelo TS. Ed25519 para identidade e assinatura de aprovações |
+| BURO Relay (`apps/relay`) | ✅ | axum. Autenticação por desafio assinado (o id vem da chave), PC só alcança os próprios celulares, revogação imediata, rate limit e limite de frame, nada guardado. Dockerfile incluído |
+| PC conecta ao relay só por saída | ✅ | Nenhuma porta aberta no PC. Reconexão com backoff |
+| Pareamento | ✅ | QR (token de uso único, 5 min) + código de 6 dígitos derivado do handshake, conferido nas duas telas e confirmado no PC. Chave do PC fixada no QR. Chaves do PC no cofre do sistema; do celular no Keychain (`expo-secure-store`) |
+| Tela "App BURO no celular" (Configurações → Conexões) | ✅ | Endereço do relay, QR, código para conferir, celulares pareados (online), remover |
+| Event log com `seq` (`conversation_events`, migration 5) | ✅ | Todo evento do `orchestrate` (janela, Telegram, celular) é numerado e enviado aos celulares; retomada com `Resume{afterSeq}`; pedaços de streaming compactados ao fim da resposta |
+| Chat pelo celular com streaming | ✅ | Mesmo caminho da janela; a janela do PC mostra a conversa ao vivo. Parar funciona |
+| Aprovações do agente no celular | ✅ | Cartão com ação, alvo e risco; resposta assinada com a chave do aparelho sobre nonce de uso único; `DESTRUCTIVE`/`PRIVILEGED` exigem Face ID; a decisão final continua no PermissionsEngine; auditoria |
+| Imagens e vídeos gerados | 🟡 | `AssetCreated` + download em blocos de 256 KB pelo canal cifrado; imagem aparece no chat, vídeo toca com `expo-video`. Testado só por testes de unidade; não testado num aparelho |
+| Tarefas e lembretes | 🟡 | Funcionam pelo chat ("me lembre amanhã às 9h…") porque passam pelo `orchestrate`. Não há tela de tarefas no celular nem aviso de lembrete no celular (push) |
+| App móvel (`apps/mobile`, Expo SDK 58 + Expo Router) | 🟡 | Pareamento (câmera ou link), conversas, chat com streaming, passos do agente, aprovações, imagens/vídeos, parar, retomada. Testado na versão web; **não testado num iPhone/Android** |
+| Anexos do celular, "Instalar e continuar" pelo celular | ⏳ | O PC responde "ainda não implementado" e o app não oferece |
+| Push (APNs) com o app fechado | ⏳ | Precisa de conta Apple; o iOS suspende o app em segundo plano, a tarefa continua no PC e o app retoma por `seq` ao abrir |
+| Relay público com TLS | ⏳ | Para usar fora de casa (4G/5G, trabalho) o relay precisa de um servidor público com `wss://` (VPS + Caddy, Fly.io…). Hoje foi testado em `ws://127.0.0.1` |
+| Screenshots do navegador/tela, Live View, WebRTC | ⏳ | Protocolo reservado; não emitido |
+
+**Testado de verdade (Windows 11, RTX 5090 Laptop, 2026-10-31):**
+
+- `node scripts/e2e/remote.js`: relay real em 127.0.0.1, janela real do BURO (build desta branch,
+  pasta de dados própria), "celular" em Node com o mesmo `@buro/remote-client` do app, Qwen3 4B
+  no motor embutido. Todos os itens OK:
+  - PC conectado ao relay por saída; QR com 69 módulos; **mesmo código de 6 dígitos nas duas pontas**;
+    segundo celular com o mesmo QR recusado; celular aparece online no PC.
+  - "olá" → "Olá! Como posso ajudar você hoje?" **em streaming** (126 pedaços em 8 s, primeiro pedaço
+    em 3,3 s); eventos com `seq` em ordem; `clientTurnId` repetido não roda de novo.
+  - "rode o comando ipconfig" → **cartão de aprovação no celular** (`DESTRUCTIVE`, alvo `ipconfig`);
+    assinatura falsa recusada; "autorizar" sem Face ID recusado; "negar" assinado chega ao agente, que
+    responde "Não fiz nada: você negou a ação". Nada mudou no PC.
+  - Celular reconecta sem QR; `Resume{afterSeq}` devolve os eventos que faltavam; `GetMessages` traz o histórico.
+  - Celular removido no PC é desconectado na hora (`unauthorized`).
+- App móvel na versão web (Expo, `react-native-web`) contra o mesmo PC: pareou colando o link (código
+  937 028 igual nas duas telas), "olá" apareceu crescendo na tela, o cartão de aprovação mostrou
+  "Arriscado · pede Face ID", "Autorizar" no navegador pediu biometria e "Negar" foi aceito; "Parar"
+  interrompeu uma resposta longa; o histórico voltou depois de recarregar.
+- Testes automáticos: relay (4 testes com WebSocket real), crypto (Rust + interoperabilidade TS),
+  protocolo (fixtures), mapeamento de eventos no desktop, estado do chat no app.
+
+**Não testado:** iPhone/Android de verdade (câmera, Face ID, Keychain, `expo-video`, segundo plano),
+relay público com TLS e rede móvel, imagem/vídeo gerados chegando ao celular de ponta a ponta.
 
 ## Segurança (correções críticas, 2026-10-29)
 

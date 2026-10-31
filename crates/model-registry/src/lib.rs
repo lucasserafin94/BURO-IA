@@ -328,7 +328,7 @@ pub struct ModelVariant {
     pub quantization: String,
     /// Bytes on disk.
     pub download_size: u64,
-    /// Estimated memory (bytes) to run at the default context length,
+    /// Estimated memory (bytes) to run at 4096 tokens of context,
     /// including KV cache and runtime overhead.
     pub memory_required: u64,
     pub runtime_refs: RuntimeRefs,

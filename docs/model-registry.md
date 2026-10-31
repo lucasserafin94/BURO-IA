@@ -52,7 +52,7 @@ allowlist (`ALLOWED_SD_EXTRA_ARGS`).
 | `tags[]`, `lastUpdated` | — |
 
 `ModelVariant`: `id`, `label`, `quantization`, `downloadSize` (bytes), `memoryRequired` (bytes
-estimados no contexto padrão, incluindo KV cache e overhead), `runtimeRefs { ollama,
+estimados para 4096 tokens de contexto, incluindo KV cache e overhead), `runtimeRefs { ollama,
 huggingFace { repo, file } }`, `default`.
 
 ## Validação
@@ -81,6 +81,6 @@ catálogo, mas o app não o usa mais.
 1. Escolha o GGUF no Hugging Face e copie `size` e `sha256` de
    `https://huggingface.co/api/models/<repo>/tree/main` (`lfs.size`, `lfs.oid`); confira a
    licença na página oficial do modelo. Modelos com visão precisam também do `mmproj`.
-2. Adicione a entrada em `registry/models.json`. Para `memoryRequired`, use ≈ `downloadSize × 1,2 + 0,6 GB`.
+2. Adicione a entrada em `registry/models.json`. Para `memoryRequired`, use ≈ `downloadSize × 1,2 + 0,6 GB` (vale para 4096 tokens de contexto; o app soma o KV cache de contextos maiores).
 3. Incremente `version`.
 4. Rode `cargo test -p buro-model-registry -p buro-recommendation`.

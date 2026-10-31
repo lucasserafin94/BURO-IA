@@ -454,8 +454,19 @@ fn detect_linux_sysfs(vulkan: bool, have_nvidia: bool) -> Vec<GpuInfo> {
     out
 }
 
-/// On Apple Silicon the GPU shares system memory; macOS lets Metal wire
-/// roughly 75% of RAM for the GPU by default.
+/// Unified memory macOS lets the GPU wire (Metal's
+/// `recommendedMaxWorkingSetSize`): about two thirds up to 36 GB, three
+/// quarters above.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn apple_gpu_limit(ram_total: u64) -> u64 {
+    if ram_total <= 36 * 1024 * MIB {
+        ram_total / 3 * 2
+    } else {
+        ram_total / 4 * 3
+    }
+}
+
+/// On Apple Silicon the GPU shares system memory, up to [`apple_gpu_limit`].
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn macos_gpus(displays: Vec<MacDisplay>, ram_total: u64, apple_silicon: bool) -> Vec<GpuInfo> {
     if apple_silicon {
@@ -467,7 +478,7 @@ pub fn macos_gpus(displays: Vec<MacDisplay>, ram_total: u64, apple_silicon: bool
         return vec![GpuInfo {
             vendor: GpuVendor::Apple,
             model,
-            vram_total: Some(ram_total / 4 * 3),
+            vram_total: Some(apple_gpu_limit(ram_total)),
             vram_available: None,
             driver: None,
             compute_capability: None,
@@ -599,6 +610,9 @@ mod tests {
         assert!(gpus[0].unified_memory);
         assert_eq!(gpus[0].vram_total, Some(48 * 1024 * MIB));
         assert_eq!(gpus[0].backends, vec![Backend::Metal]);
+        // Smaller Macs: macOS gives the GPU about two thirds.
+        let gpus = macos_gpus(Vec::new(), 18 * 1024 * MIB, true);
+        assert_eq!(gpus[0].vram_total, Some(12 * 1024 * MIB));
     }
 
     #[test]

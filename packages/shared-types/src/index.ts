@@ -529,6 +529,25 @@ export interface TelegramStatus {
   lastError: string | null;
 }
 
+export interface RemoteDevice {
+  deviceId: string;
+  name: string;
+  pairedAt: string;
+  online: boolean;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  relayUrl: string;
+  connected: boolean;
+  devices: RemoteDevice[];
+  /** QR code shown for 5 minutes; `qr` rows are strings of 0/1 modules. */
+  pairing: { link: string; qr: string[]; secondsLeft: number } | null;
+  /** A phone waiting for the person to compare the 6-digit code. */
+  pending: { deviceName: string; sas: string } | null;
+  lastError: string | null;
+}
+
 export interface BrowserFrame {
   dataUrl: string;
   width: number;

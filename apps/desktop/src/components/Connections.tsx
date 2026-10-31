@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { TelegramStatus } from '@buro/shared-types';
+import type { RemoteStatus, TelegramStatus } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { Icon } from './Icon';
 
@@ -133,6 +133,180 @@ function TelegramCard() {
   );
 }
 
+const remoteKey = ['remote-status'] as const;
+
+function QrCode({ rows }: { rows: string[] }) {
+  const n = rows.length;
+  if (n === 0) return null;
+  const q = 4; // quiet zone
+  const size = n + 2 * q;
+  return (
+    <svg
+      className="remote-qr"
+      viewBox={`0 0 ${size} ${size}`}
+      role="img"
+      aria-label="QR code de pareamento"
+      shapeRendering="crispEdges"
+    >
+      <rect width={size} height={size} fill="#fff" />
+      {rows.flatMap((row, y) =>
+        [...row].map((c, x) =>
+          c === '1' ? <rect key={`${x}-${y}`} x={x + q} y={y + q} width={1} height={1} fill="#000" /> : null,
+        ),
+      )}
+    </svg>
+  );
+}
+
+function RemoteCard() {
+  const qc = useQueryClient();
+  const status = useQuery({
+    queryKey: remoteKey,
+    queryFn: api.remoteStatus,
+    refetchInterval: (q) => (q.state.data?.pairing || q.state.data?.pending ? 1500 : 5000),
+  });
+  const [relay, setRelay] = useState('');
+  const set = (s: RemoteStatus) => qc.setQueryData(remoteKey, s);
+  const configure = useMutation({
+    mutationFn: (v: { enabled: boolean; relayUrl: string }) => api.remoteConfigure(v.enabled, v.relayUrl),
+    onSuccess: set,
+  });
+  const pair = useMutation({ mutationFn: api.remoteStartPairing, onSuccess: set });
+  const confirm = useMutation({ mutationFn: api.remoteConfirmPairing, onSuccess: set });
+  const revoke = useMutation({ mutationFn: api.remoteRevokeDevice, onSuccess: set });
+  const s = status.data;
+  const err = configure.error ?? pair.error ?? confirm.error ?? revoke.error ?? status.error;
+  const relayValue = relay || s?.relayUrl || '';
+
+  return (
+    <div className="connector-card">
+      <div className="connector-head">
+        <div>
+          <div className="connector-title">App BURO no celular</div>
+          <div className="muted small">
+            {s?.enabled
+              ? s.connected
+                ? 'Ligado: celulares pareados alcançam este computador'
+                : 'Conectando ao relay…'
+              : 'Converse e mande o BURO trabalhar aqui, de qualquer lugar. Cifrado de ponta a ponta.'}
+          </div>
+        </div>
+        {s?.enabled && (
+          <label className="toggle-inline">
+            <input
+              type="checkbox"
+              checked
+              onChange={() => configure.mutate({ enabled: false, relayUrl: s.relayUrl })}
+              aria-label="Desligar acesso pelo celular"
+            />
+            Ativo
+          </label>
+        )}
+      </div>
+
+      {s && !s.enabled && (
+        <form
+          className="memory-add"
+          onSubmit={(e) => {
+            e.preventDefault();
+            configure.mutate({ enabled: true, relayUrl: relayValue });
+          }}
+        >
+          <input
+            value={relayValue}
+            autoComplete="off"
+            placeholder="wss://relay.seu-dominio.com"
+            onChange={(e) => setRelay(e.target.value)}
+            aria-label="Endereço do BURO Relay"
+          />
+          <button type="submit" className="primary-btn small" disabled={!relayValue.trim() || configure.isPending}>
+            Ativar
+          </button>
+        </form>
+      )}
+
+      {s?.enabled && (
+        <>
+          {s.pending && (
+            <div className="pairing-code">
+              <div>
+                <b>{s.pending.deviceName}</b> quer se conectar. Confira se o celular mostra o mesmo código:
+              </div>
+              <div className="pairing-digits">
+                {s.pending.sas.slice(0, 3)} {s.pending.sas.slice(3)}
+              </div>
+              <div className="remote-actions">
+                <button type="button" className="primary-btn small" onClick={() => confirm.mutate(true)}>
+                  É o mesmo código: permitir
+                </button>
+                <button type="button" className="ghost-btn small danger" onClick={() => confirm.mutate(false)}>
+                  Recusar
+                </button>
+              </div>
+            </div>
+          )}
+
+          <h3 className="sub">Celulares pareados</h3>
+          {s.devices.length === 0 ? (
+            <div className="muted small">Nenhum ainda.</div>
+          ) : (
+            <ul className="memory-list">
+              {s.devices.map((d) => (
+                <li key={d.deviceId}>
+                  <span>
+                    {d.name} {d.online && <span className="badge">online</span>}
+                  </span>
+                  <span className="muted small">{new Date(d.pairedAt).toLocaleDateString('pt-BR')}</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={`Remover ${d.name}`}
+                    onClick={() => revoke.mutate(d.deviceId)}
+                  >
+                    <Icon name="x" size={14} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {s.pairing && !s.pending ? (
+            <div className="pairing-code">
+              <div className="muted small">
+                No app BURO do celular, toque em <b>Parear</b> e leia este código (vale por{' '}
+                {Math.ceil(s.pairing.secondsLeft / 60)} min, uma vez só):
+              </div>
+              <QrCode rows={s.pairing.qr} />
+              <details>
+                <summary className="muted small">Sem câmera? Copie o link de pareamento</summary>
+                <input
+                  readOnly
+                  value={s.pairing.link}
+                  aria-label="Link de pareamento"
+                  onFocus={(e) => e.target.select()}
+                />
+              </details>
+            </div>
+          ) : (
+            !s.pending && (
+              <button type="button" className="ghost-btn small" disabled={!s.connected} onClick={() => pair.mutate()}>
+                Parear um celular
+              </button>
+            )
+          )}
+          <p className="field-help">
+            Relay: <code>{s.relayUrl}</code>. Este computador só faz conexões de saída. O relay repassa mensagens
+            cifradas (Noise) e não consegue lê-las. Toda resposta e toda ação acontecem aqui; ações no computador pedem
+            sua autorização no celular ou aqui.
+          </p>
+        </>
+      )}
+      {s?.lastError && <div className="error-text">{s.lastError}</div>}
+      {err && <div className="error-text">{errorMessage(err)}</div>}
+    </div>
+  );
+}
+
 export function ConnectionsSettings() {
   return (
     <div className="settings-body">
@@ -140,6 +314,7 @@ export function ConnectionsSettings() {
       <p className="field-help">
         Use o BURO fora do computador. Tudo continua rodando aqui; o BURO só faz conexões de saída e não abre portas.
       </p>
+      <RemoteCard />
       <TelegramCard />
       <div className="connector-card muted-card">
         <div className="connector-title">WhatsApp</div>

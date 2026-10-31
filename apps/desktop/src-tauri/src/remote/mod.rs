@@ -63,9 +63,21 @@ pub struct RemoteConfig {
     pub home_relay: bool,
 }
 
-/// Port of the relay BURO runs on the home network. Fixed, so the address
-/// paired phones remember keeps working after a restart.
-const HOME_RELAY_PORT: u16 = 8787;
+/// Ports of the relay BURO runs on the home network, first choice first.
+/// Never a random one: paired phones remember the address, so it must stay
+/// the same after a restart.
+const HOME_RELAY_PORTS: std::ops::RangeInclusive<u16> = 8787..=8796;
+
+/// The embedded relay while it runs: its URL and how to stop it.
+struct HomeRelay {
+    url: String,
+    cancel: CancellationToken,
+}
+
+/// Port of a `ws://ip:port` URL.
+fn url_port(url: &str) -> Option<u16> {
+    url.rsplit(':').next()?.trim_end_matches('/').parse().ok()
+}
 
 /// This computer's private IPv4 on the local network: the address of the
 /// route to the internet. UDP "connect" sends nothing.
@@ -78,21 +90,35 @@ fn lan_ip() -> Option<std::net::Ipv4Addr> {
     }
 }
 
-/// Starts (or restarts) the embedded relay on the local network address
-/// and returns its `ws://` URL. It listens only on that private address,
-/// never on all interfaces.
-fn start_home_relay(state: &AppState) -> CmdResult<String> {
+/// Starts the embedded relay on the local network address and returns its
+/// `ws://` URL; one already running there is kept (stopping it frees the port
+/// only later, and a new one would land on another). It listens only on that
+/// private address, never on all interfaces. `preferred` is the port phones
+/// were paired with.
+fn start_home_relay(state: &AppState, preferred: Option<u16>) -> CmdResult<String> {
     let ip = lan_ip().ok_or_else(|| {
         CommandError::invalid(
             "Este computador não está numa rede local (Wi-Fi ou cabo). Conecte-se à rede de casa e tente de novo.",
         )
     })?;
-    if let Some(prev) = lock(&state.remote.home_relay).take() {
-        prev.cancel();
+    let mut running = lock(&state.remote.home_relay);
+    if let Some(r) = running.as_ref() {
+        if r.url.starts_with(&format!("ws://{ip}:")) && !r.cancel.is_cancelled() {
+            return Ok(r.url.clone());
+        }
     }
-    let listener = std::net::TcpListener::bind((ip, HOME_RELAY_PORT))
-        .or_else(|_| std::net::TcpListener::bind((ip, 0)))
-        .map_err(|e| CommandError::internal(format!("não foi possível abrir o relay: {e}")))?;
+    if let Some(prev) = running.take() {
+        prev.cancel.cancel();
+    }
+    let listener = preferred
+        .into_iter()
+        .chain(HOME_RELAY_PORTS)
+        .find_map(|p| std::net::TcpListener::bind((ip, p)).ok())
+        .ok_or_else(|| {
+            CommandError::invalid(
+                "As portas 8787 a 8796 deste computador estão ocupadas por outro programa. Feche-o e tente de novo.",
+            )
+        })?;
     listener
         .set_nonblocking(true)
         .map_err(|e| CommandError::internal(e.to_string()))?;
@@ -101,7 +127,12 @@ fn start_home_relay(state: &AppState) -> CmdResult<String> {
         .map_err(|e| CommandError::internal(e.to_string()))?
         .port();
     let cancel = CancellationToken::new();
-    *lock(&state.remote.home_relay) = Some(cancel.clone());
+    let url = format!("ws://{ip}:{port}");
+    *running = Some(HomeRelay {
+        url: url.clone(),
+        cancel: cancel.clone(),
+    });
+    drop(running);
     tauri::async_runtime::spawn(async move {
         let listener = match tokio::net::TcpListener::from_std(listener) {
             Ok(l) => l,
@@ -120,12 +151,12 @@ fn start_home_relay(state: &AppState) -> CmdResult<String> {
         }
     });
     tracing::info!(%ip, port, "home relay listening");
-    Ok(format!("ws://{ip}:{port}"))
+    Ok(url)
 }
 
 fn stop_home_relay(state: &AppState) {
-    if let Some(c) = lock(&state.remote.home_relay).take() {
-        c.cancel();
+    if let Some(r) = lock(&state.remote.home_relay).take() {
+        r.cancel.cancel();
     }
 }
 
@@ -176,7 +207,7 @@ pub struct RemoteRuntime {
     uploads: Mutex<HashMap<String, host::Upload>>,
     push: Mutex<push::PushState>,
     /// The embedded home-network relay, while it runs.
-    home_relay: Mutex<Option<CancellationToken>>,
+    home_relay: Mutex<Option<HomeRelay>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -393,7 +424,7 @@ pub fn start(app: &AppHandle) {
     tauri::async_runtime::spawn(bus_task(app.clone(), rx));
     if let Ok(mut cfg) = config(&state) {
         if cfg.enabled && cfg.home_relay {
-            match start_home_relay(&state) {
+            match start_home_relay(&state, url_port(&cfg.relay_url)) {
                 // A new address (another network, DHCP): phones paired at
                 // the old one need to pair again.
                 Ok(url) if url != cfg.relay_url => {
@@ -622,8 +653,9 @@ pub fn remote_configure(
 #[tauri::command]
 pub fn remote_enable_home(app: AppHandle, state: State<'_, AppState>) -> CmdResult<RemoteStatus> {
     identity()?;
-    let url = start_home_relay(&state)?;
     let mut cfg = config(&state)?;
+    let preferred = cfg.home_relay.then(|| url_port(&cfg.relay_url)).flatten();
+    let url = start_home_relay(&state, preferred)?;
     cfg.enabled = true;
     cfg.home_relay = true;
     cfg.relay_url = url.clone();
@@ -746,5 +778,13 @@ mod identity_tests {
         assert_eq!(a, b, "case and trailing separator do not matter");
         assert_ne!(a, c);
         assert!(a.starts_with("remote-host-identity-"));
+    }
+
+    #[test]
+    fn home_relay_keeps_the_paired_port() {
+        assert_eq!(url_port("ws://192.168.0.5:8790"), Some(8790));
+        assert_eq!(url_port("ws://192.168.0.5:8787/"), Some(8787));
+        assert_eq!(url_port("wss://relay.example.com"), None);
+        assert_eq!(url_port(""), None);
     }
 }

@@ -112,7 +112,7 @@ pub async fn keep_only(state: &AppState, model: &str) {
             tracing::info!(unloaded = %active, active = %model, "freed GPU for the active model");
         }
     }
-    if !state.ollama.health_check().await {
+    if crate::state::ollama_disabled() || !state.ollama.health_check().await {
         return;
     }
     let Ok(loaded) = state.ollama.loaded_models().await else {

@@ -405,7 +405,7 @@ pub async fn delete_model(
 pub async fn loaded_text_models(state: &AppState) -> Vec<LoadedModel> {
     use buro_runtime::RuntimeAdapter;
     let mut out = state.llamacpp.loaded_models().await.unwrap_or_default();
-    if state.ollama.health_check().await {
+    if !crate::state::ollama_disabled() && state.ollama.health_check().await {
         out.extend(state.ollama.loaded_models().await.unwrap_or_default());
     }
     out

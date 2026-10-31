@@ -21,7 +21,8 @@ roteamento e permissões. Este documento descreve como essas peças se encaixam.
          │              │              │
          │        model-registry   runtime (RuntimeAdapter)
          │              │              ├── OllamaAdapter  → HTTP localhost:11434
-         │          hardware           └── LlamaCppAdapter → llama-server (OpenAI API)
+         │          hardware           └── LlamaEngine (buro-llama) → llama-server próprio
+         │                                    (127.0.0.1, porta livre, chave por processo)
        core (Capability, RuntimeKind, Locality)          permissions (motor de decisão)
 ```
 
@@ -37,7 +38,8 @@ filesystem; a única permissão de plugin é o diálogo nativo "Salvar como" usa
 | `buro-hardware` | `HardwareProfiler`: SO, arquitetura, CPU, RAM, GPUs, VRAM, discos, backends | sysinfo |
 | `buro-model-registry` | `ModelDescriptor`, catálogo CURATED embutido, cache offline e atualização remota assinada (minisign) | core |
 | `buro-recommendation` | `ModelRecommendationEngine`: pontua modelos contra o hardware real | core, hardware, registry |
-| `buro-runtime` | Trait `RuntimeAdapter` + `OllamaAdapter` + `LlamaCppAdapter` | core |
+| `buro-runtime` | Trait `RuntimeAdapter` + `OllamaAdapter` + `LlamaCppAdapter` (cliente HTTP do `llama-server`) | core |
+| `buro-llama` | Motor de chat próprio: `llama-server` fixado e verificado, GGUF do Hugging Face, processo supervisionado; implementa `RuntimeAdapter` | runtime, model-manager, registry, hardware |
 | `buro-model-manager` | Fila de downloads: progresso, velocidade/ETA, retry, cancelamento, checagem de disco | runtime |
 | `buro-capability-router` | Mensagem → `ExecutionPlan` (capabilities, passos, faltantes) | core |
 | `buro-conversations` | SQLite + migrations: conversas, mensagens, execuções, settings, audit log, exportação | — |
@@ -100,11 +102,29 @@ e a UI consulta `capabilities()` antes de oferecer a ação.
   `/api/pull`, `/api/delete`, `/api/chat`, `/api/generate` com `keep_alive` para
   carregar/descarregar). Respeita `OLLAMA_HOST`. Modelos de raciocínio: o campo `thinking`
   é convertido em blocos `<think>…</think>`, que a UI recolhe.
-- **LlamaCppAdapter**: conversa com um `llama-server` já em execução (SSE OpenAI-compatível,
-  `BURO_LLAMACPP_URL`). Download e gestão de modelos para llama.cpp ainda não existem.
+- **LlamaEngine** (`buro-llama`), o motor próprio, usado quando o Ollama não está instalado
+  (`BURO_CHAT_RUNTIME=ollama` força o Ollama; `=llamacpp` faz o app agir como se o Ollama não
+  existisse, para testar a primeira execução):
+  - instala sob demanda um `llama-server` fixado (tag `b12007`): CUDA 13 (driver ≥ 580),
+    CUDA 12 (drivers antigos, GPUs anteriores à Blackwell), Vulkan (AMD, Intel Arc e NVIDIA sem
+    driver conhecido), Metal (Apple Silicon) ou CPU. Cada arquivo é conferido por tamanho e
+    sha256 antes de extrair (zip/tar.gz sem caminhos fora da pasta);
+  - baixa o GGUF (e o `mmproj` dos modelos com visão) de `runtimeRefs.huggingFace`, fixado por
+    tamanho e sha256 no catálogo, pelo mesmo downloader com retomada via `Range`. Referência de
+    instalação: `llamacpp:<modelo>/<variante>`; os arquivos ficam em `<dados>/llama/models`;
+  - roda **um** `llama-server` para o modelo ativo: `--host 127.0.0.1`, porta livre, `--api-key`
+    aleatória por processo, `-c` com a janela de contexto do chat, `-np 1`, `--jinja`, `-ngl`
+    só quando o usuário escolheu a divisão GPU/RAM (senão o `--fit` do llama.cpp decide) e
+    `--device` na GPU dedicada quando a integrada também aparece. Pedido com outro modelo,
+    contexto ou camadas reinicia o processo; processo morto é reiniciado na mensagem seguinte;
+  - camadas e custo do KV cache vêm do cabeçalho do GGUF (`buro_llama::gguf`), sem carregar
+    o modelo;
+  - **LlamaCppAdapter** (`buro-runtime`) é o cliente HTTP usado por ele: SSE OpenAI-compatível,
+    `reasoning_content` → `<think>`, ferramentas no formato OpenAI, imagens como data URL.
 
 O `stop()` só encerra servidores que **o BURO iniciou**; o Ollama do usuário nunca é morto.
-Ao sair do app, o servidor gerenciado é encerrado, para o app continuar leve.
+Ao sair do app, os servidores gerenciados (Ollama iniciado pelo BURO e `llama-server`) são
+encerrados, para o app continuar leve.
 
 ## Recomendação
 

@@ -92,6 +92,12 @@ fn default_permissions() -> buro_permissions::PermissionsEngine {
     p
 }
 
+///  behaves as if Ollama were not installed
+/// (tests of the first run on machines that have it).
+pub fn ollama_disabled() -> bool {
+    std::env::var("BURO_CHAT_RUNTIME").ok().as_deref() == Some("llamacpp")
+}
+
 impl AppState {
     pub fn new(
         paths: AppPaths,
@@ -177,10 +183,11 @@ impl AppState {
     /// already hold the user's models), otherwise BURO's own llama.cpp
     /// engine. `BURO_CHAT_RUNTIME=llamacpp|ollama` forces one.
     pub async fn chat_runtime(&self) -> RuntimeKind {
-        match std::env::var("BURO_CHAT_RUNTIME").ok().as_deref() {
-            Some("llamacpp") => return RuntimeKind::LlamaCpp,
-            Some("ollama") => return RuntimeKind::Ollama,
-            _ => {}
+        if ollama_disabled() {
+            return RuntimeKind::LlamaCpp;
+        }
+        if std::env::var("BURO_CHAT_RUNTIME").ok().as_deref() == Some("ollama") {
+            return RuntimeKind::Ollama;
         }
         if self.ollama.detect().await.installed {
             RuntimeKind::Ollama
@@ -272,6 +279,9 @@ impl AppState {
                 self.llamacpp.clone() as Arc<dyn RuntimeAdapter>,
             ),
         ] {
+            if kind == RuntimeKind::Ollama && ollama_disabled() {
+                continue;
+            }
             if !adapter.health_check().await {
                 continue;
             }

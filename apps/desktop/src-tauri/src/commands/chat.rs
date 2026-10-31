@@ -696,6 +696,7 @@ pub async fn orchestrate(
     let settings = state.settings()?;
     let mut installed = state.installed_models().await;
     if installed.is_empty()
+        && !crate::state::ollama_disabled()
         && !buro_runtime::RuntimeAdapter::health_check(state.ollama.as_ref()).await
     {
         // Lazy start: the runtime only runs when it is needed.

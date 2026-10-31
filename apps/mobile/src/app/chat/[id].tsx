@@ -239,7 +239,9 @@ export default function Chat() {
   return (
     <KeyboardAvoidingView
       style={{ flex: 1 }}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      // Android draws edge to edge (the window no longer shrinks for the
+      // keyboard), so the composer must be lifted on both platforms.
+      behavior="padding"
       keyboardVerticalOffset={90}
     >
       <Stack.Screen

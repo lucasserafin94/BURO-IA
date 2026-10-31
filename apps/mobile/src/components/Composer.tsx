@@ -1,5 +1,15 @@
-import { useState } from 'react';
-import { ActivityIndicator, Alert, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  Keyboard,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
@@ -28,6 +38,16 @@ export function Composer({
 }) {
   const t = useTheme();
   const insets = useSafeAreaInsets();
+  // With the keyboard open the gesture bar is under it: no gap above the keys.
+  const [keyboard, setKeyboard] = useState(false);
+  useEffect(() => {
+    const show = Keyboard.addListener('keyboardDidShow', () => setKeyboard(true));
+    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboard(false));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
   const { upload, call } = useRemote();
   const [text, setText] = useState('');
   const [files, setFiles] = useState<Picked[]>([]);
@@ -165,7 +185,7 @@ export function Composer({
         </View>
       ) : null}
       {error ? <Text style={[styles.status, { color: t.danger }]}>{error}</Text> : null}
-      <View style={[styles.row, { paddingBottom: 8 + insets.bottom }]}>
+      <View style={[styles.row, { paddingBottom: 8 + (keyboard ? 0 : insets.bottom) }]}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Anexar"

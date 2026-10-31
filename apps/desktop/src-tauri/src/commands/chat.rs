@@ -1643,7 +1643,7 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
                     meta["status"] = serde_json::json!("resumed");
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
-                        crate::image::emit_global(
+                        crate::image::emit_everywhere(
                             &app,
                             &cid,
                             ChatEvent::Notice { message: updated },
@@ -1662,7 +1662,7 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
             PendingStatus::Failed
         };
         if let Err(e) = res {
-            crate::image::emit_global(
+            crate::image::emit_everywhere(
                 &app,
                 &cid,
                 ChatEvent::Failed {

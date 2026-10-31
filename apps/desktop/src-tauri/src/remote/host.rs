@@ -1008,7 +1008,6 @@ async fn remote_turn(
             error: e.message,
             message: None,
         };
-        super::publish(&app, &cid, &ev);
-        crate::image::emit_global(&app, &cid, ev);
+        crate::image::emit_everywhere(&app, &cid, ev);
     }
 }

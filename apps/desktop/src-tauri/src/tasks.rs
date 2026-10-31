@@ -204,7 +204,7 @@ async fn run(app: AppHandle, task: Task) {
                 Some(serde_json::json!({ "type": "task", "taskId": task.id })),
             )?)
         }) {
-            crate::image::emit_global(&app, &conversation_id, ChatEvent::Notice { message: m });
+            crate::image::emit_everywhere(&app, &conversation_id, ChatEvent::Notice { message: m });
         }
         notify(&app, "Lembrete do BURO", &task.body);
         crate::telegram::send_to_conversation(

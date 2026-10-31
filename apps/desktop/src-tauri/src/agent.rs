@@ -167,7 +167,7 @@ fn system_prompt(home: &std::path::Path, internet: InternetAccess) -> String {
          Para sites, use browser_open (abre uma janela visível do navegador do BURO), depois browser_click / browser_type com os números [n] dos elementos; nunca invente números. Quando terminar, responda com um resumo curto e claro do que foi feito, em \
          português. {web} Data de hoje: {}.",
         home.display(),
-        chrono::Local::now().format("%Y-%m-%d")
+        crate::commands::chat::today_text(chrono::Local::now())
     )
 }
 

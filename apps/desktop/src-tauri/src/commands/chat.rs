@@ -165,7 +165,7 @@ pub fn system_prompt_for(internet: bool, message: &str) -> String {
          - Não invente. Se não souber ou não tiver certeza, diga isso.\n\
          - Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
          Data de hoje: {}.",
-        chrono::Local::now().format("%Y-%m-%d")
+        today_text(chrono::Local::now())
     );
     if ["site", "pagina", "html", "landing", "website"]
         .iter()
@@ -212,6 +212,20 @@ pub fn format_number(v: f64) -> String {
     s.trim_end_matches('0')
         .trim_end_matches('.')
         .replace('.', ",")
+}
+
+/// "sábado, 31 de outubro de 2026 (2026-10-31)" for prompts: small models
+/// get the weekday wrong when they only see the ISO date.
+pub fn today_text<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let date = clock_answer(buro_capability_router::ClockQuestion::Date, now.clone());
+    let text = date
+        .trim_start_matches("Hoje é ")
+        .trim_end_matches('.')
+        .to_string();
+    format!("{text} ({})", now.format("%Y-%m-%d"))
 }
 
 /// "Hoje é quarta-feira, 29 de outubro de 2026." / "Agora são 19:42."
@@ -520,7 +534,21 @@ async fn offer_install(
     };
     // Without any chat model nothing can answer, so the first one is
     // installed right away (with BURO's engine the first time).
-    let top = if settings.auto_install || capability == Capability::Chat {
+    let top = if capability == Capability::Chat {
+        // The first model should also act on the PC (tools), or the first
+        // "organize meus arquivos" means another multi-GB download.
+        match crate::commands::models::recommendations_for(state, Capability::Tools)
+            .await
+            .ok()
+            .and_then(|v| v.top)
+        {
+            Some(t) => Some(t),
+            None => crate::commands::models::recommendations_for(state, capability)
+                .await
+                .ok()
+                .and_then(|v| v.top),
+        }
+    } else if settings.auto_install {
         crate::commands::models::recommendations_for(state, capability)
             .await
             .ok()
@@ -1585,6 +1613,15 @@ mod tests {
         assert_eq!(
             clock_answer(buro_capability_router::ClockQuestion::Date, t),
             "Hoje é quinta-feira, 29 de outubro de 2026."
+        );
+        assert_eq!(
+            today_text(
+                chrono::FixedOffset::west_opt(3 * 3600)
+                    .unwrap()
+                    .with_ymd_and_hms(2026, 10, 31, 10, 0, 0)
+                    .unwrap()
+            ),
+            "sábado, 31 de outubro de 2026 (2026-10-31)"
         );
         assert_eq!(
             clock_answer(buro_capability_router::ClockQuestion::Time, t),

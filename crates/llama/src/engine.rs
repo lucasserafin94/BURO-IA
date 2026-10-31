@@ -725,6 +725,11 @@ fn kill_on_close_job() -> Option<win32job::Job> {
     }
 }
 
+/// Whether a Jinja chat template renders tool definitions and calls.
+pub fn template_supports_tools(template: &str) -> bool {
+    template.contains("tools") && template.contains("tool_call")
+}
+
 fn server_name() -> &'static str {
     if cfg!(windows) {
         "llama-server.exe"
@@ -1015,11 +1020,32 @@ impl RuntimeAdapter for LlamaEngine {
         .await
     }
 
+    /// `tools` only for models that really call functions: the catalog
+    /// says so, or (models outside it) the GGUF chat template handles tools.
+    /// A model without it answers a tool request by inventing the result.
     async fn model_capabilities(&self, model: &str) -> RuntimeResult<Vec<String>> {
-        let (_, m) = self
+        let (dir, m) = self
             .manifest(model)
             .ok_or_else(|| RuntimeError::ModelNotFound(model.to_string()))?;
-        let mut caps = vec!["completion".to_string(), "tools".to_string()];
+        let catalog = self.registry.read().ok().and_then(|r| {
+            r.match_install_ref(model)
+                .map(|(d, _)| d.has(buro_core::Capability::Tools))
+        });
+        let tools = match catalog {
+            Some(t) => t,
+            None => crate::gguf::read_metadata(&dir.join(&m.file))
+                .ok()
+                .and_then(|meta| {
+                    meta.get("tokenizer.chat_template")
+                        .and_then(|t| t.as_str())
+                        .map(template_supports_tools)
+                })
+                .unwrap_or(false),
+        };
+        let mut caps = vec!["completion".to_string()];
+        if tools {
+            caps.push("tools".into());
+        }
         if m.mmproj.is_some() {
             caps.push("vision".into());
         }
@@ -1030,6 +1056,17 @@ impl RuntimeAdapter for LlamaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_templates() {
+        assert!(template_supports_tools(
+            "{% if tools %}...{% for tool_call in message.tool_calls %}"
+        ));
+        // Gemma 3: no tool section at all.
+        assert!(!template_supports_tools(
+            "{{ bos_token }}{% for message in messages %}<start_of_turn>"
+        ));
+    }
 
     #[test]
     fn references() {

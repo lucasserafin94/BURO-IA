@@ -1,0 +1,17 @@
+# /etc/systemd/system/buro-relay.service — the relay listens only on
+# localhost; Caddy (Caddyfile) is the public, TLS side.
+[Unit]
+Description=BURO Relay
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/buro-relay
+Environment=BURO_RELAY_ADDR=127.0.0.1:8787
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

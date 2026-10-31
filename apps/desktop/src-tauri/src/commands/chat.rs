@@ -720,8 +720,15 @@ pub async fn orchestrate(
     conversation_id: String,
     user_message: Message,
     model: Option<String>,
-    send: &(dyn Fn(ChatEvent) + Send + Sync),
+    emit: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
+    // Every event also goes to paired phones (no-op while remote is off).
+    let remote_cid = conversation_id.clone();
+    let send = move |ev: ChatEvent| {
+        crate::remote::publish(app, &remote_cid, &ev);
+        emit(ev);
+    };
+    let send: &(dyn Fn(ChatEvent) + Send + Sync) = &send;
     let text = user_message.content.clone();
     let history = state.store()?.list_messages(&conversation_id)?;
     let files = crate::attachments::load_for_message(state, &user_message.id)?;
@@ -1636,7 +1643,7 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
                     meta["status"] = serde_json::json!("resumed");
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
-                        crate::image::emit_global(
+                        crate::image::emit_everywhere(
                             &app,
                             &cid,
                             ChatEvent::Notice { message: updated },
@@ -1655,7 +1662,7 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
             PendingStatus::Failed
         };
         if let Err(e) = res {
-            crate::image::emit_global(
+            crate::image::emit_everywhere(
                 &app,
                 &cid,
                 ChatEvent::Failed {

@@ -1,0 +1,377 @@
+// App state: the one connection to the computer and what it sent.
+// The phone keeps no AI and runs no actions; it shows the computer's state.
+
+import { create } from 'zustand';
+import { Platform } from 'react-native';
+import * as Device from 'expo-device';
+import { DeviceIdentity, RemoteClient, hostFromLink, type ClientState, type PairedHost } from '@buro/remote-client';
+import {
+  fromBase64,
+  parsePairingLink,
+  toBase64,
+  type AttachmentRef,
+  type ConversationSummary,
+  type Envelope,
+  type RemoteMethod,
+} from '@buro/protocol';
+import { applyEvent, emptyConversation, type ConversationState } from './chat';
+import { getItem, removeItem, setItem } from './storage';
+
+const KEY_IDENTITY = 'buro.identity';
+const KEY_HOST = 'buro.host';
+const APP_VERSION = '0.1.0';
+const ASSET_CHUNK = 256 * 1024;
+
+export interface AssetData {
+  status: 'loading' | 'ready' | 'error';
+  received: number;
+  total: number;
+  /** data: URI (images) or file URI (videos). */
+  uri?: string;
+  error?: string;
+}
+
+interface Store {
+  ready: boolean;
+  host: PairedHost | null;
+  connection: ClientState;
+  conversations: ConversationSummary[];
+  chats: Record<string, ConversationState>;
+  /** Conversation created by the computer for a turn sent from "new chat". */
+  lastAccepted: { clientTurnId: string; conversationId: string } | null;
+  assets: Record<string, AssetData>;
+  notice: string | null;
+
+  init: () => Promise<void>;
+  pair: (link: string) => Promise<string | null>;
+  wake: () => void;
+  unpair: () => Promise<void>;
+  refreshConversations: () => void;
+  openConversation: (id: string) => void;
+  sendText: (conversationId: string | null, text: string, attachments?: AttachmentRef[]) => string | null;
+  /** Calls one app function on the computer (see `RemoteMethod`). */
+  call: <T = unknown>(method: RemoteMethod, args?: Record<string, unknown>, userVerified?: boolean) => Promise<T>;
+  /** Sends a file to the computer; resolves when the last chunk is out. */
+  upload: (bytes: Uint8Array, name: string, kind: AttachmentRef['kind']) => Promise<AttachmentRef>;
+  cancel: (turnId: string) => void;
+  answerApproval: (conversationId: string, approvalId: string, allow: boolean, userVerified: boolean) => boolean;
+  loadAsset: (assetId: string, kind: string, name: string) => void;
+}
+
+let client: RemoteClient | null = null;
+let identity: DeviceIdentity | null = null;
+const assetParts = new Map<string, Uint8Array[]>();
+const CALL_TIMEOUT = 60_000;
+const pendingCalls = new Map<
+  string,
+  { resolve: (v: unknown) => void; reject: (e: CallError) => void; timer: ReturnType<typeof setTimeout> }
+>();
+
+/** An app function the computer refused or that failed there. */
+export class CallError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function deviceName(): string {
+  const n = Device.deviceName ?? Device.modelName;
+  return n ? String(n) : Platform.OS === 'web' ? 'Navegador' : 'Celular';
+}
+
+async function loadIdentity(): Promise<DeviceIdentity> {
+  const saved = await getItem(KEY_IDENTITY);
+  if (saved) return DeviceIdentity.fromBase64(saved);
+  const id = DeviceIdentity.generate();
+  await setItem(KEY_IDENTITY, id.toBase64());
+  return id;
+}
+
+function newId(): string {
+  const b = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(b);
+  return toBase64(b).replace(/[+/=]/g, 'x');
+}
+
+export const useRemote = create<Store>((set, get) => {
+  const chat = (id: string): ConversationState => get().chats[id] ?? emptyConversation();
+
+  const onEnvelope = (env: Envelope) => {
+    switch (env.type) {
+      case 'Welcome':
+        get().refreshConversations();
+        // Catch up on the conversations already open on this phone.
+        for (const [id, c] of Object.entries(get().chats)) {
+          client?.send({ type: 'Resume', payload: { conversationId: id, afterSeq: c.lastSeq } });
+        }
+        return;
+      case 'ConversationList':
+        set({ conversations: env.payload.items });
+        return;
+      case 'TurnAccepted': {
+        const cid = env.payload.conversationId;
+        if (!get().chats[cid]) get().openConversation(cid);
+        set((s) => ({
+          lastAccepted: { clientTurnId: env.payload.clientTurnId, conversationId: cid },
+          chats: {
+            ...s.chats,
+            [cid]: { ...(s.chats[cid] ?? emptyConversation()), busy: true, turnId: env.payload.turnId },
+          },
+        }));
+        return;
+      }
+      case 'AssetChunk': {
+        const p = env.payload;
+        const parts = assetParts.get(p.assetId) ?? [];
+        parts.push(fromBase64(p.data));
+        assetParts.set(p.assetId, parts);
+        const received = p.offset + (parts[parts.length - 1]?.length ?? 0);
+        set((s) => ({
+          assets: { ...s.assets, [p.assetId]: { ...s.assets[p.assetId]!, received, total: p.totalSize } },
+        }));
+        if (!p.last) {
+          client?.send({ type: 'GetAsset', payload: { assetId: p.assetId, offset: received, length: ASSET_CHUNK } });
+        } else {
+          void finishAsset(p.assetId);
+        }
+        return;
+      }
+      case 'Error':
+        set({ notice: env.payload.message });
+        return;
+      case 'CallResult': {
+        const p = pendingCalls.get(env.payload.callId);
+        if (!p) return;
+        pendingCalls.delete(env.payload.callId);
+        clearTimeout(p.timer);
+        if (env.payload.ok) p.resolve(env.payload.result);
+        else p.reject(new CallError(env.payload.code ?? 'error', env.payload.error ?? 'Não deu certo.'));
+        return;
+      }
+      default:
+        break;
+    }
+    const cid = env.conversationId;
+    if (!cid) return;
+    // A conversation started on the computer: show it in the list.
+    if (env.type === 'TurnStarted' && !get().conversations.some((c) => c.id === cid)) {
+      get().refreshConversations();
+    }
+    if (env.type === 'Messages' || env.seq !== undefined) {
+      const { state, gap } = applyEvent(chat(cid), env);
+      set((s) => ({ chats: { ...s.chats, [cid]: state } }));
+      if (gap) client?.send({ type: 'Resume', payload: { conversationId: cid, afterSeq: chat(cid).lastSeq } });
+      if (env.type === 'TurnCompleted' || env.type === 'TurnFailed') get().refreshConversations();
+    }
+  };
+
+  const assetMeta = new Map<string, { kind: string; name: string }>();
+
+  const finishAsset = async (assetId: string) => {
+    const parts = assetParts.get(assetId) ?? [];
+    assetParts.delete(assetId);
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const bytes = new Uint8Array(total);
+    let o = 0;
+    for (const p of parts) {
+      bytes.set(p, o);
+      o += p.length;
+    }
+    const meta = assetMeta.get(assetId);
+    try {
+      let uri: string;
+      if (meta?.kind === 'video') {
+        uri = await saveVideo(bytes, meta.name);
+      } else {
+        const ext = (meta?.name.split('.').pop() ?? 'png').toLowerCase();
+        const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
+        uri = `data:${mime};base64,${toBase64(bytes)}`;
+      }
+      set((s) => ({ assets: { ...s.assets, [assetId]: { status: 'ready', received: total, total, uri } } }));
+    } catch (e) {
+      set((s) => ({
+        assets: { ...s.assets, [assetId]: { status: 'error', received: total, total, error: String(e) } },
+      }));
+    }
+  };
+
+  const connect = (host: PairedHost, pairingToken?: string) => {
+    client?.close();
+    if (!identity) return;
+    client = new RemoteClient({
+      identity,
+      host,
+      deviceName: deviceName(),
+      appVersion: APP_VERSION,
+      ...(pairingToken ? { pairingToken } : {}),
+      onState: (connection) => {
+        set({ connection });
+        if (connection.kind === 'connected' && pairingToken && !get().host) {
+          void setItem(KEY_HOST, JSON.stringify(host));
+          set({ host });
+        }
+      },
+      onEnvelope,
+    });
+    client.start();
+  };
+
+  return {
+    ready: false,
+    host: null,
+    connection: { kind: 'idle' },
+    conversations: [],
+    chats: {},
+    lastAccepted: null,
+    assets: {},
+    notice: null,
+
+    init: async () => {
+      identity = await loadIdentity();
+      const saved = await getItem(KEY_HOST);
+      const host = saved ? (JSON.parse(saved) as PairedHost) : null;
+      set({ ready: true, host });
+      if (host) connect(host);
+    },
+
+    wake: () => client?.wake(),
+
+    pair: async (link) => {
+      const parsed = parsePairingLink(link);
+      if (!parsed) return 'Este não é um código de pareamento do BURO.';
+      if (!identity) identity = await loadIdentity();
+      connect(hostFromLink(parsed), parsed.token);
+      return null;
+    },
+
+    unpair: async () => {
+      client?.close();
+      client = null;
+      await removeItem(KEY_HOST);
+      // A new identity: the computer no longer knows this phone.
+      await removeItem(KEY_IDENTITY);
+      identity = await loadIdentity();
+      set({ host: null, connection: { kind: 'idle' }, conversations: [], chats: {}, assets: {} });
+    },
+
+    refreshConversations: () => {
+      client?.send({ type: 'ListConversations', payload: {} });
+    },
+
+    openConversation: (id) => {
+      if (!get().chats[id]) set((s) => ({ chats: { ...s.chats, [id]: emptyConversation() } }));
+      client?.send({ type: 'GetMessages', payload: { conversationId: id } });
+    },
+
+    call: <T>(method: RemoteMethod, args: Record<string, unknown> = {}, userVerified = false) =>
+      new Promise<T>((resolve, reject) => {
+        const callId = newId();
+        const sent = client?.send({ type: 'Call', payload: { callId, method, args, userVerified } });
+        if (!sent) {
+          reject(new CallError('offline', 'Sem conexão com o computador.'));
+          return;
+        }
+        const timer = setTimeout(() => {
+          pendingCalls.delete(callId);
+          reject(new CallError('timeout', 'O computador não respondeu.'));
+        }, CALL_TIMEOUT);
+        pendingCalls.set(callId, { resolve: (v) => resolve(v as T), reject, timer });
+      }),
+
+    upload: async (bytes, name, kind) => {
+      const uploadId = newId();
+      for (let offset = 0; offset < bytes.length || offset === 0; offset += ASSET_CHUNK) {
+        const chunk = bytes.subarray(offset, offset + ASSET_CHUNK);
+        const last = offset + ASSET_CHUNK >= bytes.length;
+        const sent = client?.send({
+          type: 'UploadChunk',
+          payload: { uploadId, name, kind, totalSize: bytes.length, offset, data: toBase64(chunk), last },
+        });
+        if (!sent) throw new CallError('offline', 'Sem conexão com o computador.');
+        // Stays under the relay's rate limit for big files.
+        if (!last) await sleep(120);
+        if (last) break;
+      }
+      return { uploadId, name, kind, size: bytes.length };
+    },
+
+    sendText: (conversationId, text, attachments = []) => {
+      const clientTurnId = newId();
+      const sent = client?.send({
+        type: 'TurnRequest',
+        payload: { clientTurnId, text, attachments, ...(conversationId ? { conversationId } : {}) },
+      });
+      if (!sent) return null;
+      if (conversationId) {
+        set((s) => {
+          const c = s.chats[conversationId] ?? emptyConversation();
+          return {
+            chats: {
+              ...s.chats,
+              [conversationId]: {
+                ...c,
+                busy: true,
+                error: undefined,
+                outgoing: [...c.outgoing, { clientTurnId, text, at: new Date().toISOString() }],
+              },
+            },
+          };
+        });
+      }
+      return clientTurnId;
+    },
+
+    cancel: (turnId) => {
+      client?.send({ type: 'CancelTurn', payload: { turnId } });
+    },
+
+    answerApproval: (conversationId, approvalId, allow, userVerified) => {
+      const c = get().chats[conversationId];
+      const a = c?.approvals.find((x) => x.approvalId === approvalId);
+      if (!c || !a || !client) return false;
+      const sent = client.answerApproval(approvalId, a.nonce, allow, userVerified);
+      if (!sent) return false;
+      set((s) => ({
+        chats: {
+          ...s.chats,
+          [conversationId]: {
+            ...c,
+            approvals: c.approvals.map((x) => (x.approvalId === approvalId ? { ...x, status: 'sending' } : x)),
+          },
+        },
+      }));
+      return true;
+    },
+
+    loadAsset: (assetId, kind, name) => {
+      const cur = get().assets[assetId];
+      if (cur && cur.status !== 'error') return;
+      assetMeta.set(assetId, { kind, name });
+      assetParts.set(assetId, []);
+      set((s) => ({ assets: { ...s.assets, [assetId]: { status: 'loading', received: 0, total: 0 } } }));
+      client?.send({ type: 'GetAsset', payload: { assetId, offset: 0, length: ASSET_CHUNK } });
+    },
+  };
+});
+
+async function saveVideo(bytes: Uint8Array, name: string): Promise<string> {
+  if (Platform.OS === 'web') {
+    const blob = new Blob([bytes as BlobPart], { type: 'video/mp4' });
+    return URL.createObjectURL(blob);
+  }
+  const { File, Paths } = await import('expo-file-system');
+  const safe = name.replace(/[^\w.-]/g, '_') || 'video.mp4';
+  const file = new File(Paths.cache, `${Date.now()}-${safe}`);
+  file.create();
+  file.write(bytes);
+  return file.uri;
+}
+
+export function isPairingLink(text: string): boolean {
+  return parsePairingLink(text) !== null;
+}

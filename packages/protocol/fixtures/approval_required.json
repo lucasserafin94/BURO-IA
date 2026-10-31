@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "messageId": "m-1",
+  "deviceId": "dev_1",
+  "hostId": "host_1",
+  "conversationId": "c-1",
+  "turnId": "t-3",
+  "seq": 60,
+  "ts": "2026-10-29T12:00:00Z",
+  "type": "ApprovalRequired",
+  "payload": {
+    "approvalId": "ap-1",
+    "nonce": "n0nce",
+    "action": "filesystem.delete",
+    "target": "C:\\Users\\Lucas\\arquivo.zip",
+    "risk": "DESTRUCTIVE",
+    "summary": "Apagar o arquivo arquivo.zip",
+    "expiresAt": "2026-10-29T12:00:00Z"
+  }
+}

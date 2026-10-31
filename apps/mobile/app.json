@@ -1,0 +1,70 @@
+{
+  "expo": {
+    "name": "BURO",
+    "slug": "buro-mobile",
+    "scheme": "buro",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "ai.buro.mobile",
+      "infoPlist": {
+        "NSCameraUsageDescription": "O BURO usa a câmera só para ler o QR code de pareamento do seu computador.",
+        "NSFaceIDUsageDescription": "O BURO pede Face ID antes de autorizar ações arriscadas no seu computador.",
+        "NSMicrophoneUsageDescription": "O BURO usa o microfone para você mandar mensagens de voz ao seu computador."
+      }
+    },
+    "android": {
+      "package": "ai.buro.mobile",
+      "adaptiveIcon": {
+        "backgroundColor": "#141210",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-video",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "O BURO usa a câmera só para ler o QR code de pareamento do seu computador."
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "O BURO pede Face ID antes de autorizar ações arriscadas no seu computador."
+        }
+      ],
+      "./plugins/with-short-native-paths",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "O BURO usa o microfone para você mandar mensagens de voz ao seu computador."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "O BURO acessa as fotos que você escolher para enviar ao seu computador.",
+          "cameraPermission": "O BURO usa a câmera para fotos que você enviar ao seu computador."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#d9921f"
+        }
+      ]
+    ]
+  }
+}

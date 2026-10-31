@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "apps/desktop/src-tauri"]
+members = ["crates/*", "apps/desktop/src-tauri", "apps/relay"]
 
 [workspace.package]
 version = "0.2.0"
@@ -27,6 +27,8 @@ buro-agent = { path = "crates/agent" }
 buro-browser = { path = "crates/browser" }
 buro-skills = { path = "crates/skills" }
 buro-tasks = { path = "crates/tasks" }
+buro-remote-protocol = { path = "crates/remote-protocol" }
+buro-remote-crypto = { path = "crates/remote-crypto" }
 
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }

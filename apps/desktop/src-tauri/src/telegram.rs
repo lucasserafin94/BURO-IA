@@ -760,7 +760,7 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
     };
     let res = orchestrate(&app, &state, conversation_id, user_message, None, &send).await;
     if let Err(e) = res {
-        crate::image::emit_global(
+        crate::image::emit_everywhere(
             &app,
             &paired.conversation_id,
             ChatEvent::Failed {

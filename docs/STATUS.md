@@ -10,7 +10,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 |---|---|---|
 | Monorepo (Cargo workspace + npm workspaces) | ✅ | 12 crates + app |
 | Tauri 2 + React 19 + TS strict + Vite 7 | ✅ | |
-| SQLite com migrations | ✅ | 2 migrations (meta de mensagens, pedidos pendentes) |
+| SQLite com migrations | ✅ | 6 migrations (inclui tarefas e o event log do celular) |
 | Logging estruturado (`tracing`, JSON) | ✅ | |
 | IPC tipado | ✅ | `shared-types` espelhado à mão |
 | CI e release workflows | 🟡 | Escritos, **nunca executados** (push ao GitHub pendente) |
@@ -73,6 +73,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | YouTube: resumo e transcrição | ✅ | Navegador do BURO abre o vídeo, recusa cookies, abre "Mostrar transcrição" com cliques reais e lê o texto (validado: 34 mil caracteres). Transcrição completa salva em arquivo junto da resposta; sem legendas → resposta pelo título/descrição avisando |
 | Textos longos em janelas pequenas | ✅ | Leitura em partes (anotações por parte, depois resumo), mesmo `num_ctx` do chat. Validado com Llama 3.2 3B em 8k: resumo correto de um vídeo de 34 mil caracteres em ~13 s |
 | Tarefas e lembretes | ✅ | Criados por regras no chat ou na tela Tarefas ("me lembre amanhã às 9h…", "todo dia às 8h…", "a cada 2 horas…", "dias úteis"); agendador com notificação, mensagem na conversa e Telegram. Pedidos agendados passam pelo fluxo normal. O BURO precisa estar aberto |
+| App BURO no celular | 🟡 | Chat, agente, aprovações, voz, arquivos e as funções do PC com permissões; ver "App no celular" abaixo |
 | Telegram | ✅ código / ⏳ validação | Token no cofre de senhas do sistema; só conexões de saída; pareamento por código de 6 dígitos (10 min); aprovações do agente por botões; imagens/vídeos como mídia. Não testado com um bot real (precisa do token do usuário) |
 | WhatsApp | ❌ não planejado como está | API oficial exige servidor público e conta empresarial; alternativas violam os termos |
 | Discord | ⏳ | |
@@ -88,6 +89,75 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | MCP | ⏳ | |
 | Transcrever arquivos de vídeo anexados | ⏳ | Precisa extrair o áudio (ffmpeg); hoje só links do YouTube |
 | Updater assinado, assinatura de código | ⏳ | |
+
+## App no celular (BURO Remote) — 2026-10-31
+
+O celular conversa com a IA local do PC e manda ela trabalhar lá. O PC é o host: toda inferência
+e toda ação acontecem nele, por `orchestrate`, agente e PermissionsEngine. O celular e o relay
+não fazem inferência nem executam nada. Desenho em `docs/remote/PROPOSAL.md`.
+
+| Item | Estado | Notas |
+|---|---|---|
+| Protocolo v1 (`crates/remote-protocol` + `packages/protocol`) | ✅ | Envelope versionado, `seq` por conversa, idempotência por `clientTurnId`; frames do relay, pareamento e `Call`/`CallResult`. Rust e TS testados contra os mesmos fixtures |
+| Criptografia (`crates/remote-crypto` + `packages/remote-client`) | ✅ | Noise XX (25519/ChaChaPoly/SHA256): `snow` no PC, `@noble/*` no celular. Uma transcrição com chaves fixas gerada pelo `snow` é reproduzida byte a byte pelo TS. Ed25519 para identidade e assinatura de aprovações |
+| BURO Relay (`apps/relay`) | ✅ | axum. Autenticação por desafio assinado (o id vem da chave), PC só alcança os próprios celulares, revogação imediata, rate limit e limite de frame, nada guardado. Dockerfile incluído |
+| PC conecta ao relay só por saída | ✅ | Nenhuma porta aberta no PC. Reconexão com backoff |
+| Pareamento | ✅ | QR ou link `buro://pair` (token de uso único, 5 min) + código de 6 dígitos derivado do handshake, conferido nas duas telas e confirmado no PC. Chave do PC fixada no QR. Chaves do PC no cofre do sistema; do celular no Keychain/Keystore (`expo-secure-store`) |
+| Tela "App BURO no celular" (Configurações → Conexões) | ✅ | Relay, QR, código para conferir, celulares pareados (online), **permissões por celular**, remover |
+| Event log com `seq` (`conversation_events`, migration 5) | ✅ | Todo evento do `orchestrate` (janela, Telegram, celular) e também lembretes disparados, pedidos retomados depois de instalar e erros vão aos celulares; retomada com `Resume{afterSeq}` |
+| Chat pelo celular com streaming | ✅ | Mesmo caminho da janela; a janela do PC mostra a conversa ao vivo. Respostas em Markdown. Parar funciona |
+| Aprovações do agente no celular | ✅ | Cartão com ação, alvo e risco, entre o pedido e a resposta; resposta assinada com a chave do aparelho sobre nonce de uso único; `DESTRUCTIVE`/`PRIVILEGED` exigem Face ID/biometria; a decisão final continua no PermissionsEngine; auditoria |
+| Funções do PC no celular (lista fechada `RemoteMethod`) | ✅ | Ajustes (internet Desligada/Limitada/Total, modelo, instalação automática, contexto), Modelos (recomendados, instalar com progresso real, cancelar, apagar, carregar), Tarefas e lembretes, Memória, Skills, renomear/apagar conversas, informações do PC. Cada grupo pode ser bloqueado por celular no PC; ligar internet, ligar instalação automática e apagar exigem biometria no celular. Não existe método genérico nem shell |
+| Mensagem de voz | ✅ | Gravada no celular (`expo-audio`, AAC/M4A), decodificada no PC (`symphonia`, sem programa externo) para WAV 16 kHz e transcrita pelo whisper.cpp; o texto vira o pedido (roteado como se fosse digitado). Sem voz instalada, o celular instala pelo `prepareSpeech` |
+| Fotos e arquivos do celular | ✅ | Enviados em blocos de 256 KB pelo canal cifrado (limite de 50 MB, como no PC) e anexados ao pedido como arquivos escolhidos no PC |
+| Imagens e vídeos gerados | ✅ | `AssetCreated` + download em blocos de 256 KB; imagem aparece no chat, vídeo toca com `expo-video` |
+| Tarefas e lembretes | ✅ | Criados pelo chat ou pela tela Tarefas; o lembrete disparado aparece no celular se ele estiver conectado. Sem push com o app fechado |
+| App móvel (`apps/mobile`, Expo SDK 58 + Expo Router) | 🟡 | Tudo acima, mais reconexão imediata ao voltar do segundo plano. Testado num Android real (pareamento) e no emulador (chat, aprovações); iPhone não testado |
+| Instalar e continuar pelo celular | ✅ código | O cartão de instalação aparece no celular com o modelo recomendado; instala no PC ("sempre instalar sozinho" pede biometria), mostra o progresso real e o pedido continua sozinho. Testado por tipos e pela versão web; não testado ponta a ponta com um download real |
+| Notificações com o app fechado | 🟡 | Código pronto: o celular registra o token Expo no PC (`setPushToken`) e o PC avisa "resposta pronta", "autorização pedida" e "lembrete" (sem conteúdo da conversa) quando o celular está desconectado. **Entrega real precisa do projeto EAS e do Firebase do usuário** (`docs/remote/DEPLOY.md`, passo 4) |
+| Relay público com TLS | 🟡 | Preparado: `Dockerfile`, `fly.toml` (Fly.io), `Caddyfile` + unidade systemd (VPS) e o passo a passo em `docs/remote/DEPLOY.md`. Ainda não hospedado (precisa da conta/domínio do usuário); `wss://` no PC não foi testado contra um relay real |
+| APK de instalação (Android) | ✅ | `assembleRelease` com o JavaScript embutido, assinado com a chave de depuração (teste); copiado para `DownloadsBURO-celular.apk`. Build oficial com notificações via EAS |
+| Painel do navegador ao vivo, screenshots, WebRTC | ⏳ | Protocolo reservado; não emitido |
+
+**Testado de verdade (Windows 11, RTX 5090 Laptop, 2026-10-31):**
+
+- `node scripts/e2e/remote.js`: relay real, janela real do BURO (build desta branch, pasta de dados
+  própria), "celular" em Node com o mesmo `@buro/remote-client` do app, Qwen3 4B no motor embutido:
+  - pareamento por saída, **mesmo código de 6 dígitos nas duas pontas**, QR reutilizado recusado;
+  - "olá" **em streaming** (126–221 pedaços, primeiro em 3–4 s); `seq` em ordem; pedido repetido não roda duas vezes;
+  - "rode o comando ipconfig" → **cartão de aprovação no celular** (`DESTRUCTIVE`); assinatura falsa e
+    "autorizar" sem biometria recusados; "negar" assinado chega ao agente; nada muda no PC;
+  - lembrete "daqui a 1 minuto" dispara e chega ao celular; imagem gerada (Z-Image, 1,8 MB) chega em 8 blocos, PNG íntegro;
+  - funções do PC: ligar a internet sem biometria é recusado, com biometria liga; configuração fora da
+    lista é recusada; "memória" bloqueada no PC → `permission_denied`; liberada → funciona;
+  - arquivo `.txt` anexado pelo celular é lido pela IA; **mensagem de voz** transcrita no PC
+    ("…cria uma imagem de um cachorrinho latindo no jardim");
+  - reconexão sem QR + `Resume`; celular removido é desconectado na hora.
+- **Celular Android real** (Xiaomi, Android 15), build de desenvolvimento instalada pelo cabo: o link
+  `buro://pair` abriu o app, handshake cifrado, código 435 130 igual ao do PC, pareamento confirmado e
+  lista de conversas carregada. O resto da interface foi testado no emulador para não usar o celular
+  pessoal enquanto ele estava em uso.
+- **Emulador Android** (Pixel 7, Android 15): pareamento pelo link, chat com resposta em Markdown, cartão
+  de aprovação, biometria ausente explicada, "Negar" aceito, reconexão depois de recarregar.
+- Versão web do app contra o PC real: Ajustes, Tarefas e Modelos com os dados do PC.
+- Testes automáticos: relay (4 testes com WebSocket real), crypto (Rust + interoperabilidade TS),
+  protocolo (fixtures), mapeamento de eventos, permissões/ajustes e conversão de áudio no desktop,
+  estado do chat e Markdown no app.
+
+**Problemas encontrados e corrigidos nesses testes:** lembretes, pedidos retomados e erros não
+chegavam ao celular; um novo link de pareamento era ignorado depois de uma tentativa que falhou; a
+barra de digitação ficava sob a barra de gestos do Android; passos e cartões do agente apareciam
+abaixo da resposta e se acumulavam; texto "Face ID" no Android; build Android no Windows estourava o
+limite de 260 caracteres de caminho (plugin `with-short-native-paths`).
+
+**Segunda rodada (rebase sobre a base nova da `runtime/llamacpp`):** `scripts/e2e/remote.js` completo passou
+de novo, todos os itens (inclusive lembrete, imagem, funções do PC, arquivo e voz). O harness agora recusa
+porta DevTools ocupada, usa um perfil WebView2 por pasta e confere a pasta de dados antes de agir.
+
+**Não testado:** iPhone (Face ID, Keychain, câmera), câmera lendo o QR, gravação de voz num aparelho
+real, biometria real autorizando uma ação, relay público com TLS e rede móvel, segundo plano longo.
+Quando outro BURO ou outro programa usa a mesma GPU ao mesmo tempo, o motor de IA pode cair no meio de
+uma resposta (visto nos testes); o celular mostra a falha.
 
 ## Segurança (correções críticas, 2026-10-29)
 

@@ -110,6 +110,14 @@ pub fn emit_global(app: &AppHandle, conversation_id: &str, event: ChatEvent) {
     }
 }
 
+/// For events that don't come from `orchestrate` (reminders, resumed
+/// requests, errors after it): the window and paired phones both get them.
+/// Inside `orchestrate` use `emit_global`; it already publishes.
+pub fn emit_everywhere(app: &AppHandle, conversation_id: &str, event: ChatEvent) {
+    crate::remote::publish(app, conversation_id, &event);
+    emit_global(app, conversation_id, event);
+}
+
 /// `sdcpp:<model>/<variant>` → (`model`, `variant`).
 pub fn parse_sd_ref(reference: &str) -> Option<(String, String)> {
     let rest = reference.strip_prefix(SD_CPP_REF_PREFIX)?;
@@ -641,7 +649,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                     meta["status"] = json!("resumed");
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
-                        emit_global(&app, &cid, ChatEvent::Notice { message: updated });
+                        emit_everywhere(&app, &cid, ChatEvent::Notice { message: updated });
                     }
                 }
             }
@@ -657,7 +665,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 },
                 MessageStatus::Complete,
             ) {
-                emit_global(&app, &cid, ChatEvent::Notice { message: m });
+                emit_everywhere(&app, &cid, ChatEvent::Notice { message: m });
             }
         }
         // An edit request keeps its attached photo across the install.
@@ -683,7 +691,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
         }
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
-        let emit = move |ev: ChatEvent| emit_global(&app_for_emit, &cid_for_emit, ev);
+        let emit = move |ev: ChatEvent| emit_everywhere(&app_for_emit, &cid_for_emit, ev);
         let res =
             run_image_generation(&state, media, init, &cid, user_message, &plan, &emit, token)
                 .await;
@@ -697,7 +705,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
         };
         if let Err(e) = &res {
             tracing::error!(error = %e.message, "resumed image request failed");
-            emit_global(
+            emit_everywhere(
                 &app,
                 &cid,
                 ChatEvent::Failed {

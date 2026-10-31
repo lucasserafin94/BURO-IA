@@ -197,6 +197,8 @@ pub struct Task {
 pub const MEMORY_MAX_CHARS: usize = 500;
 /// Most memories kept; the oldest are dropped first.
 pub const MEMORY_MAX_ITEMS: usize = 200;
+/// Events kept per conversation (older ones are covered by `GetMessages`).
+pub const EVENTS_KEPT: i64 = 5000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -812,6 +814,78 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(format!("asset {id}")))
     }
 
+    // ------------------------------------------------------------------ events
+
+    /// Appends an event to a conversation's ordered log; returns its `seq`
+    /// (1, 2, 3… per conversation). `body` is opaque to the store.
+    pub fn append_event(
+        &self,
+        conversation_id: &str,
+        kind: &str,
+        message_id: Option<&str>,
+        body: &serde_json::Value,
+    ) -> StoreResult<u64> {
+        let seq: i64 = self.conn.query_row(
+            "INSERT INTO conversation_events (conversation_id, seq, kind, message_id, body, created_at)
+             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_events WHERE conversation_id = ?1),
+                     ?2, ?3, ?4, ?5)
+             RETURNING seq",
+            params![conversation_id, kind, message_id, body.to_string(), now()],
+            |r| r.get(0),
+        )?;
+        Ok(seq as u64)
+    }
+
+    /// Events after `after_seq`, oldest first, at most `limit`.
+    pub fn events_after(
+        &self,
+        conversation_id: &str,
+        after_seq: u64,
+        limit: u32,
+    ) -> StoreResult<Vec<(u64, serde_json::Value)>> {
+        let mut st = self.conn.prepare(
+            "SELECT seq, body FROM conversation_events
+             WHERE conversation_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![conversation_id, after_seq as i64, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, body) = row?;
+            if let Ok(v) = serde_json::from_str(&body) {
+                out.push((seq as u64, v));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn last_event_seq(&self, conversation_id: &str) -> StoreResult<u64> {
+        let seq: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM conversation_events WHERE conversation_id = ?1",
+            [conversation_id],
+            |r| r.get(0),
+        )?;
+        Ok(seq as u64)
+    }
+
+    /// Drops the streamed pieces of a finished message (its final event
+    /// carries the whole text) and keeps the log bounded. `seq` never
+    /// goes back: the newest event is always kept.
+    pub fn compact_events(&self, conversation_id: &str, message_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM conversation_events WHERE conversation_id = ?1 AND message_id = ?2
+               AND kind IN ('MessageDelta', 'MessageReset')",
+            params![conversation_id, message_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM conversation_events WHERE conversation_id = ?1 AND seq <=
+               (SELECT MAX(seq) FROM conversation_events WHERE conversation_id = ?1) - ?2",
+            params![conversation_id, EVENTS_KEPT],
+        )?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- memories
 
     /// Stores a memory (trimmed, capped). An identical one is not duplicated.
@@ -1094,6 +1168,46 @@ mod tests {
             s.schema_version().unwrap(),
             migrations::MIGRATIONS.len() as i64
         );
+    }
+
+    #[test]
+    fn events_are_numbered_per_conversation_and_compacted() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("a").unwrap();
+        let b = s.create_conversation("b").unwrap();
+        let v = serde_json::json!({"type": "MessageDelta"});
+        assert_eq!(
+            s.append_event(&a.id, "TurnStarted", Some("m"), &v).unwrap(),
+            1
+        );
+        assert_eq!(
+            s.append_event(&a.id, "MessageDelta", Some("m"), &v)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            s.append_event(&b.id, "MessageDelta", Some("x"), &v)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            s.append_event(&a.id, "TurnCompleted", Some("m"), &v)
+                .unwrap(),
+            3
+        );
+        assert_eq!(s.events_after(&a.id, 1, 10).unwrap().len(), 2);
+        s.compact_events(&a.id, "m").unwrap();
+        let left: Vec<u64> = s
+            .events_after(&a.id, 0, 10)
+            .unwrap()
+            .iter()
+            .map(|e| e.0)
+            .collect();
+        assert_eq!(left, vec![1, 3]);
+        assert_eq!(s.last_event_seq(&a.id).unwrap(), 3);
+        assert_eq!(s.append_event(&a.id, "TurnStarted", None, &v).unwrap(), 4);
+        s.delete_conversation(&a.id).unwrap();
+        assert_eq!(s.last_event_seq(&a.id).unwrap(), 0);
     }
 
     #[test]

@@ -306,6 +306,27 @@ pub fn stage_file(root: &Path, src: &Path) -> CmdResult<StagedAttachment> {
     })
 }
 
+/// Stages a file received from a paired phone (already on this disk),
+/// with the same limits and kinds as a file picked on the computer.
+pub fn stage_received(state: &AppState, src: &Path, name: &str) -> CmdResult<StagedAttachment> {
+    let root = state.paths.data_dir.join("attachments");
+    let mut staged = stage_file(&root, src)?;
+    // The temp file has a random prefix; keep the phone's file name.
+    let pretty = sanitize_name(name);
+    let dest = staged.path.with_file_name(&pretty);
+    if std::fs::rename(&staged.path, &dest).is_ok() {
+        staged.path = dest;
+        staged.name = pretty;
+        let (kind, _, mime) = classify(&staged.path);
+        staged.kind = kind;
+        staged.mime = mime.map(String::from);
+    }
+    if let Ok(mut s) = state.staged.lock() {
+        s.insert(staged.id.clone(), staged.clone());
+    }
+    Ok(staged)
+}
+
 #[tauri::command]
 pub fn remove_attachment(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     if let Some(a) = state.staged.lock().ok().and_then(|mut s| s.remove(&id)) {

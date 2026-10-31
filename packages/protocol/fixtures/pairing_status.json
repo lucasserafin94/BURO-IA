@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "messageId": "m-1",
+  "deviceId": "dev_1",
+  "hostId": "host_1",
+  "ts": "2026-10-29T12:00:00Z",
+  "type": "PairingStatus",
+  "payload": {
+    "state": "waiting"
+  }
+}

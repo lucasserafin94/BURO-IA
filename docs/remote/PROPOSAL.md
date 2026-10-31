@@ -1,6 +1,10 @@
 # BURO Mobile + Remote — proposta de arquitetura
 
-Status: **proposta para aprovação** (nada implementado ainda).
+Status: **aprovada; M1–M7 e M9 implementados, mais as funções do PC no celular com permissões por aparelho** (2026-10-31). O que funciona e o que foi testado está em
+`docs/STATUS.md` → "App no celular". Diferenças em relação ao texto abaixo: o host remoto ficou em
+`apps/desktop/src-tauri/src/remote/` (precisa do `AppState`), não num crate `remote-host`; o
+cliente do celular é o pacote `packages/remote-client`; não há `packages/design-tokens` (o app usa a
+mesma paleta em `apps/mobile/src/lib/theme.ts`); o prazo das aprovações é o do agente (10 min).
 
 ## 1. Princípio
 

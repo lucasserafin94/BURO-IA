@@ -4,14 +4,17 @@
   "version": "0.1.0",
   "workspaces": [
     "apps/desktop",
-    "packages/shared-types"
+    "packages/shared-types",
+    "packages/protocol",
+    "packages/remote-client",
+    "apps/mobile"
   ],
   "scripts": {
     "dev": "npm run tauri dev -w @buro/desktop",
     "build": "npm run tauri build -w @buro/desktop",
     "lint": "npm run lint -w @buro/desktop",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "test": "npm run test -w @buro/desktop",
+    "test": "npm run test -w @buro/desktop && npm run test -w @buro/protocol && npm run test -w @buro/remote-client && npm run test -w @buro/mobile",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

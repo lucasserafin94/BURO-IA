@@ -28,6 +28,7 @@ import type {
   AuditEntry,
   Memory,
   TelegramStatus,
+  RemoteStatus,
   BrowserFrame,
   SkillDraft,
   SkillView,
@@ -105,6 +106,14 @@ export const api = {
   telegramDisconnect: () => invoke<TelegramStatus>('telegram_disconnect'),
   telegramStartPairing: () => invoke<TelegramStatus>('telegram_start_pairing'),
   telegramRemoveChat: (chatId: number) => invoke<TelegramStatus>('telegram_remove_chat', { chatId }),
+  remoteStatus: () => invoke<RemoteStatus>('remote_status'),
+  remoteConfigure: (enabled: boolean, relayUrl: string) =>
+    invoke<RemoteStatus>('remote_configure', { enabled, relayUrl }),
+  remoteStartPairing: () => invoke<RemoteStatus>('remote_start_pairing'),
+  remoteConfirmPairing: (accept: boolean) => invoke<RemoteStatus>('remote_confirm_pairing', { accept }),
+  remoteRevokeDevice: (deviceId: string) => invoke<RemoteStatus>('remote_revoke_device', { deviceId }),
+  remoteSetDeviceScope: (deviceId: string, scope: string, allowed: boolean) =>
+    invoke<RemoteStatus>('remote_set_device_scope', { deviceId, scope, allowed }),
   browserFrame: () => invoke<BrowserFrame | null>('browser_frame'),
   browserGo: (url: string) => invoke<BrowserFrame | null>('browser_go', { url }),
   browserClick: (x: number, y: number) => invoke<BrowserFrame | null>('browser_click', { x, y }),

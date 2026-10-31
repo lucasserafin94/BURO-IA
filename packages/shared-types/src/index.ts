@@ -529,11 +529,15 @@ export interface TelegramStatus {
   lastError: string | null;
 }
 
+export type RemoteScope = 'conversations' | 'settings' | 'models' | 'tasks' | 'memory' | 'skills';
+
 export interface RemoteDevice {
   deviceId: string;
   name: string;
   pairedAt: string;
   online: boolean;
+  /** Groups of app functions this phone may use. */
+  scopes: { scope: RemoteScope; allowed: boolean }[];
 }
 
 export interface RemoteStatus {

@@ -155,6 +155,7 @@ pub fn run() {
             remote::remote_start_pairing,
             remote::remote_confirm_pairing,
             remote::remote_revoke_device,
+            remote::remote_set_device_scope,
             browser_panel::browser_frame,
             browser_panel::browser_go,
             browser_panel::browser_click,

@@ -135,6 +135,15 @@ function TelegramCard() {
 
 const remoteKey = ['remote-status'] as const;
 
+const SCOPE_LABELS: Record<string, string> = {
+  settings: 'Configurações (internet, instalação automática, modelo)',
+  models: 'Modelos (instalar, remover, carregar)',
+  tasks: 'Tarefas e lembretes',
+  memory: 'Memória',
+  skills: 'Skills',
+  conversations: 'Renomear e apagar conversas',
+};
+
 function QrCode({ rows }: { rows: string[] }) {
   const n = rows.length;
   if (n === 0) return null;
@@ -174,8 +183,13 @@ function RemoteCard() {
   const pair = useMutation({ mutationFn: api.remoteStartPairing, onSuccess: set });
   const confirm = useMutation({ mutationFn: api.remoteConfirmPairing, onSuccess: set });
   const revoke = useMutation({ mutationFn: api.remoteRevokeDevice, onSuccess: set });
+  const setScope = useMutation({
+    mutationFn: (v: { deviceId: string; scope: string; allowed: boolean }) =>
+      api.remoteSetDeviceScope(v.deviceId, v.scope, v.allowed),
+    onSuccess: set,
+  });
   const s = status.data;
-  const err = configure.error ?? pair.error ?? confirm.error ?? revoke.error ?? status.error;
+  const err = configure.error ?? pair.error ?? confirm.error ?? revoke.error ?? setScope.error ?? status.error;
   const relayValue = relay || s?.relayUrl || '';
 
   return (
@@ -265,6 +279,25 @@ function RemoteCard() {
                   >
                     <Icon name="x" size={14} />
                   </button>
+                  <details className="remote-scopes">
+                    <summary className="muted small">O que este celular pode fazer</summary>
+                    <div className="muted small">
+                      Conversar e pedir ações ao agente é sempre permitido (cada ação pede autorização). Ligar a
+                      internet, a instalação automática ou apagar algo pede biometria no celular.
+                    </div>
+                    {d.scopes.map((sc) => (
+                      <label key={sc.scope} className="toggle-inline">
+                        <input
+                          type="checkbox"
+                          checked={sc.allowed}
+                          onChange={(e) =>
+                            setScope.mutate({ deviceId: d.deviceId, scope: sc.scope, allowed: e.target.checked })
+                          }
+                        />
+                        {SCOPE_LABELS[sc.scope] ?? sc.scope}
+                      </label>
+                    ))}
+                  </details>
                 </li>
               ))}
             </ul>

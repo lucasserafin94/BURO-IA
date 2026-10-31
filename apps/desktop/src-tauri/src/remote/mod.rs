@@ -9,6 +9,7 @@
 //! - `host`: relay connection, handshakes, sessions, device commands.
 
 pub mod bus;
+mod calls;
 mod host;
 
 use crate::commands::chat::ChatEvent;
@@ -42,6 +43,8 @@ pub struct PairedDevice {
     /// Noise static key (X25519), base64.
     pub noise_key: String,
     pub paired_at: String,
+    /// Scopes the person turned off for this phone (see `RemoteScope`).
+    pub denied_scopes: Vec<String>,
 }
 
 /// Non-secret state (the host keys are in the credential store).
@@ -96,6 +99,8 @@ pub struct RemoteRuntime {
     approvals: Mutex<HashMap<String, (IssuedApproval, buro_remote_protocol::RiskLevel)>>,
     /// `client_turn_id` → (`turn_id`, conversation id).
     turns: Mutex<IdempotencyCache<String>>,
+    /// Files being received from phones, by `peer/upload_id`.
+    uploads: Mutex<HashMap<String, host::Upload>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -116,6 +121,7 @@ impl RemoteRuntime {
             last_error: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
             turns: Mutex::new(IdempotencyCache::new(512)),
+            uploads: Mutex::new(HashMap::new()),
         }
     }
 
@@ -329,6 +335,14 @@ pub struct RemoteDeviceView {
     pub name: String,
     pub paired_at: String,
     pub online: bool,
+    pub scopes: Vec<RemoteScopeView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteScopeView {
+    pub scope: String,
+    pub allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -418,6 +432,13 @@ fn status(state: &AppState) -> CmdResult<RemoteStatus> {
                 name: d.name.clone(),
                 paired_at: d.paired_at.clone(),
                 online: online.contains(&d.device_id),
+                scopes: buro_remote_protocol::RemoteScope::ALL
+                    .iter()
+                    .map(|s| RemoteScopeView {
+                        scope: s.as_str().to_string(),
+                        allowed: calls::allowed(d, *s),
+                    })
+                    .collect(),
             })
             .collect(),
         pairing,
@@ -514,6 +535,39 @@ pub fn remote_confirm_pairing(state: State<'_, AppState>, accept: bool) -> CmdRe
         peer: p.peer,
         accept,
     });
+    status(&state)
+}
+
+/// Allows or blocks one group of app functions for one phone.
+#[tauri::command]
+pub fn remote_set_device_scope(
+    state: State<'_, AppState>,
+    device_id: String,
+    scope: String,
+    allowed: bool,
+) -> CmdResult<RemoteStatus> {
+    if !buro_remote_protocol::RemoteScope::ALL
+        .iter()
+        .any(|s| s.as_str() == scope)
+    {
+        return Err(CommandError::invalid("Permissão desconhecida."));
+    }
+    let mut cfg = config(&state)?;
+    let Some(d) = cfg.devices.iter_mut().find(|d| d.device_id == device_id) else {
+        return Err(CommandError::invalid("Celular não encontrado."));
+    };
+    d.denied_scopes.retain(|s| s != &scope);
+    if !allowed {
+        d.denied_scopes.push(scope.clone());
+    }
+    let name = d.name.clone();
+    save_config(&state, &cfg)?;
+    audit(
+        &state,
+        "device.scope",
+        &format!("{name}: {scope}"),
+        if allowed { "allowed" } else { "denied" },
+    );
     status(&state)
 }
 

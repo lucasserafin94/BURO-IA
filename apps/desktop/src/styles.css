@@ -2631,3 +2631,10 @@ svg.flip {
   flex-wrap: wrap;
   margin-top: 8px;
 }
+
+.remote-scopes {
+  flex-basis: 100%;
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+}

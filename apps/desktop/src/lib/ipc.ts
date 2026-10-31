@@ -112,6 +112,8 @@ export const api = {
   remoteStartPairing: () => invoke<RemoteStatus>('remote_start_pairing'),
   remoteConfirmPairing: (accept: boolean) => invoke<RemoteStatus>('remote_confirm_pairing', { accept }),
   remoteRevokeDevice: (deviceId: string) => invoke<RemoteStatus>('remote_revoke_device', { deviceId }),
+  remoteSetDeviceScope: (deviceId: string, scope: string, allowed: boolean) =>
+    invoke<RemoteStatus>('remote_set_device_scope', { deviceId, scope, allowed }),
   browserFrame: () => invoke<BrowserFrame | null>('browser_frame'),
   browserGo: (url: string) => invoke<BrowserFrame | null>('browser_go', { url }),
   browserClick: (x: number, y: number) => invoke<BrowserFrame | null>('browser_click', { x, y }),

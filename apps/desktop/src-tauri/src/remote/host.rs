@@ -21,6 +21,19 @@ use tokio_tungstenite::tungstenite::Message as Ws;
 use tokio_util::sync::CancellationToken;
 
 const MAX_TEXT_CHARS: usize = 20_000;
+/// Same limits as files picked on the computer.
+const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_UPLOADS_PER_PHONE: usize = 10;
+
+/// A file arriving from a phone in `UploadChunk`s.
+pub struct Upload {
+    path: std::path::PathBuf,
+    name: String,
+    total: u64,
+    received: u64,
+    /// Attachment id once the last chunk arrived.
+    staged: Option<String>,
+}
 const RESUME_LIMIT: u32 = 2000;
 
 enum Peer {
@@ -469,6 +482,7 @@ impl Worker {
                         sign_key,
                         noise_key,
                         paired_at: chrono::Utc::now().to_rfc3339(),
+                        denied_scopes: Vec::new(),
                     })
                 } else {
                     Decision::Deny
@@ -624,14 +638,71 @@ impl Worker {
                 attachments,
                 ..
             } => {
-                if !attachments.is_empty() {
-                    self.send_msg(peer, not_implemented("Anexos pelo celular"));
-                    return;
-                }
+                let found: Result<Vec<String>, String> = {
+                    let state = self.state();
+                    let uploads = lock(&state.remote.uploads);
+                    attachments
+                        .iter()
+                        .map(|a| {
+                            uploads
+                                .get(&format!("{peer}/{}", a.upload_id))
+                                .and_then(|u| u.staged.clone())
+                                .ok_or_else(|| a.name.clone())
+                        })
+                        .collect()
+                };
+                let staged = match found {
+                    Ok(s) => s,
+                    Err(name) => {
+                        self.send_msg(
+                            peer,
+                            Message::Error {
+                                code: "upload_missing".into(),
+                                message: format!(
+                                    "O arquivo {name} não chegou inteiro. Envie de novo."
+                                ),
+                            },
+                        );
+                        return;
+                    }
+                };
                 let app = self.app.clone();
                 let peer = peer.to_string();
                 tauri::async_runtime::spawn(async move {
-                    remote_turn(app, peer, client_turn_id, conversation_id, text).await;
+                    remote_turn(app, peer, client_turn_id, conversation_id, text, staged).await;
+                });
+            }
+            Message::Call {
+                call_id,
+                method,
+                args,
+                user_verified,
+            } => {
+                let app = self.app.clone();
+                let peer = peer.to_string();
+                tauri::async_runtime::spawn(async move {
+                    let res = super::calls::call(&app, &peer, method, &args, user_verified).await;
+                    let message = match res {
+                        Ok(result) => Message::CallResult {
+                            call_id,
+                            ok: true,
+                            result: Some(result),
+                            code: None,
+                            error: None,
+                        },
+                        Err(e) => Message::CallResult {
+                            call_id,
+                            ok: false,
+                            result: None,
+                            code: Some(e.code.to_string()),
+                            error: Some(e.message),
+                        },
+                    };
+                    app.state::<AppState>().remote.send(HostCmd::SendTo {
+                        peer,
+                        conversation_id: None,
+                        message,
+                    });
                 });
             }
             Message::CancelTurn { turn_id } => {
@@ -681,11 +752,115 @@ impl Worker {
             Message::InstallAndContinue { .. } => {
                 self.send_msg(peer, not_implemented("Instalar modelos pelo celular"))
             }
-            Message::UploadChunk { .. } => {
-                self.send_msg(peer, not_implemented("Anexos pelo celular"))
+            Message::UploadChunk {
+                upload_id,
+                name,
+                total_size,
+                offset,
+                data,
+                last,
+                ..
+            } => {
+                if let Err(e) =
+                    self.on_upload(peer, &upload_id, &name, total_size, offset, &data, last)
+                {
+                    lock(&self.state().remote.uploads).remove(&format!("{peer}/{upload_id}"));
+                    self.send_msg(
+                        peer,
+                        Message::Error {
+                            code: "upload".into(),
+                            message: e,
+                        },
+                    );
+                }
             }
             _ => {}
         }
+    }
+}
+
+impl Worker {
+    /// Appends one chunk; the last one stages the file like a file picked
+    /// on the computer (same size limits and kinds).
+    #[allow(clippy::too_many_arguments)]
+    fn on_upload(
+        &mut self,
+        peer: &str,
+        upload_id: &str,
+        name: &str,
+        total: u64,
+        offset: u64,
+        data: &str,
+        last: bool,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        if total > MAX_UPLOAD_BYTES {
+            return Err("Arquivo grande demais (máximo 50 MB).".into());
+        }
+        let bytes = buro_remote_crypto::unb64(data).map_err(|_| "Bloco inválido.".to_string())?;
+        if bytes.len() > rp::ASSET_CHUNK_BYTES {
+            return Err("Bloco grande demais.".into());
+        }
+        let key = format!("{peer}/{upload_id}");
+        let state = self.state();
+        let mut uploads = lock(&state.remote.uploads);
+        if !uploads.contains_key(&key) {
+            if offset != 0 {
+                return Err("Envio fora de ordem. Envie o arquivo de novo.".into());
+            }
+            let mine = uploads
+                .keys()
+                .filter(|k| k.starts_with(&format!("{peer}/")))
+                .count();
+            if mine >= MAX_UPLOADS_PER_PHONE {
+                let oldest = uploads
+                    .keys()
+                    .find(|k| k.starts_with(&format!("{peer}/")))
+                    .cloned();
+                if let Some(k) = oldest {
+                    if let Some(u) = uploads.remove(&k) {
+                        let _ = std::fs::remove_file(&u.path);
+                    }
+                }
+            }
+            let dir = state.paths.data_dir.join("remote-uploads");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let safe = crate::attachments::sanitize_name(name);
+            let path = dir.join(format!("{}-{safe}", uuid::Uuid::new_v4()));
+            uploads.insert(
+                key.clone(),
+                Upload {
+                    path,
+                    name: safe,
+                    total,
+                    received: 0,
+                    staged: None,
+                },
+            );
+        }
+        let Some(u) = uploads.get_mut(&key) else {
+            return Err("Envio perdido.".into());
+        };
+        if u.staged.is_some() || offset != u.received || u.received + bytes.len() as u64 > u.total {
+            return Err("Envio fora de ordem. Envie o arquivo de novo.".into());
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&u.path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        u.received += bytes.len() as u64;
+        if last {
+            if u.received != u.total {
+                return Err("O arquivo chegou incompleto.".into());
+            }
+            let staged = crate::attachments::stage_received(&state, &u.path, &u.name)
+                .map_err(|e| e.message)?;
+            let _ = std::fs::remove_file(&u.path);
+            u.staged = Some(staged.id);
+        }
+        Ok(())
     }
 }
 
@@ -911,6 +1086,7 @@ async fn remote_turn(
     client_turn_id: String,
     conversation_id: Option<String>,
     text: String,
+    attachments: Vec<String>,
 ) {
     let state = app.state::<AppState>();
     let rt = &state.remote;
@@ -944,7 +1120,10 @@ async fn remote_turn(
         );
         return;
     }
-    let text = text.trim().to_string();
+    let mut text = text.trim().to_string();
+    if text.is_empty() && !attachments.is_empty() {
+        text = "Veja o que eu anexei.".to_string();
+    }
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         fail("invalid_input", "Mensagem vazia ou longa demais.");
         return;
@@ -983,6 +1162,27 @@ async fn remote_turn(
         Err(e) => {
             fail(e.code, &e.message);
             return;
+        }
+    };
+    // Files sent from the phone, bound like files picked on the computer.
+    let user_message = if attachments.is_empty() {
+        user_message
+    } else {
+        let bound = crate::attachments::bind_to_message(&state, &user_message.id, &attachments)
+            .and_then(|items| {
+                let store = state.store()?;
+                store.set_message_meta(
+                    &user_message.id,
+                    &serde_json::json!({ "type": "attachments", "items": items }),
+                )?;
+                Ok(store.get_message(&cid, &user_message.id)?)
+            });
+        match bound {
+            Ok(m) => m,
+            Err(e) => {
+                fail(e.code, &e.message);
+                return;
+            }
         }
     };
     lock(&rt.turns).insert(&client_turn_id, format!("{client_turn_id}|{cid}"));

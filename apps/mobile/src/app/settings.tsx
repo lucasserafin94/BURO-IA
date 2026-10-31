@@ -1,6 +1,6 @@
 import { Alert, Platform, Pressable, ScrollView, StyleSheet, Text } from 'react-native';
 import { router } from 'expo-router';
-import type { AgentPermissions, AppSettings, InstalledModelView, InternetAccess } from '@buro/shared-types';
+import type { AppSettings, InstalledModelView } from '@buro/shared-types';
 import { useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
 import { Btn, Label, Row, Section, Segmented, Status, Toggle, useAction, useCallData } from '../components/ui';
@@ -12,14 +12,27 @@ const SCOPES: Record<string, string> = {
   tasks: 'Tarefas e lembretes',
   memory: 'Memória',
   skills: 'Skills',
-  conversations: 'Renomear e apagar conversas',
+  conversations: 'Renomear, apagar e exportar conversas',
+  browser: 'Navegador do BURO',
 };
 
+/** The computer's Settings sections, in the same order. */
 const PAGES = [
-  { href: '/tasks', title: 'Tarefas e lembretes' },
-  { href: '/memory', title: 'Memória' },
-  { href: '/models', title: 'Modelos' },
-  { href: '/skills', title: 'Skills' },
+  { href: '/models', title: 'Modelos', detail: 'Instalar, remover, recomendados' },
+  { href: '/tasks', title: 'Tarefas', detail: 'Lembretes e tarefas agendadas' },
+  { href: '/skills', title: 'Skills', detail: 'Ativar, criar e apagar' },
+  { href: '/memory', title: 'Memória', detail: 'O que o BURO lembra' },
+  { href: '/agent', title: 'Agente', detail: 'O que faz sem perguntar e o registro' },
+  { href: '/audio', title: 'Áudio', detail: 'Voz no computador e leitura em voz alta' },
+  { href: '/privacy', title: 'Privacidade', detail: 'Internet, SearXNG e dados' },
+  { href: '/advanced', title: 'Avançado', detail: 'Placa de vídeo, detalhes e catálogo' },
+] as const;
+
+/** The computer's side panel and browser panel. */
+const PANELS = [
+  { href: '/environment', title: 'Ambiente', detail: 'Hardware, motores e modelos na memória' },
+  { href: '/outputs', title: 'Saídas', detail: 'Imagens, vídeos e arquivos gerados' },
+  { href: '/browser', title: 'Navegador', detail: 'Ver e usar o navegador do BURO' },
 ] as const;
 
 export default function Settings() {
@@ -74,61 +87,28 @@ export default function Settings() {
         </Row>
       </Section>
 
-      <Section title="Funções do computador">
-        {PAGES.map((p, i) => (
-          <Pressable key={p.href} onPress={() => router.push(p.href)} accessibilityRole="button">
-            <Row last={i === PAGES.length - 1}>
-              <Label title={p.title} />
-              <Text style={{ color: t.textFaint }}>›</Text>
-            </Row>
-          </Pressable>
-        ))}
-      </Section>
+      {(
+        [
+          ['Configurações do computador', PAGES],
+          ['Painéis', PANELS],
+        ] as const
+      ).map(([title, pages]) => (
+        <Section key={title} title={title}>
+          {pages.map((p, i) => (
+            <Pressable key={p.href} onPress={() => router.push(p.href)} accessibilityRole="button">
+              <Row last={i === pages.length - 1}>
+                <Label title={p.title} detail={p.detail} />
+                <Text style={{ color: t.textFaint, fontSize: 18 }}>›</Text>
+              </Row>
+            </Pressable>
+          ))}
+        </Section>
+      ))}
 
       <Status loading={!s && !settings.error} error={settings.error ?? action.error} />
       {s ? (
         <>
-          <Section title="Internet">
-            <Row last>
-              <Label
-                title="Acesso à internet do BURO"
-                detail="Desligada: nada sai do computador. Ligar pede biometria no celular."
-              />
-            </Row>
-            <Row last>
-              <Segmented<InternetAccess>
-                value={s.internet}
-                onChange={(v) => void update({ internet: v })}
-                options={[
-                  { value: 'off', label: 'Desligada' },
-                  { value: 'limited', label: 'Limitada' },
-                  { value: 'full', label: 'Total' },
-                ]}
-              />
-            </Row>
-          </Section>
-
-          <Section title="Agente no computador">
-            <Row last>
-              <Label
-                title="O que o agente faz sem perguntar"
-                detail="Perguntar: toda ação pede autorização. Edições: cria e edita arquivos sozinho; apagar e comandos ainda perguntam. Tudo: nada pergunta (instalar e pagar sempre perguntam). Liberar mais pede biometria."
-              />
-            </Row>
-            <Row last>
-              <Segmented<AgentPermissions>
-                value={s.agentPermissions}
-                onChange={(v) => void update({ agentPermissions: v })}
-                options={[
-                  { value: 'ask', label: 'Perguntar' },
-                  { value: 'allowEdits', label: 'Edições' },
-                  { value: 'allowAll', label: 'Tudo' },
-                ]}
-              />
-            </Row>
-          </Section>
-
-          <Section title="Modelos">
+          <Section title="Geral">
             <Row>
               <Label
                 title="Escolher o modelo sozinho"

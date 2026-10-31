@@ -19,7 +19,7 @@
     "android": {
       "package": "ai.buro.mobile",
       "adaptiveIcon": {
-        "backgroundColor": "#141210",
+        "backgroundColor": "#16130F",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -65,7 +65,17 @@
         {
           "color": "#d9921f"
         }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash-icon.png",
+          "imageWidth": 180,
+          "resizeMode": "contain",
+          "backgroundColor": "#16130F"
+        }
       ]
-    ]
+    ],
+    "backgroundColor": "#16130F"
   }
 }

@@ -60,6 +60,7 @@ export default function Tasks() {
                   value={task.enabled}
                   onChange={(v) => void apply('setTaskEnabled', { id: task.id, enabled: v })}
                 />
+                <Btn title="▶" kind="ghost" onPress={() => void action.run('runTaskNow', { id: task.id }, '')} />
                 <Btn title="✕" kind="ghost" onPress={() => void apply('deleteTask', { id: task.id })} />
               </Row>
             ))

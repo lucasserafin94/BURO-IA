@@ -1,5 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, KeyboardAvoidingView, Platform, StyleSheet, Text, View } from 'react-native';
+import {
+  Alert,
+  FlatList,
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  Share,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
 import { Stack, router, useLocalSearchParams } from 'expo-router';
 import type { AttachmentRef, ChatMessage } from '@buro/protocol';
 import { emptyConversation, visibleText, type Approval, type ToolStep } from '../../lib/chat';
@@ -11,6 +22,20 @@ import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
 import { Composer } from '../../components/Composer';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
+import type { AppSettings, ContextUsage } from '@buro/shared-types';
+import {
+  AnswerActions,
+  AnswerFiles,
+  Details,
+  FixAction,
+  MemorySplitCard,
+  NoticeLinks,
+  SavedSteps,
+  Sources,
+  metaOf,
+} from '../../components/MessageExtras';
+import { Btn, useAction, useCallData } from '../../components/ui';
+import type { AssetInfo } from '../../lib/chat';
 
 type Row =
   | { kind: 'message'; key: string; message: ChatMessage }
@@ -20,7 +45,7 @@ type Row =
 
 export default function Chat() {
   const t = useTheme();
-  const { id = 'new' } = useLocalSearchParams<{ id?: string }>();
+  const { id = 'new', rename } = useLocalSearchParams<{ id?: string; rename?: string }>();
   const isNew = id === 'new';
   const conv = useRemote((s) => (isNew ? undefined : s.chats[id])) ?? emptyConversation();
   const title = useRemote((s) => s.conversations.find((c) => c.id === id)?.title);
@@ -29,6 +54,63 @@ export default function Chat() {
   const [pendingTurn, setPendingTurn] = useState<string | null>(null);
   const list = useRef<FlatList<Row>>(null);
   const lastTurnText = useRef('');
+  const settings = useCallData<AppSettings>('getSettings');
+  const action = useAction();
+  const call = useRemote((s) => s.call);
+  const refresh = useRemote((s) => s.refreshConversations);
+  const [renaming, setRenaming] = useState<string | null>(rename ? '' : null);
+  useEffect(() => {
+    if (rename && title) setRenaming((r) => (r === '' ? title : r));
+  }, [rename, title]);
+
+  const showContext = async () => {
+    try {
+      const u = await call<ContextUsage>('getContextUsage', { conversationId: id });
+      const used = u.systemTokens + u.messageTokens;
+      Alert.alert(
+        'Contexto',
+        `${u.modelName ?? u.model ?? 'Modelo'}: ${used.toLocaleString('pt-BR')} de ${u.contextWindow.toLocaleString('pt-BR')} tokens usados (${Math.round((100 * used) / Math.max(1, u.contextWindow))}%). ${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na memória do modelo.`,
+      );
+    } catch (e) {
+      Alert.alert('Contexto', e instanceof Error ? e.message : String(e));
+    }
+  };
+  const exportChat = async () => {
+    const r = await action.run<{ title: string; text: string }>('exportConversation', { id, format: 'markdown' }, '');
+    if (r) await Share.share({ title: r.title, message: r.text });
+  };
+  const remove = async () => {
+    const ok = await action.run('deleteConversation', { id }, 'Confirme para apagar a conversa no computador');
+    if (ok !== null) {
+      refresh();
+      router.back();
+    }
+  };
+  const menu = () => {
+    const items = [
+      { text: 'Renomear', onPress: () => setRenaming(title ?? '') },
+      { text: 'Exportar e compartilhar', onPress: () => void exportChat() },
+      { text: 'Uso do contexto', onPress: () => void showContext() },
+      { text: 'Apagar conversa', style: 'destructive' as const, onPress: () => void remove() },
+    ];
+    if (Platform.OS === 'web') {
+      const pick = globalThis.prompt?.(items.map((it, i) => `${i + 1}. ${it.text}`).join('\n'));
+      items[Number(pick) - 1]?.onPress();
+      return;
+    }
+    Alert.alert(title ?? 'Conversa', undefined, [
+      ...items,
+      { text: 'Cancelar', style: 'cancel' as const, onPress: () => {} },
+    ]);
+  };
+  const saveTitle = async () => {
+    if (renaming === null) return;
+    const ok = await action.run('renameConversation', { id, title: renaming.trim() }, '');
+    if (ok !== null) {
+      setRenaming(null);
+      refresh();
+    }
+  };
 
   useEffect(() => {
     if (!isNew && connection.kind === 'connected') openConversation(id);
@@ -70,7 +152,14 @@ export default function Chat() {
         const m = item.message;
         const mine = m.role === 'user';
         const body = mine ? m.content : visibleText(m.content);
-        const asset = conv.assets[m.id];
+        const meta = metaOf(m.meta);
+        // History (no live AssetCreated): the message's own meta names the file.
+        const asset: AssetInfo | undefined =
+          conv.assets[m.id] ??
+          (meta && (meta.type === 'image' || meta.type === 'video') && typeof meta.assetId === 'string'
+            ? { assetId: meta.assetId, kind: meta.type, name: `${meta.type}`, size: 0 }
+            : undefined);
+        const attached = mine && meta?.type === 'attachments' ? ((meta.items as { name: string }[]) ?? []) : [];
         const progress = conv.progress[m.id];
         return (
           <View
@@ -86,6 +175,10 @@ export default function Chat() {
                   },
             ]}
           >
+            {meta && !mine ? <SavedSteps meta={meta} /> : null}
+            {attached.length ? (
+              <Text style={{ color: t.textSoft, fontSize: 12 }}>📎 {attached.map((a) => a.name).join(', ')}</Text>
+            ) : null}
             {body && !mine ? (
               <Markdown text={body} />
             ) : body ? (
@@ -98,6 +191,13 @@ export default function Chat() {
             {progress && body ? <Text style={{ color: t.textFaint, fontSize: 12 }}>{progress}</Text> : null}
             {asset ? <AssetView asset={asset} /> : null}
             {isInstallMeta(m.meta) ? <InstallCard meta={m.meta} /> : null}
+            {meta ? <MemorySplitCard meta={meta} /> : null}
+            {meta ? <FixAction meta={meta} conversationId={id} /> : null}
+            {meta && m.role === 'notice' ? <NoticeLinks meta={meta} /> : null}
+            {meta ? <Sources meta={meta} /> : null}
+            {meta ? <AnswerFiles meta={meta} /> : null}
+            {m.role === 'assistant' && body && m.status === 'complete' ? <AnswerActions text={body} /> : null}
+            {m.role === 'assistant' && settings.data?.showDetails ? <Details details={m.details} /> : null}
             {m.status === 'error' || m.status === 'cancelled' ? (
               <Text style={{ color: t.danger, fontSize: 12 }}>{m.status === 'error' ? 'Falhou' : 'Interrompida'}</Text>
             ) : null}
@@ -138,7 +238,38 @@ export default function Chat() {
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       keyboardVerticalOffset={90}
     >
-      <Stack.Screen options={{ title: isNew ? 'Nova conversa' : (title ?? 'Conversa') }} />
+      <Stack.Screen
+        options={{
+          title: isNew ? 'Nova conversa' : (title ?? 'Conversa'),
+          headerRight: isNew
+            ? undefined
+            : () => (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Opções da conversa"
+                  onPress={menu}
+                  hitSlop={12}
+                >
+                  <Text style={{ color: t.text, fontSize: 22, paddingHorizontal: 6 }}>⋯</Text>
+                </Pressable>
+              ),
+        }}
+      />
+      {renaming !== null ? (
+        <View style={[styles.rename, { backgroundColor: t.bgElev, borderColor: t.border }]}>
+          <TextInput
+            value={renaming}
+            onChangeText={setRenaming}
+            autoFocus
+            style={{ flex: 1, color: t.text, fontSize: 15 }}
+            accessibilityLabel="Novo título"
+            onSubmitEditing={() => void saveTitle()}
+          />
+          <Btn title="Salvar" onPress={() => void saveTitle()} disabled={!renaming.trim()} />
+          <Btn title="✕" kind="ghost" onPress={() => setRenaming(null)} />
+        </View>
+      ) : null}
+      {action.error ? <Text style={[styles.err, { color: t.danger }]}>{action.error}</Text> : null}
       <ConnectionBanner state={connection} hostName={host?.hostName} />
       <FlatList
         ref={list}
@@ -170,4 +301,11 @@ const styles = StyleSheet.create({
   bubble: { maxWidth: '88%', padding: 12, borderRadius: 14, gap: 4 },
   steps: { borderLeftWidth: 2, paddingLeft: 10, gap: 3 },
   err: { paddingHorizontal: 12, paddingBottom: 4, fontSize: 13 },
+  rename: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
 });

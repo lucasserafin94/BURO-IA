@@ -47,6 +47,8 @@ interface Store {
   wake: () => void;
   unpair: () => Promise<void>;
   refreshConversations: () => void;
+  /** Searches all conversations on the computer (titles and text). */
+  searchConversations: (query: string) => Promise<ConversationSummary[]>;
   openConversation: (id: string) => void;
   sendText: (conversationId: string | null, text: string, attachments?: AttachmentRef[]) => string | null;
   /** Calls one app function on the computer (see `RemoteMethod`). */
@@ -77,6 +79,9 @@ export class CallError extends Error {
   }
 }
 
+/** Answers to ListConversations arrive in order: plain lists or searches. */
+const listWaiters: (((items: ConversationSummary[]) => void) | null)[] = [];
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function deviceName(): string {
@@ -104,15 +109,20 @@ export const useRemote = create<Store>((set, get) => {
   const onEnvelope = (env: Envelope) => {
     switch (env.type) {
       case 'Welcome':
+        // A new session: answers to the old one's lists will never come.
+        listWaiters.length = 0;
         get().refreshConversations();
         // Catch up on the conversations already open on this phone.
         for (const [id, c] of Object.entries(get().chats)) {
           client?.send({ type: 'Resume', payload: { conversationId: id, afterSeq: c.lastSeq } });
         }
         return;
-      case 'ConversationList':
-        set({ conversations: env.payload.items });
+      case 'ConversationList': {
+        const waiter = listWaiters.shift();
+        if (waiter) waiter(env.payload.items);
+        else set({ conversations: env.payload.items });
         return;
+      }
       case 'TurnAccepted': {
         const cid = env.payload.conversationId;
         if (!get().chats[cid]) get().openConversation(cid);
@@ -185,8 +195,9 @@ export const useRemote = create<Store>((set, get) => {
     const meta = assetMeta.get(assetId);
     try {
       let uri: string;
-      if (meta?.kind === 'video') {
-        uri = await saveVideo(bytes, meta.name);
+      if (meta && meta.kind !== 'image') {
+        // Videos play from a file; other files (texts, transcripts) are shared from one.
+        uri = await saveFile(bytes, meta.name, meta.kind === 'video' ? 'video/mp4' : 'application/octet-stream');
       } else {
         const ext = (meta?.name.split('.').pop() ?? 'png').toLowerCase();
         const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
@@ -260,8 +271,17 @@ export const useRemote = create<Store>((set, get) => {
     },
 
     refreshConversations: () => {
-      client?.send({ type: 'ListConversations', payload: {} });
+      if (client?.send({ type: 'ListConversations', payload: {} })) listWaiters.push(null);
     },
+
+    searchConversations: (query) =>
+      new Promise((resolve, reject) => {
+        if (!client?.send({ type: 'ListConversations', payload: { query } })) {
+          reject(new CallError('offline', 'Sem conexão com o computador.'));
+          return;
+        }
+        listWaiters.push(resolve);
+      }),
 
     openConversation: (id) => {
       if (!get().chats[id]) set((s) => ({ chats: { ...s.chats, [id]: emptyConversation() } }));
@@ -359,9 +379,9 @@ export const useRemote = create<Store>((set, get) => {
   };
 });
 
-async function saveVideo(bytes: Uint8Array, name: string): Promise<string> {
+async function saveFile(bytes: Uint8Array, name: string, mime: string): Promise<string> {
   if (Platform.OS === 'web') {
-    const blob = new Blob([bytes as BlobPart], { type: 'video/mp4' });
+    const blob = new Blob([bytes as BlobPart], { type: mime });
     return URL.createObjectURL(blob);
   }
   const { File, Paths } = await import('expo-file-system');

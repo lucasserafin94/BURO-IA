@@ -55,6 +55,13 @@ export default function RootLayout() {
         <Stack.Screen name="memory" options={{ title: 'Memória' }} />
         <Stack.Screen name="models" options={{ title: 'Modelos' }} />
         <Stack.Screen name="skills" options={{ title: 'Skills' }} />
+        <Stack.Screen name="agent" options={{ title: 'Agente' }} />
+        <Stack.Screen name="audio" options={{ title: 'Áudio' }} />
+        <Stack.Screen name="privacy" options={{ title: 'Privacidade' }} />
+        <Stack.Screen name="advanced" options={{ title: 'Avançado' }} />
+        <Stack.Screen name="environment" options={{ title: 'Ambiente' }} />
+        <Stack.Screen name="outputs" options={{ title: 'Saídas' }} />
+        <Stack.Screen name="browser" options={{ title: 'Navegador' }} />
       </Stack>
     </>
   );

@@ -855,9 +855,23 @@ impl Worker {
             if u.received != u.total {
                 return Err("O arquivo chegou incompleto.".into());
             }
-            let staged = crate::attachments::stage_received(&state, &u.path, &u.name)
-                .map_err(|e| e.message)?;
-            let _ = std::fs::remove_file(&u.path);
+            // Voice messages (AAC/M4A) become WAV for the speech engine.
+            let (src, name) = if super::audio::needs_conversion(&u.name) {
+                let wav = u.path.with_extension("wav");
+                let converted = super::audio::to_wav(&u.path, &wav);
+                let _ = std::fs::remove_file(&u.path);
+                converted?;
+                let stem = std::path::Path::new(&u.name)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "audio".into());
+                (wav, format!("{stem}.wav"))
+            } else {
+                (u.path.clone(), u.name.clone())
+            };
+            let staged =
+                crate::attachments::stage_received(&state, &src, &name).map_err(|e| e.message)?;
+            let _ = std::fs::remove_file(&src);
             u.staged = Some(staged.id);
         }
         Ok(())

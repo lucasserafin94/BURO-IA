@@ -29,6 +29,7 @@ buro-web.workspace = true
 buro-remote-crypto.workspace = true
 buro-remote-protocol.workspace = true
 qrcode = { version = "0.14", default-features = false }
+symphonia = { version = "0.5", features = ["aac", "isomp4"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 buro-speech.workspace = true
 pdf-extract = "0.12"

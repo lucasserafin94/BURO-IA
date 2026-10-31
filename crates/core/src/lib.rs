@@ -96,6 +96,8 @@ pub enum RuntimeKind {
     SdCpp,
     /// whisper.cpp (`whisper-cli`), used for speech-to-text.
     WhisperCpp,
+    /// Piper, used for text-to-speech (natural voices, local).
+    Piper,
 }
 
 impl fmt::Display for RuntimeKind {
@@ -105,6 +107,7 @@ impl fmt::Display for RuntimeKind {
             RuntimeKind::LlamaCpp => "llama.cpp",
             RuntimeKind::SdCpp => "stable-diffusion.cpp",
             RuntimeKind::WhisperCpp => "whisper.cpp",
+            RuntimeKind::Piper => "piper",
         })
     }
 }

@@ -211,6 +211,17 @@ pub struct RuntimeRefs {
     /// Speech model run by whisper.cpp.
     #[serde(default)]
     pub whisper_cpp: Option<WhisperRef>,
+    /// Voice run by Piper (text-to-speech).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piper: Option<PiperRef>,
+}
+
+/// A Piper voice: the ONNX model and its JSON config, both pinned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiperRef {
+    pub model: ModelFile,
+    pub config: ModelFile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +263,7 @@ pub struct SdCppRef {
 pub const SD_CPP_REF_PREFIX: &str = "sdcpp:";
 pub const WHISPER_REF_PREFIX: &str = "whisper:";
 pub const LLAMACPP_REF_PREFIX: &str = "llamacpp:";
+pub const PIPER_REF_PREFIX: &str = "piper:";
 
 impl ModelVariant {
     /// Reference used to install / detect this variant: the Ollama tag, or
@@ -265,6 +277,9 @@ impl ModelVariant {
         }
         if self.runtime_refs.whisper_cpp.is_some() {
             return Some(format!("{WHISPER_REF_PREFIX}{model_id}/{}", self.id));
+        }
+        if self.runtime_refs.piper.is_some() {
+            return Some(format!("{PIPER_REF_PREFIX}{model_id}/{}", self.id));
         }
         self.llamacpp_ref(model_id)
     }
@@ -312,6 +327,7 @@ pub fn same_install_ref(a: &str, b: &str) -> bool {
         r.starts_with(SD_CPP_REF_PREFIX)
             || r.starts_with(WHISPER_REF_PREFIX)
             || r.starts_with(LLAMACPP_REF_PREFIX)
+            || r.starts_with(PIPER_REF_PREFIX)
     };
     if local(a) || local(b) {
         a == b
@@ -518,7 +534,8 @@ impl RegistryDocument {
                 let has_ref = v.runtime_refs.ollama.is_some()
                     || v.runtime_refs.hugging_face.is_some()
                     || v.runtime_refs.sd_cpp.is_some()
-                    || v.runtime_refs.whisper_cpp.is_some();
+                    || v.runtime_refs.whisper_cpp.is_some()
+                    || v.runtime_refs.piper.is_some();
                 if !has_ref {
                     return Err(RegistryError::Invalid(format!(
                         "`{}/{}` has no runtime reference",

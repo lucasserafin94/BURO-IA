@@ -1,9 +1,15 @@
-//! Speech-to-text for BURO via whisper.cpp.
+//! Speech for BURO: speech-to-text via whisper.cpp, and text-to-speech via
+//! Piper ([`PiperEngine`]).
 //!
 //! BURO installs a pinned `whisper-cli` build on demand (verified by
 //! sha256) and runs transcriptions as a short-lived child process. On
 //! platforms without an official build (macOS), a `whisper-cli` already on
 //! PATH (e.g. Homebrew `whisper-cpp`) is used.
+
+mod piper;
+pub use piper::{
+    select_piper_asset, speakable, PiperAsset, PiperEngine, MAX_SPOKEN_CHARS, PIPER_TAG,
+};
 
 use buro_model_manager::http::download_file;
 use buro_model_registry::ModelFile;

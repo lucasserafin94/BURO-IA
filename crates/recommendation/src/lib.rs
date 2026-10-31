@@ -490,7 +490,12 @@ mod tests {
             .all(|r| models
                 .iter()
                 .any(|m| m.id == r.model_id && m.has(Capability::VideoGeneration))));
-        assert!(run(&h, Capability::TextToSpeech, None, &[]).is_empty());
+        let voices = run(&h, Capability::TextToSpeech, Some(500 * GIB), &[]);
+        assert!(!voices.is_empty());
+        assert!(voices[0]
+            .install_ref
+            .as_deref()
+            .is_some_and(|r| r.starts_with("piper:")));
     }
 
     #[test]

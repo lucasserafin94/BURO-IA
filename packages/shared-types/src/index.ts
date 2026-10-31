@@ -19,7 +19,7 @@ export type Capability =
   | 'COMPUTER_USE'
   | 'WEB_SEARCH';
 
-export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp' | 'whisperCpp';
+export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp' | 'whisperCpp' | 'piper';
 
 // ---------------------------------------------------------------- hardware
 

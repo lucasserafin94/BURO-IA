@@ -109,7 +109,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Real: pesquisa Wikipedia | ok |
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |
 | Real: instalação stable-diffusion.cpp | ok (Vulkan, detecta a RTX 5090) |
-| Real, na janela: primeira mensagem (`scripts/e2e/first-chat.js`, 2026-10-31) | ok: pasta de dados vazia, "olá" → cartão em 1,2 s instalando o motor CUDA (589 MB) + Gemma 3 12B (8,2 GB); resposta em streaming ao terminar; `taskkill /F` no BURO derruba o `llama-server` junto |
+| Real, na janela: primeira mensagem (`scripts/e2e/first-chat.js`, 2026-10-31) | ok: pasta de dados vazia, build sem Ollama; "olá" → cartão em 1,2 s instalando motor CUDA + Gemma 3 12B (8,7 GB no total, ~45 MB/s); resposta em streaming em 227 s, contando o download; `taskkill /F` no BURO derruba o `llama-server` junto |
 | Real: motor próprio (`cargo test -p buro-llama --test engine -- --ignored`, 2026-10-31) | ok: escolheu CUDA 13 na RTX 5090; motor (589 MB) + Llama 3.2 1B Q8 (1,3 GB) em 146 s; "olá" respondido em streaming (18 pedaços; 23 s na primeira execução, que inclui a compilação única dos kernels CUDA pelo driver; depois o servidor fica pronto em 1,5 s e responde em 0,08 s, 277 tokens/s); processo morto à força reiniciado na mensagem seguinte; descarregar libera o processo |
 | Real: geração de imagem | ver seção abaixo |
 | **Real, na janela do app** (DevTools do WebView2 + `BURO_DATA_DIR`) | 25 pedidos reais digitados no chat: conversa, conta, código, tradução, revisão, e-mail, memória, lembretes, tarefas, pedido vago, data, avisos de internet, pasta Documentos (OneDrive), imagem anexada, geração de imagem, página real, site inexistente, YouTube, pesquisa |

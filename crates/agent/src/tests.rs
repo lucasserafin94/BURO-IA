@@ -138,7 +138,10 @@ async fn permission_mode_approves_and_is_audited() {
     let auto = Fixed(ApprovalAnswer::AllowedByMode, StdMutex::new(0));
     let (r, _) = run(
         vec![
-            call("fs_write", json!({"path": f.display().to_string(), "content": "oi"})),
+            call(
+                "fs_write",
+                json!({"path": f.display().to_string(), "content": "oi"}),
+            ),
             answer("Criei."),
         ],
         &auto,

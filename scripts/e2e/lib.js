@@ -6,15 +6,17 @@ const path = require('path');
 
 // Test data lives outside the repo (and outside OneDrive): BURO_E2E_DIR or the temp folder.
 const ROOT = process.env.BURO_E2E_DIR || path.join(require('os').tmpdir(), 'buro-e2e');
-const EXE = path.join(process.env.LOCALAPPDATA, 'buro-target', 'release', 'buro-desktop.exe');
+const EXE =
+  process.env.BURO_E2E_EXE || path.join(process.env.LOCALAPPDATA, 'buro-target', 'release', 'buro-desktop.exe');
 const PORT = 9333;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function launch() {
+async function launch({ dataDir = path.join(ROOT, 'data'), env = {} } = {}) {
   const child = spawn(EXE, [], {
     env: {
       ...process.env,
-      BURO_DATA_DIR: path.join(ROOT, 'data'),
+      BURO_DATA_DIR: dataDir,
+      ...env,
       WEBVIEW2_USER_DATA_FOLDER: path.join(ROOT, 'wv'),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
     },

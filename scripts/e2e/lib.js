@@ -26,7 +26,8 @@ async function launch({ dataDir = path.join(ROOT, 'data'), env = {} } = {}) {
       ...process.env,
       BURO_DATA_DIR: dataDir,
       ...env,
-      WEBVIEW2_USER_DATA_FOLDER: path.join(ROOT, 'wv'),
+      // One WebView2 profile per data folder: two runs never share a browser process.
+      WEBVIEW2_USER_DATA_FOLDER: `${dataDir}-wv`,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
     },
     stdio: 'ignore',

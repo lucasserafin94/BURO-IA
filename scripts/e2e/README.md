@@ -48,3 +48,11 @@ Sobe um relay local, abre o BURO numa pasta própria (instala o Qwen3 4B na prim
 usa um "celular" em Node com o mesmo `@buro/remote-client` do app: pareamento com QR e código
 de 6 dígitos, "olá" em streaming, cartão de aprovação do agente (negado com assinatura; nada
 muda no PC), reconexão com `Resume` e revogação.
+
+## Segurança dos roteiros
+
+- Cada execução recusa começar se a porta DevTools (`BURO_E2E_PORT`, padrão 9533) já responder, usa um
+  perfil WebView2 próprio por pasta de dados e confere, pelo `get_app_info`, que a janela controlada é a
+  que ela abriu. Rodando duas baterias ao mesmo tempo, use portas diferentes.
+- Os roteiros nunca autorizam ações do agente: cartões são negados. O `remote.js` só manda "autorizar"
+  com assinatura falsa ou sem biometria, para conferir que o PC recusa.

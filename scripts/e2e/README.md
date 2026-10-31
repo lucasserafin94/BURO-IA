@@ -35,3 +35,16 @@ aprovação do agente são sempre negados: os testes nunca alteram o PC.
 
 Evite rodar a bateria com internet muitas vezes seguidas: o YouTube passa a
 pedir verificação de robô para o IP (o BURO avisa isso ao usuário).
+
+## App do celular (BURO Remote)
+
+```powershell
+cargo build -p buro-relay
+$env:BURO_E2E_EXE = "$env:LOCALAPPDATA\buro-target-llama\debug\buro-desktop.exe"
+node scripts/e2e/remote.js
+```
+
+Sobe um relay local, abre o BURO numa pasta própria (instala o Qwen3 4B na primeira vez) e
+usa um "celular" em Node com o mesmo `@buro/remote-client` do app: pareamento com QR e código
+de 6 dígitos, "olá" em streaming, cartão de aprovação do agente (negado com assinatura; nada
+muda no PC), reconexão com `Resume` e revogação.

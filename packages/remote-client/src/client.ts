@@ -125,6 +125,8 @@ export class RemoteClient {
   }
 
   private fail(code: string, message: string): void {
+    // The first fatal reason wins (e.g. "unauthorized" before the relay's "revoked").
+    if (this.closed && this.state.kind === 'failed') return;
     this.setState({ kind: 'failed', code, message });
     if (FATAL.has(code)) {
       this.closed = true;

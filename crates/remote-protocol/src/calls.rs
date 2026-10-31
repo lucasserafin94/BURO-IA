@@ -18,16 +18,19 @@ pub enum RemoteScope {
     Tasks,
     Memory,
     Skills,
+    /// See and drive the BURO browser window (live view, taps, typing).
+    Browser,
 }
 
 impl RemoteScope {
-    pub const ALL: [RemoteScope; 6] = [
+    pub const ALL: [RemoteScope; 7] = [
         RemoteScope::Conversations,
         RemoteScope::Settings,
         RemoteScope::Models,
         RemoteScope::Tasks,
         RemoteScope::Memory,
         RemoteScope::Skills,
+        RemoteScope::Browser,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -38,6 +41,7 @@ impl RemoteScope {
             RemoteScope::Tasks => "tasks",
             RemoteScope::Memory => "memory",
             RemoteScope::Skills => "skills",
+            RemoteScope::Browser => "browser",
         }
     }
 }
@@ -55,12 +59,18 @@ pub enum RemoteMethod {
     /// Speech to text of a voice message sent with `UploadChunk`.
     TranscribeUpload,
     GetSpeechStatus,
+    /// How full the model's context is (the side panel's "Contexto").
+    GetContextUsage,
+    /// Generated files (the side panel's "Saídas").
+    ListOutputs,
     /// Installs voice recognition on the computer (first voice message).
     PrepareSpeech,
     // settings
     GetSettings,
     UpdateSettings,
     ListAuditLog,
+    /// Refreshes the signed model catalog.
+    UpdateRegistry,
     // models
     ListInstalledModels,
     GetRecommendations,
@@ -70,9 +80,16 @@ pub enum RemoteMethod {
     DeleteModel,
     GetLoadedModels,
     UnloadModel,
+    GetMemoryStatus,
+    SetModelGpuSplit,
+    /// Answers the "split between GPU and RAM?" card of a request.
+    ResolveMemorySplit,
+    DeclineMemorySplit,
     // conversations
     RenameConversation,
     DeleteConversation,
+    /// Markdown or JSON text of a conversation, to share from the phone.
+    ExportConversation,
     // tasks
     ListTasks,
     CreateTask,
@@ -82,6 +99,15 @@ pub enum RemoteMethod {
     // skills
     ListSkills,
     SetSkillEnabled,
+    SaveCustomSkill,
+    DeleteCustomSkill,
+    // browser
+    BrowserFrame,
+    BrowserGo,
+    BrowserClick,
+    BrowserInput,
+    BrowserNav,
+    BrowserClose,
     // memory
     ListMemories,
     AddMemory,
@@ -93,15 +119,23 @@ impl RemoteMethod {
         use RemoteMethod::*;
         Some(match self {
             GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
-            | TranscribeUpload | GetSpeechStatus => return None,
-            GetSettings | UpdateSettings | ListAuditLog => RemoteScope::Settings,
+            | TranscribeUpload | GetSpeechStatus | GetContextUsage | ListOutputs => return None,
+            GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
-            | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel | PrepareSpeech => {
+            | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel | PrepareSpeech
+            | GetMemoryStatus | SetModelGpuSplit | ResolveMemorySplit | DeclineMemorySplit => {
                 RemoteScope::Models
             }
-            RenameConversation | DeleteConversation => RemoteScope::Conversations,
+            RenameConversation | DeleteConversation | ExportConversation => {
+                RemoteScope::Conversations
+            }
             ListTasks | CreateTask | SetTaskEnabled | DeleteTask | RunTaskNow => RemoteScope::Tasks,
-            ListSkills | SetSkillEnabled => RemoteScope::Skills,
+            ListSkills | SetSkillEnabled | SaveCustomSkill | DeleteCustomSkill => {
+                RemoteScope::Skills
+            }
+            BrowserFrame | BrowserGo | BrowserClick | BrowserInput | BrowserNav | BrowserClose => {
+                RemoteScope::Browser
+            }
             ListMemories | AddMemory | DeleteMemory => RemoteScope::Memory,
         })
     }

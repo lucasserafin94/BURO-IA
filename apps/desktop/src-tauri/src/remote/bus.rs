@@ -32,6 +32,10 @@ pub fn chat_message(m: &Message) -> rp::ChatMessage {
         },
         created_at: m.created_at,
         meta: m.meta.clone(),
+        details: m
+            .execution
+            .as_ref()
+            .and_then(|e| serde_json::to_value(e).ok()),
     }
 }
 

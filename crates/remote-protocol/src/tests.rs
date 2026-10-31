@@ -29,6 +29,7 @@ fn msg(id: &str, role: Role, content: &str) -> ChatMessage {
         status: MessageStatus::Complete,
         created_at: ts(),
         meta: None,
+        details: None,
     }
 }
 

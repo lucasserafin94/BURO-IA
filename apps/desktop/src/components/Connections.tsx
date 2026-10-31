@@ -141,7 +141,8 @@ const SCOPE_LABELS: Record<string, string> = {
   tasks: 'Tarefas e lembretes',
   memory: 'Memória',
   skills: 'Skills',
-  conversations: 'Renomear e apagar conversas',
+  conversations: 'Renomear, apagar e exportar conversas',
+  browser: 'Ver e usar o navegador do BURO',
 };
 
 function QrCode({ rows }: { rows: string[] }) {

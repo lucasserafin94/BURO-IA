@@ -979,9 +979,7 @@ fn asset_chunk(app: &AppHandle, asset_id: &str, offset: u64, length: u64) -> Mes
     let Ok(asset) = state.store().and_then(|s| Ok(s.get_asset(asset_id)?)) else {
         return fail("Arquivo não encontrado.");
     };
-    if !matches!(asset.kind.as_str(), "image" | "video" | "audio") {
-        return fail("Este arquivo não pode ser enviado ao celular.");
-    }
+    // Only files BURO made and recorded in its asset store (by id).
     let Ok(mut f) = std::fs::File::open(&asset.path) else {
         return fail("O arquivo não está mais no computador.");
     };

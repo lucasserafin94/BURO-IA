@@ -18,7 +18,7 @@ export const AttachmentKind = z.enum(['text', 'code', 'pdf', 'image', 'audio', '
 export const RiskLevel = z.enum(['READ_ONLY', 'SAFE_ACTION', 'WRITE', 'DESTRUCTIVE', 'PRIVILEGED']);
 export const ApprovalDecision = z.enum(['allow', 'deny']);
 export const PairingState = z.enum(['waiting', 'accepted', 'rejected', 'unauthorized']);
-export const RemoteScope = z.enum(['conversations', 'settings', 'models', 'tasks', 'memory', 'skills']);
+export const RemoteScope = z.enum(['conversations', 'settings', 'models', 'tasks', 'memory', 'skills', 'browser']);
 /** Mirrors Rust `RemoteMethod`: the closed list of app functions a phone may call. */
 export const RemoteMethod = z.enum([
   'getPermissions',
@@ -28,10 +28,13 @@ export const RemoteMethod = z.enum([
   'getRuntimeStatus',
   'transcribeUpload',
   'getSpeechStatus',
+  'getContextUsage',
+  'listOutputs',
   'prepareSpeech',
   'getSettings',
   'updateSettings',
   'listAuditLog',
+  'updateRegistry',
   'listInstalledModels',
   'getRecommendations',
   'startModelDownload',
@@ -40,8 +43,13 @@ export const RemoteMethod = z.enum([
   'deleteModel',
   'getLoadedModels',
   'unloadModel',
+  'getMemoryStatus',
+  'setModelGpuSplit',
+  'resolveMemorySplit',
+  'declineMemorySplit',
   'renameConversation',
   'deleteConversation',
+  'exportConversation',
   'listTasks',
   'createTask',
   'setTaskEnabled',
@@ -49,6 +57,14 @@ export const RemoteMethod = z.enum([
   'runTaskNow',
   'listSkills',
   'setSkillEnabled',
+  'saveCustomSkill',
+  'deleteCustomSkill',
+  'browserFrame',
+  'browserGo',
+  'browserClick',
+  'browserInput',
+  'browserNav',
+  'browserClose',
   'listMemories',
   'addMemory',
   'deleteMemory',
@@ -62,6 +78,7 @@ export const ChatMessage = z.object({
   status: MessageStatus,
   createdAt: ts,
   meta: z.unknown().optional(),
+  details: z.unknown().optional(),
 });
 
 export const ConversationSummary = z.object({

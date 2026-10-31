@@ -123,6 +123,7 @@ mod tests {
                 status: MessageStatus::Complete,
                 created_at: chrono::Utc::now(),
                 meta,
+                details: None,
             },
         }
     }

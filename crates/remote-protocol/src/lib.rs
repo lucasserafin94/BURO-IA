@@ -159,6 +159,9 @@ pub struct ChatMessage {
     /// Structured payload (image, install card, sources, attachments).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
+    /// How the answer was made (model, tokens, time), as in the window's details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -193,6 +193,73 @@ pub async fn call(
         }
         M::GetSpeechStatus => to_value(crate::speech::get_speech_status(s()).await),
         M::PrepareSpeech => to_value(crate::speech::prepare_speech(app.clone(), s()).await),
+        M::GetContextUsage => to_value(
+            crate::commands::chat::get_context_usage(
+                s(),
+                arg(args, "conversationId")?,
+                arg(args, "model")?,
+            )
+            .await,
+        ),
+        M::ListOutputs => to_value(crate::commands::outputs::list_outputs(
+            s(),
+            arg(args, "conversationId")?,
+        )),
+        M::UpdateRegistry => to_value(system::update_registry(s()).await),
+        M::GetMemoryStatus => to_value(crate::memory::get_memory_status(s()).await),
+        M::SetModelGpuSplit => to_value(
+            crate::memory::set_model_gpu_split(s(), arg(args, "model")?, arg(args, "percent")?)
+                .await,
+        ),
+        M::ResolveMemorySplit => to_value(
+            crate::memory::resolve_memory_split(
+                app.clone(),
+                s(),
+                arg(args, "pendingId")?,
+                arg(args, "model")?,
+                arg(args, "percent")?,
+                arg::<Option<bool>>(args, "neverAsk")?.unwrap_or(false),
+            )
+            .await,
+        ),
+        M::DeclineMemorySplit => to_value(
+            crate::memory::decline_memory_split(
+                app.clone(),
+                s(),
+                arg(args, "pendingId")?,
+                arg::<Option<bool>>(args, "gpuOnlyAlways")?.unwrap_or(false),
+            )
+            .await,
+        ),
+        M::ExportConversation => {
+            let id: String = arg(args, "id")?;
+            let format: buro_conversations::ExportFormat = arg::<Option<_>>(args, "format")?
+                .unwrap_or(buro_conversations::ExportFormat::Markdown);
+            let (conv, messages) = {
+                let store = state.store()?;
+                (
+                    store.get_conversation(&id).map_err(CommandError::from)?,
+                    store.list_messages(&id).map_err(CommandError::from)?,
+                )
+            };
+            let text = buro_conversations::export_conversation(&conv, &messages, format)
+                .map_err(|e| err("internal", e.to_string()))?;
+            Ok(json!({ "title": conv.title, "text": text }))
+        }
+        M::SaveCustomSkill => to_value(crate::skills::save_custom_skill(s(), arg(args, "skill")?)),
+        M::DeleteCustomSkill => to_value(crate::skills::delete_custom_skill(s(), arg(args, "id")?)),
+        M::BrowserFrame => to_value(crate::browser_panel::browser_frame(s()).await),
+        M::BrowserGo => to_value(crate::browser_panel::browser_go(s(), arg(args, "url")?).await),
+        M::BrowserClick => to_value(
+            crate::browser_panel::browser_click(s(), arg(args, "x")?, arg(args, "y")?).await,
+        ),
+        M::BrowserInput => to_value(
+            crate::browser_panel::browser_input(s(), arg(args, "text")?, arg(args, "key")?).await,
+        ),
+        M::BrowserNav => {
+            to_value(crate::browser_panel::browser_nav(s(), arg(args, "action")?).await)
+        }
+        M::BrowserClose => to_value(crate::browser_panel::browser_close(s()).await),
         M::GetSettings => to_value(system::get_settings(s())),
         M::UpdateSettings => {
             let old = system::get_settings(s())?;
@@ -270,6 +337,11 @@ pub async fn call(
             | M::GetSpeechStatus
             | M::TranscribeUpload
             | M::GetSettings
+            | M::GetContextUsage
+            | M::ListOutputs
+            | M::GetMemoryStatus
+            | M::ExportConversation
+            | M::BrowserFrame
             | M::ListAuditLog
             | M::ListInstalledModels
             | M::GetRecommendations

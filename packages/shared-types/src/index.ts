@@ -529,7 +529,7 @@ export interface TelegramStatus {
   lastError: string | null;
 }
 
-export type RemoteScope = 'conversations' | 'settings' | 'models' | 'tasks' | 'memory' | 'skills';
+export type RemoteScope = 'conversations' | 'settings' | 'models' | 'tasks' | 'memory' | 'skills' | 'browser';
 
 export interface RemoteDevice {
   deviceId: string;

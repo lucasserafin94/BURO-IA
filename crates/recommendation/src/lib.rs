@@ -108,6 +108,9 @@ pub struct RecommendationInput<'a> {
     /// Runtimes present on this machine. `None` means "not yet known /
     /// installable", so runtime support is not used to exclude models.
     pub available_runtimes: Option<&'a [RuntimeKind]>,
+    /// Runtime that will run chat models. With llama.cpp, only variants
+    /// with a pinned GGUF qualify and Vulkan GPUs count; `None` means Ollama.
+    pub text_runtime: Option<RuntimeKind>,
     pub preferences: Preferences,
 }
 
@@ -120,7 +123,7 @@ struct MemoryBudget {
 }
 
 /// `vulkan`: whether the model's runtime can use Vulkan (stable-diffusion.cpp
-/// does; the Ollama builds BURO targets use CUDA / ROCm / Metal).
+/// and llama.cpp do; the Ollama builds BURO targets use CUDA / ROCm / Metal).
 fn budget(hw: &HardwareProfile, vulkan: bool) -> MemoryBudget {
     let accelerated = hw
         .gpus
@@ -162,10 +165,17 @@ fn evaluate_variant(
         reasons.push(ReasonCode::MixtureOfExperts);
     }
 
-    let install_ref = v.install_ref(&m.id);
-    let installed = install_ref
-        .as_deref()
-        .is_some_and(|r| input.installed.iter().any(|i| same_install_ref(i, r)));
+    let on_llamacpp = v.is_text() && input.text_runtime == Some(RuntimeKind::LlamaCpp);
+    let install_ref = if on_llamacpp {
+        v.install_ref_for(&m.id, RuntimeKind::LlamaCpp)
+    } else {
+        v.install_ref(&m.id)
+    };
+    // Installed under any runtime counts (a model already in Ollama).
+    let installed = v
+        .install_refs(&m.id)
+        .iter()
+        .any(|r| input.installed.iter().any(|i| same_install_ref(i, r)));
 
     let (mut rating, placement) = if b.gpu > 0.0 && need <= b.gpu {
         reasons.push(ReasonCode::FitsInGpu);
@@ -211,6 +221,11 @@ fn evaluate_variant(
             reasons.push(ReasonCode::RuntimeUnavailable);
             rating = Rating::Incompatible;
         }
+    }
+    if on_llamacpp && install_ref.is_none() && !installed {
+        // No GGUF in the catalog for this variant: llama.cpp cannot get it.
+        reasons.push(ReasonCode::RuntimeUnavailable);
+        rating = Rating::Incompatible;
     }
 
     let quality_weight = 4.0 + 4.0 * input.preferences.quality_bias.unwrap_or(0.5);
@@ -260,11 +275,9 @@ pub fn recommend(input: &RecommendationInput<'_>) -> Vec<Recommendation> {
             m.variants
                 .iter()
                 .map(|v| {
-                    let b = if m.supported_runtimes.contains(&RuntimeKind::SdCpp) {
-                        b_vulkan
-                    } else {
-                        b_default
-                    };
+                    let vulkan = m.supported_runtimes.contains(&RuntimeKind::SdCpp)
+                        || (v.is_text() && input.text_runtime == Some(RuntimeKind::LlamaCpp));
+                    let b = if vulkan { b_vulkan } else { b_default };
                     evaluate_variant(m, v, input, b)
                 })
                 // On equal score, the lighter variant wins.
@@ -370,6 +383,7 @@ mod tests {
             installed,
             free_disk: free,
             available_runtimes: None,
+            text_runtime: None,
             preferences: Preferences::default(),
         })
     }
@@ -491,6 +505,7 @@ mod tests {
             installed: &[],
             free_disk: None,
             available_runtimes: Some(&runtimes),
+            text_runtime: None,
             preferences: Preferences::default(),
         });
         assert!(recs.iter().all(|r| r.rating == Rating::Incompatible));
@@ -522,6 +537,67 @@ mod tests {
         let z = recs.iter().find(|r| r.model_id == "z-image-turbo").unwrap();
         assert!(z.installed);
         assert_eq!(z.variant_id, "q4_k");
+    }
+
+    fn run_llamacpp(h: &HardwareProfile, cap: Capability) -> Vec<Recommendation> {
+        let models = models();
+        recommend(&RecommendationInput {
+            hardware: h,
+            capability: cap,
+            models: &models,
+            installed: &[],
+            free_disk: Some(500 * GIB),
+            available_runtimes: None,
+            text_runtime: Some(RuntimeKind::LlamaCpp),
+            preferences: Preferences::default(),
+        })
+    }
+
+    #[test]
+    fn llamacpp_chat_uses_vulkan_gpus_and_gguf_refs() {
+        // The AMD card that is CPU-only for Ollama runs chat on the GPU
+        // through llama.cpp's Vulkan build.
+        let mut g = nvidia(16 * GIB);
+        g.vendor = GpuVendor::Amd;
+        g.backends = vec![Backend::Vulkan];
+        let h = hw(vec![g], 32 * GIB);
+        let recs = run_llamacpp(&h, Capability::Chat);
+        let top = top_pick(&recs).unwrap();
+        assert_eq!(top.placement, Placement::Gpu);
+        assert!(
+            top.install_ref.as_deref().unwrap().starts_with("llamacpp:"),
+            "{:?}",
+            top.install_ref
+        );
+        // Ollama-only models cannot be installed without Ollama.
+        let ollama_only = recs.iter().find(|r| r.model_id == "gemma4-12b").unwrap();
+        assert_eq!(ollama_only.rating, Rating::Incompatible);
+        assert!(ollama_only
+            .reasons
+            .contains(&ReasonCode::RuntimeUnavailable));
+        // Image models keep their own reference.
+        let img = run_llamacpp(&h, Capability::ImageGeneration);
+        assert!(img[0].install_ref.as_deref().unwrap().starts_with("sdcpp:"));
+    }
+
+    #[test]
+    fn llamacpp_install_is_recognised_as_installed() {
+        let h = hw(vec![nvidia(12 * GIB)], 32 * GIB);
+        let models = models();
+        let installed = vec!["llamacpp:qwen3-8b/q4_k_m".to_string()];
+        let recs = recommend(&RecommendationInput {
+            hardware: &h,
+            capability: Capability::Chat,
+            models: &models,
+            installed: &installed,
+            free_disk: Some(0),
+            available_runtimes: None,
+            text_runtime: None,
+            preferences: Preferences::default(),
+        });
+        let q = recs.iter().find(|r| r.model_id == "qwen3-8b").unwrap();
+        assert!(q.installed);
+        assert_eq!(q.variant_id, "q4_k_m");
     }
 
     #[test]

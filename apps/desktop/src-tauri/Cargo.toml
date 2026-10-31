@@ -26,6 +26,10 @@ buro-hardware.workspace = true
 buro-image.workspace = true
 buro-llama.workspace = true
 buro-web.workspace = true
+buro-remote-crypto.workspace = true
+buro-remote-protocol.workspace = true
+qrcode = { version = "0.14", default-features = false }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 buro-speech.workspace = true
 pdf-extract = "0.12"
 imagesize = "0.13"

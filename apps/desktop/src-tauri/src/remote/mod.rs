@@ -1,0 +1,535 @@
+//! BURO Remote host: the phone app talks to this computer through the BURO
+//! Relay. The computer connects **outbound** to the relay (no open port),
+//! every frame is end-to-end encrypted (Noise XX), and only paired devices
+//! are served. Phones send requests; all inference and every action run
+//! here, through `orchestrate`, the agent and the PermissionsEngine.
+//!
+//! - `bus`: chat events → protocol events, numbered per conversation in
+//!   `conversation_events` so a phone resumes with `Resume { after_seq }`.
+//! - `host`: relay connection, handshakes, sessions, device commands.
+
+pub mod bus;
+mod host;
+
+use crate::commands::chat::ChatEvent;
+use crate::error::{CmdResult, CommandError};
+use crate::state::AppState;
+use buro_remote_crypto::Identity;
+use buro_remote_protocol::pairing::PairingLink;
+use buro_remote_protocol::IdempotencyCache;
+use bus::{IssuedApproval, TurnMapper};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, State};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+const CONFIG_KEY: &str = "connections.remote";
+const IDENTITY_SECRET: &str = "remote-host-identity";
+const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
+pub const MAX_DEVICES: usize = 8;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PairedDevice {
+    pub device_id: String,
+    pub name: String,
+    /// Ed25519 (relay identity, approval signatures), base64.
+    pub sign_key: String,
+    /// Noise static key (X25519), base64.
+    pub noise_key: String,
+    pub paired_at: String,
+}
+
+/// Non-secret state (the host keys are in the credential store).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RemoteConfig {
+    pub enabled: bool,
+    pub relay_url: String,
+    pub devices: Vec<PairedDevice>,
+}
+
+/// A device waiting for the person to confirm the code on this computer.
+#[derive(Debug, Clone)]
+pub struct PendingPair {
+    pub peer: String,
+    pub device: PairedDevice,
+    pub sas: String,
+}
+
+/// Messages to the relay worker.
+pub enum HostCmd {
+    Broadcast {
+        conversation_id: String,
+        seq: u64,
+        message: buro_remote_protocol::Message,
+    },
+    SendTo {
+        peer: String,
+        conversation_id: Option<String>,
+        message: buro_remote_protocol::Message,
+    },
+    Kick {
+        peer: String,
+    },
+    PairDecision {
+        peer: String,
+        accept: bool,
+    },
+}
+
+pub struct RemoteRuntime {
+    worker: Mutex<Option<CancellationToken>>,
+    relay_tx: Mutex<Option<mpsc::UnboundedSender<HostCmd>>>,
+    bus_tx: Mutex<Option<mpsc::UnboundedSender<(String, ChatEvent)>>>,
+    /// Events are recorded and sent only while remote access is on.
+    active: AtomicBool,
+    connected: AtomicBool,
+    pairing: Mutex<Option<(String, Instant)>>,
+    pending: Mutex<Option<PendingPair>>,
+    online: Mutex<BTreeSet<String>>,
+    last_error: Mutex<Option<String>>,
+    approvals: Mutex<HashMap<String, (IssuedApproval, buro_remote_protocol::RiskLevel)>>,
+    /// `client_turn_id` → (`turn_id`, conversation id).
+    turns: Mutex<IdempotencyCache<String>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl RemoteRuntime {
+    pub fn new() -> Self {
+        Self {
+            worker: Mutex::new(None),
+            relay_tx: Mutex::new(None),
+            bus_tx: Mutex::new(None),
+            active: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            pairing: Mutex::new(None),
+            pending: Mutex::new(None),
+            online: Mutex::new(BTreeSet::new()),
+            last_error: Mutex::new(None),
+            approvals: Mutex::new(HashMap::new()),
+            turns: Mutex::new(IdempotencyCache::new(512)),
+        }
+    }
+
+    fn send(&self, cmd: HostCmd) {
+        if let Some(tx) = lock(&self.relay_tx).as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    fn set_error(&self, e: Option<String>) {
+        *lock(&self.last_error) = e;
+    }
+}
+
+/// Records a chat event for paired phones (ordered, resumable) and sends it
+/// to the connected ones. Cheap no-op while remote access is off.
+pub fn publish(app: &AppHandle, conversation_id: &str, ev: &ChatEvent) {
+    let state = app.state::<AppState>();
+    if !state.remote.active.load(Ordering::Relaxed) {
+        return;
+    }
+    let tx = lock(&state.remote.bus_tx).clone();
+    if let Some(tx) = tx {
+        let _ = tx.send((conversation_id.to_string(), ev.clone()));
+    }
+}
+
+/// Numbers events in order (one task, so `seq` follows emission order)
+/// and forwards them to the relay worker.
+async fn bus_task(app: AppHandle, mut rx: mpsc::UnboundedReceiver<(String, ChatEvent)>) {
+    let mut mappers: HashMap<String, TurnMapper> = HashMap::new();
+    while let Some((cid, ev)) = rx.recv().await {
+        let state = app.state::<AppState>();
+        let rt = &state.remote;
+        let mapper = mappers.entry(cid.clone()).or_default();
+        let mut issue = |_: &str| IssuedApproval {
+            nonce: buro_remote_crypto::random_token().unwrap_or_default(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(bus::APPROVAL_TTL_SECS),
+        };
+        let asset = |asset_id: &str| -> Option<(String, u64)> {
+            let a = state.store().ok()?.get_asset(asset_id).ok()?;
+            let path = std::path::Path::new(&a.path);
+            let size = std::fs::metadata(path).ok()?.len();
+            let name = path.file_name()?.to_string_lossy().to_string();
+            Some((name, size))
+        };
+        let messages = mapper.map(&ev, &mut issue, &asset);
+        for m in messages {
+            if let buro_remote_protocol::Message::ApprovalRequired {
+                approval_id,
+                nonce,
+                expires_at,
+                risk,
+                ..
+            } = &m
+            {
+                lock(&rt.approvals).insert(
+                    approval_id.clone(),
+                    (
+                        IssuedApproval {
+                            nonce: nonce.clone(),
+                            expires_at: *expires_at,
+                        },
+                        *risk,
+                    ),
+                );
+            }
+            let kind = bus::kind_of(&m);
+            let mid = bus::message_id_of(&m).map(String::from);
+            let body = match serde_json::to_value(&m) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let finished = matches!(
+                m,
+                buro_remote_protocol::Message::TurnCompleted { .. }
+                    | buro_remote_protocol::Message::TurnFailed { .. }
+            );
+            let seq = match state.store().and_then(|s| {
+                let seq = s.append_event(&cid, &kind, mid.as_deref(), &body)?;
+                if let (true, Some(mid)) = (finished, mid.as_deref()) {
+                    s.compact_events(&cid, mid)?;
+                }
+                Ok(seq)
+            }) {
+                Ok(seq) => seq,
+                Err(e) => {
+                    // The conversation may have been deleted meanwhile.
+                    tracing::debug!(error = %e.message, "remote event not recorded");
+                    continue;
+                }
+            };
+            rt.send(HostCmd::Broadcast {
+                conversation_id: cid.clone(),
+                seq,
+                message: m,
+            });
+        }
+        if matches!(ev, ChatEvent::Finished { .. } | ChatEvent::Failed { .. }) {
+            mappers.remove(&cid);
+        }
+    }
+}
+
+fn config(state: &AppState) -> CmdResult<RemoteConfig> {
+    Ok(state
+        .store()?
+        .get_setting::<RemoteConfig>(CONFIG_KEY)?
+        .unwrap_or_default())
+}
+
+fn save_config(state: &AppState, c: &RemoteConfig) -> CmdResult<()> {
+    state.store()?.set_setting(CONFIG_KEY, c)?;
+    Ok(())
+}
+
+fn audit(state: &AppState, action: &str, target: &str, decision: &str) {
+    if let Ok(store) = state.store() {
+        let _ = store.audit("remote", action, Some(target), decision, None);
+    }
+}
+
+/// This computer's keys, created on first use.
+fn identity() -> CmdResult<Identity> {
+    let bad = |_| {
+        CommandError::new(
+            "remote",
+            "Chave do BURO Remote inválida no cofre de senhas.",
+        )
+    };
+    if let Some(s) = crate::secrets::get(IDENTITY_SECRET)? {
+        let bytes = buro_remote_crypto::unb64(&s).map_err(bad)?;
+        return Identity::from_secret(&bytes).map_err(bad);
+    }
+    let id = Identity::generate().map_err(|e| {
+        CommandError::new("remote", format!("Não foi possível criar as chaves: {e}"))
+    })?;
+    crate::secrets::set(IDENTITY_SECRET, &buro_remote_crypto::b64(&id.to_secret()))?;
+    Ok(id)
+}
+
+pub fn host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Computador".into())
+}
+
+fn valid_relay_url(url: &str) -> bool {
+    let u = url.trim();
+    (u.starts_with("wss://") || u.starts_with("ws://"))
+        && u.len() < 300
+        && !u.contains(char::is_whitespace)
+}
+
+// ------------------------------------------------------------------ worker
+
+/// Starts the event bus, and the relay worker when remote access is on.
+pub fn start(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let (tx, rx) = mpsc::unbounded_channel();
+    *lock(&state.remote.bus_tx) = Some(tx);
+    tauri::async_runtime::spawn(bus_task(app.clone(), rx));
+    if config(&state).map(|c| c.enabled).unwrap_or(false) {
+        start_worker(app);
+    }
+}
+
+fn start_worker(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let cfg = match config(&state) {
+        Ok(c) if c.enabled && valid_relay_url(&c.relay_url) => c,
+        _ => return,
+    };
+    let id = match identity() {
+        Ok(id) => id,
+        Err(e) => {
+            state.remote.set_error(Some(e.message));
+            return;
+        }
+    };
+    let cancel = CancellationToken::new();
+    if let Some(prev) = lock(&state.remote.worker).replace(cancel.clone()) {
+        prev.cancel();
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    *lock(&state.remote.relay_tx) = Some(tx);
+    state.remote.active.store(true, Ordering::Relaxed);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        host::run(app, id, cfg.relay_url, rx, cancel).await;
+    });
+}
+
+fn stop_worker(state: &AppState) {
+    if let Some(c) = lock(&state.remote.worker).take() {
+        c.cancel();
+    }
+    *lock(&state.remote.relay_tx) = None;
+    state.remote.active.store(false, Ordering::Relaxed);
+    state.remote.connected.store(false, Ordering::Relaxed);
+    lock(&state.remote.online).clear();
+    *lock(&state.remote.pending) = None;
+}
+
+// ---------------------------------------------------------------- commands
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteDeviceView {
+    pub device_id: String,
+    pub name: String,
+    pub paired_at: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePairingView {
+    pub link: String,
+    /// QR modules, one string of `0`/`1` per row.
+    pub qr: Vec<String>,
+    pub seconds_left: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePendingView {
+    pub device_name: String,
+    pub sas: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStatus {
+    pub enabled: bool,
+    pub relay_url: String,
+    pub connected: bool,
+    pub devices: Vec<RemoteDeviceView>,
+    pub pairing: Option<RemotePairingView>,
+    pub pending: Option<RemotePendingView>,
+    pub last_error: Option<String>,
+}
+
+fn qr_rows(text: &str) -> Vec<String> {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
+        return Vec::new();
+    };
+    let w = code.width();
+    let colors = code.to_colors();
+    colors
+        .chunks(w)
+        .map(|row| {
+            row.iter()
+                .map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' })
+                .collect()
+        })
+        .collect()
+}
+
+fn status(state: &AppState) -> CmdResult<RemoteStatus> {
+    let cfg = config(state)?;
+    let rt = &state.remote;
+    let online = lock(&rt.online).clone();
+    let pairing = {
+        let mut p = lock(&rt.pairing);
+        if p.as_ref().is_some_and(|(_, at)| at.elapsed() > PAIRING_TTL) {
+            *p = None;
+        }
+        p.clone()
+    };
+    let pairing = match pairing {
+        Some((token, at)) if cfg.enabled => {
+            let id = identity()?;
+            let link = PairingLink {
+                v: 1,
+                relay_url: cfg.relay_url.clone(),
+                host_id: id.id("h_"),
+                host_key: id.noise_public_b64(),
+                token,
+                host_name: host_name(),
+            }
+            .to_uri();
+            Some(RemotePairingView {
+                qr: qr_rows(&link),
+                link,
+                seconds_left: PAIRING_TTL.saturating_sub(at.elapsed()).as_secs(),
+            })
+        }
+        _ => None,
+    };
+    Ok(RemoteStatus {
+        enabled: cfg.enabled,
+        relay_url: cfg.relay_url,
+        connected: rt.connected.load(Ordering::Relaxed),
+        devices: cfg
+            .devices
+            .iter()
+            .map(|d| RemoteDeviceView {
+                device_id: d.device_id.clone(),
+                name: d.name.clone(),
+                paired_at: d.paired_at.clone(),
+                online: online.contains(&d.device_id),
+            })
+            .collect(),
+        pairing,
+        pending: lock(&rt.pending).as_ref().map(|p| RemotePendingView {
+            device_name: p.device.name.clone(),
+            sas: p.sas.clone(),
+        }),
+        last_error: lock(&rt.last_error).clone(),
+    })
+}
+
+#[tauri::command]
+pub fn remote_status(state: State<'_, AppState>) -> CmdResult<RemoteStatus> {
+    status(&state)
+}
+
+/// Turns remote access on (with this relay) or off.
+#[tauri::command]
+pub fn remote_configure(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    relay_url: String,
+) -> CmdResult<RemoteStatus> {
+    let relay_url = relay_url.trim().trim_end_matches('/').to_string();
+    if enabled && !valid_relay_url(&relay_url) {
+        return Err(CommandError::invalid(
+            "Endereço do relay inválido. Use wss://… (ou ws:// numa rede local de teste).",
+        ));
+    }
+    let mut cfg = config(&state)?;
+    cfg.enabled = enabled;
+    if !relay_url.is_empty() {
+        cfg.relay_url = relay_url;
+    }
+    save_config(&state, &cfg)?;
+    audit(
+        &state,
+        if enabled { "enable" } else { "disable" },
+        &cfg.relay_url,
+        "allowed",
+    );
+    stop_worker(&state);
+    state.remote.set_error(None);
+    if enabled {
+        identity()?;
+        start_worker(&app);
+    }
+    status(&state)
+}
+
+/// Shows a QR code (one-time token, 5 minutes) for a phone to scan.
+#[tauri::command]
+pub fn remote_start_pairing(state: State<'_, AppState>) -> CmdResult<RemoteStatus> {
+    let cfg = config(&state)?;
+    if !cfg.enabled {
+        return Err(CommandError::invalid(
+            "Ative o acesso pelo celular primeiro.",
+        ));
+    }
+    if cfg.devices.len() >= MAX_DEVICES {
+        return Err(CommandError::invalid(format!(
+            "Limite de {MAX_DEVICES} celulares. Remova um antes de parear outro."
+        )));
+    }
+    let token =
+        buro_remote_crypto::random_token().map_err(|e| CommandError::internal(e.to_string()))?;
+    *lock(&state.remote.pairing) = Some((token, Instant::now()));
+    audit(&state, "pairing.start", "qr", "allowed");
+    status(&state)
+}
+
+/// Accepts or refuses the phone that is waiting (after comparing the code).
+#[tauri::command]
+pub fn remote_confirm_pairing(state: State<'_, AppState>, accept: bool) -> CmdResult<RemoteStatus> {
+    let pending = lock(&state.remote.pending).take();
+    let Some(p) = pending else {
+        return Err(CommandError::invalid("Nenhum celular está esperando."));
+    };
+    if accept {
+        let mut cfg = config(&state)?;
+        cfg.devices.retain(|d| d.device_id != p.device.device_id);
+        cfg.devices.push(p.device.clone());
+        save_config(&state, &cfg)?;
+        *lock(&state.remote.pairing) = None;
+    }
+    audit(
+        &state,
+        "pairing.confirm",
+        &p.device.name,
+        if accept { "allowed" } else { "denied" },
+    );
+    state.remote.send(HostCmd::PairDecision {
+        peer: p.peer,
+        accept,
+    });
+    status(&state)
+}
+
+/// Revokes a phone: forgotten here and disconnected from the relay now.
+#[tauri::command]
+pub fn remote_revoke_device(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> CmdResult<RemoteStatus> {
+    let mut cfg = config(&state)?;
+    let before = cfg.devices.len();
+    cfg.devices.retain(|d| d.device_id != device_id);
+    if cfg.devices.len() != before {
+        save_config(&state, &cfg)?;
+        audit(&state, "device.revoke", &device_id, "allowed");
+        state.remote.send(HostCmd::Kick { peer: device_id });
+    }
+    status(&state)
+}

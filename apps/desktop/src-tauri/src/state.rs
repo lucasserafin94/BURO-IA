@@ -47,6 +47,8 @@ pub struct AppState {
     /// Approval cards waiting for the user's answer, by approval id.
     pub approvals: crate::agent::PendingApprovals,
     pub telegram: crate::telegram::TelegramRuntime,
+    /// Phone app access through the BURO Relay.
+    pub remote: crate::remote::RemoteRuntime,
     /// The BURO browser window (agent tools, skills and the panel).
     pub browser: Arc<buro_browser::SharedBrowser>,
     /// Last native file drop, claimable once by the UI.
@@ -132,6 +134,7 @@ impl AppState {
             permissions: Mutex::new(default_permissions()),
             approvals: Default::default(),
             telegram: Default::default(),
+            remote: crate::remote::RemoteRuntime::new(),
             browser,
             dropped: crate::attachments::PendingDrop::default(),
             installed_tx,

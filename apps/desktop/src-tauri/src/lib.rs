@@ -12,6 +12,7 @@ mod error;
 mod image;
 mod longtext;
 mod memory;
+mod remote;
 mod resume;
 mod secrets;
 mod settings;
@@ -95,6 +96,7 @@ pub fn run() {
             app.manage(AppState::new(paths, store, registry, installed_tx));
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
             telegram::start_if_configured(app.handle());
+            remote::start(app.handle());
             tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
             Ok(())
         })
@@ -148,6 +150,11 @@ pub fn run() {
             telegram::telegram_disconnect,
             telegram::telegram_start_pairing,
             telegram::telegram_remove_chat,
+            remote::remote_status,
+            remote::remote_configure,
+            remote::remote_start_pairing,
+            remote::remote_confirm_pairing,
+            remote::remote_revoke_device,
             browser_panel::browser_frame,
             browser_panel::browser_go,
             browser_panel::browser_click,

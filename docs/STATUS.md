@@ -50,7 +50,10 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Visão (imagem anexada → modelo com visão) | ✅ | Sem modelo de visão → cartão "Instalar e continuar" |
 | Botão "Baixar" em blocos de código | ✅ | Diálogo no backend; só extensões de texto (allowlist) |
 | Edição de imagem (img2img) | ✅ | Imagem anexada + pedido ("coloque uma capa nele") → modelo de imagem com `-i`/`--strength 0.65`, mantendo a proporção. Validado em máquina real: 12,8 s (Z-Image Turbo). O prompt é escrito pelo modelo de chat sem ver a foto |
-| Ler respostas em voz alta | ✅ | Botão "Ouvir" com as vozes do sistema (Web Speech, local); voz e velocidade em Configurações → Áudio |
+| Ler respostas em voz alta | ✅ | Botão "Ouvir": no primeiro clique pergunta entre a voz natural do BURO (Piper, instala uma vez) e a voz simples do sistema (Web Speech); trocável em Configurações → Áudio |
+| Responder em áudio (voz natural local) | ✅ | "Me mande um áudio", "responda falando", "fale comigo": o modelo escreve para ser falado e a resposta vem também como mensagem de voz que toca sozinha. Piper 2023.11.14-2 fixado por sha256 (Windows/Linux/macOS) + 3 vozes pt-BR CC0 (Faber, Cadu, Jeff). Sem voz instalada, o cartão instala a recomendada (~85 MB) e o pedido continua sozinho. Real (RTX 5090, CPU para a voz): 5,8 s de fala em 0,54 s; resposta + áudio em 11–17 s com Qwen3 4B / Gemma 3 12B. No celular a mensagem de áudio ainda não aparece |
+| O BURO conhece o próprio app | ✅ | Todo prompt traz um guia curto: onde ficam internet, permissões, anexos, voz, tarefas, skills e configurações; o estado atual (internet, modo do agente, contexto) e o que ainda não está instalado |
+| Mudar configurações pelo chat | ✅ | "Ative a internet", "aumente o contexto para 32k", "autorize edições", "pode usar a RAM", "instale automaticamente": reconhecidos por regras (funcionam com qualquer modelo), respondidos com o lugar da configuração e um botão; nada muda sem o clique. Real: "ative a internet pra mim" → cartão → internet Total. No celular o botão ainda não aparece |
 | Busca COMMUNITY no Hugging Face | ⏳ | |
 
 ## Internet
@@ -103,7 +106,8 @@ não fazem inferência nem executam nada. Desenho em `docs/remote/PROPOSAL.md`.
 | BURO Relay (`apps/relay`) | ✅ | axum. Autenticação por desafio assinado (o id vem da chave), PC só alcança os próprios celulares, revogação imediata, rate limit e limite de frame, nada guardado. Dockerfile incluído |
 | PC conecta ao relay só por saída | ✅ | Nenhuma porta aberta no PC. Reconexão com backoff |
 | Pareamento | ✅ | QR ou link `buro://pair` (token de uso único, 5 min) + código de 6 dígitos derivado do handshake, conferido nas duas telas e confirmado no PC. Chave do PC fixada no QR. Chaves do PC no cofre do sistema; do celular no Keychain/Keystore (`expo-secure-store`) |
-| Tela "App BURO no celular" (Configurações → Conexões) | ✅ | Relay, QR, código para conferir, celulares pareados (online), **permissões por celular**, remover |
+| Tela "App BURO no celular" (Configurações → Conexões) | ✅ | **"Usar em casa (mesmo Wi-Fi)"**: um clique liga o relay embutido no BURO (só no endereço da rede local, porta 8787) e já mostra o QR; "Usar de qualquer lugar" pede o endereço `wss://` de um relay na internet. Código para conferir, celulares pareados (online), **permissões por celular**, remover |
+| Android e relay sem TLS | ✅ | O Android bloqueava `ws://` em builds de release e o pareamento ficava em "Conectando…" para sempre; o plugin `with-local-relay` libera (a conexão é cifrada de ponta a ponta) |
 | Event log com `seq` (`conversation_events`, migration 5) | ✅ | Todo evento do `orchestrate` (janela, Telegram, celular) e também lembretes disparados, pedidos retomados depois de instalar e erros vão aos celulares; retomada com `Resume{afterSeq}` |
 | Chat pelo celular com streaming | ✅ | Mesmo caminho da janela; a janela do PC mostra a conversa ao vivo. Respostas em Markdown. Parar funciona |
 | Aprovações do agente no celular | ✅ | Cartão com ação, alvo e risco, entre o pedido e a resposta; resposta assinada com a chave do aparelho sobre nonce de uso único; `DESTRUCTIVE`/`PRIVILEGED` exigem Face ID/biometria; a decisão final continua no PermissionsEngine; auditoria |

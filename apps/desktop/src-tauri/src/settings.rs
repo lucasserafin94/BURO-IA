@@ -55,6 +55,16 @@ impl AgentPermissions {
     }
 }
 
+/// Voice used by "Ouvir".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeakMode {
+    /// The operating system's voices (Web Speech), nothing to install.
+    System,
+    /// BURO's natural voice (Piper), installed on first use.
+    Neural,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
@@ -93,6 +103,11 @@ pub struct AppSettings {
     pub memory_mode: MemoryMode,
     /// What the agent may do without asking.
     pub agent_permissions: AgentPermissions,
+    /// "Ouvir": the system voice or BURO's natural voice; `None` until
+    /// the person chooses (asked on the first click).
+    pub speak_mode: Option<SpeakMode>,
+    /// Preferred natural voice install reference (`piper:<model>/<variant>`).
+    pub tts_voice: Option<String>,
     /// Share (5–100%) of each model kept on the GPU; the rest runs from RAM.
     pub model_gpu_percent: std::collections::BTreeMap<String, u8>,
 }
@@ -115,6 +130,8 @@ impl Default for AppSettings {
             searxng_url: None,
             memory_mode: MemoryMode::Ask,
             agent_permissions: AgentPermissions::Ask,
+            speak_mode: None,
+            tts_voice: None,
             model_gpu_percent: std::collections::BTreeMap::new(),
         }
     }

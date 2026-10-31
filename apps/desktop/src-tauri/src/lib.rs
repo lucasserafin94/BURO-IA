@@ -22,6 +22,7 @@ mod speech;
 mod state;
 mod tasks;
 mod telegram;
+mod tts;
 mod user_memory;
 mod web;
 
@@ -154,6 +155,8 @@ pub fn run() {
             remote::remote_status,
             remote::remote_configure,
             remote::remote_enable_home,
+            tts::tts_status,
+            tts::speak_message,
             remote::remote_start_pairing,
             remote::remote_confirm_pairing,
             remote::remote_revoke_device,

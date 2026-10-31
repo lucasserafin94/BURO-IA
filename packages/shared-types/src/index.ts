@@ -223,6 +223,10 @@ export interface AppSettings {
   searxngUrl: string | null;
   memoryMode: MemoryMode;
   agentPermissions: AgentPermissions;
+  /** "Ouvir": system voice or BURO's natural voice; null until chosen. */
+  speakMode: 'system' | 'neural' | null;
+  /** Preferred natural voice install reference (`piper:<model>/<variant>`). */
+  ttsVoice: string | null;
   modelGpuPercent: Record<string, number>;
 }
 
@@ -356,6 +360,8 @@ export type MessageMeta =
   | { type: 'fix'; fix: 'internetFull'; retry: string; skill?: string }
   /** A settings change the person asked for in the chat, applied on confirmation. */
   | { type: 'appAction'; patch: Partial<AppSettings>; label: string }
+  /** A spoken answer (natural voice), played in the chat. */
+  | { type: 'audio'; assetId: string; autoplay?: boolean }
   | { type: 'browser'; url: string }
   | { type: 'task'; taskId: string }
   | { type: 'attachments'; items: StagedAttachment[] }
@@ -381,6 +387,14 @@ export type MessageMeta =
     };
 
 export type ExportFormat = 'markdown' | 'json' | 'html';
+
+export interface TtsStatus {
+  supported: boolean;
+  ready: boolean;
+  recommendedRef: string | null;
+  recommendedName: string | null;
+  recommendedSize: number | null;
+}
 
 export interface ContextUsage {
   model: string | null;

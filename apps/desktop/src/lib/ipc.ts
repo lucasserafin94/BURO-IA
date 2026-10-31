@@ -29,6 +29,7 @@ import type {
   Memory,
   TelegramStatus,
   RemoteStatus,
+  TtsStatus,
   BrowserFrame,
   SkillDraft,
   SkillView,
@@ -111,6 +112,11 @@ export const api = {
     invoke<RemoteStatus>('remote_configure', { enabled, relayUrl }),
   /** BURO runs the relay itself on the home network (phone on the same Wi-Fi). */
   remoteEnableHome: () => invoke<RemoteStatus>('remote_enable_home'),
+  /** Natural voice (Piper): installed? which one to install? */
+  ttsStatus: () => invoke<TtsStatus>('tts_status'),
+  /** Speaks one message with the natural voice; returns the audio asset id. */
+  speakMessage: (conversationId: string, messageId: string) =>
+    invoke<string>('speak_message', { conversationId, messageId }),
   remoteStartPairing: () => invoke<RemoteStatus>('remote_start_pairing'),
   remoteConfirmPairing: (accept: boolean) => invoke<RemoteStatus>('remote_confirm_pairing', { accept }),
   remoteRevokeDevice: (deviceId: string) => invoke<RemoteStatus>('remote_revoke_device', { deviceId }),

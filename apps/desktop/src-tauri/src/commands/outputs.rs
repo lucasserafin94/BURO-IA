@@ -90,6 +90,7 @@ fn mime_for(path: &Path) -> Option<&'static str> {
         Some("jpg") | Some("jpeg") => Some("image/jpeg"),
         Some("webp") => Some("image/webp"),
         Some("webm") => Some("video/webm"),
+        Some("wav") => Some("audio/wav"),
         _ => None,
     }
 }

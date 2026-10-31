@@ -80,9 +80,87 @@ function FixAction({ retry, conversationId }: { retry: string; conversationId: s
 import { speak, speechSupported, stopSpeaking } from '../lib/speak';
 
 /** Copy / read aloud under a finished answer. */
-function AnswerActions({ text }: { text: string }) {
+/** A voice message: plays inline, by itself when it just arrived. */
+function AudioMessage({ assetId, autoplay }: { assetId: string; autoplay?: boolean }) {
+  const url = useAssetUrl(assetId);
+  if (!url.data) return <div className="muted small">Preparando o áudio…</div>;
+  return <audio className="voice-message" controls autoPlay={autoplay} src={url.data} />;
+}
+
+type VoiceState = 'idle' | 'choosing' | 'installing' | 'speaking' | 'playing';
+
+/** "Ouvir": the system voice, or BURO's natural voice (installed once). The
+ *  first click asks which one. */
+function useVoice(conversationId: string, messageId: string, text: string) {
+  const qc = useQueryClient();
+  const [state, setState] = useState<VoiceState>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const [audio, setAudio] = useState<HTMLAudioElement | null>(null);
+  const stop = () => {
+    stopSpeaking();
+    audio?.pause();
+    setState('idle');
+  };
+  const playNeural = async () => {
+    setState('speaking');
+    const id = await api.speakMessage(conversationId, messageId);
+    const data = await api.getAssetData(id);
+    const a = new Audio(data);
+    a.onended = () => setState('idle');
+    setAudio(a);
+    setState('playing');
+    await a.play();
+  };
+  const run = async (mode: 'system' | 'neural') => {
+    setError(null);
+    try {
+      if (mode === 'system') {
+        if (!speechSupported()) throw new Error('Este computador não tem vozes do sistema.');
+        setState('playing');
+        speak(text, () => setState('idle'));
+        return;
+      }
+      const st = await api.ttsStatus();
+      if (!st.ready) {
+        if (!st.supported || !st.recommendedRef) throw new Error('Ainda não há voz natural para este computador.');
+        setState('installing');
+        await api.startModelDownload(st.recommendedRef, null);
+        for (let i = 0; i < 600; i++) {
+          await new Promise((r) => setTimeout(r, 1000));
+          if ((await api.ttsStatus()).ready) break;
+        }
+      }
+      await playNeural();
+    } catch (e) {
+      setError(errorMessage(e));
+      setState('idle');
+    }
+  };
+  const choose = async (mode: 'system' | 'neural') => {
+    const s = await api.getSettings();
+    qc.setQueryData(qk.settings, await api.updateSettings({ ...s, speakMode: mode }));
+    await run(mode);
+  };
+  const click = async () => {
+    if (state === 'playing' || state === 'speaking') return stop();
+    const s = await api.getSettings();
+    if (!s.speakMode) return setState('choosing');
+    await run(s.speakMode);
+  };
+  return { state, error, click, choose, cancelChoice: () => setState('idle') };
+}
+
+function AnswerActions({
+  text,
+  conversationId,
+  messageId,
+}: {
+  text: string;
+  conversationId: string;
+  messageId: string;
+}) {
   const [copied, setCopied] = useState(false);
-  const [speaking, setSpeaking] = useState(false);
+  const voice = useVoice(conversationId, messageId, text);
   return (
     <div className="answer-actions">
       <button
@@ -97,24 +175,38 @@ function AnswerActions({ text }: { text: string }) {
       >
         <Icon name={copied ? 'check' : 'file'} size={13} /> {copied ? 'Copiado' : 'Copiar'}
       </button>
-      {speechSupported() && (
-        <button
-          type="button"
-          className="ghost-btn small"
-          aria-pressed={speaking}
-          onClick={() => {
-            if (speaking) {
-              stopSpeaking();
-              setSpeaking(false);
-            } else {
-              setSpeaking(true);
-              speak(text, () => setSpeaking(false));
-            }
-          }}
-        >
-          <Icon name="mic" size={13} /> {speaking ? 'Parar' : 'Ouvir'}
-        </button>
+      <button
+        type="button"
+        className="ghost-btn small"
+        aria-pressed={voice.state === 'playing'}
+        disabled={voice.state === 'installing'}
+        onClick={() => void voice.click()}
+      >
+        <Icon name="mic" size={13} />{' '}
+        {voice.state === 'installing'
+          ? 'Instalando a voz…'
+          : voice.state === 'speaking'
+            ? 'Preparando…'
+            : voice.state === 'playing'
+              ? 'Parar'
+              : 'Ouvir'}
+      </button>
+      {voice.state === 'choosing' && (
+        <div className="voice-choice" role="dialog" aria-label="Escolher a voz">
+          <div className="small">Com qual voz eu falo?</div>
+          <button type="button" className="primary-btn small" onClick={() => void voice.choose('neural')}>
+            Voz natural do BURO (instala uma vez, ~85 MB)
+          </button>
+          <button type="button" className="ghost-btn small" onClick={() => void voice.choose('system')}>
+            Voz simples do sistema
+          </button>
+          <button type="button" className="ghost-btn small" onClick={voice.cancelChoice}>
+            Cancelar
+          </button>
+          <div className="muted small">Você pode trocar depois em Configurações → Áudio.</div>
+        </div>
       )}
+      {voice.error && <span className="error-text">{voice.error}</span>}
     </div>
   );
 }
@@ -306,6 +398,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
           <Markdown text={message.content} />
           {meta?.type === 'fix' && <FixAction retry={meta.retry} conversationId={message.conversationId} />}
           {meta?.type === 'appAction' && <AppActionCard patch={meta.patch} label={meta.label} />}
+          {meta?.type === 'audio' && <AudioMessage assetId={meta.assetId} autoplay={meta.autoplay} />}
           {meta?.type === 'task' && (
             <button type="button" className="ghost-btn small" onClick={() => useUi.getState().openSettings('tasks')}>
               <Icon name="bolt" size={13} /> Ver tarefas
@@ -378,7 +471,9 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
           <Icon name="bolt" size={12} /> Skill: {meta.skill}
         </div>
       )}
-      {!streaming && answer && message.status === 'complete' && <AnswerActions text={answer} />}
+      {!streaming && answer && message.status === 'complete' && (
+        <AnswerActions text={answer} conversationId={message.conversationId} messageId={message.id} />
+      )}
       {showDetails && !streaming && <Details message={message} />}
     </div>
   );

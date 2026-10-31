@@ -216,6 +216,37 @@ pub async fn start_download(
             Some(catalog_size + runtime_size),
             state.free_disk_at(state.llamacpp.root()).await,
         )
+    } else if crate::tts::parse_piper_ref(&model_ref).is_some() {
+        let catalog_size = {
+            let reg = state
+                .registry
+                .read()
+                .map_err(|_| CommandError::internal("registry lock"))?;
+            reg.match_install_ref(&model_ref)
+                .map(|(_, v)| v.download_size)
+        }
+        .ok_or_else(|| {
+            CommandError::new(
+                "model_not_found",
+                format!("A voz {model_ref} não está no catálogo."),
+            )
+        })?;
+        let asset = crate::tts::runtime_asset();
+        let runtime_size = if state.tts.runtime_installed() {
+            0
+        } else {
+            asset.map(|a| a.size).unwrap_or(0)
+        };
+        let puller: Arc<dyn Puller> = Arc::new(crate::tts::TtsPuller {
+            engine: state.tts.clone(),
+            registry: state.registry.clone(),
+            asset,
+        });
+        (
+            puller,
+            Some(catalog_size + runtime_size),
+            state.free_disk_at(&state.paths.data_dir).await,
+        )
     } else if is_speech {
         let catalog_size = {
             let reg = state
@@ -347,7 +378,11 @@ pub async fn delete_model(
     runtime: RuntimeKind,
     name: String,
 ) -> CmdResult<()> {
-    if runtime == RuntimeKind::WhisperCpp {
+    if runtime == RuntimeKind::Piper {
+        let (m, v) = crate::tts::parse_piper_ref(&name)
+            .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
+        state.tts.remove_voice(&m, &v)?;
+    } else if runtime == RuntimeKind::WhisperCpp {
         let (m, v) = crate::speech::parse_whisper_ref(&name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.speech.remove_model(&m, &v)?;

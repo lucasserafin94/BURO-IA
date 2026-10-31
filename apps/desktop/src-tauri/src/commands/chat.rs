@@ -590,6 +590,7 @@ async fn offer_install(
         Capability::Tools => "agir no seu computador",
         Capability::Vision => "entender imagens",
         Capability::SpeechToText => "entender áudio",
+        Capability::TextToSpeech => "responder em áudio",
         other => capability_label(other),
     };
     // Without any chat model nothing can answer, so the first one is
@@ -754,12 +755,13 @@ pub async fn send_message(
 }
 
 /// Capabilities BURO can install on demand and then resume the request.
-const INSTALLABLE: [Capability; 5] = [
+const INSTALLABLE: [Capability; 6] = [
     Capability::ImageGeneration,
     Capability::ImageEditing,
     Capability::VideoGeneration,
     Capability::Vision,
     Capability::SpeechToText,
+    Capability::TextToSpeech,
 ];
 
 /// Routes and executes one user message. Used by `send_message` and by
@@ -1263,6 +1265,13 @@ pub async fn orchestrate(
         ));
     }
     system.push_str(&app_guide(&settings, &available));
+    let spoken_answer = exec_plan.intent == Intent::SpeechSynthesis;
+    if spoken_answer {
+        system.push_str(
+            "\n\nEsta resposta vai virar um áudio com a sua voz: escreva como quem fala, em frases curtas, \
+             sem listas, títulos, tabelas, código, links ou emojis. Não diga que não consegue mandar áudio.",
+        );
+    }
     system.push_str(&crate::user_memory::prompt_section(state));
     // Tell the model what is happening in the background (installs and
     // requests waiting for them) so it can answer naturally about it.
@@ -1593,6 +1602,33 @@ pub async fn orchestrate(
             send(ChatEvent::Finished {
                 message: final_message,
             });
+            // "Me mande um áudio": the answer also comes as a voice message.
+            if spoken_answer && !out.cancelled {
+                let (content, meta) = match crate::tts::synthesize_to_asset(
+                    state,
+                    &conversation_id,
+                    Some(&assistant.id),
+                    &out.content,
+                )
+                .await
+                {
+                    Ok(asset_id) => (
+                        "Resposta em áudio".to_string(),
+                        Some(
+                            serde_json::json!({ "type": "audio", "assetId": asset_id, "autoplay": true }),
+                        ),
+                    ),
+                    Err(e) => (format!("Não consegui gerar o áudio: {}", e.message), None),
+                };
+                let m = state.store()?.add_message_with_meta(
+                    &conversation_id,
+                    Role::Notice,
+                    &content,
+                    MessageStatus::Complete,
+                    meta,
+                )?;
+                send(ChatEvent::Notice { message: m });
+            }
             // Plain chat never acts on the PC. A model that says it did
             // ("Instalei o Photoshop", obeying a manipulative prompt) gets
             // corrected right below its answer.

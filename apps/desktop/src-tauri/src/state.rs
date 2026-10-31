@@ -30,6 +30,8 @@ pub struct AppState {
     pub image: Arc<SdCppEngine>,
     /// Speech-to-text engine (whisper.cpp).
     pub speech: Arc<WhisperEngine>,
+    /// Text-to-speech engine (Piper natural voices).
+    pub tts: Arc<buro_speech::PiperEngine>,
     /// BURO's own chat engine (llama.cpp): the only chat runtime. It is
     /// installed with the first model and runs as a hidden child process.
     pub llamacpp: Arc<LlamaEngine>,
@@ -64,7 +66,7 @@ pub struct RuntimeModel {
 
 /// Capabilities BURO can execute end-to-end in this build. Others are routed
 /// and reported, but marked as not implemented.
-pub const IMPLEMENTED: [Capability; 12] = [
+pub const IMPLEMENTED: [Capability; 13] = [
     Capability::Chat,
     Capability::Reasoning,
     Capability::Coding,
@@ -77,6 +79,7 @@ pub const IMPLEMENTED: [Capability; 12] = [
     Capability::BrowserAgent,
     Capability::WebSearch,
     Capability::SpeechToText,
+    Capability::TextToSpeech,
 ];
 
 /// Reading files is allowed without asking (system and credential folders
@@ -107,6 +110,7 @@ impl AppState {
             .flatten();
         let image = Arc::new(SdCppEngine::new(paths.data_dir.join("image")));
         let speech = Arc::new(WhisperEngine::new(paths.data_dir.join("speech")));
+        let tts = Arc::new(buro_speech::PiperEngine::new(paths.data_dir.join("tts")));
         let browser = Arc::new(buro_browser::SharedBrowser::new(
             paths.data_dir.join("browser-profile"),
         ));
@@ -123,6 +127,7 @@ impl AppState {
         Self {
             image,
             speech,
+            tts,
             paths,
             store: Mutex::new(store),
             hardware: RwLock::new(hardware),
@@ -168,9 +173,13 @@ impl AppState {
     pub fn adapter(&self, kind: RuntimeKind) -> CmdResult<Arc<dyn RuntimeAdapter>> {
         match kind {
             RuntimeKind::LlamaCpp => Ok(self.llamacpp.clone()),
-            RuntimeKind::Ollama | RuntimeKind::SdCpp | RuntimeKind::WhisperCpp => Err(
-                CommandError::new("unsupported", "Operação não disponível para este motor."),
-            ),
+            RuntimeKind::Ollama
+            | RuntimeKind::SdCpp
+            | RuntimeKind::WhisperCpp
+            | RuntimeKind::Piper => Err(CommandError::new(
+                "unsupported",
+                "Operação não disponível para este motor.",
+            )),
         }
     }
 
@@ -231,6 +240,7 @@ impl AppState {
         }
         out.extend(self.installed_image_models());
         out.extend(self.installed_speech_models());
+        out.extend(self.installed_tts_models());
         out
     }
 

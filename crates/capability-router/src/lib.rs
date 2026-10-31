@@ -156,6 +156,15 @@ const VIDEO_REQUEST: &[&str] = &[
     "make me a video",
 ];
 const SPEECH_OUT: &[&str] = &[
+    "me mande um audio",
+    "me manda um audio",
+    "mande um audio",
+    "manda um audio",
+    "me envie um audio",
+    "por audio",
+    "me responda falando",
+    "responda falando",
+    "fale comigo",
     "leia em voz alta",
     "fale isso",
     "em audio",

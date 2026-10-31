@@ -155,7 +155,19 @@ export function AgentSettings() {
 
 /** Voice input status and read-aloud preferences. */
 export function AudioSettings() {
+  const qc = useQueryClient();
   const speech = useQuery({ queryKey: ['speech-status'], queryFn: api.getSpeechStatus });
+  const tts = useQuery({ queryKey: ['tts-status'], queryFn: api.ttsStatus, refetchInterval: 3000 });
+  const settings = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
+  const setMode = useMutation({
+    mutationFn: async (speakMode: 'system' | 'neural') =>
+      api.updateSettings({ ...(await api.getSettings()), speakMode }),
+    onSuccess: (s) => qc.setQueryData(['settings'], s),
+  });
+  const installVoice = useMutation({
+    mutationFn: () =>
+      tts.data?.recommendedRef ? api.startModelDownload(tts.data.recommendedRef, null) : Promise.resolve(null),
+  });
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(() => listVoices());
   const [voice, setVoice] = useState(preferredVoiceName() ?? '');
   const [rate, setRate] = useState(preferredRate());
@@ -175,7 +187,48 @@ export function AudioSettings() {
             ? 'O modelo de voz é instalado no primeiro clique no microfone.'
             : 'A transcrição de voz não está disponível neste sistema.'}
       </p>
-      <h3 className="sub">Ler respostas em voz alta</h3>
+      <h3 className="sub">Voz das respostas</h3>
+      <p className="field-help">
+        Usada no botão <b>Ouvir</b> e quando você pede &quot;me mande um áudio&quot;. Tudo é gerado neste computador.
+      </p>
+      <div className="remote-actions">
+        <label className="toggle-inline">
+          <input
+            type="radio"
+            name="speak-mode"
+            checked={settings.data?.speakMode === 'neural'}
+            onChange={() => setMode.mutate('neural')}
+          />
+          Voz natural do BURO
+        </label>
+        <label className="toggle-inline">
+          <input
+            type="radio"
+            name="speak-mode"
+            checked={settings.data?.speakMode === 'system'}
+            onChange={() => setMode.mutate('system')}
+          />
+          Voz simples do sistema
+        </label>
+      </div>
+      <p className="field-help">
+        {tts.data?.ready
+          ? 'Voz natural instalada.'
+          : tts.data?.supported
+            ? `A voz natural ainda não está instalada (${tts.data.recommendedName ?? 'voz'}, cerca de ${Math.round((tts.data.recommendedSize ?? 0) / 1e6)} MB).`
+            : 'A voz natural ainda não está disponível neste sistema.'}
+      </p>
+      {tts.data && !tts.data.ready && tts.data.supported && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={installVoice.isPending || installVoice.isSuccess}
+          onClick={() => installVoice.mutate()}
+        >
+          {installVoice.isSuccess ? 'Instalando (veja o progresso em Modelos)…' : 'Instalar a voz natural'}
+        </button>
+      )}
+      <h3 className="sub">Voz simples do sistema</h3>
       {!speechSupported() || voices.length === 0 ? (
         <p className="field-help">Nenhuma voz do sistema foi encontrada neste computador.</p>
       ) : (

@@ -261,6 +261,11 @@ pub trait RuntimeAdapter: Send + Sync {
     async fn layer_count(&self, _model: &str) -> RuntimeResult<Option<u32>> {
         Ok(None)
     }
+    /// Bytes of KV cache one token of context costs (f16 cache), if known.
+    /// Used to budget memory for a context window.
+    async fn kv_bytes_per_token(&self, _model: &str) -> RuntimeResult<Option<u64>> {
+        Ok(None)
+    }
     async fn unload_model(&self, model: &str) -> RuntimeResult<()>;
 
     /// Streams a chat completion. `on_delta` receives text fragments in

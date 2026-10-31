@@ -11,12 +11,16 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080";
 
-/// Adapter for an already running `llama-server` (llama.cpp) through its
-/// OpenAI-compatible API. Model download/management for llama.cpp is not
-/// implemented yet; this adapter exists so chat can fall back to llama.cpp
-/// and so the abstraction is exercised by a second runtime.
+/// HTTP client for a `llama-server` (llama.cpp) through its OpenAI-compatible
+/// API: streaming chat, function calling and images.
+///
+/// On its own it talks to a server that is already running (e.g. one the
+/// user started, via `BURO_LLAMACPP_URL`). BURO's own engine (`buro-llama`)
+/// starts and supervises `llama-server` and uses this client to talk to it.
+#[derive(Clone)]
 pub struct LlamaCppAdapter {
     endpoint: String,
+    api_key: Option<String>,
     client: reqwest::Client,
     probe: reqwest::Client,
 }
@@ -34,6 +38,7 @@ impl LlamaCppAdapter {
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
+            api_key: None,
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .build()
@@ -46,9 +51,129 @@ impl LlamaCppAdapter {
         }
     }
 
+    /// Bearer key the server was started with (`--api-key`).
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.endpoint, path)
     }
+
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        let req = self.client.post(self.url(path));
+        match &self.api_key {
+            Some(k) => req.bearer_auth(k),
+            None => req,
+        }
+    }
+
+    /// `/health` answers 200 once the model is loaded (503 while loading).
+    pub async fn is_ready(&self) -> bool {
+        match self.probe.get(self.url("/health")).send().await {
+            Ok(r) => r.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    async fn post_stream(&self, body: serde_json::Value) -> RuntimeResult<reqwest::Response> {
+        let resp = self
+            .post("/v1/chat/completions")
+            .json(&body)
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let msg = error_message(&text).unwrap_or(text);
+        Err(RuntimeError::Remote(format!("{status}: {msg}")))
+    }
+}
+
+fn connect_error(e: reqwest::Error) -> RuntimeError {
+    if e.is_connect() {
+        RuntimeError::NotRunning
+    } else {
+        RuntimeError::Network(e)
+    }
+}
+
+/// `{"error": {"message": …}}` (OpenAI style) or `{"error": "…"}`.
+fn error_message(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let e = v.get("error")?;
+    e.get("message")
+        .and_then(|m| m.as_str())
+        .or_else(|| e.as_str())
+        .map(String::from)
+}
+
+/// MIME type of a base64 image from its first bytes (PNG, JPEG, GIF, WebP).
+pub fn image_mime(b64: &str) -> &'static str {
+    if b64.starts_with("/9j/") {
+        "image/jpeg"
+    } else if b64.starts_with("R0lG") {
+        "image/gif"
+    } else if b64.starts_with("UklG") {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+/// OpenAI content: plain text, or text plus `image_url` parts.
+fn content_with_images(text: &str, images: &[String]) -> serde_json::Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut parts = vec![json!({ "type": "text", "text": text })];
+    parts.extend(images.iter().map(|b| {
+        json!({ "type": "image_url",
+                "image_url": { "url": format!("data:{};base64,{b}", image_mime(b)) } })
+    }));
+    json!(parts)
+}
+
+/// Converts BURO's tool-using conversation to OpenAI messages. Tool calls
+/// get synthetic ids and each `tool` message answers the oldest call that
+/// is still unanswered, which is the order the agent executes them in.
+pub fn openai_messages(messages: &[AgentMessage]) -> Vec<serde_json::Value> {
+    let mut pending: std::collections::VecDeque<String> = Default::default();
+    let mut out = Vec::with_capacity(messages.len());
+    for (i, m) in messages.iter().enumerate() {
+        let mut o =
+            json!({ "role": m.role, "content": content_with_images(&m.content, &m.images) });
+        if !m.tool_calls.is_empty() {
+            let calls: Vec<serde_json::Value> = m
+                .tool_calls
+                .iter()
+                .enumerate()
+                .map(|(k, c)| {
+                    let id = format!("call_{i}_{k}");
+                    pending.push_back(id.clone());
+                    json!({ "id": id, "type": "function",
+                            "function": { "name": c.name, "arguments": c.arguments.to_string() } })
+                })
+                .collect();
+            o["tool_calls"] = json!(calls);
+        }
+        if m.role == "tool" {
+            o["tool_call_id"] = json!(pending.pop_front().unwrap_or_else(|| format!("call_{i}")));
+            if let Some(t) = &m.tool_name {
+                o["name"] = json!(t);
+            }
+        }
+        out.push(o);
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -79,12 +204,232 @@ struct SseChoice {
 struct SseDelta {
     content: Option<String>,
     reasoning_content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<SseToolCall>,
+}
+
+#[derive(Deserialize)]
+struct SseToolCall {
+    #[serde(default)]
+    index: usize,
+    function: Option<SseFunction>,
+}
+
+#[derive(Deserialize)]
+struct SseFunction {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct Usage {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+}
+
+/// Reads `data:` lines of an OpenAI SSE stream and hands each parsed chunk
+/// to `on_chunk`. Returns `Ok(true)` at `[DONE]` / end of stream and
+/// `Ok(false)` when cancelled.
+async fn read_sse(
+    resp: reqwest::Response,
+    cancel: &CancellationToken,
+    mut on_chunk: impl FnMut(SseChunk),
+) -> RuntimeResult<bool> {
+    let mut stream = resp.bytes_stream();
+    let mut decoder = NdjsonDecoder::new();
+    loop {
+        let next = tokio::select! {
+            _ = cancel.cancelled() => return Ok(false),
+            n = stream.next() => n,
+        };
+        let (lines, eof) = match next {
+            Some(Ok(b)) => (decoder.push(&b), false),
+            Some(Err(e)) => return Err(RuntimeError::Network(e)),
+            None => (decoder.finish().into_iter().collect(), true),
+        };
+        for line in lines {
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                return Ok(true);
+            }
+            if let Some(err) = error_message(data) {
+                return Err(RuntimeError::Remote(err));
+            }
+            let chunk: SseChunk = serde_json::from_str(data)
+                .map_err(|e| RuntimeError::Protocol(format!("{e}: {data}")))?;
+            on_chunk(chunk);
+        }
+        if eof {
+            return Ok(true);
+        }
+    }
+}
+
+impl LlamaCppAdapter {
+    /// Streams a chat completion (see [`RuntimeAdapter::chat_stream`]).
+    /// `num_ctx` / `num_gpu` are process settings in llama.cpp and are
+    /// applied by whoever starts the server.
+    pub async fn stream_chat(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ChatOutcome> {
+        let last_user = request
+            .messages
+            .iter()
+            .rposition(|m| m.role == ChatRole::User);
+        let messages: Vec<serde_json::Value> = request
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let images: &[String] = if Some(i) == last_user {
+                    &request.images
+                } else {
+                    &[]
+                };
+                json!({ "role": m.role, "content": content_with_images(&m.content, images) })
+            })
+            .collect();
+        let mut body = json!({
+            "model": request.model,
+            "messages": messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        if let Some(t) = request.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(think) = request.think {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+        }
+        let mut out = ChatOutcome::default();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
+            r = self.post_stream(body) => r?,
+        };
+        let mut in_thinking = false;
+        let emit = |text: &str, out: &mut ChatOutcome| {
+            out.content.push_str(text);
+            on_delta(text);
+        };
+        let finished = read_sse(resp, &cancel, |chunk| {
+            if let Some(u) = chunk.usage {
+                out.prompt_tokens = u.prompt_tokens;
+                out.completion_tokens = u.completion_tokens;
+            }
+            for c in chunk.choices {
+                if let Some(d) = c.delta {
+                    if let Some(r) = d.reasoning_content.filter(|r| !r.is_empty()) {
+                        if !in_thinking {
+                            emit("<think>", &mut out);
+                            in_thinking = true;
+                        }
+                        emit(&r, &mut out);
+                    }
+                    if let Some(t) = d.content.filter(|t| !t.is_empty()) {
+                        if in_thinking {
+                            emit("</think>", &mut out);
+                            in_thinking = false;
+                        }
+                        emit(&t, &mut out);
+                    }
+                }
+                if c.finish_reason.is_some() {
+                    out.done_reason = c.finish_reason;
+                }
+            }
+        })
+        .await?;
+        if in_thinking {
+            emit("</think>", &mut out);
+        }
+        out.cancelled = !finished;
+        Ok(out)
+    }
+
+    /// One function-calling step (see [`RuntimeAdapter::chat_tools`]).
+    pub async fn stream_tools(
+        &self,
+        request: ToolChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        let tools: Vec<serde_json::Value> = request
+            .tools
+            .iter()
+            .map(|t| {
+                json!({ "type": "function", "function": {
+                    "name": t.name, "description": t.description, "parameters": t.parameters } })
+            })
+            .collect();
+        let body = json!({
+            "model": request.model,
+            "messages": openai_messages(&request.messages),
+            "tools": tools,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "chat_template_kwargs": { "enable_thinking": false },
+        });
+        let mut out = ToolChatOutcome::default();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
+            r = self.post_stream(body) => r?,
+        };
+        // Tool calls arrive in fragments keyed by index.
+        let mut calls: Vec<(String, String)> = Vec::new();
+        let finished = read_sse(resp, &cancel, |chunk| {
+            if let Some(u) = chunk.usage {
+                out.prompt_tokens = u.prompt_tokens;
+                out.completion_tokens = u.completion_tokens;
+            }
+            for c in chunk.choices {
+                let Some(d) = c.delta else { continue };
+                if let Some(t) = d.content.filter(|t| !t.is_empty()) {
+                    out.content.push_str(&t);
+                    on_delta(&t);
+                }
+                for tc in d.tool_calls {
+                    if calls.len() <= tc.index {
+                        calls.resize(tc.index + 1, Default::default());
+                    }
+                    if let Some(f) = tc.function {
+                        if let Some(n) = f.name {
+                            calls[tc.index].0.push_str(&n);
+                        }
+                        if let Some(a) = f.arguments {
+                            calls[tc.index].1.push_str(&a);
+                        }
+                    }
+                }
+            }
+        })
+        .await?;
+        out.cancelled = !finished;
+        out.tool_calls = calls
+            .into_iter()
+            .filter(|(name, _)| !name.is_empty())
+            .map(|(name, args)| ToolCall {
+                name,
+                arguments: serde_json::from_str(&args).unwrap_or(json!({})),
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Model ids the server reports (`--alias`, or the file name).
+    pub async fn served_models(&self) -> RuntimeResult<Vec<String>> {
+        let mut req = self.client.get(self.url("/v1/models"));
+        if let Some(k) = &self.api_key {
+            req = req.bearer_auth(k);
+        }
+        let resp = req.send().await.map_err(connect_error)?;
+        let models: ModelsResponse = resp.error_for_status()?.json().await?;
+        Ok(models.data.into_iter().map(|m| m.id).collect())
+    }
 }
 
 #[async_trait]
@@ -125,9 +470,7 @@ impl RuntimeAdapter for LlamaCppAdapter {
         if self.health_check().await {
             Ok(())
         } else {
-            Err(RuntimeError::Unsupported(
-                "starting llama-server requires a model file (planned)",
-            ))
+            Err(RuntimeError::NotRunning)
         }
     }
 
@@ -136,31 +479,16 @@ impl RuntimeAdapter for LlamaCppAdapter {
     }
 
     async fn health_check(&self) -> bool {
-        match self.probe.get(self.url("/health")).send().await {
-            Ok(r) => r.status().is_success(),
-            Err(_) => false,
-        }
+        self.is_ready().await
     }
 
     async fn list_models(&self) -> RuntimeResult<Vec<InstalledModel>> {
-        let resp = self
-            .client
-            .get(self.url("/v1/models"))
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    RuntimeError::NotRunning
-                } else {
-                    RuntimeError::Network(e)
-                }
-            })?;
-        let models: ModelsResponse = resp.error_for_status()?.json().await?;
-        Ok(models
-            .data
+        Ok(self
+            .served_models()
+            .await?
             .into_iter()
-            .map(|m| InstalledModel {
-                name: m.id,
+            .map(|name| InstalledModel {
+                name,
                 size: 0,
                 digest: None,
                 family: None,
@@ -202,90 +530,66 @@ impl RuntimeAdapter for LlamaCppAdapter {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome> {
-        let body = json!({
-            "model": request.model,
-            "messages": request.messages,
-            "stream": true,
-            "temperature": request.temperature,
-            "stream_options": { "include_usage": true },
-        });
-        let resp = self
-            .client
-            .post(self.url("/v1/chat/completions"))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    RuntimeError::NotRunning
-                } else {
-                    RuntimeError::Network(e)
-                }
-            })?;
-        if !resp.status().is_success() {
-            let s = resp.status();
-            return Err(RuntimeError::Remote(format!(
-                "{s}: {}",
-                resp.text().await.unwrap_or_default()
-            )));
-        }
-        let mut stream = resp.bytes_stream();
-        let mut decoder = NdjsonDecoder::new();
-        let mut out = ChatOutcome::default();
-        let mut in_thinking = false;
-        loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
-                n = stream.next() => n,
-            };
-            let lines = match next {
-                Some(Ok(b)) => decoder.push(&b),
-                Some(Err(e)) => return Err(RuntimeError::Network(e)),
-                None => return Ok(out),
-            };
-            for line in lines {
-                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                    continue;
-                };
-                if data == "[DONE]" {
-                    if in_thinking {
-                        out.content.push_str("</think>");
-                        on_delta("</think>");
-                    }
-                    return Ok(out);
-                }
-                let chunk: SseChunk = serde_json::from_str(data)
-                    .map_err(|e| RuntimeError::Protocol(format!("{e}: {data}")))?;
-                if let Some(u) = chunk.usage {
-                    out.prompt_tokens = u.prompt_tokens;
-                    out.completion_tokens = u.completion_tokens;
-                }
-                for c in chunk.choices {
-                    if let Some(d) = c.delta {
-                        if let Some(r) = d.reasoning_content.filter(|r| !r.is_empty()) {
-                            if !in_thinking {
-                                out.content.push_str("<think>");
-                                on_delta("<think>");
-                                in_thinking = true;
-                            }
-                            out.content.push_str(&r);
-                            on_delta(&r);
-                        }
-                        if let Some(t) = d.content.filter(|t| !t.is_empty()) {
-                            if in_thinking {
-                                out.content.push_str("</think>");
-                                on_delta("</think>");
-                                in_thinking = false;
-                            }
-                            out.content.push_str(&t);
-                            on_delta(&t);
-                        }
-                    }
-                    if c.finish_reason.is_some() {
-                        out.done_reason = c.finish_reason;
-                    }
-                }
-            }
-        }
+        self.stream_chat(request, on_delta, cancel).await
+    }
+
+    async fn chat_tools(
+        &self,
+        request: ToolChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        self.stream_tools(request, on_delta, cancel).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_results_answer_calls_in_order() {
+        let mut a = AgentMessage::new("assistant", "");
+        a.tool_calls = vec![
+            ToolCall {
+                name: "ls".into(),
+                arguments: json!({"path": "."}),
+            },
+            ToolCall {
+                name: "read".into(),
+                arguments: json!({}),
+            },
+        ];
+        let msgs = openai_messages(&[
+            AgentMessage::new("user", "oi"),
+            a,
+            AgentMessage::tool_result("ls", "a.txt"),
+            AgentMessage::tool_result("read", "x"),
+        ]);
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_1_0");
+        assert_eq!(
+            msgs[1]["tool_calls"][0]["function"]["arguments"],
+            "{\"path\":\".\"}"
+        );
+        assert_eq!(msgs[2]["tool_call_id"], "call_1_0");
+        assert_eq!(msgs[3]["tool_call_id"], "call_1_1");
+    }
+
+    #[test]
+    fn images_become_data_urls() {
+        let c = content_with_images("veja", &["/9j/AAA".into()]);
+        assert_eq!(c[0]["text"], "veja");
+        assert_eq!(c[1]["image_url"]["url"], "data:image/jpeg;base64,/9j/AAA");
+        assert_eq!(content_with_images("só texto", &[]), json!("só texto"));
+        assert_eq!(image_mime("iVBORw0KGgo"), "image/png");
+    }
+
+    #[test]
+    fn error_bodies() {
+        assert_eq!(
+            error_message(r#"{"error":{"code":400,"message":"bad"}}"#).as_deref(),
+            Some("bad")
+        );
+        assert_eq!(error_message(r#"{"error":"x"}"#).as_deref(), Some("x"));
     }
 }

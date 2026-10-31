@@ -12,6 +12,6 @@ mod ollama;
 mod process;
 
 pub use adapter::*;
-pub use llamacpp::LlamaCppAdapter;
+pub use llamacpp::{image_mime, openai_messages, LlamaCppAdapter};
 pub use ndjson::NdjsonDecoder;
-pub use ollama::{parse_block_count, OllamaAdapter};
+pub use ollama::{kv_bytes_from_info, parse_block_count, OllamaAdapter};

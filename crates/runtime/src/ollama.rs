@@ -231,6 +231,38 @@ pub fn parse_block_count(show: &serde_json::Value) -> Option<u32> {
         .map(|n| n as u32 + 1)
 }
 
+/// KV-cache bytes per token from GGUF-style metadata (`<arch>.block_count`,
+/// `<arch>.attention.head_count_kv`, key/value lengths), assuming an f16
+/// cache. Works on Ollama's `model_info` and on BURO's GGUF reader output.
+pub fn kv_bytes_from_info(info: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    let get = |suffix: &str| {
+        info.iter()
+            .find(|(k, _)| k.ends_with(suffix) && !k.starts_with("general."))
+            .map(|(_, v)| v)
+    };
+    let num = |v: &serde_json::Value| {
+        v.as_u64().or_else(|| {
+            // Per-layer arrays (e.g. sliding-window models): take the max.
+            v.as_array()
+                .and_then(|a| a.iter().filter_map(|x| x.as_u64()).max())
+        })
+    };
+    let blocks = get(".block_count").and_then(num)?;
+    let heads = get(".attention.head_count").and_then(num)?;
+    let kv_heads = get(".attention.head_count_kv")
+        .and_then(num)
+        .unwrap_or(heads);
+    let embd = get(".embedding_length").and_then(num)?;
+    let head_dim = embd.checked_div(heads)?;
+    let k = get(".attention.key_length")
+        .and_then(num)
+        .unwrap_or(head_dim);
+    let v = get(".attention.value_length")
+        .and_then(num)
+        .unwrap_or(head_dim);
+    Some(2 * blocks * kv_heads * (k + v))
+}
+
 fn error_message(text: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()?
@@ -551,6 +583,16 @@ impl RuntimeAdapter for OllamaAdapter {
             self.layers.lock().await.insert(model.to_string(), n);
         }
         Ok(blocks)
+    }
+
+    async fn kv_bytes_per_token(&self, model: &str) -> RuntimeResult<Option<u64>> {
+        let resp = self
+            .post_ndjson("/api/show", json!({ "model": model }))
+            .await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(v.get("model_info")
+            .and_then(|i| i.as_object())
+            .and_then(kv_bytes_from_info))
     }
 
     async fn model_capabilities(&self, model: &str) -> RuntimeResult<Vec<String>> {
@@ -886,6 +928,22 @@ mod tests {
         let v = serde_json::json!({"model_info": {"general.architecture": "qwen3", "qwen3.block_count": 36}});
         assert_eq!(parse_block_count(&v), Some(37));
         assert_eq!(parse_block_count(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn kv_bytes_for_qwen3_8b() {
+        let info = serde_json::json!({
+            "general.architecture": "qwen3",
+            "qwen3.block_count": 36,
+            "qwen3.embedding_length": 4096,
+            "qwen3.attention.head_count": 32,
+            "qwen3.attention.head_count_kv": 8,
+            "qwen3.attention.key_length": 128,
+            "qwen3.attention.value_length": 128
+        });
+        // 2 bytes × 36 layers × 8 KV heads × (128 + 128) = 144 KiB/token.
+        assert_eq!(kv_bytes_from_info(info.as_object().unwrap()), Some(147_456));
+        assert_eq!(kv_bytes_from_info(&serde_json::Map::new()), None);
     }
 
     #[test]

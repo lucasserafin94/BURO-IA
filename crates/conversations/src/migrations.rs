@@ -131,4 +131,16 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_tasks_next ON tasks(enabled, next_run);
     "#,
+    // 5 — ordered event log per conversation (remote devices resume by seq)
+    r#"
+    CREATE TABLE conversation_events (
+        conversation_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        seq              INTEGER NOT NULL,
+        kind             TEXT NOT NULL,
+        message_id       TEXT,
+        body             TEXT NOT NULL,
+        created_at       TEXT NOT NULL,
+        PRIMARY KEY (conversation_id, seq)
+    );
+    "#,
 ];

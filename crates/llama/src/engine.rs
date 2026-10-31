@@ -2,11 +2,11 @@
 //! BURO's own directory and runs one supervised `llama-server` process,
 //! bound to 127.0.0.1 with a per-process API key, for the active model.
 
-use crate::archive::extract;
 use crate::gguf::{read_info, GgufInfo};
 use crate::release::{package_by_id, Package, GITHUB_DOWNLOAD, LLAMA_CPP_TAG};
 use async_trait::async_trait;
 use buro_core::RuntimeKind;
+use buro_model_manager::archive::extract;
 use buro_model_manager::http::download_file;
 use buro_model_registry::{HuggingFaceRef, ModelRegistry, LLAMACPP_REF_PREFIX};
 use buro_runtime::{

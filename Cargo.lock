@@ -650,7 +650,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -670,10 +669,12 @@ dependencies = [
  "buro-core",
  "buro-runtime",
  "chrono",
+ "flate2",
  "futures-util",
  "reqwest 0.12.28",
  "serde",
  "sha2 0.11.1",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -681,6 +682,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wiremock",
+ "zip",
 ]
 
 [[package]]

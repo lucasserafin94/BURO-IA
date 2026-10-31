@@ -7,6 +7,7 @@
 //! the sha256 of every blob before writing the manifest) and surfaced as the
 //! `Verifying` phase.
 
+pub mod archive;
 pub mod http;
 
 use async_trait::async_trait;

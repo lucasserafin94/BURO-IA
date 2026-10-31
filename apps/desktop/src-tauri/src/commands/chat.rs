@@ -242,7 +242,7 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
     format!(
         "\n\nSobre o app BURO (use para orientar o usuário; não recite tudo):\n\
          - Abaixo da caixa de mensagem: globo = internet (Desligada/Limitada/Total); cadeado = o que você faz no \
-         computador sem perguntar; clipe = anexar arquivos; microfone = falar. Em cada resposta há \"Ouvir\".\n\
+         computador sem perguntar; clipe = anexar arquivos; microfone = falar.\n\
          - Barra lateral: conversas, Tarefas, Skills e Configurações (Modelos, Memória, Privacidade, Conexões: \
          celular e Telegram; Avançado: janela de contexto). Painel à direita: ambiente, contexto e memória de vídeo/RAM.\n\
          - Você pode mudar configurações do BURO pelo usuário, com a confirmação dele: diga o que mudaria e peça \

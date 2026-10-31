@@ -112,9 +112,10 @@ não fazem inferência nem executam nada. Desenho em `docs/remote/PROPOSAL.md`.
 | Imagens e vídeos gerados | ✅ | `AssetCreated` + download em blocos de 256 KB; imagem aparece no chat, vídeo toca com `expo-video` |
 | Tarefas e lembretes | ✅ | Criados pelo chat ou pela tela Tarefas; o lembrete disparado aparece no celular se ele estiver conectado. Sem push com o app fechado |
 | App móvel (`apps/mobile`, Expo SDK 58 + Expo Router) | 🟡 | Tudo acima, mais reconexão imediata ao voltar do segundo plano. Testado num Android real (pareamento) e no emulador (chat, aprovações); iPhone não testado |
-| Instalar e continuar um pedido pelo celular | ⏳ | O cartão de instalação aparece como mensagem; instalar é feito pela tela Modelos |
-| Push (APNs/FCM) com o app fechado | ⏳ | Precisa de conta Apple/Firebase; a tarefa continua no PC e o app retoma por `seq` ao abrir |
-| Relay público com TLS | ⏳ | Para usar fora de casa (4G/5G, trabalho) o relay precisa de um servidor público com `wss://` (VPS + Caddy, Fly.io…). Hoje foi testado em `ws://127.0.0.1` (o celular via cabo USB com `adb reverse`) |
+| Instalar e continuar pelo celular | ✅ código | O cartão de instalação aparece no celular com o modelo recomendado; instala no PC ("sempre instalar sozinho" pede biometria), mostra o progresso real e o pedido continua sozinho. Testado por tipos e pela versão web; não testado ponta a ponta com um download real |
+| Notificações com o app fechado | 🟡 | Código pronto: o celular registra o token Expo no PC (`setPushToken`) e o PC avisa "resposta pronta", "autorização pedida" e "lembrete" (sem conteúdo da conversa) quando o celular está desconectado. **Entrega real precisa do projeto EAS e do Firebase do usuário** (`docs/remote/DEPLOY.md`, passo 4) |
+| Relay público com TLS | 🟡 | Preparado: `Dockerfile`, `fly.toml` (Fly.io), `Caddyfile` + unidade systemd (VPS) e o passo a passo em `docs/remote/DEPLOY.md`. Ainda não hospedado (precisa da conta/domínio do usuário); `wss://` no PC não foi testado contra um relay real |
+| APK de instalação (Android) | ✅ | `assembleRelease` com o JavaScript embutido, assinado com a chave de depuração (teste); copiado para `DownloadsBURO-celular.apk`. Build oficial com notificações via EAS |
 | Painel do navegador ao vivo, screenshots, WebRTC | ⏳ | Protocolo reservado; não emitido |
 
 **Testado de verdade (Windows 11, RTX 5090 Laptop, 2026-10-31):**
@@ -147,6 +148,10 @@ chegavam ao celular; um novo link de pareamento era ignorado depois de uma tenta
 barra de digitação ficava sob a barra de gestos do Android; passos e cartões do agente apareciam
 abaixo da resposta e se acumulavam; texto "Face ID" no Android; build Android no Windows estourava o
 limite de 260 caracteres de caminho (plugin `with-short-native-paths`).
+
+**Segunda rodada (rebase sobre a base nova da `runtime/llamacpp`):** `scripts/e2e/remote.js` completo passou
+de novo, todos os itens (inclusive lembrete, imagem, funções do PC, arquivo e voz). O harness agora recusa
+porta DevTools ocupada, usa um perfil WebView2 por pasta e confere a pasta de dados antes de agir.
 
 **Não testado:** iPhone (Face ID, Keychain, câmera), câmera lendo o QR, gravação de voz num aparelho
 real, biometria real autorizando uma ação, relay público com TLS e rede móvel, segundo plano longo.

@@ -156,7 +156,8 @@ const FULL = [
       for (const m of msgs) {
         await send(app, m);
         await sleep(600);
-        r = await waitAnswer(app);
+        // Video generation takes minutes (longer with the GPU shared).
+        r = await waitAnswer(app, id === 'video' ? { timeout: 900000 } : {});
         // Deny any approval the agent asks for: tests never change the PC.
         for (let k = 0; k < 3; k++) {
           const denied = await app.evaluate(

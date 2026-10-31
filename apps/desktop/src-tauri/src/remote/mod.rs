@@ -323,6 +323,33 @@ fn audit(state: &AppState, action: &str, target: &str, decision: &str) {
     }
 }
 
+/// Name of this BURO's host keys in the credential store. Another BURO on
+/// the same computer with its own data folder (`BURO_DATA_DIR`: tests, a
+/// second profile) gets its own keys; sharing them made the relay replace
+/// one host with the other and drop its phones. The default install keeps
+/// the original name, so paired phones keep working.
+fn identity_secret() -> String {
+    identity_secret_for(
+        std::env::var_os("BURO_DATA_DIR")
+            .filter(|d| !d.is_empty())
+            .map(|d| d.to_string_lossy().into_owned())
+            .as_deref(),
+    )
+}
+
+fn identity_secret_for(data_dir: Option<&str>) -> String {
+    let Some(dir) = data_dir else {
+        return IDENTITY_SECRET.to_string();
+    };
+    // FNV-1a: stable across builds (std's hasher is not guaranteed to be).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.trim_end_matches(['/', '\\']).to_lowercase().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{IDENTITY_SECRET}-{h:016x}")
+}
+
 /// This computer's keys, created on first use.
 fn identity() -> CmdResult<Identity> {
     let bad = |_| {
@@ -331,14 +358,15 @@ fn identity() -> CmdResult<Identity> {
             "Chave do BURO Remote inválida no cofre de senhas.",
         )
     };
-    if let Some(s) = crate::secrets::get(IDENTITY_SECRET)? {
+    let name = identity_secret();
+    if let Some(s) = crate::secrets::get(&name)? {
         let bytes = buro_remote_crypto::unb64(&s).map_err(bad)?;
         return Identity::from_secret(&bytes).map_err(bad);
     }
     let id = Identity::generate().map_err(|e| {
         CommandError::new("remote", format!("Não foi possível criar as chaves: {e}"))
     })?;
-    crate::secrets::set(IDENTITY_SECRET, &buro_remote_crypto::b64(&id.to_secret()))?;
+    crate::secrets::set(&name, &buro_remote_crypto::b64(&id.to_secret()))?;
     Ok(id)
 }
 
@@ -703,4 +731,20 @@ pub fn remote_revoke_device(
         state.remote.send(HostCmd::Kick { peer: device_id });
     }
     status(&state)
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn each_data_folder_has_its_own_host_keys() {
+        assert_eq!(identity_secret_for(None), IDENTITY_SECRET);
+        let a = identity_secret_for(Some(r"C:\Users\x\buro-test"));
+        let b = identity_secret_for(Some(r"C:\Users\x\Buro-Test\"));
+        let c = identity_secret_for(Some(r"C:\Users\x\outra"));
+        assert_eq!(a, b, "case and trailing separator do not matter");
+        assert_ne!(a, c);
+        assert!(a.starts_with("remote-host-identity-"));
+    }
 }

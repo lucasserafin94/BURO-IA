@@ -197,7 +197,9 @@ export const useRemote = create<Store>((set, get) => {
       let uri: string;
       if (meta && meta.kind !== 'image') {
         // Videos play from a file; other files (texts, transcripts) are shared from one.
-        uri = await saveFile(bytes, meta.name, meta.kind === 'video' ? 'video/mp4' : 'application/octet-stream');
+        const mime =
+          meta.kind === 'video' ? 'video/mp4' : meta.kind === 'audio' ? 'audio/wav' : 'application/octet-stream';
+        uri = await saveFile(bytes, meta.name, mime);
       } else {
         const ext = (meta?.name.split('.').pop() ?? 'png').toLowerCase();
         const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';

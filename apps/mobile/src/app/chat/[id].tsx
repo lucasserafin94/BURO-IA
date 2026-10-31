@@ -25,6 +25,8 @@ import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, ContextUsage } from '@buro/shared-types';
 import {
   AnswerActions,
+  AppActionCard,
+  AudioAnswer,
   AnswerFiles,
   Details,
   FixAction,
@@ -194,6 +196,8 @@ export default function Chat() {
             {meta ? <MemorySplitCard meta={meta} /> : null}
             {meta ? <FixAction meta={meta} conversationId={id} /> : null}
             {meta && m.role === 'notice' ? <NoticeLinks meta={meta} /> : null}
+            {meta ? <AppActionCard meta={meta} /> : null}
+            {meta ? <AudioAnswer meta={meta} createdAt={m.createdAt} /> : null}
             {meta ? <Sources meta={meta} /> : null}
             {meta ? <AnswerFiles meta={meta} /> : null}
             {m.role === 'assistant' && body && m.status === 'complete' ? <AnswerActions text={body} /> : null}

@@ -26,6 +26,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "searxngUrl",
     "memoryMode",
     "agentPermissions",
+    "speakMode",
+    "ttsVoice",
 ];
 
 pub struct CallError {

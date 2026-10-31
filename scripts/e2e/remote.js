@@ -370,6 +370,86 @@ async function ensureModel(app) {
     check(noBrowser.code === 'permission_denied', 'browser blocked on the computer → permission_denied');
     await app.invoke('remote_set_device_scope', { deviceId: p1.identity.id, scope: 'browser', allowed: true });
 
+    step('"Quer que eu mude agora?" card from the phone');
+    p1.client.send({
+      type: 'TurnRequest',
+      payload: {
+        clientTurnId: `ct-${Date.now()}`,
+        conversationId: cid,
+        text: 'ative a internet pra mim',
+        attachments: [],
+      },
+    });
+    const card = await p1.waitEvent(
+      (e) => e.type === 'TurnCompleted' && e.conversationId === cid && e.payload.message.meta?.type === 'appAction',
+      60000,
+    );
+    const patch = card.payload.message.meta.patch;
+    check(!!patch?.internet, `card offers ${JSON.stringify(patch)} ("${card.payload.message.meta.label}")`);
+    const noBio = await call('updateSettings', patch);
+    check(noBio.code === 'verification_required', 'applying it without biometrics is refused');
+    const withBio = await call('updateSettings', patch, true);
+    check(withBio.ok && withBio.result.internet === patch.internet, 'with biometrics the card applies');
+    await call('updateSettings', { internet: 'off' });
+
+    if (!SKIP.has('voice-answer')) {
+      step('answer in a natural voice reaches the phone');
+      p1.client.send({
+        type: 'TurnRequest',
+        payload: {
+          clientTurnId: `ct-${Date.now()}`,
+          conversationId: cid,
+          text: 'me mande um áudio dizendo bom dia',
+          attachments: [],
+        },
+      });
+      const first = await p1
+        .waitEvent(
+          (e) =>
+            e.type === 'TurnCompleted' &&
+            e.conversationId === cid &&
+            ['audio', 'installRequired'].includes(e.payload.message.meta?.type),
+          5 * 60 * 1000,
+        )
+        .catch(() => null);
+      let audioEv = first?.payload.message.meta?.type === 'audio' ? first : null;
+      if (first?.payload.message.meta?.type === 'installRequired') {
+        // First time: install the voice the way the phone's card does, then the request resumes by itself.
+        const recs = await call('getRecommendations', { capability: first.payload.message.meta.capability });
+        const ref = recs.result?.top?.recommendation.installRef;
+        console.log(`     installing ${recs.result?.top?.recommendation.modelName} (${ref})`);
+        if (ref) await call('startModelDownload', { modelRef: ref, modelId: recs.result.top.descriptor.id });
+        audioEv = await p1
+          .waitEvent(
+            (e) => e.type === 'TurnCompleted' && e.conversationId === cid && e.payload.message.meta?.type === 'audio',
+            15 * 60 * 1000,
+          )
+          .catch(() => null);
+      }
+      if (
+        check(!!audioEv, `audio answer arrived (${audioEv?.payload.message.content ?? first?.payload.message.content})`)
+      ) {
+        const assetId = audioEv.payload.message.meta.assetId;
+        const parts = [];
+        let offset = 0;
+        for (;;) {
+          p1.client.send({ type: 'GetAsset', payload: { assetId, offset, length: 256 * 1024 } });
+          const c = await p1.waitEvent((e) => e.type === 'AssetChunk' || e.type === 'Error');
+          if (c.type !== 'AssetChunk') throw new Error(c.payload.message);
+          const b = Buffer.from(c.payload.data, 'base64');
+          parts.push(b);
+          offset += b.length;
+          if (c.payload.last) break;
+        }
+        const wav = Buffer.concat(parts);
+        check(
+          wav.subarray(0, 4).toString() === 'RIFF' && wav.length > 10000,
+          `WAV downloaded to the phone (${wav.length} bytes)`,
+        );
+        fs.writeFileSync(path.join(ROOT, 'remote-voice.wav'), wav);
+      }
+    }
+
     step('files and voice from the phone');
     let upN = 0;
     const upload = (bytes, name, kind) => {

@@ -3,11 +3,12 @@
 import { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet } from 'react-native';
 import * as Speech from 'expo-speech';
-import type { SpeechStatus } from '@buro/shared-types';
-import { Btn, Label, Row, Section, Status, useAction, useCallData } from '../components/ui';
+import type { AppSettings, SpeechStatus } from '@buro/shared-types';
+import { Btn, Label, Row, Section, Segmented, Status, useAction, useCallData } from '../components/ui';
 
 export default function Audio() {
   const status = useCallData<SpeechStatus>('getSpeechStatus');
+  const settings = useCallData<AppSettings>('getSettings');
   const action = useAction();
   const [voices, setVoices] = useState<Speech.Voice[]>([]);
   const s = status.data;
@@ -35,6 +36,29 @@ export default function Audio() {
               }
             />
             {!s.ready && s.supported ? <Btn title="Instalar" onPress={() => void install()} /> : null}
+          </Row>
+        </Section>
+      ) : null}
+      {settings.data ? (
+        <Section title="Respostas em áudio (feitas no computador)">
+          <Row last>
+            <Label
+              title="Voz das respostas"
+              detail='Quando você pede "me mande um áudio": voz do sistema ou voz natural (Piper), gerada no computador.'
+            />
+          </Row>
+          <Row last>
+            <Segmented<string>
+              value={settings.data.speakMode ?? 'system'}
+              onChange={async (v) => {
+                const r = await action.run<AppSettings>('updateSettings', { speakMode: v }, '');
+                if (r) settings.setData(r);
+              }}
+              options={[
+                { value: 'system', label: 'Sistema' },
+                { value: 'neural', label: 'Natural' },
+              ]}
+            />
           </Row>
         </Section>
       ) : null}

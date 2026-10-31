@@ -7,6 +7,7 @@ import { Linking, Platform, Pressable, Share, StyleSheet, Text, View } from 'rea
 import { router } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import * as Speech from 'expo-speech';
+import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import type { Execution } from '@buro/shared-types';
 import { useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
@@ -252,4 +253,98 @@ const styles = StyleSheet.create({
   chip: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 12 },
   actions: { flexDirection: 'row', gap: 16, marginTop: 6 },
   action: { fontSize: 12 },
+  audio: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 10, borderRadius: 12, marginTop: 6 },
+  track: { flex: 1, height: 4, borderRadius: 2, overflow: 'hidden' },
 });
+
+/** A spoken answer (natural voice, WAV made on the computer), played here. */
+export function AudioAnswer({ meta, createdAt }: { meta: Meta; createdAt: string }) {
+  const t = useTheme();
+  const assetId = typeof meta.assetId === 'string' ? meta.assetId : null;
+  const data = useRemote((s) => (assetId ? s.assets[assetId] : undefined));
+  const load = useRemote((s) => s.loadAsset);
+  // Plays by itself only when it just arrived, not when reopening history.
+  const fresh = meta.autoplay === true && Date.now() - new Date(createdAt).getTime() < 120_000;
+  useEffect(() => {
+    if (assetId && !data) load(assetId, 'audio', 'voz.wav');
+  }, [assetId, data, load]);
+  if (meta.type !== 'audio' || !assetId) return null;
+  if (data?.status === 'ready' && data.uri) return <AudioPlayer uri={data.uri} autoplay={fresh} />;
+  return (
+    <Text style={{ color: data?.status === 'error' ? t.danger : t.textSoft, marginTop: 6 }}>
+      {data?.status === 'error' ? 'Não foi possível trazer o áudio.' : 'Trazendo o áudio do computador…'}
+    </Text>
+  );
+}
+
+function AudioPlayer({ uri, autoplay }: { uri: string; autoplay: boolean }) {
+  const t = useTheme();
+  const player = useAudioPlayer(uri);
+  const status = useAudioPlayerStatus(player);
+  useEffect(() => {
+    if (autoplay) player.play();
+    // Only once, when the answer arrives.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const toggle = () => {
+    if (status.playing) {
+      player.pause();
+      return;
+    }
+    if (status.didJustFinish || (status.duration > 0 && status.currentTime >= status.duration - 0.1)) {
+      void player.seekTo(0);
+    }
+    player.play();
+  };
+  const secs = (n: number) => `${Math.floor(n / 60)}:${String(Math.floor(n % 60)).padStart(2, '0')}`;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={status.playing ? 'Pausar áudio' : 'Tocar áudio'}
+      onPress={toggle}
+      style={[styles.audio, { backgroundColor: t.accentSoft }]}
+    >
+      <Text style={{ color: t.text, fontSize: 18 }}>{status.playing ? '❚❚' : '▶'}</Text>
+      <View style={[styles.track, { backgroundColor: t.bgSunken }]}>
+        <View
+          style={{
+            height: 4,
+            borderRadius: 2,
+            backgroundColor: t.accent,
+            width: `${status.duration ? Math.min(100, (100 * status.currentTime) / status.duration) : 0}%`,
+          }}
+        />
+      </View>
+      <Text style={{ color: t.textSoft, fontSize: 12 }}>
+        {secs(status.currentTime)} / {secs(status.duration || 0)}
+      </Text>
+    </Pressable>
+  );
+}
+
+/** "Quer que eu mude agora?": applies the computer's suggested settings
+ * change; widening ones (internet, permissions) ask for biometrics. */
+export function AppActionCard({ meta }: { meta: Meta }) {
+  const t = useTheme();
+  const action = useAction();
+  const [done, setDone] = useState(false);
+  if (meta.type !== 'appAction' || typeof meta.patch !== 'object' || meta.patch === null) return null;
+  const apply = async () => {
+    const ok = await action.run(
+      'updateSettings',
+      meta.patch as Record<string, unknown>,
+      'Confirme para mudar esta configuração no computador',
+    );
+    if (ok !== null) setDone(true);
+  };
+  return (
+    <View style={{ gap: 6, marginTop: 6 }}>
+      {done ? (
+        <Text style={{ color: t.ok }}>Feito: {String(meta.label ?? 'configuração alterada')}.</Text>
+      ) : (
+        <Btn title={String(meta.label ?? 'Mudar agora')} disabled={action.busy} onPress={() => void apply()} />
+      )}
+      {action.error ? <Text style={{ color: t.danger }}>{action.error}</Text> : null}
+    </View>
+  );
+}

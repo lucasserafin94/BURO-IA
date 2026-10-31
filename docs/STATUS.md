@@ -112,12 +112,25 @@ não fazem inferência nem executam nada. Desenho em `docs/remote/PROPOSAL.md`.
 | Fotos e arquivos do celular | ✅ | Enviados em blocos de 256 KB pelo canal cifrado (limite de 50 MB, como no PC) e anexados ao pedido como arquivos escolhidos no PC |
 | Imagens e vídeos gerados | ✅ | `AssetCreated` + download em blocos de 256 KB; imagem aparece no chat, vídeo toca com `expo-video` |
 | Tarefas e lembretes | ✅ | Criados pelo chat ou pela tela Tarefas; o lembrete disparado aparece no celular se ele estiver conectado. Sem push com o app fechado |
-| App móvel (`apps/mobile`, Expo SDK 58 + Expo Router) | 🟡 | Tudo acima, mais reconexão imediata ao voltar do segundo plano. Testado num Android real (pareamento) e no emulador (chat, aprovações); iPhone não testado |
+| App móvel (`apps/mobile`, Expo SDK 58 + Expo Router) | 🟡 | Tudo acima e todas as funções do app do computador (tabela abaixo), com o ícone e a tela de abertura do BURO, mais reconexão imediata ao voltar do segundo plano. Testado num Android real (pareamento) e no emulador (chat, aprovações); iPhone não testado |
 | Instalar e continuar pelo celular | ✅ código | O cartão de instalação aparece no celular com o modelo recomendado; instala no PC ("sempre instalar sozinho" pede biometria), mostra o progresso real e o pedido continua sozinho. Testado por tipos e pela versão web; não testado ponta a ponta com um download real |
 | Notificações com o app fechado | 🟡 | Código pronto: o celular registra o token Expo no PC (`setPushToken`) e o PC avisa "resposta pronta", "autorização pedida" e "lembrete" (sem conteúdo da conversa) quando o celular está desconectado. **Entrega real precisa do projeto EAS e do Firebase do usuário** (`docs/remote/DEPLOY.md`, passo 4) |
 | Relay público com TLS | 🟡 | Preparado: `Dockerfile`, `fly.toml` (Fly.io), `Caddyfile` + unidade systemd (VPS) e o passo a passo em `docs/remote/DEPLOY.md`. Ainda não hospedado (precisa da conta/domínio do usuário); `wss://` no PC não foi testado contra um relay real |
 | APK de instalação (Android) | ✅ | `assembleRelease` com o JavaScript embutido, assinado com a chave de depuração (teste); copiado para `DownloadsBURO-celular.apk`. Build oficial com notificações via EAS |
 | Painel do navegador ao vivo, screenshots, WebRTC | ⏳ | Protocolo reservado; não emitido |
+
+**Paridade com o app do computador** (o celular só retransmite; tudo roda no PC):
+
+| No computador | No celular | Testado contra o PC real |
+|---|---|---|
+| Conversas: nova, buscar, renomear, apagar, exportar | Tela inicial (busca, segurar para renomear/apagar) e menu ⋯ da conversa (renomear, exportar e compartilhar, contexto, apagar com biometria) | ✅ busca, renomear, exportar; apagar pede biometria |
+| Chat: streaming, parar, anexos, microfone | Igual; microfone = mensagem de voz transcrita no PC | ✅ |
+| Cartões: aprovação, instalar e continuar, dividir GPU/RAM, ligar internet e continuar | Todos | ✅ aprovação; os outros por tipos e tela |
+| Resposta: passos do agente, fontes, arquivos, copiar, ouvir, detalhes | Todos (ouvir usa a voz do próprio celular) | ✅ tela |
+| Painel: Ambiente, Contexto, Saídas | Telas Ambiente e Saídas; Contexto no menu da conversa | ✅ hardware, motores, GPU/RAM, contexto, galeria com as imagens |
+| Navegador do BURO (ver, tocar, digitar, voltar) | Tela Navegador (ao vivo), com escopo próprio | ✅ quadro e bloqueio por escopo |
+| Configurações: Geral, Modelos, Tarefas, Skills, Memória, Agente, Áudio, Privacidade, Avançado | As mesmas seções, na mesma ordem | ✅ métodos e telas |
+| Conexões (Telegram, celulares) | Só no computador, de propósito: o celular não gerencia acessos | — |
 
 **Testado de verdade (Windows 11, RTX 5090 Laptop, 2026-10-31):**
 

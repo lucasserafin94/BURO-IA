@@ -20,6 +20,7 @@ buro-capability-router = { path = "crates/capability-router" }
 buro-conversations = { path = "crates/conversations" }
 buro-permissions = { path = "crates/permissions" }
 buro-image = { path = "crates/image" }
+buro-llama = { path = "crates/llama" }
 buro-web = { path = "crates/web" }
 buro-speech = { path = "crates/speech" }
 buro-agent = { path = "crates/agent" }
@@ -45,6 +46,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tempfile = "3"
 sha2 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 base64 = "0.23"
 wiremock = "0.6"
 minisign-verify = "0.3"

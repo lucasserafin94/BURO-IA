@@ -235,10 +235,18 @@ pub fn parse_block_count(show: &serde_json::Value) -> Option<u32> {
 /// `<arch>.attention.head_count_kv`, key/value lengths), assuming an f16
 /// cache. Works on Ollama's `model_info` and on BURO's GGUF reader output.
 pub fn kv_bytes_from_info(info: &serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    // Exact `<arch>.<key>` first: multimodal models also carry
+    // `<arch>.vision.block_count` and the like.
+    let arch = info.get("general.architecture").and_then(|a| a.as_str());
     let get = |suffix: &str| {
-        info.iter()
-            .find(|(k, _)| k.ends_with(suffix) && !k.starts_with("general."))
-            .map(|(_, v)| v)
+        arch.and_then(|a| info.get(&format!("{a}{suffix}")))
+            .or_else(|| {
+                info.iter()
+                    .find(|(k, _)| {
+                        k.ends_with(suffix) && !k.starts_with("general.") && !k.contains(".vision.")
+                    })
+                    .map(|(_, v)| v)
+            })
     };
     let num = |v: &serde_json::Value| {
         v.as_u64().or_else(|| {

@@ -1,0 +1,1059 @@
+//! The engine: installs a pinned `llama-server`, keeps GGUF files under
+//! BURO's own directory and runs one supervised `llama-server` process,
+//! bound to 127.0.0.1 with a per-process API key, for the active model.
+
+use crate::archive::extract;
+use crate::gguf::{read_info, GgufInfo};
+use crate::release::{package_by_id, Package, GITHUB_DOWNLOAD, LLAMA_CPP_TAG};
+use async_trait::async_trait;
+use buro_core::RuntimeKind;
+use buro_model_manager::http::download_file;
+use buro_model_registry::{HuggingFaceRef, ModelRegistry, LLAMACPP_REF_PREFIX};
+use buro_runtime::{
+    ChatOutcome, ChatRequest, InstalledModel, LlamaCppAdapter, LoadedModel, PullProgress,
+    RuntimeAdapter, RuntimeCapabilities, RuntimeError, RuntimeResult, RuntimeStatus,
+    ToolChatOutcome, ToolChatRequest,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncBufReadExt;
+use tokio_util::sync::CancellationToken;
+
+/// Context window when the caller does not ask for one. `-c 0` would load
+/// the model's maximum (often 128k tokens) and fill the GPU with KV cache.
+pub const DEFAULT_CONTEXT: u32 = 8192;
+/// Loading a large model from a slow disk can take minutes.
+const READY_TIMEOUT: Duration = Duration::from_secs(300);
+const HF_BASE: &str = "https://huggingface.co";
+const MANIFEST: &str = ".verified";
+const STDERR_LINES: usize = 40;
+
+fn err(e: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::Remote(e.to_string())
+}
+
+fn safe_component(s: &str) -> RuntimeResult<&str> {
+    let ok = !s.is_empty()
+        && s.len() <= 80
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && s != "."
+        && s != "..";
+    if ok {
+        Ok(s)
+    } else {
+        Err(RuntimeError::Remote(format!("identificador inválido: {s}")))
+    }
+}
+
+/// `llamacpp:<model>/<variant>` → (`model`, `variant`).
+pub fn parse_ref(reference: &str) -> Option<(&str, &str)> {
+    let rest = reference.strip_prefix(LLAMACPP_REF_PREFIX)?;
+    let (m, v) = rest.split_once('/')?;
+    (safe_component(m).is_ok() && safe_component(v).is_ok()).then_some((m, v))
+}
+
+fn file_name(repo_path: &str) -> &str {
+    repo_path.rsplit('/').next().unwrap_or(repo_path)
+}
+
+/// Written next to the files once every one of them passed sha256.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    reference: String,
+    file: String,
+    #[serde(default)]
+    mmproj: Option<String>,
+    size: u64,
+    #[serde(default)]
+    quantization: Option<String>,
+    #[serde(default)]
+    family: Option<String>,
+}
+
+/// How a server was started; a request with other settings restarts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchSettings {
+    /// `-ngl`; `None` lets llama.cpp fit as many layers as the GPU holds.
+    pub gpu_layers: Option<u32>,
+    pub context: u32,
+}
+
+impl LaunchSettings {
+    /// Whether a running server can answer a request that wants
+    /// `gpu_layers` / `context` (`None` = no preference).
+    fn serves(&self, gpu_layers: Option<u32>, context: Option<u32>) -> bool {
+        gpu_layers.is_none_or(|g| Some(g) == self.gpu_layers)
+            && context.is_none_or(|c| c == self.context)
+    }
+}
+
+struct Server {
+    child: tokio::process::Child,
+    model: String,
+    settings: LaunchSettings,
+    api: LlamaCppAdapter,
+    weights: u64,
+    started: Instant,
+}
+
+impl Server {
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+/// BURO's own chat engine (llama.cpp).
+pub struct LlamaEngine {
+    root: PathBuf,
+    registry: Arc<RwLock<ModelRegistry>>,
+    client: buro_model_manager::http::Client,
+    hf_base: String,
+    gh_base: String,
+    server: tokio::sync::Mutex<Option<Server>>,
+    /// Name of the GPU to run on (from the hardware profile).
+    gpu_hint: std::sync::Mutex<Option<String>>,
+    /// Devices reported by `--list-devices`, read once.
+    devices: tokio::sync::OnceCell<Vec<(String, String)>>,
+    info: std::sync::Mutex<HashMap<String, GgufInfo>>,
+    stderr_tail: Arc<std::sync::Mutex<VecDeque<String>>>,
+}
+
+impl LlamaEngine {
+    pub fn new(root: PathBuf, registry: Arc<RwLock<ModelRegistry>>) -> Self {
+        Self {
+            root,
+            registry,
+            client: buro_model_manager::http::default_client(),
+            hf_base: HF_BASE.into(),
+            gh_base: GITHUB_DOWNLOAD.into(),
+            server: tokio::sync::Mutex::new(None),
+            gpu_hint: std::sync::Mutex::new(None),
+            devices: tokio::sync::OnceCell::new(),
+            info: std::sync::Mutex::new(HashMap::new()),
+            stderr_tail: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// Overrides download hosts (tests / mirrors).
+    pub fn with_hosts(mut self, hf: impl Into<String>, github: impl Into<String>) -> Self {
+        self.hf_base = hf.into();
+        self.gh_base = github.into();
+        self
+    }
+
+    /// GPU the server should run on when several are present (laptops list
+    /// the integrated GPU too, and llama.cpp would split the model).
+    pub fn set_gpu_hint(&self, name: Option<String>) {
+        if let Ok(mut g) = self.gpu_hint.lock() {
+            *g = name;
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn runtime_dir(&self) -> PathBuf {
+        self.root.join("runtime").join(LLAMA_CPP_TAG)
+    }
+
+    /// Path of the installed `llama-server`, if any.
+    pub fn binary(&self) -> Option<PathBuf> {
+        let name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        find_file(&self.runtime_dir(), name, 3)
+    }
+
+    pub fn runtime_installed(&self) -> bool {
+        self.binary().is_some()
+    }
+
+    /// The build installed (`win-cuda13`, `linux-vulkan`, …).
+    pub fn installed_package(&self) -> Option<&'static Package> {
+        let id = std::fs::read_to_string(self.runtime_dir().join(".package")).ok()?;
+        package_by_id(id.trim())
+    }
+
+    /// Downloads and unpacks a pinned build (every archive verified by
+    /// sha256). `on_progress(done, total)` covers all archives.
+    pub async fn install_runtime(
+        &self,
+        package: &Package,
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> RuntimeResult<()> {
+        if self.runtime_installed() {
+            return Ok(());
+        }
+        let total = package.download_size();
+        let mut done_before = 0u64;
+        let mut files = Vec::new();
+        for a in package.archives {
+            let dest = self.root.join("downloads").join(a.name);
+            let url = format!("{}/{LLAMA_CPP_TAG}/{}", self.gh_base, a.name);
+            let progress = |done: u64, _t: u64| on_progress(done_before + done, total);
+            download_file(
+                &self.client,
+                &url,
+                &dest,
+                Some(a.size),
+                Some(a.sha256),
+                &progress,
+                cancel,
+            )
+            .await?;
+            done_before += a.size;
+            files.push(dest);
+        }
+        let target = self.runtime_dir();
+        let staging = target.with_extension("staging");
+        let staging_task = staging.clone();
+        let files_task = files.clone();
+        tokio::task::spawn_blocking(move || -> RuntimeResult<()> {
+            let _ = std::fs::remove_dir_all(&staging_task);
+            for (i, f) in files_task.iter().enumerate() {
+                // Extra archives (CUDA runtime DLLs) go next to the binary.
+                let into = if i == 0 {
+                    staging_task.clone()
+                } else {
+                    find_file(&staging_task, server_name(), 3)
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| staging_task.clone())
+                };
+                extract(f, &into)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(err)??;
+        std::fs::write(staging.join(".package"), package.id).map_err(err)?;
+        let _ = std::fs::remove_dir_all(&target);
+        std::fs::rename(&staging, &target)
+            .map_err(|e| RuntimeError::Remote(format!("erro ao instalar o motor: {e}")))?;
+        for f in files {
+            let _ = std::fs::remove_file(f);
+        }
+        if !self.runtime_installed() {
+            return Err(RuntimeError::Remote(
+                "o pacote baixado não contém o llama-server".into(),
+            ));
+        }
+        tracing::info!(
+            tag = LLAMA_CPP_TAG,
+            package = package.id,
+            "installed llama.cpp"
+        );
+        Ok(())
+    }
+
+    pub fn model_dir(&self, reference: &str) -> RuntimeResult<PathBuf> {
+        let (m, v) = parse_ref(reference)
+            .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
+        Ok(self.root.join("models").join(m).join(v))
+    }
+
+    fn manifest(&self, reference: &str) -> Option<(PathBuf, Manifest)> {
+        let dir = self.model_dir(reference).ok()?;
+        let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
+        let m: Manifest = serde_json::from_str(&text).ok()?;
+        (m.reference == reference && dir.join(&m.file).is_file()).then_some((dir, m))
+    }
+
+    pub fn model_installed(&self, reference: &str) -> bool {
+        self.manifest(reference).is_some()
+    }
+
+    fn catalog_entry(
+        &self,
+        reference: &str,
+    ) -> RuntimeResult<(HuggingFaceRef, Option<String>, String)> {
+        let reg = self.registry.read().map_err(|_| err("registry lock"))?;
+        let (m, v) = reg
+            .match_install_ref(reference)
+            .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
+        let hf = v
+            .runtime_refs
+            .hugging_face
+            .clone()
+            .ok_or(RuntimeError::Unsupported("modelo sem arquivo GGUF"))?;
+        if !hf.is_pinned() {
+            return Err(RuntimeError::Remote(format!(
+                "o arquivo de {reference} não tem tamanho e sha256 fixados no catálogo"
+            )));
+        }
+        Ok((hf, Some(v.quantization.clone()), m.family.clone()))
+    }
+
+    /// Downloads the GGUF (and vision projector) of a catalog model from
+    /// Hugging Face, verifying size and sha256. Resumes partial files.
+    pub async fn install_model(
+        &self,
+        reference: &str,
+        on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> RuntimeResult<()> {
+        let (hf, quantization, family) = self.catalog_entry(reference)?;
+        let dir = self.model_dir(reference)?;
+        let _ = std::fs::remove_file(dir.join(MANIFEST));
+        let mut files = vec![(
+            hf.file.clone(),
+            hf.size.unwrap_or(0),
+            hf.sha256.clone().unwrap_or_default(),
+        )];
+        if let Some(mm) = &hf.mmproj {
+            files.push((mm.file.clone(), mm.size, mm.sha256.clone()));
+        }
+        for (path, size, sha) in &files {
+            let dest = dir.join(file_name(path));
+            let status = format!("pulling {}", file_name(path));
+            if std::fs::metadata(&dest).is_ok_and(|m| m.len() == *size) {
+                on_progress(PullProgress {
+                    status,
+                    digest: Some(path.clone()),
+                    total: Some(*size),
+                    completed: Some(*size),
+                });
+                continue;
+            }
+            let url = format!("{}/{}/resolve/main/{path}", self.hf_base, hf.repo);
+            let progress = |done: u64, _t: u64| {
+                on_progress(PullProgress {
+                    status: status.clone(),
+                    digest: Some(path.clone()),
+                    total: Some(*size),
+                    completed: Some(done),
+                })
+            };
+            download_file(
+                &self.client,
+                &url,
+                &dest,
+                Some(*size),
+                Some(sha),
+                &progress,
+                cancel,
+            )
+            .await?;
+        }
+        on_progress(PullProgress {
+            status: "verifying sha256 digest".into(),
+            digest: None,
+            total: None,
+            completed: None,
+        });
+        let manifest = Manifest {
+            reference: reference.to_string(),
+            file: file_name(&hf.file).to_string(),
+            mmproj: hf.mmproj.as_ref().map(|m| file_name(&m.file).to_string()),
+            size: hf.total_size(),
+            quantization,
+            family: Some(family),
+        };
+        std::fs::write(
+            dir.join(MANIFEST),
+            serde_json::to_vec_pretty(&manifest).map_err(err)?,
+        )
+        .map_err(err)?;
+        on_progress(PullProgress {
+            status: "success".into(),
+            digest: None,
+            total: None,
+            completed: None,
+        });
+        tracing::info!(%reference, "installed GGUF model");
+        Ok(())
+    }
+
+    fn installed(&self) -> Vec<Manifest> {
+        let mut out = Vec::new();
+        let Ok(models) = std::fs::read_dir(self.root.join("models")) else {
+            return out;
+        };
+        for m in models.flatten() {
+            let Ok(variants) = std::fs::read_dir(m.path()) else {
+                continue;
+            };
+            for v in variants.flatten() {
+                let Ok(text) = std::fs::read_to_string(v.path().join(MANIFEST)) else {
+                    continue;
+                };
+                if let Ok(man) = serde_json::from_str::<Manifest>(&text) {
+                    if self.manifest(&man.reference).is_some() {
+                        out.push(man);
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.reference.cmp(&b.reference));
+        out
+    }
+
+    fn gguf_info(&self, reference: &str) -> RuntimeResult<GgufInfo> {
+        if let Some(i) = self
+            .info
+            .lock()
+            .ok()
+            .and_then(|c| c.get(reference).cloned())
+        {
+            return Ok(i);
+        }
+        let (dir, m) = self
+            .manifest(reference)
+            .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
+        let info =
+            read_info(&dir.join(&m.file)).map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+        if let Ok(mut c) = self.info.lock() {
+            c.insert(reference.to_string(), info.clone());
+        }
+        Ok(info)
+    }
+
+    async fn list_devices(&self, bin: &Path) -> Vec<(String, String)> {
+        self.devices
+            .get_or_init(|| async {
+                let mut cmd = tokio::process::Command::new(bin);
+                cmd.arg("--list-devices");
+                hidden(&mut cmd, bin);
+                cmd.stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+                    Ok(Ok(out)) => {
+                        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                        text.push_str(&String::from_utf8_lossy(&out.stderr));
+                        parse_devices(&text)
+                    }
+                    _ => Vec::new(),
+                }
+            })
+            .await
+            .clone()
+    }
+
+    /// Arguments for `llama-server` (exposed for tests).
+    pub fn server_args(
+        reference: &str,
+        model: &Path,
+        mmproj: Option<&Path>,
+        port: u16,
+        api_key: &str,
+        settings: LaunchSettings,
+        device: Option<&str>,
+    ) -> Vec<String> {
+        let mut a: Vec<String> = vec![
+            "-m".into(),
+            model.display().to_string(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "--api-key".into(),
+            api_key.into(),
+            "-a".into(),
+            reference.into(),
+            "-c".into(),
+            settings.context.to_string(),
+            // One conversation at a time: every slot would split the context.
+            "-np".into(),
+            "1".into(),
+            "--jinja".into(),
+            "--no-webui".into(),
+        ];
+        if let Some(mm) = mmproj {
+            a.push("--mmproj".into());
+            a.push(mm.display().to_string());
+        }
+        if let Some(n) = settings.gpu_layers {
+            a.push("-ngl".into());
+            a.push(n.to_string());
+        }
+        if let Some(d) = device {
+            a.push("--device".into());
+            a.push(d.into());
+        }
+        a
+    }
+
+    /// Returns a client for a server running `reference` with compatible
+    /// settings, starting (or restarting) `llama-server` when needed. A
+    /// server that crashed is started again here.
+    pub async fn ensure_server(
+        &self,
+        reference: &str,
+        gpu_layers: Option<u32>,
+        context: Option<u32>,
+    ) -> RuntimeResult<LlamaCppAdapter> {
+        let mut guard = self.server.lock().await;
+        if let Some(s) = guard.as_mut() {
+            if s.model == reference && s.settings.serves(gpu_layers, context) {
+                if s.alive() {
+                    return Ok(s.api.clone());
+                }
+                tracing::warn!(model = %reference, "llama-server exited; restarting");
+            }
+        }
+        let keep = guard
+            .as_ref()
+            .filter(|s| s.model == reference)
+            .map(|s| s.settings);
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill().await;
+        }
+        let settings = LaunchSettings {
+            gpu_layers: gpu_layers.or(keep.and_then(|k| k.gpu_layers)),
+            context: context
+                .or(keep.map(|k| k.context))
+                .unwrap_or(DEFAULT_CONTEXT),
+        };
+        let server = self.spawn(reference, settings).await?;
+        let api = server.api.clone();
+        *guard = Some(server);
+        Ok(api)
+    }
+
+    async fn spawn(&self, reference: &str, settings: LaunchSettings) -> RuntimeResult<Server> {
+        let bin = self.binary().ok_or(RuntimeError::NotInstalled)?;
+        let (dir, man) = self
+            .manifest(reference)
+            .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
+        let port = free_port()?;
+        let key = uuid::Uuid::new_v4().simple().to_string();
+        let hint = self.gpu_hint.lock().ok().and_then(|g| g.clone());
+        let devices = self.list_devices(&bin).await;
+        let device = pick_device(&devices, hint.as_deref());
+        let args = Self::server_args(
+            reference,
+            &dir.join(&man.file),
+            man.mmproj.as_ref().map(|m| dir.join(m)).as_deref(),
+            port,
+            &key,
+            settings,
+            device.as_deref(),
+        );
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        hidden(&mut cmd, &bin);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RuntimeError::StartFailed(e.to_string()))?;
+        // Keep the end of the log in memory for error messages only.
+        if let Ok(mut t) = self.stderr_tail.lock() {
+            t.clear();
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let tail = self.stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = tokio::io::BufReader::new(stderr).lines();
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if let Ok(mut t) = tail.lock() {
+                        if t.len() == STDERR_LINES {
+                            t.pop_front();
+                        }
+                        t.push_back(l);
+                    }
+                }
+            });
+        }
+        tracing::info!(model = %reference, port, ?settings, device = ?device, "starting llama-server");
+        let api = LlamaCppAdapter::new(format!("http://127.0.0.1:{port}")).with_api_key(key);
+        let mut server = Server {
+            child,
+            model: reference.to_string(),
+            settings,
+            api,
+            weights: man.size,
+            started: Instant::now(),
+        };
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            if !server.alive() {
+                return Err(RuntimeError::StartFailed(self.failure_reason()));
+            }
+            if server.api.is_ready().await {
+                tracing::info!(
+                    model = %reference,
+                    secs = server.started.elapsed().as_secs_f32(),
+                    "llama-server ready"
+                );
+                return Ok(server);
+            }
+            if Instant::now() > deadline {
+                let _ = server.child.kill().await;
+                return Err(RuntimeError::StartFailed(
+                    "o modelo não terminou de carregar em 5 minutos".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Short reason from the server log (out of memory, bad file, …).
+    fn failure_reason(&self) -> String {
+        let tail: Vec<String> = self
+            .stderr_tail
+            .lock()
+            .map(|t| t.iter().cloned().collect())
+            .unwrap_or_default();
+        let important = tail
+            .iter()
+            .rev()
+            .find(|l| {
+                let l = l.to_ascii_lowercase();
+                l.contains("error") || l.contains("failed") || l.contains("out of memory")
+            })
+            .or(tail.last())
+            .cloned()
+            .unwrap_or_else(|| "o llama-server encerrou ao iniciar".into());
+        if important.to_ascii_lowercase().contains("memory") {
+            format!("out of memory: {important}")
+        } else {
+            important
+        }
+    }
+
+    /// Stops the server (frees all GPU memory it held).
+    pub async fn stop_server(&self) {
+        if let Some(mut s) = self.server.lock().await.take() {
+            let _ = s.child.kill().await;
+            tracing::info!(model = %s.model, "stopped llama-server");
+        }
+    }
+
+    /// Process id of the running server (diagnostics and tests).
+    pub async fn server_pid(&self) -> Option<u32> {
+        let mut g = self.server.lock().await;
+        let s = g.as_mut()?;
+        if s.alive() {
+            s.child.id()
+        } else {
+            None
+        }
+    }
+
+    /// Model the server is running, if it is alive.
+    pub async fn active_model(&self) -> Option<(String, LaunchSettings)> {
+        let mut g = self.server.lock().await;
+        let s = g.as_mut()?;
+        s.alive().then(|| (s.model.clone(), s.settings))
+    }
+
+    /// Runs `f` against the server, restarting it once if it was found
+    /// dead before the request reached it.
+    async fn with_server<T, F, Fut>(
+        &self,
+        model: &str,
+        gpu_layers: Option<u32>,
+        context: Option<u32>,
+        f: F,
+    ) -> RuntimeResult<T>
+    where
+        F: Fn(LlamaCppAdapter) -> Fut,
+        Fut: std::future::Future<Output = RuntimeResult<T>>,
+    {
+        let api = self.ensure_server(model, gpu_layers, context).await?;
+        match f(api).await {
+            Err(RuntimeError::NotRunning) => {
+                tracing::warn!(%model, "llama-server unreachable; restarting once");
+                let api = self.ensure_server(model, gpu_layers, context).await?;
+                f(api).await
+            }
+            other => other,
+        }
+    }
+}
+
+fn server_name() -> &'static str {
+    if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    }
+}
+
+/// Configures a command to run without a console window, from the binary's
+/// directory (where its shared libraries are).
+fn hidden(cmd: &mut tokio::process::Command, bin: &Path) {
+    let dir = bin.parent().unwrap_or(Path::new("."));
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
+    cmd.env("LD_LIBRARY_PATH", dir);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn free_port() -> RuntimeResult<u16> {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| RuntimeError::StartFailed(format!("sem porta livre: {e}")))?;
+    l.local_addr()
+        .map(|a| a.port())
+        .map_err(|e| RuntimeError::StartFailed(e.to_string()))
+}
+
+/// Finds `name` under `dir`, at most `depth` levels down.
+fn find_file(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if depth == 0 {
+        return None;
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .find_map(|e| find_file(&e.path(), name, depth - 1))
+}
+
+/// Parses `--list-devices` lines like
+/// `  Vulkan0: NVIDIA GeForce RTX 5090 Laptop GPU (24137 MiB, 23369 MiB free)`.
+pub fn parse_devices(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let (name, desc) = l.trim().split_once(": ")?;
+            let ok = !name.is_empty()
+                && !name.contains(' ')
+                && name.chars().last().is_some_and(|c| c.is_ascii_digit());
+            let desc = desc.split(" (").next().unwrap_or(desc).trim();
+            ok.then(|| (name.to_string(), desc.to_string()))
+        })
+        .collect()
+}
+
+/// With several GPUs, the one matching the profiled GPU, else the first
+/// that is not an integrated Intel/AMD adapter. `None` with one device (or
+/// none), so llama.cpp keeps its default.
+pub fn pick_device(devices: &[(String, String)], gpu_name: Option<&str>) -> Option<String> {
+    if devices.len() < 2 {
+        return None;
+    }
+    if let Some(name) = gpu_name.map(str::to_ascii_lowercase) {
+        if let Some((n, _)) = devices.iter().find(|(_, d)| {
+            let d = d.to_ascii_lowercase();
+            d.contains(&name) || name.contains(&d)
+        }) {
+            return Some(n.clone());
+        }
+    }
+    let integrated = |d: &str| {
+        let d = d.to_ascii_lowercase();
+        d == "intel(r) graphics"
+            || d.contains("uhd")
+            || d.contains("iris")
+            || d.contains("radeon(tm) graphics")
+    };
+    devices
+        .iter()
+        .find(|(_, d)| !integrated(d))
+        .map(|(n, _)| n.clone())
+}
+
+#[async_trait]
+impl RuntimeAdapter for LlamaEngine {
+    fn kind(&self) -> RuntimeKind {
+        RuntimeKind::LlamaCpp
+    }
+
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            can_pull: true,
+            can_delete: true,
+            can_stream_chat: true,
+            can_report_memory: true,
+            can_unload: true,
+        }
+    }
+
+    async fn detect(&self) -> RuntimeStatus {
+        let endpoint = {
+            let g = self.server.lock().await;
+            g.as_ref().map(|s| s.api.endpoint().to_string())
+        };
+        RuntimeStatus {
+            kind: RuntimeKind::LlamaCpp,
+            installed: self.runtime_installed(),
+            running: self.active_model().await.is_some(),
+            version: self
+                .runtime_installed()
+                .then(|| match self.installed_package() {
+                    Some(p) => format!("{LLAMA_CPP_TAG} ({})", p.backend.label()),
+                    None => LLAMA_CPP_TAG.to_string(),
+                }),
+            executable: self.binary().map(|p| p.display().to_string()),
+            endpoint: endpoint.unwrap_or_else(|| "http://127.0.0.1".into()),
+            managed: true,
+        }
+    }
+
+    fn install_url(&self) -> &'static str {
+        "https://github.com/ggml-org/llama.cpp/releases"
+    }
+
+    /// The server starts with the first message (it needs a model); this
+    /// only checks that the engine is installed.
+    async fn start(&self) -> RuntimeResult<()> {
+        if self.runtime_installed() {
+            Ok(())
+        } else {
+            Err(RuntimeError::NotInstalled)
+        }
+    }
+
+    async fn stop(&self) -> RuntimeResult<()> {
+        self.stop_server().await;
+        Ok(())
+    }
+
+    /// True when the engine can serve: installed models are started on
+    /// demand, so "healthy" means "installed".
+    async fn health_check(&self) -> bool {
+        self.runtime_installed()
+    }
+
+    async fn list_models(&self) -> RuntimeResult<Vec<InstalledModel>> {
+        Ok(self
+            .installed()
+            .into_iter()
+            .map(|m| InstalledModel {
+                name: m.reference,
+                size: m.size,
+                digest: None,
+                family: m.family,
+                parameter_size: None,
+                quantization: m.quantization,
+                modified_at: None,
+            })
+            .collect())
+    }
+
+    async fn loaded_models(&self) -> RuntimeResult<Vec<LoadedModel>> {
+        let (model, settings, weights) = {
+            let mut g = self.server.lock().await;
+            match g.as_mut() {
+                Some(s) => {
+                    if !s.alive() {
+                        return Ok(Vec::new());
+                    }
+                    (s.model.clone(), s.settings, s.weights)
+                }
+                None => return Ok(Vec::new()),
+            }
+        };
+        let info = self.gguf_info(&model).ok();
+        let kv = info
+            .as_ref()
+            .and_then(|i| i.kv_bytes_per_token)
+            .unwrap_or(0)
+            * u64::from(settings.context);
+        let size = weights + kv;
+        let on_cpu = self
+            .installed_package()
+            .is_some_and(|p| p.backend == crate::release::LlamaBackend::Cpu);
+        let layers = info.as_ref().and_then(GgufInfo::offloadable_layers);
+        let size_vram = match (on_cpu, settings.gpu_layers, layers) {
+            (true, _, _) => 0,
+            (false, Some(n), Some(total)) if total > 0 => {
+                size / u64::from(total) * u64::from(n.min(total))
+            }
+            // llama.cpp fits what the GPU holds; BURO only lets that happen
+            // for models that fit (see the desktop memory connector).
+            _ => size,
+        };
+        Ok(vec![LoadedModel {
+            name: model,
+            size,
+            size_vram,
+            expires_at: None,
+        }])
+    }
+
+    /// Downloads the model's files. The `llama-server` build is installed
+    /// separately ([`LlamaEngine::install_runtime`]) because choosing it
+    /// needs the hardware profile.
+    async fn pull_model(
+        &self,
+        model: &str,
+        on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<()> {
+        self.install_model(model, on_progress, &cancel).await
+    }
+
+    async fn delete_model(&self, model: &str) -> RuntimeResult<()> {
+        if self.active_model().await.is_some_and(|(m, _)| m == model) {
+            self.stop_server().await;
+        }
+        let dir = self.model_dir(model)?;
+        if !dir.exists() {
+            return Err(RuntimeError::ModelNotFound(model.to_string()));
+        }
+        std::fs::remove_dir_all(&dir).map_err(err)?;
+        if let Ok(mut c) = self.info.lock() {
+            c.remove(model);
+        }
+        Ok(())
+    }
+
+    async fn load_model(&self, model: &str) -> RuntimeResult<()> {
+        self.ensure_server(model, None, None).await.map(|_| ())
+    }
+
+    async fn load_model_with(
+        &self,
+        model: &str,
+        num_gpu: Option<u32>,
+        num_ctx: Option<u32>,
+    ) -> RuntimeResult<()> {
+        self.ensure_server(model, num_gpu, num_ctx)
+            .await
+            .map(|_| ())
+    }
+
+    async fn layer_count(&self, model: &str) -> RuntimeResult<Option<u32>> {
+        Ok(self.gguf_info(model)?.offloadable_layers())
+    }
+
+    async fn kv_bytes_per_token(&self, model: &str) -> RuntimeResult<Option<u64>> {
+        Ok(self.gguf_info(model)?.kv_bytes_per_token)
+    }
+
+    async fn unload_model(&self, model: &str) -> RuntimeResult<()> {
+        if self.active_model().await.is_some_and(|(m, _)| m == model) {
+            self.stop_server().await;
+        }
+        Ok(())
+    }
+
+    async fn chat_stream(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ChatOutcome> {
+        let (model, gpu, ctx) = (request.model.clone(), request.num_gpu, request.num_ctx);
+        self.with_server(&model, gpu, ctx, |api| {
+            let (request, cancel) = (request.clone(), cancel.clone());
+            async move { api.stream_chat(request, on_delta, cancel).await }
+        })
+        .await
+    }
+
+    async fn chat_tools(
+        &self,
+        request: ToolChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        let (model, gpu, ctx) = (request.model.clone(), request.num_gpu, request.num_ctx);
+        self.with_server(&model, gpu, ctx, |api| {
+            let (request, cancel) = (request.clone(), cancel.clone());
+            async move { api.stream_tools(request, on_delta, cancel).await }
+        })
+        .await
+    }
+
+    async fn model_capabilities(&self, model: &str) -> RuntimeResult<Vec<String>> {
+        let (_, m) = self
+            .manifest(model)
+            .ok_or_else(|| RuntimeError::ModelNotFound(model.to_string()))?;
+        let mut caps = vec!["completion".to_string(), "tools".to_string()];
+        if m.mmproj.is_some() {
+            caps.push("vision".into());
+        }
+        Ok(caps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references() {
+        assert_eq!(
+            parse_ref("llamacpp:qwen3-8b/q4_k_m"),
+            Some(("qwen3-8b", "q4_k_m"))
+        );
+        assert_eq!(parse_ref("llamacpp:../x/q4"), None);
+        assert_eq!(parse_ref("qwen3:8b"), None);
+        assert_eq!(parse_ref("llamacpp:x"), None);
+    }
+
+    #[test]
+    fn server_is_local_with_key_and_one_slot() {
+        let a = LlamaEngine::server_args(
+            "llamacpp:x/q4",
+            Path::new("m.gguf"),
+            Some(Path::new("mm.gguf")),
+            5000,
+            "k",
+            LaunchSettings {
+                gpu_layers: Some(20),
+                context: 8192,
+            },
+            Some("Vulkan0"),
+        );
+        let joined = a.join(" ");
+        assert!(joined.contains("--host 127.0.0.1 --port 5000"));
+        assert!(joined.contains("--api-key k"));
+        assert!(joined.contains("-c 8192 -np 1"));
+        assert!(joined.contains("--mmproj mm.gguf"));
+        assert!(joined.contains("-ngl 20"));
+        assert!(joined.contains("--device Vulkan0"));
+        let auto = LlamaEngine::server_args(
+            "llamacpp:x/q4",
+            Path::new("m.gguf"),
+            None,
+            5000,
+            "k",
+            LaunchSettings {
+                gpu_layers: None,
+                context: 4096,
+            },
+            None,
+        );
+        assert!(!auto
+            .iter()
+            .any(|x| x == "-ngl" || x == "--mmproj" || x == "--device"));
+    }
+
+    #[test]
+    fn settings_reuse() {
+        let s = LaunchSettings {
+            gpu_layers: Some(10),
+            context: 8192,
+        };
+        assert!(s.serves(None, None));
+        assert!(s.serves(Some(10), Some(8192)));
+        assert!(!s.serves(Some(11), None));
+        assert!(!s.serves(None, Some(4096)));
+    }
+
+    #[test]
+    fn devices_skip_the_integrated_gpu() {
+        let out = "ggml_vulkan: Found 2 Vulkan devices:\nAvailable devices:\n  Vulkan0: NVIDIA GeForce RTX 5090 Laptop GPU (24137 MiB, 23369 MiB free)\n  Vulkan1: Intel(R) Graphics (37047 MiB, 37047 MiB free)\n";
+        let d = parse_devices(out);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[1], ("Vulkan1".into(), "Intel(R) Graphics".into()));
+        assert_eq!(pick_device(&d, None).as_deref(), Some("Vulkan0"));
+        assert_eq!(
+            pick_device(&d, Some("NVIDIA GeForce RTX 5090 Laptop GPU")).as_deref(),
+            Some("Vulkan0")
+        );
+        assert_eq!(pick_device(&d[..1], None), None);
+    }
+}

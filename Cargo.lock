@@ -534,6 +534,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "buro-llama"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "buro-core",
+ "buro-hardware",
+ "buro-model-manager",
+ "buro-model-registry",
+ "buro-runtime",
+ "chrono",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "wiremock",
+ "zip",
+]
+
+[[package]]
 name = "buro-model-manager"
 version = "0.2.0"
 dependencies = [

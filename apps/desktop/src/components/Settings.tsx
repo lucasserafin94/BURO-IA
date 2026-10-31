@@ -374,14 +374,21 @@ function Advanced({ settings }: { settings: AppSettings }) {
       {runtimes.data?.map((r) => (
         <div key={r.kind} className="installed-row">
           <div>
-            <div className="model-name">{r.kind === 'ollama' ? 'Ollama' : 'llama.cpp (llama-server)'}</div>
+            <div className="model-name">{r.kind === 'ollama' ? 'Ollama' : 'Motor do BURO (llama.cpp)'}</div>
             <div className="model-desc">
-              {r.running
-                ? `Em execução${r.version ? ` · v${r.version}` : ''}`
-                : r.installed
-                  ? 'Instalado, parado'
-                  : 'Não encontrado'}{' '}
-              · {r.endpoint}
+              {r.kind === 'llamaCpp'
+                ? r.running
+                  ? `Em execução · ${r.version ?? ''} · ${r.endpoint}`
+                  : r.installed
+                    ? `Instalado · ${r.version ?? ''} · inicia com a primeira mensagem`
+                    : 'Instalado junto com o primeiro modelo, quando o Ollama não estiver presente'
+                : `${
+                    r.running
+                      ? `Em execução${r.version ? ` · v${r.version}` : ''}`
+                      : r.installed
+                        ? 'Instalado, parado'
+                        : 'Não encontrado'
+                  } · ${r.endpoint}`}
             </div>
           </div>
           {r.kind === 'ollama' && !r.running && r.installed && (
@@ -389,7 +396,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
               Iniciar
             </button>
           )}
-          {!r.installed && (
+          {r.kind === 'ollama' && !r.installed && (
             <button type="button" className="ghost-btn small" onClick={() => void api.openRuntimeDownload(r.kind)}>
               Baixar
             </button>

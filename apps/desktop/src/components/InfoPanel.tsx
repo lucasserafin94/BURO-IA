@@ -84,6 +84,9 @@ function Environment() {
     },
   });
   const ollama = runtimes.data?.find((r) => r.kind === 'ollama');
+  const llama = runtimes.data?.find((r) => r.kind === 'llamaCpp');
+  // Ollama when present; otherwise BURO's own engine.
+  const ownEngine = !ollama?.installed && !!llama;
   const gpu = hw.data?.profile.gpus.find((g) => !g.integrated) ?? hw.data?.profile.gpus[0];
 
   return (
@@ -101,14 +104,20 @@ function Environment() {
         icon="bolt"
         label="Motor"
         value={
-          ollama?.running
-            ? `Ollama ${ollama.version ?? ''}`.trim()
-            : ollama?.installed
-              ? 'Ollama parado'
-              : 'Não instalado'
+          ownEngine
+            ? llama?.installed
+              ? `BURO · llama.cpp${llama.running ? '' : ' (inicia ao conversar)'}`
+              : 'Instalado com o 1º modelo'
+            : ollama?.running
+              ? `Ollama ${ollama.version ?? ''}`.trim()
+              : ollama?.installed
+                ? 'Ollama parado'
+                : 'Não instalado'
         }
         action={
-          ollama && !ollama.running ? (
+          ownEngine ? (
+            <span className={`ip-dot${llama?.running ? ' on' : ''}`} aria-hidden="true" />
+          ) : ollama && !ollama.running ? (
             ollama.installed ? (
               <button type="button" className="ip-link" onClick={() => start.mutate()} disabled={start.isPending}>
                 {start.isPending ? 'Iniciando…' : 'Iniciar'}

@@ -124,8 +124,8 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
             {ollama && !ollama.installed && (
               <div className="runtime-card">
                 <p>
-                  O BURO usa o <strong>Ollama</strong>, um motor gratuito e de código aberto, para rodar modelos no seu
-                  computador. Instale uma vez — depois o BURO cuida de tudo.
+                  O BURO tem um <strong>motor de IA próprio</strong> (llama.cpp), instalado junto com o primeiro modelo
+                  — não precisa instalar mais nada. Se você prefere o <strong>Ollama</strong>, ele também funciona.
                 </p>
                 {installRuntime.isPending && installProgress ? (
                   <div className="install-progress">
@@ -138,17 +138,16 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
                   </div>
                 ) : (
                   <div className="onb-actions">
+                    <button type="button" className="primary-btn" onClick={() => setStep('model')}>
+                      Usar o motor do BURO
+                    </button>
                     {IS_WINDOWS && (
-                      <button type="button" className="primary-btn" onClick={() => installRuntime.mutate()}>
+                      <button type="button" className="ghost-btn" onClick={() => installRuntime.mutate()}>
                         Instalar o Ollama
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className={IS_WINDOWS ? 'ghost-btn' : 'primary-btn'}
-                      onClick={() => void api.openRuntimeDownload('ollama')}
-                    >
-                      {IS_WINDOWS ? 'Baixar pelo site' : 'Baixar o Ollama'}
+                    <button type="button" className="ghost-btn" onClick={() => void api.openRuntimeDownload('ollama')}>
+                      {IS_WINDOWS ? 'Ollama pelo site' : 'Baixar o Ollama'}
                     </button>
                     <button type="button" className="ghost-btn" onClick={() => void runtimes.refetch()}>
                       Já instalei — verificar

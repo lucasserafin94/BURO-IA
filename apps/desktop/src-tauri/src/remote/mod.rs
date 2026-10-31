@@ -12,6 +12,7 @@ mod audio;
 pub mod bus;
 mod calls;
 mod host;
+mod push;
 
 use crate::commands::chat::ChatEvent;
 use crate::error::{CmdResult, CommandError};
@@ -46,6 +47,8 @@ pub struct PairedDevice {
     pub paired_at: String,
     /// Scopes the person turned off for this phone (see `RemoteScope`).
     pub denied_scopes: Vec<String>,
+    /// Expo push token, when the phone turned notifications on.
+    pub push_token: Option<String>,
 }
 
 /// Non-secret state (the host keys are in the credential store).
@@ -102,6 +105,7 @@ pub struct RemoteRuntime {
     turns: Mutex<IdempotencyCache<String>>,
     /// Files being received from phones, by `peer/upload_id`.
     uploads: Mutex<HashMap<String, host::Upload>>,
+    push: Mutex<push::PushState>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -123,6 +127,7 @@ impl RemoteRuntime {
             approvals: Mutex::new(HashMap::new()),
             turns: Mutex::new(IdempotencyCache::new(512)),
             uploads: Mutex::new(HashMap::new()),
+            push: Mutex::new(push::PushState::default()),
         }
     }
 
@@ -215,6 +220,7 @@ async fn bus_task(app: AppHandle, mut rx: mpsc::UnboundedReceiver<(String, ChatE
                     continue;
                 }
             };
+            push::maybe_notify(&app, &cid, &m);
             rt.send(HostCmd::Broadcast {
                 conversation_id: cid.clone(),
                 seq,

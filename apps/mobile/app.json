@@ -58,6 +58,12 @@
           "photosPermission": "O BURO acessa as fotos que você escolher para enviar ao seu computador.",
           "cameraPermission": "O BURO usa a câmera para fotos que você enviar ao seu computador."
         }
+      ],
+      [
+        "expo-notifications",
+        {
+          "color": "#d9921f"
+        }
       ]
     ]
   }

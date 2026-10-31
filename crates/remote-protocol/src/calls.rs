@@ -47,6 +47,8 @@ impl RemoteScope {
 pub enum RemoteMethod {
     // Read-only, always allowed for a paired phone.
     GetPermissions,
+    /// Expo push token of this phone (`null` turns notifications off).
+    SetPushToken,
     GetAppInfo,
     GetHardwareProfile,
     GetRuntimeStatus,
@@ -90,7 +92,7 @@ impl RemoteMethod {
     pub fn scope(self) -> Option<RemoteScope> {
         use RemoteMethod::*;
         Some(match self {
-            GetPermissions | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
+            GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
             | TranscribeUpload | GetSpeechStatus => return None,
             GetSettings | UpdateSettings | ListAuditLog => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload

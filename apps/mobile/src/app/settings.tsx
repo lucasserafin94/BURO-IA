@@ -4,6 +4,7 @@ import type { AppSettings, InstalledModelView, InternetAccess } from '@buro/shar
 import { useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
 import { Btn, Label, Row, Section, Segmented, Status, Toggle, useAction, useCallData } from '../components/ui';
+import { PushToggle } from '../components/PushToggle';
 
 const SCOPES: Record<string, string> = {
   settings: 'Configurações',
@@ -153,6 +154,8 @@ export default function Settings() {
           </Section>
         </>
       ) : null}
+
+      <PushToggle />
 
       <Section title="O que este celular pode fazer">
         {(perms.data?.scopes ?? []).map((p, i, all) => (

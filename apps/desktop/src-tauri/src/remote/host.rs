@@ -483,6 +483,7 @@ impl Worker {
                         noise_key,
                         paired_at: chrono::Utc::now().to_rfc3339(),
                         denied_scopes: Vec::new(),
+                        push_token: None,
                     })
                 } else {
                     Decision::Deny

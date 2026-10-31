@@ -128,6 +128,21 @@ pub async fn call(
                 .map(|sc| json!({ "scope": sc.as_str(), "allowed": allowed(&device, *sc) }))
                 .collect::<Vec<_>>(),
         })),
+        M::SetPushToken => {
+            let token: Option<String> = arg(args, "token")?;
+            if token
+                .as_deref()
+                .is_some_and(|t| !super::push::valid_token(t))
+            {
+                return Err(err("invalid", "Token de notificação inválido."));
+            }
+            let mut cfg = config(&state)?;
+            if let Some(d) = cfg.devices.iter_mut().find(|d| d.device_id == peer) {
+                d.push_token = token.clone();
+            }
+            super::save_config(&state, &cfg)?;
+            Ok(json!({ "enabled": token.is_some() }))
+        }
         M::GetAppInfo => to_value(system::get_app_info(s())),
         M::GetHardwareProfile => to_value(system::get_hardware_profile(s(), false).await),
         M::GetRuntimeStatus => to_value(system::get_runtime_status(s()).await),
@@ -239,6 +254,7 @@ pub async fn call(
     let read_only = matches!(
         method,
         M::GetPermissions
+            | M::SetPushToken
             | M::GetAppInfo
             | M::GetHardwareProfile
             | M::GetRuntimeStatus

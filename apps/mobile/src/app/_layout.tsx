@@ -1,7 +1,9 @@
 import '../lib/polyfills';
 import { useEffect } from 'react';
-import { AppState } from 'react-native';
-import { Stack } from 'expo-router';
+import { AppState, Platform } from 'react-native';
+import { Stack, router } from 'expo-router';
+import * as Notifications from 'expo-notifications';
+import { syncPush } from '../components/PushToggle';
 import { StatusBar } from 'expo-status-bar';
 import { useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
@@ -13,6 +15,21 @@ export default function RootLayout() {
   useEffect(() => {
     void init();
   }, [init]);
+  // Push tokens can change: refresh it on the computer at each connection.
+  const connected = useRemote((s) => s.connection.kind === 'connected');
+  const call = useRemote((s) => s.call);
+  useEffect(() => {
+    if (connected) void syncPush(call).catch(() => undefined);
+  }, [connected, call]);
+  // Tapping a notification opens its conversation.
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    const sub = Notifications.addNotificationResponseReceivedListener((r) => {
+      const id = (r.notification.request.content.data as { conversationId?: string } | null)?.conversationId;
+      if (id) router.push({ pathname: '/chat/[id]', params: { id } });
+    });
+    return () => sub.remove();
+  }, []);
   useEffect(() => {
     const sub = AppState.addEventListener('change', (st) => {
       if (st === 'active') wake();

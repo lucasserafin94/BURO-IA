@@ -22,6 +22,7 @@ export const RemoteScope = z.enum(['conversations', 'settings', 'models', 'tasks
 /** Mirrors Rust `RemoteMethod`: the closed list of app functions a phone may call. */
 export const RemoteMethod = z.enum([
   'getPermissions',
+  'setPushToken',
   'getAppInfo',
   'getHardwareProfile',
   'getRuntimeStatus',

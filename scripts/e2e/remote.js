@@ -107,7 +107,10 @@ async function ensureModel(app) {
     const connected = await p1.waitState('connected');
     check(!!connected.host?.hostName, `phone connected to "${connected.host?.hostName}"`);
     st = await app.invoke('remote_status');
-    check(st.devices.length === 1 && st.devices[0].online, 'computer lists the phone as online');
+    check(
+      st.devices.some((d) => d.deviceId === p1.identity.id && d.online),
+      'computer lists the phone as online',
+    );
 
     step('chat "olá" from the phone');
     const t0 = Date.now();
@@ -198,6 +201,61 @@ async function ensureModel(app) {
     const desktop = path.join(process.env.USERPROFILE, 'Desktop', 'BURO-teste-remoto');
     check(!fs.existsSync(desktop), 'nothing was created on the PC');
     void ag;
+
+    step('reminder fired by the scheduler reaches the phone');
+    p1.client.send({
+      type: 'TurnRequest',
+      payload: {
+        clientTurnId: `ct-${Date.now()}`,
+        conversationId: cid,
+        text: 'daqui a 1 minuto me lembre de beber água',
+        attachments: [],
+      },
+    });
+    const created = await p1.waitEvent((e) => e.type === 'TurnCompleted' && e.conversationId === cid, 60000);
+    console.log(`     ${created.payload.message.content.slice(0, 120)}`);
+    const fired = await p1
+      .waitEvent((e) => e.type === 'TurnCompleted' && /Lembrete/.test(e.payload.message.content), 150000)
+      .catch(() => null);
+    check(!!fired, `reminder arrived: ${fired?.payload.message.content.slice(0, 80)}`);
+
+    if (fs.existsSync(path.join(dataDir, 'image', 'models', 'z-image-turbo'))) {
+      step('generated image travels to the phone');
+      p1.client.send({
+        type: 'TurnRequest',
+        payload: {
+          clientTurnId: `ct-${Date.now()}`,
+          conversationId: cid,
+          text: 'crie uma imagem de um gato astronauta',
+          attachments: [],
+        },
+      });
+      const asset = await p1
+        .waitEvent((e) => e.type === 'AssetCreated' || e.type === 'TurnFailed', 10 * 60 * 1000)
+        .catch(() => null);
+      if (check(asset?.type === 'AssetCreated', `AssetCreated ${asset?.payload.name} (${asset?.payload.size} bytes)`)) {
+        const parts = [];
+        let offset = 0;
+        for (;;) {
+          p1.client.send({ type: 'GetAsset', payload: { assetId: asset.payload.assetId, offset, length: 256 * 1024 } });
+          const c = await p1.waitEvent((e) => e.type === 'AssetChunk' || e.type === 'Error');
+          if (c.type !== 'AssetChunk') throw new Error(c.payload.message);
+          const b = Buffer.from(c.payload.data, 'base64');
+          parts.push(b);
+          offset += b.length;
+          if (c.payload.last) break;
+        }
+        const img = Buffer.concat(parts);
+        const png = img.subarray(1, 4).toString() === 'PNG';
+        check(
+          img.length === asset.payload.size && png,
+          `image downloaded in ${parts.length} chunks, ${img.length} bytes, PNG`,
+        );
+        fs.writeFileSync(path.join(ROOT, 'remote-image.png'), img);
+      }
+    } else {
+      console.log('(skipped image: no image model in the test data folder)');
+    }
 
     step('reconnect as a paired phone and resume');
     p1.client.close();

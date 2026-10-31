@@ -13,17 +13,21 @@ const RISK: Record<Approval['risk'], string> = {
   PRIVILEGED: 'Administrador',
 };
 
-/** Face ID / fingerprint before risky approvals. */
-async function verifyUser(): Promise<boolean> {
-  if (Platform.OS === 'web') return false;
+const BIOMETRY = Platform.OS === 'ios' ? 'Face ID' : 'biometria';
+
+/** Face ID / fingerprint before risky approvals; the reason when it can't. */
+async function verifyUser(): Promise<string | null> {
+  if (Platform.OS === 'web') return `Esta ação exige ${BIOMETRY}; autorize no celular ou no computador.`;
   const has = await LocalAuthentication.hasHardwareAsync();
   const enrolled = has && (await LocalAuthentication.isEnrolledAsync());
-  if (!enrolled) return false;
+  if (!enrolled) {
+    return 'Este celular não tem biometria nem bloqueio de tela configurado. Configure no Android/iOS ou autorize no computador.';
+  }
   const r = await LocalAuthentication.authenticateAsync({
     promptMessage: 'Confirme para autorizar a ação no computador',
     disableDeviceFallback: false,
   });
-  return r.success;
+  return r.success ? null : 'Não foi possível confirmar sua identidade.';
 }
 
 export function ApprovalCard({
@@ -42,15 +46,12 @@ export function ApprovalCard({
     setErr(null);
     let verified = false;
     if (risky) {
-      verified = await verifyUser();
-      if (!verified) {
-        setErr(
-          Platform.OS === 'web'
-            ? 'Esta ação exige Face ID/biometria; autorize no celular ou no computador.'
-            : 'Não foi possível confirmar sua identidade.',
-        );
+      const problem = await verifyUser();
+      if (problem) {
+        setErr(problem);
         return;
       }
+      verified = true;
     }
     if (!onAnswer(true, verified)) setErr('Sem conexão com o computador.');
   };
@@ -64,7 +65,7 @@ export function ApprovalCard({
       </Text>
       <Text style={{ color: risky ? t.danger : t.textFaint, fontSize: 12 }}>
         {RISK[approval.risk]}
-        {risky ? ' · pede Face ID' : ''}
+        {risky ? ` · pede ${BIOMETRY}` : ''}
       </Text>
       {open ? (
         <View style={styles.row}>

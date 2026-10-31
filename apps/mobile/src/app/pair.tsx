@@ -28,14 +28,13 @@ export default function Pair() {
   };
 
   useEffect(() => {
-    if (d && !started) {
+    // Every new link starts over, also after a failed attempt.
+    if (d) {
       const fromUrl = `buro://pair?d=${d}`;
       setLink(fromUrl);
       void start(fromUrl);
     }
-    // Only when the app is opened by a pairing link.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [d]);
+  }, [d]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onScan = (r: BarcodeScanningResult) => {
     if (isPairingLink(r.data)) void start(r.data);

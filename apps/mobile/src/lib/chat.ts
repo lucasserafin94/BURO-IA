@@ -101,6 +101,9 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
           ...s,
           busy: true,
           error: undefined,
+          // Steps and cards belong to the turn on screen.
+          steps: [],
+          approvals: s.approvals.filter((x) => x.status === 'pending'),
           outgoing: s.outgoing.filter((o) => o.text.trim() !== user.content.trim()),
           messages: upsert(upsert(s.messages, user), {
             id: env.payload.assistantMessageId,

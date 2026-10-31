@@ -97,3 +97,18 @@ describe('markdown', () => {
     expect(b[4]).toMatchObject({ text: 'code()' });
   });
 });
+
+describe('turns', () => {
+  it('a new turn starts with no old steps or answered cards', () => {
+    let s = emptyConversation();
+    s = applyEvent(s, ev(1, { type: 'ToolStarted', payload: { stepId: 's', tool: 'terminal', summary: 'x' } })).state;
+    s = applyEvent(
+      s,
+      ev(2, {
+        type: 'TurnStarted',
+        payload: { userMessage: msg('u2', 'user', 'outra'), assistantMessageId: 'a2', worker: 'Qwen' },
+      }),
+    ).state;
+    expect(s.steps).toEqual([]);
+  });
+});

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Stack, router, useLocalSearchParams } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type { ChatMessage } from '@buro/protocol';
 import { emptyConversation, visibleText, type Approval, type ToolStep } from '../../lib/chat';
 import { useRemote } from '../../lib/remote';
@@ -27,6 +28,7 @@ export default function Chat() {
   const [text, setText] = useState('');
   const [pendingTurn, setPendingTurn] = useState<string | null>(null);
   const list = useRef<FlatList<Row>>(null);
+  const insets = useSafeAreaInsets();
   const lastTurnText = useRef('');
 
   useEffect(() => {
@@ -44,8 +46,12 @@ export default function Chat() {
     const out: Row[] = conv.messages
       .filter((m) => m.role !== 'assistant' || visibleText(m.content) || m.status !== 'complete' || conv.assets[m.id])
       .map((m) => ({ kind: 'message', key: m.id, message: m }));
-    if (conv.steps.length) out.push({ kind: 'steps', key: 'steps', steps: conv.steps.slice(-6) });
-    for (const a of conv.approvals) out.push({ kind: 'approval', key: `ap-${a.approvalId}`, approval: a });
+    // Agent steps and approval cards sit between the request and the answer.
+    const turn: Row[] = [];
+    if (conv.steps.length) turn.push({ kind: 'steps', key: 'steps', steps: conv.steps.slice(-6) });
+    for (const a of conv.approvals) turn.push({ kind: 'approval', key: `ap-${a.approvalId}`, approval: a });
+    const lastUser = out.map((r) => r.kind === 'message' && r.message.role === 'user').lastIndexOf(true);
+    out.splice(lastUser + 1, 0, ...turn);
     for (const o of conv.outgoing) out.push({ kind: 'outgoing', key: `out-${o.clientTurnId}`, text: o.text });
     if (isNew && pendingTurn) out.push({ kind: 'outgoing', key: 'new', text: lastTurnText.current });
     return out;
@@ -152,7 +158,12 @@ export default function Chat() {
       />
       {conv.error ? <Text style={[styles.err, { color: t.danger }]}>{conv.error}</Text> : null}
       {notice ? <Text style={[styles.err, { color: t.textSoft }]}>{notice}</Text> : null}
-      <View style={[styles.composer, { borderColor: t.border, backgroundColor: t.bgElev }]}>
+      <View
+        style={[
+          styles.composer,
+          { borderColor: t.border, backgroundColor: t.bgElev, paddingBottom: 8 + insets.bottom },
+        ]}
+      >
         <TextInput
           value={text}
           onChangeText={setText}

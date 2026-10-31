@@ -34,12 +34,17 @@
       "expo-video",
       [
         "expo-camera",
-        { "cameraPermission": "O BURO usa a câmera só para ler o QR code de pareamento do seu computador." }
+        {
+          "cameraPermission": "O BURO usa a câmera só para ler o QR code de pareamento do seu computador."
+        }
       ],
       [
         "expo-local-authentication",
-        { "faceIDPermission": "O BURO pede Face ID antes de autorizar ações arriscadas no seu computador." }
-      ]
+        {
+          "faceIDPermission": "O BURO pede Face ID antes de autorizar ações arriscadas no seu computador."
+        }
+      ],
+      "./plugins/with-short-native-paths"
     ]
   }
 }

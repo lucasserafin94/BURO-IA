@@ -382,6 +382,8 @@ export type ExportFormat = 'markdown' | 'json' | 'html';
 
 export interface ContextUsage {
   model: string | null;
+  /** Catalog name ("Qwen3 4B"), when known. */
+  modelName: string | null;
   runtime: RuntimeKind | null;
   contextWindow: number;
   modelMaxContext: number | null;

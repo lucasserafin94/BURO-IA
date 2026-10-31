@@ -418,6 +418,8 @@ pub fn resolve_model(
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
     pub model: Option<String>,
+    /// Catalog name of the model ("Qwen3 4B"), when known.
+    pub model_name: Option<String>,
     pub runtime: Option<RuntimeKind>,
     /// Window requested from the runtime (`num_ctx`).
     pub context_window: u32,
@@ -475,6 +477,14 @@ pub async fn get_context_usage(
         .find_map(|e| e.prompt_tokens);
     Ok(ContextUsage {
         model: chosen.as_ref().map(|c| c.model.name.clone()),
+        model_name: chosen.as_ref().and_then(|c| {
+            state
+                .registry
+                .read()
+                .ok()?
+                .match_install_ref(&c.model.name)
+                .map(|(m, _)| m.name.clone())
+        }),
         runtime: chosen.as_ref().map(|c| c.runtime),
         context_window: window,
         model_max_context: model_max,

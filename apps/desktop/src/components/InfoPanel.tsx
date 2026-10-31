@@ -100,7 +100,7 @@ function Environment() {
       <Row
         icon="sidebar"
         label="Modelo"
-        value={usage.data?.model ?? 'nenhum instalado'}
+        value={usage.data?.modelName ?? usage.data?.model ?? 'nenhum instalado'}
         action={<span className="ip-sub">{modelOverride ? 'manual' : 'auto'}</span>}
       />
       <Row

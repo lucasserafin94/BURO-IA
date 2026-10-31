@@ -159,17 +159,17 @@ export function Sidebar() {
         )}
       </nav>
       <div className="sidebar-foot">
-        <button type="button" className="foot-btn" onClick={() => openSettings('tasks')}>
+        <button type="button" className="foot-btn" title="Tarefas" onClick={() => openSettings('tasks')}>
           <Icon name="bolt" size={16} />
-          Tarefas
+          <span className="foot-label">Tarefas</span>
         </button>
-        <button type="button" className="foot-btn" onClick={() => openSettings('skills')}>
+        <button type="button" className="foot-btn" title="Skills" onClick={() => openSettings('skills')}>
           <Icon name="chip" size={16} />
-          Skills
+          <span className="foot-label">Skills</span>
         </button>
-        <button type="button" className="foot-btn" onClick={() => openSettings('general')}>
+        <button type="button" className="foot-btn" title="Configurações" onClick={() => openSettings('general')}>
           <Icon name="settings" size={16} />
-          Configurações
+          <span className="foot-label">Configurações</span>
         </button>
         <span className="badge local" title="Tudo roda neste computador">
           <Icon name="lock" size={12} /> LOCAL

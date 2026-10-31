@@ -13,7 +13,8 @@ describe('contextSegments', () => {
   it('splits the window into proportional segments that add up to 100%', () => {
     const segs = contextSegments({
       model: 'qwen3:8b',
-      runtime: 'ollama',
+      modelName: 'Qwen3 8B',
+      runtime: 'llamaCpp',
       contextWindow: 8192,
       modelMaxContext: 40960,
       systemTokens: 100,

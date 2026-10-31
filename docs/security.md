@@ -142,5 +142,10 @@ nenhuma chave, pública ou secreta, de teste fica no repositório.
 - **Aprovações.** Nonce de uso único por cartão; a resposta é assinada com a chave Ed25519 do
   celular; `DESTRUCTIVE`/`PRIVILEGED` exigem `userVerified` (Face ID). A decisão final é do
   PermissionsEngine. Tudo vai para o audit log (`remote`).
+- **Funções do PC.** O celular só chama métodos de uma lista fechada (`RemoteMethod`), cada um num
+  escopo que pode ser bloqueado por celular no PC. Ligar a internet, ligar a instalação automática e
+  apagar modelos/conversas exigem biometria no celular; tudo vai para o audit log.
+- **Arquivos do celular.** Chegam em blocos ordenados, com o limite de 50 MB dos anexos do PC, numa
+  pasta do BURO; áudio é decodificado em Rust puro (`symphonia`), sem programa externo.
 - **Não implementado:** revisão externa da implementação Noise em TS (antes de produção), relay
   público com TLS (use `wss://`), push.

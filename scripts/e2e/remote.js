@@ -20,11 +20,18 @@ const TARGET = path.join(process.env.LOCALAPPDATA, 'buro-target-llama', 'debug')
 const RELAY = process.env.BURO_RELAY_EXE || path.join(TARGET, 'buro-relay.exe');
 const RELAY_PORT = 8799;
 const MODEL_REF = 'llamacpp:qwen3-4b/q4_k_m';
+/** Steps to skip, e.g. BURO_E2E_SKIP=agent,reminder,image (heavy GPU steps). */
+const SKIP = new Set((process.env.BURO_E2E_SKIP ?? '').split(',').filter(Boolean));
 
 const step = (s) => console.log(`\n== ${s}`);
+/** Set once the first phone exists, to explain failures. */
+let diag = () => '';
 const check = (ok, what) => {
   console.log(`${ok ? 'OK  ' : 'FAIL'} ${what}`);
-  if (!ok) process.exitCode = 1;
+  if (!ok) {
+    process.exitCode = 1;
+    console.log(`     ${diag()}`);
+  }
   return ok;
 };
 
@@ -89,6 +96,14 @@ async function ensureModel(app) {
     const link = st.pairing.link;
 
     p1 = phone(link, { pair: true, name: 'iPhone de teste' });
+    diag = () => {
+      const last = p1.events.slice(-3).map((e) => `${e.env.type}@${new Date(e.at).toISOString().slice(11, 19)}`);
+      const states = p1.states
+        .slice(-4)
+        .map((x) => x.kind)
+        .join('>');
+      return `phone: ${p1.client.current.kind}, states ${states}, ${p1.events.length} events, last ${last.join(' ')}`;
+    };
     p1.client.start();
     const waiting = await p1.waitState('waiting_confirmation');
     for (let i = 0; i < 10 && !st.pending; i++) {
@@ -147,79 +162,84 @@ async function ensureModel(app) {
     const desktopSees = await app.evaluate(`JSON.stringify(document.body.innerText.length)`);
     check(Number(desktopSees) > 0, 'desktop window still responsive');
 
-    step('agent action asks for approval on the phone');
-    p1.client.send({
-      type: 'TurnRequest',
-      payload: {
-        clientTurnId: `ct-${Date.now()}`,
-        text: 'rode o comando ipconfig',
-        attachments: [],
-      },
-    });
-    const ag = await p1.waitEvent((e) => e.type === 'TurnAccepted');
-    const approval = await p1
-      .waitEvent(
-        (e) => e.type === 'ApprovalRequired' || (e.type === 'TurnCompleted' && e.payload.message.role === 'assistant'),
-        10 * 60 * 1000,
-      )
-      .catch(() => null);
-    const tools = p1.events.filter((e) => e.env.type === 'ToolStarted').map((e) => e.env.payload.summary);
-    if (
-      check(
-        approval?.type === 'ApprovalRequired',
-        `approval card on the phone: ${approval?.payload.summary ?? approval?.payload.message?.content?.slice(0, 120)}`,
-      )
-    ) {
-      console.log(`     risk ${approval.payload.risk}, target ${approval.payload.target}, tools: ${tools.join(' | ')}`);
-      // A forged signature is rejected; the real one is accepted.
+    if (!SKIP.has('agent')) {
+      step('agent action asks for approval on the phone');
       p1.client.send({
-        type: 'ApprovalResponse',
+        type: 'TurnRequest',
         payload: {
-          approvalId: approval.payload.approvalId,
-          nonce: approval.payload.nonce,
-          decision: 'allow',
-          signature: 'AAAA',
-          userVerified: true,
+          clientTurnId: `ct-${Date.now()}`,
+          text: 'rode o comando ipconfig',
+          attachments: [],
         },
       });
-      const bad = await p1.waitEvent((e) => e.type === 'Error');
-      check(bad.payload.code === 'approval_invalid', 'unsigned approval rejected');
-      if (approval.payload.risk === 'DESTRUCTIVE' || approval.payload.risk === 'PRIVILEGED') {
-        p1.client.answerApproval(approval.payload.approvalId, approval.payload.nonce, true, false);
-        const noFaceId = await p1.waitEvent((e) => e.type === 'Error');
-        check(noFaceId.payload.code === 'verification_required', 'risky "allow" without Face ID is refused');
+      const ag = await p1.waitEvent((e) => e.type === 'TurnAccepted');
+      const approval = await p1
+        .waitEvent(
+          (e) =>
+            e.type === 'ApprovalRequired' || (e.type === 'TurnCompleted' && e.payload.message.role === 'assistant'),
+          10 * 60 * 1000,
+        )
+        .catch(() => null);
+      const tools = p1.events.filter((e) => e.env.type === 'ToolStarted').map((e) => e.env.payload.summary);
+      if (
+        check(
+          approval?.type === 'ApprovalRequired',
+          `approval card on the phone: ${approval?.payload.summary ?? approval?.payload.message?.content?.slice(0, 120)}`,
+        )
+      ) {
+        console.log(
+          `     risk ${approval.payload.risk}, target ${approval.payload.target}, tools: ${tools.join(' | ')}`,
+        );
+        // A forged signature is rejected; the real one is accepted.
+        p1.client.send({
+          type: 'ApprovalResponse',
+          payload: {
+            approvalId: approval.payload.approvalId,
+            nonce: approval.payload.nonce,
+            decision: 'allow',
+            signature: 'AAAA',
+            userVerified: true,
+          },
+        });
+        const bad = await p1.waitEvent((e) => e.type === 'Error');
+        check(bad.payload.code === 'approval_invalid', 'unsigned approval rejected');
+        if (approval.payload.risk === 'DESTRUCTIVE' || approval.payload.risk === 'PRIVILEGED') {
+          p1.client.answerApproval(approval.payload.approvalId, approval.payload.nonce, true, false);
+          const noFaceId = await p1.waitEvent((e) => e.type === 'Error');
+          check(noFaceId.payload.code === 'verification_required', 'risky "allow" without Face ID is refused');
+        }
+        p1.client.answerApproval(approval.payload.approvalId, approval.payload.nonce, false, false);
+        const resolved = await p1.waitEvent((e) => e.type === 'ApprovalResolved');
+        check(resolved.payload.allowed === false, 'signed "deny" reached the agent');
+        const done = await p1.waitEvent(
+          (e) => (e.type === 'TurnCompleted' && e.payload.message.role === 'assistant') || e.type === 'TurnFailed',
+          5 * 60 * 1000,
+        );
+        console.log(`     final: ${(done.payload.message?.content ?? done.payload.error ?? '').slice(0, 160)}`);
       }
-      p1.client.answerApproval(approval.payload.approvalId, approval.payload.nonce, false, false);
-      const resolved = await p1.waitEvent((e) => e.type === 'ApprovalResolved');
-      check(resolved.payload.allowed === false, 'signed "deny" reached the agent');
-      const done = await p1.waitEvent(
-        (e) => (e.type === 'TurnCompleted' && e.payload.message.role === 'assistant') || e.type === 'TurnFailed',
-        5 * 60 * 1000,
-      );
-      console.log(`     final: ${(done.payload.message?.content ?? done.payload.error ?? '').slice(0, 160)}`);
+      const desktop = path.join(process.env.USERPROFILE, 'Desktop', 'BURO-teste-remoto');
+      check(!fs.existsSync(desktop), 'nothing was created on the PC');
+      void ag;
     }
-    const desktop = path.join(process.env.USERPROFILE, 'Desktop', 'BURO-teste-remoto');
-    check(!fs.existsSync(desktop), 'nothing was created on the PC');
-    void ag;
-
-    step('reminder fired by the scheduler reaches the phone');
-    p1.client.send({
-      type: 'TurnRequest',
-      payload: {
-        clientTurnId: `ct-${Date.now()}`,
-        conversationId: cid,
-        text: 'daqui a 1 minuto me lembre de beber água',
-        attachments: [],
-      },
-    });
-    const created = await p1.waitEvent((e) => e.type === 'TurnCompleted' && e.conversationId === cid, 60000);
-    console.log(`     ${created.payload.message.content.slice(0, 120)}`);
-    const fired = await p1
-      .waitEvent((e) => e.type === 'TurnCompleted' && /Lembrete/.test(e.payload.message.content), 150000)
-      .catch(() => null);
-    check(!!fired, `reminder arrived: ${fired?.payload.message.content.slice(0, 80)}`);
-
-    if (fs.existsSync(path.join(dataDir, 'image', 'models', 'z-image-turbo'))) {
+    if (!SKIP.has('reminder')) {
+      step('reminder fired by the scheduler reaches the phone');
+      p1.client.send({
+        type: 'TurnRequest',
+        payload: {
+          clientTurnId: `ct-${Date.now()}`,
+          conversationId: cid,
+          text: 'daqui a 1 minuto me lembre de beber água',
+          attachments: [],
+        },
+      });
+      const created = await p1.waitEvent((e) => e.type === 'TurnCompleted' && e.conversationId === cid, 60000);
+      console.log(`     ${created.payload.message.content.slice(0, 120)}`);
+      const fired = await p1
+        .waitEvent((e) => e.type === 'TurnCompleted' && /Lembrete/.test(e.payload.message.content), 150000)
+        .catch(() => null);
+      check(!!fired, `reminder arrived: ${fired?.payload.message.content.slice(0, 80)}`);
+    }
+    if (!SKIP.has('image') && fs.existsSync(path.join(dataDir, 'image', 'models', 'z-image-turbo'))) {
       step('generated image travels to the phone');
       p1.client.send({
         type: 'TurnRequest',
@@ -254,7 +274,95 @@ async function ensureModel(app) {
         fs.writeFileSync(path.join(ROOT, 'remote-image.png'), img);
       }
     } else {
-      console.log('(skipped image: no image model in the test data folder)');
+      console.log('(image skipped: BURO_E2E_SKIP or no image model in the test data folder)');
+    }
+
+    step("the computer's functions from the phone, under permissions");
+    let callN = 0;
+    const call = async (method, args = {}, userVerified = false) => {
+      const callId = `call-${++callN}`;
+      p1.client.send({ type: 'Call', payload: { callId, method, args, userVerified } });
+      const r = await p1.waitEvent((e) => e.type === 'CallResult' && e.payload.callId === callId, 120000);
+      return r.payload;
+    };
+    const perms = await call('getPermissions');
+    check(
+      perms.ok && perms.result.scopes.every((s) => s.allowed),
+      `permissions: ${perms.result.scopes.length} groups allowed`,
+    );
+    const tasks = await call('listTasks');
+    check(
+      tasks.ok && tasks.result.some((t) => /beber água/.test(t.title + t.body)),
+      `listTasks sees the reminder (${tasks.result.length})`,
+    );
+    const wide = await call('updateSettings', { internet: 'full' });
+    check(wide.code === 'verification_required', 'turning the internet on without biometrics is refused');
+    const on = await call('updateSettings', { internet: 'full' }, true);
+    check(on.ok && on.result.internet === 'full', 'with biometrics the internet turns on (Total)');
+    const off = await call('updateSettings', { internet: 'off' });
+    check(off.ok && off.result.internet === 'off', 'turning it off needs no biometrics');
+    const theme = await call('updateSettings', { theme: 'dark' });
+    check(!theme.ok && theme.code === 'invalid', 'settings outside the allowed list are refused');
+    await app.invoke('remote_set_device_scope', { deviceId: p1.identity.id, scope: 'memory', allowed: false });
+    const blocked = await call('listMemories');
+    check(blocked.code === 'permission_denied', 'memory blocked on the computer → permission_denied');
+    await app.invoke('remote_set_device_scope', { deviceId: p1.identity.id, scope: 'memory', allowed: true });
+    const mem = await call('addMemory', { content: 'O teste remoto gosta de café' });
+    check(mem.ok, 'memory allowed again → addMemory works');
+    const models = await call('listInstalledModels');
+    check(
+      models.ok && models.result.length > 0,
+      `listInstalledModels: ${models.result.map((m) => m.displayName).join(', ')}`,
+    );
+
+    step('files and voice from the phone');
+    let upN = 0;
+    const upload = (bytes, name, kind) => {
+      const uploadId = `up-${++upN}-${Date.now()}`;
+      for (let offset = 0; offset < bytes.length || offset === 0; offset += 256 * 1024) {
+        const chunk = bytes.subarray(offset, offset + 256 * 1024);
+        const last = offset + 256 * 1024 >= bytes.length;
+        p1.client.send({
+          type: 'UploadChunk',
+          payload: { uploadId, name, kind, totalSize: bytes.length, offset, data: chunk.toString('base64'), last },
+        });
+        if (last) break;
+      }
+      return { uploadId, name, kind, size: bytes.length };
+    };
+    const note = Buffer.from('Lista de compras: abacate, pão de queijo e café.\n');
+    const ref = upload(note, 'compras.txt', 'text');
+    p1.client.send({
+      type: 'TurnRequest',
+      payload: {
+        clientTurnId: `ct-${Date.now()}`,
+        conversationId: cid,
+        text: 'Quais itens estão no arquivo que eu anexei?',
+        attachments: [ref],
+      },
+    });
+    const fileAns = await p1.waitEvent(
+      (e) =>
+        (e.type === 'TurnCompleted' && e.payload.message.role === 'assistant') ||
+        e.type === 'TurnFailed' ||
+        e.type === 'Error',
+      5 * 60 * 1000,
+    );
+    const fileText = (
+      fileAns.payload.message?.content ??
+      fileAns.payload.error ??
+      fileAns.payload.message ??
+      ''
+    ).replace(/<think>[\s\S]*?<\/think>/g, '');
+    check(/abacate/i.test(fileText), `answer reads the attached file: "${fileText.trim().slice(0, 100)}"`);
+    const voicePath = path.join(require('os').tmpdir(), 'buro-voice-test.wav');
+    if (fs.existsSync(voicePath)) {
+      const v = upload(fs.readFileSync(voicePath), 'voz.wav', 'audio');
+      const tr = await call('transcribeUpload', { uploadId: v.uploadId });
+      check(
+        tr.ok && tr.result.text.trim().length > 3,
+        `voice message transcribed on the computer: "${tr.ok ? tr.result.text.trim().slice(0, 80) : tr.error}"`,
+      );
     }
 
     step('reconnect as a paired phone and resume');

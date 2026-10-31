@@ -106,7 +106,7 @@ export default function Home() {
           ),
           headerRight: () => (
             <Pressable accessibilityRole="button" onPress={() => router.push('/settings')} hitSlop={10}>
-              <Text style={{ color: t.text, fontSize: 22 }}>⚙︎</Text>
+              <Text style={{ color: t.text, fontSize: 22, paddingHorizontal: 8 }}>⚙︎</Text>
             </Pressable>
           ),
         }}

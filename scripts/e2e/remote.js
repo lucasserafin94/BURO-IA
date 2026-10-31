@@ -319,6 +319,57 @@ async function ensureModel(app) {
       `listInstalledModels: ${models.result.map((m) => m.displayName).join(', ')}`,
     );
 
+    step('every panel and setting of the computer, from the phone');
+    const ctx = await call('getContextUsage', { conversationId: cid });
+    check(
+      ctx.ok && ctx.result.contextWindow > 0,
+      `context: ${ctx.result?.messageTokens} tokens of ${ctx.result?.contextWindow}`,
+    );
+    const outs = await call('listOutputs', {});
+    check(outs.ok && Array.isArray(outs.result), `outputs: ${outs.result?.length} files`);
+    const exp = await call('exportConversation', { id: cid, format: 'markdown' });
+    check(exp.ok && exp.result.text.includes('olá'), `export as Markdown (${exp.result?.text.length} chars)`);
+    const hw = await call('getHardwareProfile');
+    check(
+      hw.ok && hw.result.profile.gpus.length > 0,
+      `hardware: ${hw.result?.profile.gpus.map((g) => g.model).join(', ')}`,
+    );
+    const rt = await call('getRuntimeStatus');
+    check(rt.ok && rt.result.some((r) => r.kind === 'llamaCpp' && r.installed), 'engines: llama.cpp installed');
+    const memSt = await call('getMemoryStatus');
+    check(
+      memSt.ok && memSt.result.vramTotal > 0,
+      `GPU/RAM status: ${Math.round(memSt.result?.vramTotal / 1024 ** 3)} GB VRAM`,
+    );
+    const audit = await call('listAuditLog', { limit: 20 });
+    check(audit.ok && audit.result.some((a) => a.actor === 'remote'), "audit log lists the phone's actions");
+    const frame = await call('browserFrame');
+    check(frame.ok, `browser panel answers (${frame.result ? 'open' : 'closed'})`);
+    const skillName = `Teste remoto ${Date.now()}`;
+    const saved = await call('saveCustomSkill', {
+      skill: {
+        id: '',
+        name: skillName,
+        description: 'criada pelo teste',
+        instructions: 'Responda curto.',
+        triggers: ['teste remoto'],
+      },
+    });
+    const mine = saved.ok ? saved.result.find((s) => s.name === skillName) : null;
+    check(!!mine, 'custom skill created from the phone');
+    if (mine) {
+      const del = await call('deleteCustomSkill', { id: mine.id });
+      check(del.ok && !del.result.some((s) => s.id === mine.id), 'custom skill deleted from the phone');
+    }
+    const ren = await call('renameConversation', { id: cid, title: 'Conversa do teste remoto' });
+    check(ren.ok, 'conversation renamed from the phone');
+    const delConv = await call('deleteConversation', { id: cid });
+    check(delConv.code === 'verification_required', 'deleting a conversation needs biometrics');
+    await app.invoke('remote_set_device_scope', { deviceId: p1.identity.id, scope: 'browser', allowed: false });
+    const noBrowser = await call('browserFrame');
+    check(noBrowser.code === 'permission_denied', 'browser blocked on the computer → permission_denied');
+    await app.invoke('remote_set_device_scope', { deviceId: p1.identity.id, scope: 'browser', allowed: true });
+
     step('files and voice from the phone');
     let upN = 0;
     const upload = (bytes, name, kind) => {

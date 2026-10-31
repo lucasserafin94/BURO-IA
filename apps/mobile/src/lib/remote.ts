@@ -97,6 +97,21 @@ async function loadIdentity(): Promise<DeviceIdentity> {
   return id;
 }
 
+/** One load at a time: start-up and a pairing link opening the app both ask
+ * for it, and two new identities would leave the computer knowing the wrong one. */
+let identityLoad: Promise<DeviceIdentity> | null = null;
+function ensureIdentity(): Promise<DeviceIdentity> {
+  identityLoad ??= loadIdentity().catch((e: unknown) => {
+    identityLoad = null;
+    throw e;
+  });
+  return identityLoad;
+}
+
+/** A pairing link was opened: start-up must not reconnect to the computer
+ * saved before (that closed the pairing connection mid-handshake). */
+let pairingStarted = false;
+
 function newId(): string {
   const b = new Uint8Array(12);
   globalThis.crypto.getRandomValues(b);
@@ -224,8 +239,11 @@ export const useRemote = create<Store>((set, get) => {
       ...(pairingToken ? { pairingToken } : {}),
       onState: (connection) => {
         set({ connection });
-        if (connection.kind === 'connected' && pairingToken && !get().host) {
+        // A new pairing replaces the computer saved before, if any.
+        if (connection.kind === 'connected' && pairingToken && get().host !== host) {
           void setItem(KEY_HOST, JSON.stringify(host));
+          // Another computer's conversations don't belong to this one.
+          if (get().host?.hostId !== host.hostId) set({ conversations: [], chats: {}, assets: {} });
           set({ host });
         }
       },
@@ -245,9 +263,13 @@ export const useRemote = create<Store>((set, get) => {
     notice: null,
 
     init: async () => {
-      identity = await loadIdentity();
+      identity = await ensureIdentity();
       const saved = await getItem(KEY_HOST);
       const host = saved ? (JSON.parse(saved) as PairedHost) : null;
+      if (pairingStarted) {
+        set({ ready: true });
+        return;
+      }
       set({ ready: true, host });
       if (host) connect(host);
     },
@@ -257,7 +279,8 @@ export const useRemote = create<Store>((set, get) => {
     pair: async (link) => {
       const parsed = parsePairingLink(link);
       if (!parsed) return 'Este não é um código de pareamento do BURO.';
-      if (!identity) identity = await loadIdentity();
+      pairingStarted = true;
+      identity = await ensureIdentity();
       connect(hostFromLink(parsed), parsed.token);
       return null;
     },
@@ -268,7 +291,8 @@ export const useRemote = create<Store>((set, get) => {
       await removeItem(KEY_HOST);
       // A new identity: the computer no longer knows this phone.
       await removeItem(KEY_IDENTITY);
-      identity = await loadIdentity();
+      identityLoad = null;
+      identity = await ensureIdentity();
       set({ host: null, connection: { kind: 'idle' }, conversations: [], chats: {}, assets: {} });
     },
 

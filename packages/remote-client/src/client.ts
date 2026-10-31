@@ -163,7 +163,16 @@ export class RemoteClient {
     }
     this.ws = ws;
     ws.onmessage = (ev: MessageEvent) => {
-      if (typeof ev.data === 'string') this.onRelayText(ev.data);
+      // A closed client's socket may still deliver a frame; answering it
+      // would go nowhere (this.ws is gone).
+      if (this.ws !== ws || typeof ev.data !== 'string') return;
+      try {
+        this.onRelayText(ev.data);
+      } catch (e) {
+        // Shown on the pairing screen instead of "Conectando…" forever.
+        const reason = e instanceof Error ? e.message : String(e);
+        this.fail('client_error', `Erro no app ao conectar: ${reason}`);
+      }
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;

@@ -102,6 +102,12 @@ impl Relay {
     }
 }
 
+/// Serves a fresh relay on `listener` (BURO desktop embeds one for phones
+/// on the same network).
+pub async fn serve_on(listener: tokio::net::TcpListener) -> std::io::Result<()> {
+    axum::serve(listener, router(Relay::new(Config::default()))).await
+}
+
 pub fn router(relay: Shared) -> Router {
     Router::new()
         .route("/health", get(health))

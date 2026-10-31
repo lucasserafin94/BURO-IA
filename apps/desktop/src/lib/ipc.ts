@@ -109,6 +109,8 @@ export const api = {
   remoteStatus: () => invoke<RemoteStatus>('remote_status'),
   remoteConfigure: (enabled: boolean, relayUrl: string) =>
     invoke<RemoteStatus>('remote_configure', { enabled, relayUrl }),
+  /** BURO runs the relay itself on the home network (phone on the same Wi-Fi). */
+  remoteEnableHome: () => invoke<RemoteStatus>('remote_enable_home'),
   remoteStartPairing: () => invoke<RemoteStatus>('remote_start_pairing'),
   remoteConfirmPairing: (accept: boolean) => invoke<RemoteStatus>('remote_confirm_pairing', { accept }),
   remoteRevokeDevice: (deviceId: string) => invoke<RemoteStatus>('remote_revoke_device', { deviceId }),

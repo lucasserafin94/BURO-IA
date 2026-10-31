@@ -567,6 +567,7 @@ dependencies = [
  "buro-model-registry",
  "buro-permissions",
  "buro-recommendation",
+ "buro-relay",
  "buro-remote-crypto",
  "buro-remote-protocol",
  "buro-runtime",

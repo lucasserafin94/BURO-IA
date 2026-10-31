@@ -181,6 +181,19 @@ function RemoteCard() {
     onSuccess: set,
   });
   const pair = useMutation({ mutationFn: api.remoteStartPairing, onSuccess: set });
+  // One click at home: BURO starts its own relay on the Wi-Fi and shows the
+  // QR code as soon as it is connected to it.
+  const home = useMutation({
+    mutationFn: async () => {
+      let st = await api.remoteEnableHome();
+      for (let i = 0; i < 20 && !st.connected; i++) {
+        await new Promise((r) => setTimeout(r, 300));
+        st = await api.remoteStatus();
+      }
+      return st.connected ? api.remoteStartPairing() : st;
+    },
+    onSuccess: set,
+  });
   const confirm = useMutation({ mutationFn: api.remoteConfirmPairing, onSuccess: set });
   const revoke = useMutation({ mutationFn: api.remoteRevokeDevice, onSuccess: set });
   const setScope = useMutation({
@@ -189,7 +202,8 @@ function RemoteCard() {
     onSuccess: set,
   });
   const s = status.data;
-  const err = configure.error ?? pair.error ?? confirm.error ?? revoke.error ?? setScope.error ?? status.error;
+  const err =
+    home.error ?? configure.error ?? pair.error ?? confirm.error ?? revoke.error ?? setScope.error ?? status.error;
   const relayValue = relay || s?.relayUrl || '';
 
   return (
@@ -219,24 +233,42 @@ function RemoteCard() {
       </div>
 
       {s && !s.enabled && (
-        <form
-          className="memory-add"
-          onSubmit={(e) => {
-            e.preventDefault();
-            configure.mutate({ enabled: true, relayUrl: relayValue });
-          }}
-        >
-          <input
-            value={relayValue}
-            autoComplete="off"
-            placeholder="wss://relay.seu-dominio.com"
-            onChange={(e) => setRelay(e.target.value)}
-            aria-label="Endereço do BURO Relay"
-          />
-          <button type="submit" className="primary-btn small" disabled={!relayValue.trim() || configure.isPending}>
-            Ativar
-          </button>
-        </form>
+        <>
+          <div className="remote-actions">
+            <button type="button" className="primary-btn" disabled={home.isPending} onClick={() => home.mutate()}>
+              {home.isPending ? 'Preparando…' : 'Usar em casa (mesmo Wi-Fi)'}
+            </button>
+          </div>
+          <p className="field-help">
+            O celular precisa estar no mesmo Wi-Fi deste computador. Se o Windows perguntar se libera o BURO na rede,
+            permita só em <b>redes privadas</b>.
+          </p>
+          <details className="remote-advanced">
+            <summary className="muted small">Usar de qualquer lugar (trabalho, 4G)</summary>
+            <p className="field-help">
+              Precisa de um BURO Relay na internet, com <code>wss://</code>. O guia passo a passo está em{' '}
+              <code>docs/remote/DEPLOY.md</code>.
+            </p>
+            <form
+              className="memory-add"
+              onSubmit={(e) => {
+                e.preventDefault();
+                configure.mutate({ enabled: true, relayUrl: relayValue });
+              }}
+            >
+              <input
+                value={relayValue}
+                autoComplete="off"
+                placeholder="wss://relay.seu-dominio.com"
+                onChange={(e) => setRelay(e.target.value)}
+                aria-label="Endereço do BURO Relay"
+              />
+              <button type="submit" className="primary-btn small" disabled={!relayValue.trim() || configure.isPending}>
+                Ativar
+              </button>
+            </form>
+          </details>
+        </>
       )}
 
       {s?.enabled && (
@@ -326,6 +358,11 @@ function RemoteCard() {
                 Parear um celular
               </button>
             )
+          )}
+          {s.relayUrl.startsWith('ws://') && (
+            <p className="field-help">
+              <b>Em casa:</b> o celular precisa estar no mesmo Wi-Fi deste computador.
+            </p>
           )}
           <p className="field-help">
             Relay: <code>{s.relayUrl}</code>. Este computador só faz conexões de saída. O relay repassa mensagens

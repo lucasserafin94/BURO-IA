@@ -152,6 +152,7 @@ pub fn run() {
             telegram::telegram_remove_chat,
             remote::remote_status,
             remote::remote_configure,
+            remote::remote_enable_home,
             remote::remote_start_pairing,
             remote::remote_confirm_pairing,
             remote::remote_revoke_device,

@@ -58,6 +58,75 @@ pub struct RemoteConfig {
     pub enabled: bool,
     pub relay_url: String,
     pub devices: Vec<PairedDevice>,
+    /// The relay is the one BURO runs itself on the home network ("Usar em
+    /// casa"), so phones on the same Wi-Fi need nothing else.
+    pub home_relay: bool,
+}
+
+/// Port of the relay BURO runs on the home network. Fixed, so the address
+/// paired phones remember keeps working after a restart.
+const HOME_RELAY_PORT: u16 = 8787;
+
+/// This computer's private IPv4 on the local network: the address of the
+/// route to the internet. UDP "connect" sends nothing.
+fn lan_ip() -> Option<std::net::Ipv4Addr> {
+    let s = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    s.connect(("8.8.8.8", 53)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+        _ => None,
+    }
+}
+
+/// Starts (or restarts) the embedded relay on the local network address
+/// and returns its `ws://` URL. It listens only on that private address,
+/// never on all interfaces.
+fn start_home_relay(state: &AppState) -> CmdResult<String> {
+    let ip = lan_ip().ok_or_else(|| {
+        CommandError::invalid(
+            "Este computador não está numa rede local (Wi-Fi ou cabo). Conecte-se à rede de casa e tente de novo.",
+        )
+    })?;
+    if let Some(prev) = lock(&state.remote.home_relay).take() {
+        prev.cancel();
+    }
+    let listener = std::net::TcpListener::bind((ip, HOME_RELAY_PORT))
+        .or_else(|_| std::net::TcpListener::bind((ip, 0)))
+        .map_err(|e| CommandError::internal(format!("não foi possível abrir o relay: {e}")))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| CommandError::internal(e.to_string()))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| CommandError::internal(e.to_string()))?
+        .port();
+    let cancel = CancellationToken::new();
+    *lock(&state.remote.home_relay) = Some(cancel.clone());
+    tauri::async_runtime::spawn(async move {
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "home relay could not start");
+                return;
+            }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            r = buro_relay::serve_on(listener) => {
+                if let Err(e) = r {
+                    tracing::warn!(error = %e, "home relay stopped");
+                }
+            }
+        }
+    });
+    tracing::info!(%ip, port, "home relay listening");
+    Ok(format!("ws://{ip}:{port}"))
+}
+
+fn stop_home_relay(state: &AppState) {
+    if let Some(c) = lock(&state.remote.home_relay).take() {
+        c.cancel();
+    }
 }
 
 /// A device waiting for the person to confirm the code on this computer.
@@ -106,6 +175,8 @@ pub struct RemoteRuntime {
     /// Files being received from phones, by `peer/upload_id`.
     uploads: Mutex<HashMap<String, host::Upload>>,
     push: Mutex<push::PushState>,
+    /// The embedded home-network relay, while it runs.
+    home_relay: Mutex<Option<CancellationToken>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -128,6 +199,7 @@ impl RemoteRuntime {
             turns: Mutex::new(IdempotencyCache::new(512)),
             uploads: Mutex::new(HashMap::new()),
             push: Mutex::new(push::PushState::default()),
+            home_relay: Mutex::new(None),
         }
     }
 
@@ -291,8 +363,23 @@ pub fn start(app: &AppHandle) {
     let (tx, rx) = mpsc::unbounded_channel();
     *lock(&state.remote.bus_tx) = Some(tx);
     tauri::async_runtime::spawn(bus_task(app.clone(), rx));
-    if config(&state).map(|c| c.enabled).unwrap_or(false) {
-        start_worker(app);
+    if let Ok(mut cfg) = config(&state) {
+        if cfg.enabled && cfg.home_relay {
+            match start_home_relay(&state) {
+                // A new address (another network, DHCP): phones paired at
+                // the old one need to pair again.
+                Ok(url) if url != cfg.relay_url => {
+                    tracing::warn!(old = %cfg.relay_url, new = %url, "home relay address changed");
+                    cfg.relay_url = url;
+                    let _ = save_config(&state, &cfg);
+                }
+                Ok(_) => {}
+                Err(e) => state.remote.set_error(Some(e.message)),
+            }
+        }
+        if cfg.enabled {
+            start_worker(app);
+        }
     }
 }
 
@@ -478,8 +565,13 @@ pub fn remote_configure(
     }
     let mut cfg = config(&state)?;
     cfg.enabled = enabled;
-    if !relay_url.is_empty() {
+    if !relay_url.is_empty() && relay_url != cfg.relay_url {
+        // An address typed by the person replaces the home relay.
         cfg.relay_url = relay_url;
+        cfg.home_relay = false;
+    }
+    if !enabled || !cfg.home_relay {
+        stop_home_relay(&state);
     }
     save_config(&state, &cfg)?;
     audit(
@@ -494,6 +586,24 @@ pub fn remote_configure(
         identity()?;
         start_worker(&app);
     }
+    status(&state)
+}
+
+/// "Usar em casa": BURO runs the relay itself on the local network, so a
+/// phone on the same Wi-Fi pairs with one click and no server.
+#[tauri::command]
+pub fn remote_enable_home(app: AppHandle, state: State<'_, AppState>) -> CmdResult<RemoteStatus> {
+    identity()?;
+    let url = start_home_relay(&state)?;
+    let mut cfg = config(&state)?;
+    cfg.enabled = true;
+    cfg.home_relay = true;
+    cfg.relay_url = url.clone();
+    save_config(&state, &cfg)?;
+    audit(&state, "enable_home", &url, "allowed");
+    stop_worker(&state);
+    state.remote.set_error(None);
+    start_worker(&app);
     status(&state)
 }
 

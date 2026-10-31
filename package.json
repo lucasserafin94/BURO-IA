@@ -5,14 +5,15 @@
   "workspaces": [
     "apps/desktop",
     "packages/shared-types",
-    "packages/protocol"
+    "packages/protocol",
+    "packages/remote-client"
   ],
   "scripts": {
     "dev": "npm run tauri dev -w @buro/desktop",
     "build": "npm run tauri build -w @buro/desktop",
     "lint": "npm run lint -w @buro/desktop",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "test": "npm run test -w @buro/desktop && npm run test -w @buro/protocol",
+    "test": "npm run test -w @buro/desktop && npm run test -w @buro/protocol && npm run test -w @buro/remote-client",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

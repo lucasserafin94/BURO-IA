@@ -46,6 +46,7 @@
         }
       ],
       "./plugins/with-short-native-paths",
+      "./plugins/with-local-relay",
       [
         "expo-audio",
         {

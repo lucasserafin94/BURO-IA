@@ -60,7 +60,10 @@ async function ensureModel(app) {
   const { phone } = await bundlePhone();
 
   step('relay');
-  const relay = spawn(RELAY, [], { env: { ...process.env, BURO_RELAY_ADDR: `127.0.0.1:${RELAY_PORT}` }, stdio: 'ignore' });
+  const relay = spawn(RELAY, [], {
+    env: { ...process.env, BURO_RELAY_ADDR: `127.0.0.1:${RELAY_PORT}` },
+    stdio: 'ignore',
+  });
   await sleep(800);
   const health = await (await fetch(`http://127.0.0.1:${RELAY_PORT}/health`)).text();
   check(health.startsWith('ok'), `relay up (${health})`);
@@ -121,10 +124,19 @@ async function ensureModel(app) {
     const deltas = p1.events.filter((e) => e.env.type === 'MessageDelta' && e.env.conversationId === cid);
     const firstDelta = deltas[0]?.at;
     const spread = deltas.length ? deltas[deltas.length - 1].at - firstDelta : 0;
-    check(fin.type === 'TurnCompleted', `answer: "${(fin.payload.message?.content ?? fin.payload.error).slice(0, 120)}"`);
-    check(deltas.length > 3 && spread > 100, `streamed in ${deltas.length} pieces over ${spread} ms (first after ${firstDelta - t0} ms)`);
+    check(
+      fin.type === 'TurnCompleted',
+      `answer: "${(fin.payload.message?.content ?? fin.payload.error).slice(0, 120)}"`,
+    );
+    check(
+      deltas.length > 3 && spread > 100,
+      `streamed in ${deltas.length} pieces over ${spread} ms (first after ${firstDelta - t0} ms)`,
+    );
     const seqs = p1.events.filter((e) => e.env.conversationId === cid && e.env.seq).map((e) => e.env.seq);
-    check(seqs.every((s, i) => i === 0 || s > seqs[i - 1]), `events numbered in order (seq ${seqs[0]}…${seqs[seqs.length - 1]})`);
+    check(
+      seqs.every((s, i) => i === 0 || s > seqs[i - 1]),
+      `events numbered in order (seq ${seqs[0]}…${seqs[seqs.length - 1]})`,
+    );
     // Duplicate request after a "reconnect" must not run twice.
     p1.client.send({ type: 'TurnRequest', payload: { clientTurnId: `ct-${t0}`, text: 'olá', attachments: [] } });
     const dup = await p1.waitEvent((e) => e.type === 'TurnAccepted');
@@ -149,12 +161,23 @@ async function ensureModel(app) {
       )
       .catch(() => null);
     const tools = p1.events.filter((e) => e.env.type === 'ToolStarted').map((e) => e.env.payload.summary);
-    if (check(approval?.type === 'ApprovalRequired', `approval card on the phone: ${approval?.payload.summary ?? approval?.payload.message?.content?.slice(0, 120)}`)) {
+    if (
+      check(
+        approval?.type === 'ApprovalRequired',
+        `approval card on the phone: ${approval?.payload.summary ?? approval?.payload.message?.content?.slice(0, 120)}`,
+      )
+    ) {
       console.log(`     risk ${approval.payload.risk}, target ${approval.payload.target}, tools: ${tools.join(' | ')}`);
       // A forged signature is rejected; the real one is accepted.
       p1.client.send({
         type: 'ApprovalResponse',
-        payload: { approvalId: approval.payload.approvalId, nonce: approval.payload.nonce, decision: 'allow', signature: 'AAAA', userVerified: true },
+        payload: {
+          approvalId: approval.payload.approvalId,
+          nonce: approval.payload.nonce,
+          decision: 'allow',
+          signature: 'AAAA',
+          userVerified: true,
+        },
       });
       const bad = await p1.waitEvent((e) => e.type === 'Error');
       check(bad.payload.code === 'approval_invalid', 'unsigned approval rejected');
@@ -188,7 +211,10 @@ async function ensureModel(app) {
     check(resumed.seq === lastSeq, `Resume{afterSeq:${lastSeq - 2}} replays up to seq ${lastSeq}`);
     p2.client.send({ type: 'GetMessages', payload: { conversationId: cid } });
     const msgs = await p2.waitEvent((e) => e.type === 'Messages');
-    check(msgs.payload.items.some((m) => m.role === 'assistant'), `GetMessages: ${msgs.payload.items.length} messages`);
+    check(
+      msgs.payload.items.some((m) => m.role === 'assistant'),
+      `GetMessages: ${msgs.payload.items.length} messages`,
+    );
 
     step('revoke');
     await app.invoke('remote_revoke_device', { deviceId: p2.identity.id });

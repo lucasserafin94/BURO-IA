@@ -102,7 +102,13 @@ export interface ModelVariant {
   memoryRequired: number;
   runtimeRefs: {
     ollama: string | null;
-    huggingFace: { repo: string; file: string } | null;
+    huggingFace: {
+      repo: string;
+      file: string;
+      size: number | null;
+      sha256: string | null;
+      mmproj?: { file: string; size: number; sha256: string };
+    } | null;
   };
   default: boolean;
 }

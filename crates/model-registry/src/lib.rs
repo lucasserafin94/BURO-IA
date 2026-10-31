@@ -152,11 +152,50 @@ pub struct License {
     pub commercial_use: bool,
 }
 
+/// GGUF weights on Hugging Face, run by llama.cpp. Size and sha256 pin the
+/// exact file: BURO refuses to download an unpinned one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HuggingFaceRef {
     pub repo: String,
     pub file: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// Vision projector in the same repository (multimodal models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<HuggingFaceFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HuggingFaceFile {
+    pub file: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+impl HuggingFaceRef {
+    /// True when every file is pinned by size and a well-formed sha256.
+    pub fn is_pinned(&self) -> bool {
+        let ok = |sha: &str| sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit());
+        let path_ok = |f: &str| !f.is_empty() && !f.contains("..") && !f.contains('\\');
+        self.size.is_some_and(|s| s > 0)
+            && self.sha256.as_deref().is_some_and(ok)
+            && path_ok(&self.file)
+            && !self.repo.is_empty()
+            && !self.repo.contains("..")
+            && self
+                .mmproj
+                .as_ref()
+                .is_none_or(|m| m.size > 0 && ok(&m.sha256) && path_ok(&m.file))
+    }
+
+    /// Bytes to download (weights + projector).
+    pub fn total_size(&self) -> u64 {
+        self.size.unwrap_or(0) + self.mmproj.as_ref().map(|m| m.size).unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +251,7 @@ pub struct SdCppRef {
 
 pub const SD_CPP_REF_PREFIX: &str = "sdcpp:";
 pub const WHISPER_REF_PREFIX: &str = "whisper:";
+pub const LLAMACPP_REF_PREFIX: &str = "llamacpp:";
 
 impl ModelVariant {
     /// Reference used to install / detect this variant: the Ollama tag, or
@@ -223,17 +263,56 @@ impl ModelVariant {
         if self.runtime_refs.sd_cpp.is_some() {
             return Some(format!("{SD_CPP_REF_PREFIX}{model_id}/{}", self.id));
         }
+        if self.runtime_refs.whisper_cpp.is_some() {
+            return Some(format!("{WHISPER_REF_PREFIX}{model_id}/{}", self.id));
+        }
+        self.llamacpp_ref(model_id)
+    }
+
+    /// `llamacpp:<model>/<variant>` when the variant has a GGUF on Hugging Face.
+    pub fn llamacpp_ref(&self, model_id: &str) -> Option<String> {
         self.runtime_refs
-            .whisper_cpp
+            .hugging_face
             .as_ref()
-            .map(|_| format!("{WHISPER_REF_PREFIX}{model_id}/{}", self.id))
+            .map(|_| format!("{LLAMACPP_REF_PREFIX}{model_id}/{}", self.id))
+    }
+
+    /// True for chat models (Ollama tag or GGUF), as opposed to image or
+    /// speech models.
+    pub fn is_text(&self) -> bool {
+        self.runtime_refs.ollama.is_some() || self.runtime_refs.hugging_face.is_some()
+    }
+
+    /// Install reference for a specific text runtime. Other runtimes keep
+    /// their only reference.
+    pub fn install_ref_for(&self, model_id: &str, runtime: RuntimeKind) -> Option<String> {
+        match runtime {
+            RuntimeKind::LlamaCpp if self.is_text() => self.llamacpp_ref(model_id),
+            RuntimeKind::Ollama if self.is_text() => self.runtime_refs.ollama.clone(),
+            _ => self.install_ref(model_id),
+        }
+    }
+
+    /// Every reference this variant can be installed under.
+    pub fn install_refs(&self, model_id: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.install_ref(model_id).into_iter().collect();
+        if let Some(l) = self.llamacpp_ref(model_id) {
+            if !v.contains(&l) {
+                v.push(l);
+            }
+        }
+        v
     }
 }
 
 /// Compares install references: Ollama tags are case-insensitive and
 /// `:latest` is implied; other references must match exactly.
 pub fn same_install_ref(a: &str, b: &str) -> bool {
-    let local = |r: &str| r.starts_with(SD_CPP_REF_PREFIX) || r.starts_with(WHISPER_REF_PREFIX);
+    let local = |r: &str| {
+        r.starts_with(SD_CPP_REF_PREFIX)
+            || r.starts_with(WHISPER_REF_PREFIX)
+            || r.starts_with(LLAMACPP_REF_PREFIX)
+    };
     if local(a) || local(b) {
         a == b
     } else {
@@ -425,6 +504,17 @@ impl RegistryDocument {
                         )));
                     }
                 }
+                if let Some(hf) = &v.runtime_refs.hugging_face {
+                    // Unpinned entries are tolerated (llama.cpp refuses to
+                    // download them); malformed ones are not.
+                    let partial = hf.size.is_some() || hf.sha256.is_some() || hf.mmproj.is_some();
+                    if partial && !hf.is_pinned() {
+                        return Err(RegistryError::Invalid(format!(
+                            "`{}/{}` has an invalid Hugging Face file",
+                            m.id, v.id
+                        )));
+                    }
+                }
                 let has_ref = v.runtime_refs.ollama.is_some()
                     || v.runtime_refs.hugging_face.is_some()
                     || v.runtime_refs.sd_cpp.is_some()
@@ -535,8 +625,9 @@ impl ModelRegistry {
             m.variants
                 .iter()
                 .find(|v| {
-                    v.install_ref(&m.id)
-                        .is_some_and(|r| same_install_ref(&r, reference))
+                    v.install_refs(&m.id)
+                        .iter()
+                        .any(|r| same_install_ref(r, reference))
                 })
                 .map(|v| (m, v))
         })
@@ -727,6 +818,61 @@ mod tests {
             "hardwareRequirements":{{"minMemory":200,"gpuRecommended":false}},
             "quality":5,"trustLevel":"curated","tags":[],"lastUpdated":"2026-10-01"}}]}}"#
         )
+    }
+
+    #[test]
+    fn llamacpp_refs_resolve_alongside_ollama_tags() {
+        let json = minimal(1).replace(
+            r#""runtimeRefs":{"ollama":"x:1b"}"#,
+            &format!(
+                r#""runtimeRefs":{{"ollama":"x:1b","huggingFace":{{"repo":"o/r","file":"x.gguf","size":10,"sha256":"{}"}}}}"#,
+                "a".repeat(64)
+            ),
+        );
+        let reg = ModelRegistry::from_document(RegistryDocument::parse(&json).unwrap());
+        let v = &reg.models()[0].variants[0];
+        assert_eq!(v.install_ref("x").as_deref(), Some("x:1b"));
+        assert_eq!(
+            v.install_ref_for("x", RuntimeKind::LlamaCpp).as_deref(),
+            Some("llamacpp:x/q4")
+        );
+        assert_eq!(
+            v.install_ref_for("x", RuntimeKind::Ollama).as_deref(),
+            Some("x:1b")
+        );
+        assert!(reg.match_install_ref("llamacpp:x/q4").is_some());
+        assert!(reg.match_install_ref("x:1b").is_some());
+        assert!(!same_install_ref("llamacpp:x/q4", "LLAMACPP:X/Q4"));
+        assert!(v.runtime_refs.hugging_face.as_ref().unwrap().is_pinned());
+    }
+
+    #[test]
+    fn rejects_malformed_hugging_face_pins() {
+        let json = minimal(1).replace(
+            r#""runtimeRefs":{"ollama":"x:1b"}"#,
+            r#""runtimeRefs":{"huggingFace":{"repo":"o/r","file":"../x.gguf","size":10,"sha256":"zz"}}"#,
+        );
+        assert!(RegistryDocument::parse(&json).is_err());
+    }
+
+    #[test]
+    fn bundled_gguf_files_are_pinned() {
+        let doc = RegistryDocument::parse(BUNDLED_REGISTRY).unwrap();
+        let mut pinned = 0;
+        for m in &doc.models {
+            for v in &m.variants {
+                if let Some(hf) = &v.runtime_refs.hugging_face {
+                    assert!(hf.is_pinned(), "{}/{} is not pinned", m.id, v.id);
+                    assert!(
+                        m.supported_runtimes.contains(&RuntimeKind::LlamaCpp),
+                        "{} has a GGUF but does not list llama.cpp",
+                        m.id
+                    );
+                    pinned += 1;
+                }
+            }
+        }
+        assert!(pinned >= 20, "only {pinned} GGUF variants");
     }
 
     #[test]

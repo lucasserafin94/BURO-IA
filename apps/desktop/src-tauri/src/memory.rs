@@ -70,8 +70,9 @@ fn vram_budget(state: &AppState) -> u64 {
 }
 
 /// Estimated memory to run a model: catalog estimate, else size + 20%.
-/// When the runtime knows the KV-cache cost, the chosen context window is
-/// budgeted too (a 32k window can need more than the weights).
+/// llama.cpp allocates the KV cache for the whole context window up front,
+/// so there the window is budgeted too (a 32k window can need more than the
+/// weights).
 async fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
     let base = state
         .registry
@@ -82,10 +83,15 @@ async fn needed_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
                 .map(|(_, v)| v.memory_required)
         })
         .unwrap_or(model.model.size / 10 * 12);
-    let kv = match state.adapter(model.runtime) {
-        Ok(a) => a.kv_bytes_per_token(&model.model.name).await.ok().flatten(),
-        Err(_) => None,
-    };
+    if model.runtime != RuntimeKind::LlamaCpp {
+        return base;
+    }
+    let kv = state
+        .llamacpp
+        .kv_bytes_per_token(&model.model.name)
+        .await
+        .ok()
+        .flatten();
     let ctx = state.settings().ok().map(|s| {
         crate::commands::chat::effective_context(&s, state.model_max_context(&model.model.name))
     });

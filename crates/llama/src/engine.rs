@@ -107,6 +107,14 @@ impl Server {
     }
 }
 
+struct Snapshot {
+    model: String,
+    settings: LaunchSettings,
+    weights: u64,
+    endpoint: String,
+    pid: Option<u32>,
+}
+
 /// BURO's own chat engine (llama.cpp).
 pub struct LlamaEngine {
     root: PathBuf,
@@ -630,13 +638,21 @@ impl LlamaEngine {
 
     /// Process id of the running server (diagnostics and tests).
     pub async fn server_pid(&self) -> Option<u32> {
-        let mut g = self.server.lock().await;
+        self.peek().and_then(|p| p.pid)
+    }
+
+    /// The running server, without waiting: while a model is loading the
+    /// lock is held for up to minutes, and status queries must not hang.
+    fn peek(&self) -> Option<Snapshot> {
+        let mut g = self.server.try_lock().ok()?;
         let s = g.as_mut()?;
-        if s.alive() {
-            s.child.id()
-        } else {
-            None
-        }
+        s.alive().then(|| Snapshot {
+            model: s.model.clone(),
+            settings: s.settings,
+            weights: s.weights,
+            endpoint: s.api.endpoint().to_string(),
+            pid: s.child.id(),
+        })
     }
 
     /// Model the server is running, if it is alive.
@@ -779,14 +795,12 @@ impl RuntimeAdapter for LlamaEngine {
     }
 
     async fn detect(&self) -> RuntimeStatus {
-        let endpoint = {
-            let g = self.server.lock().await;
-            g.as_ref().map(|s| s.api.endpoint().to_string())
-        };
+        let running = self.peek();
+        let endpoint = running.as_ref().map(|s| s.endpoint.clone());
         RuntimeStatus {
             kind: RuntimeKind::LlamaCpp,
             installed: self.runtime_installed(),
-            running: self.active_model().await.is_some(),
+            running: running.is_some(),
             version: self
                 .runtime_installed()
                 .then(|| match self.installed_package() {
@@ -841,17 +855,14 @@ impl RuntimeAdapter for LlamaEngine {
     }
 
     async fn loaded_models(&self) -> RuntimeResult<Vec<LoadedModel>> {
-        let (model, settings, weights) = {
-            let mut g = self.server.lock().await;
-            match g.as_mut() {
-                Some(s) => {
-                    if !s.alive() {
-                        return Ok(Vec::new());
-                    }
-                    (s.model.clone(), s.settings, s.weights)
-                }
-                None => return Ok(Vec::new()),
-            }
+        let Some(Snapshot {
+            model,
+            settings,
+            weights,
+            ..
+        }) = self.peek()
+        else {
+            return Ok(Vec::new());
         };
         let info = self.gguf_info(&model).ok();
         let kv = info

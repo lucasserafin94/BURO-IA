@@ -279,6 +279,19 @@ impl LlamaEngine {
         self.manifest(reference).is_some()
     }
 
+    /// Files a model install downloads, as (repository path, size), for
+    /// announcing the full download size up front.
+    pub fn model_files(&self, reference: &str) -> Vec<(String, u64)> {
+        let Ok((hf, _, _)) = self.catalog_entry(reference) else {
+            return Vec::new();
+        };
+        let mut v = vec![(hf.file.clone(), hf.size.unwrap_or(0))];
+        if let Some(m) = &hf.mmproj {
+            v.push((m.file.clone(), m.size));
+        }
+        v
+    }
+
     fn catalog_entry(
         &self,
         reference: &str,

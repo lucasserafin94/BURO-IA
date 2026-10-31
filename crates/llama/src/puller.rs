@@ -26,6 +26,16 @@ impl Puller for LlamaPuller {
             let package = self.package.ok_or(RuntimeError::Unsupported(
                 "não há motor de conversa para esta plataforma",
             ))?;
+            // Announce the model files first, so the queue shows the whole
+            // download (engine + model) from the start.
+            for (path, size) in self.engine.model_files(reference) {
+                on_progress(PullProgress {
+                    status: "pulling runtime".into(),
+                    digest: Some(path),
+                    total: Some(size),
+                    completed: Some(0),
+                });
+            }
             let progress = |done: u64, total: u64| {
                 on_progress(PullProgress {
                     status: "pulling runtime".into(),

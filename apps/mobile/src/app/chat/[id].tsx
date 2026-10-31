@@ -10,6 +10,7 @@ import { AssetView } from '../../components/AssetView';
 import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
 import { Composer } from '../../components/Composer';
+import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 
 type Row =
   | { kind: 'message'; key: string; message: ChatMessage }
@@ -96,6 +97,7 @@ export default function Chat() {
             ) : null}
             {progress && body ? <Text style={{ color: t.textFaint, fontSize: 12 }}>{progress}</Text> : null}
             {asset ? <AssetView asset={asset} /> : null}
+            {isInstallMeta(m.meta) ? <InstallCard meta={m.meta} /> : null}
             {m.status === 'error' || m.status === 'cancelled' ? (
               <Text style={{ color: t.danger, fontSize: 12 }}>{m.status === 'error' ? 'Falhou' : 'Interrompida'}</Text>
             ) : null}

@@ -193,6 +193,11 @@ pub async fn call(
             }
             Ok(json!({ "text": text? }))
         }
+        M::GetTtsStatus => to_value(crate::tts::tts_status(s()).await),
+        M::SpeakMessage => to_value(
+            crate::tts::speak_message(s(), arg(args, "conversationId")?, arg(args, "messageId")?)
+                .await,
+        ),
         M::GetSpeechStatus => to_value(crate::speech::get_speech_status(s()).await),
         M::PrepareSpeech => to_value(crate::speech::prepare_speech(app.clone(), s()).await),
         M::GetContextUsage => to_value(
@@ -337,6 +342,8 @@ pub async fn call(
             | M::GetHardwareProfile
             | M::GetRuntimeStatus
             | M::GetSpeechStatus
+            | M::GetTtsStatus
+            | M::SpeakMessage
             | M::TranscribeUpload
             | M::GetSettings
             | M::GetContextUsage

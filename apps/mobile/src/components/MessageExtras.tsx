@@ -189,43 +189,92 @@ export function NoticeLinks({ meta }: { meta: Meta }) {
 }
 
 /** Copy, read aloud (this phone's voice) and share an answer. */
-export function AnswerActions({ text }: { text: string }) {
+/** Copy, read aloud and share an answer. "Ouvir" uses the computer's
+ * natural voice when it is installed; otherwise this phone's voice. */
+export function AnswerActions({
+  text,
+  conversationId,
+  messageId,
+}: {
+  text: string;
+  conversationId: string;
+  messageId: string;
+}) {
   const t = useTheme();
-  const [speaking, setSpeaking] = useState(false);
+  const call = useRemote((s) => s.call);
+  const load = useRemote((s) => s.loadAsset);
+  const [voiceAsset, setVoiceAsset] = useState<string | null>(null);
+  const audio = useRemote((s) => (voiceAsset ? s.assets[voiceAsset] : undefined));
+  const [state, setState] = useState<'idle' | 'making' | 'phone'>('idle');
+  const [problem, setProblem] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   useEffect(() => () => void Speech.stop(), []);
-  const speak = () => {
-    if (speaking) {
-      void Speech.stop();
-      setSpeaking(false);
+
+  const phoneVoice = async () => {
+    const voices = await Speech.getAvailableVoicesAsync().catch(() => []);
+    if (Platform.OS === 'android' && voices.length === 0) {
+      setProblem('Sem voz neste celular. Instale a voz natural do BURO em Ajustes → Áudio.');
+      setState('idle');
       return;
     }
-    setSpeaking(true);
+    setState('phone');
     Speech.speak(text.replace(/[*#`_>]/g, ''), {
       language: 'pt-BR',
-      onDone: () => setSpeaking(false),
-      onStopped: () => setSpeaking(false),
-      onError: () => setSpeaking(false),
+      onDone: () => setState('idle'),
+      onStopped: () => setState('idle'),
+      onError: () => {
+        setState('idle');
+        setProblem('A voz do celular falhou. Instale a voz natural do BURO em Ajustes → Áudio.');
+      },
     });
   };
+
+  const speak = async () => {
+    setProblem(null);
+    if (state === 'phone') {
+      void Speech.stop();
+      setState('idle');
+      return;
+    }
+    setState('making');
+    try {
+      const id = await call<string>('speakMessage', { conversationId, messageId });
+      setVoiceAsset(id);
+      load(id, 'audio', 'voz.wav');
+      setState('idle');
+    } catch {
+      // No natural voice on the computer (or no permission): this phone's voice.
+      await phoneVoice();
+    }
+  };
+
   return (
-    <View style={styles.actions}>
-      <Pressable
-        accessibilityRole="button"
-        onPress={() => {
-          void Clipboard.setStringAsync(text);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
-        }}
-      >
-        <Text style={[styles.action, { color: t.textFaint }]}>{copied ? 'Copiado' : 'Copiar'}</Text>
-      </Pressable>
-      <Pressable accessibilityRole="button" onPress={speak}>
-        <Text style={[styles.action, { color: t.textFaint }]}>{speaking ? 'Parar' : 'Ouvir'}</Text>
-      </Pressable>
-      <Pressable accessibilityRole="button" onPress={() => void Share.share({ message: text })}>
-        <Text style={[styles.action, { color: t.textFaint }]}>Compartilhar</Text>
-      </Pressable>
+    <View style={{ marginTop: 6, gap: 6 }}>
+      <View style={styles.actions}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            void Clipboard.setStringAsync(text);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+          }}
+        >
+          <Text style={[styles.action, { color: t.textFaint }]}>{copied ? 'Copiado' : 'Copiar'}</Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={() => void speak()} disabled={state === 'making'}>
+          <Text style={[styles.action, { color: t.textFaint }]}>
+            {state === 'making' ? 'Gerando a voz…' : state === 'phone' ? 'Parar' : 'Ouvir'}
+          </Text>
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={() => void Share.share({ message: text })}>
+          <Text style={[styles.action, { color: t.textFaint }]}>Compartilhar</Text>
+        </Pressable>
+      </View>
+      {audio?.status === 'ready' && audio.uri ? <AudioPlayer uri={audio.uri} autoplay /> : null}
+      {audio?.status === 'loading' ? (
+        <Text style={{ color: t.textFaint, fontSize: 12 }}>Trazendo a voz do computador…</Text>
+      ) : null}
+      {problem ? <Text style={{ color: t.danger, fontSize: 12 }}>{problem}</Text> : null}
     </View>
   );
 }

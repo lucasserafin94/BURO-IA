@@ -200,7 +200,9 @@ export default function Chat() {
             {meta ? <AudioAnswer meta={meta} createdAt={m.createdAt} /> : null}
             {meta ? <Sources meta={meta} /> : null}
             {meta ? <AnswerFiles meta={meta} /> : null}
-            {m.role === 'assistant' && body && m.status === 'complete' ? <AnswerActions text={body} /> : null}
+            {m.role === 'assistant' && body && m.status === 'complete' ? (
+              <AnswerActions text={body} conversationId={id} messageId={m.id} />
+            ) : null}
             {m.role === 'assistant' && settings.data?.showDetails ? <Details details={m.details} /> : null}
             {m.status === 'error' || m.status === 'cancelled' ? (
               <Text style={{ color: t.danger, fontSize: 12 }}>{m.status === 'error' ? 'Falhou' : 'Interrompida'}</Text>
@@ -285,7 +287,8 @@ export default function Chat() {
         ListEmptyComponent={
           <Text style={{ color: t.textFaint, textAlign: 'center', marginTop: 40, paddingHorizontal: 24 }}>
             Peça qualquer coisa: o {host?.hostName ?? 'computador'} responde com o modelo local dele e pode trabalhar em
-            arquivos, terminal e navegador, sempre pedindo sua autorização.
+            arquivos, terminal e navegador, sempre pedindo sua autorização. Toque em 📎 para enviar fotos e arquivos, e
+            em 🎤 para falar.
           </Text>
         }
       />

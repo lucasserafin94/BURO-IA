@@ -231,78 +231,152 @@ pub fn publish(app: &AppHandle, conversation_id: &str, ev: &ChatEvent) {
 /// and forwards them to the relay worker.
 async fn bus_task(app: AppHandle, mut rx: mpsc::UnboundedReceiver<(String, ChatEvent)>) {
     let mut mappers: HashMap<String, TurnMapper> = HashMap::new();
-    while let Some((cid, ev)) = rx.recv().await {
-        let state = app.state::<AppState>();
-        let rt = &state.remote;
-        let mapper = mappers.entry(cid.clone()).or_default();
-        let mut issue = |_: &str| IssuedApproval {
-            nonce: buro_remote_crypto::random_token().unwrap_or_default(),
-            expires_at: chrono::Utc::now() + chrono::Duration::seconds(bus::APPROVAL_TTL_SECS),
-        };
-        let asset = |asset_id: &str| -> Option<(String, u64)> {
-            let a = state.store().ok()?.get_asset(asset_id).ok()?;
-            let path = std::path::Path::new(&a.path);
-            let size = std::fs::metadata(path).ok()?.len();
-            let name = path.file_name()?.to_string_lossy().to_string();
-            Some((name, size))
-        };
-        let messages = mapper.map(&ev, &mut issue, &asset);
-        for m in messages {
-            if let buro_remote_protocol::Message::ApprovalRequired {
-                approval_id,
-                nonce,
-                expires_at,
-                risk,
-                ..
-            } = &m
-            {
-                lock(&rt.approvals).insert(
-                    approval_id.clone(),
-                    (
-                        IssuedApproval {
-                            nonce: nonce.clone(),
-                            expires_at: *expires_at,
-                        },
-                        *risk,
-                    ),
-                );
+    // Streamed text is sent in small batches, not token by token: a long
+    // answer stays smooth on a phone (one event and one write per batch).
+    let mut pending: Option<PendingDelta> = None;
+    loop {
+        let deadline = pending
+            .as_ref()
+            .map(|p| p.since + DELTA_FLUSH)
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
+        tokio::select! {
+            next = rx.recv() => {
+                let Some((cid, ev)) = next else {
+                    flush(&app, &mut pending);
+                    break;
+                };
+                let state = app.state::<AppState>();
+                let mapper = mappers.entry(cid.clone()).or_default();
+                let mut issue = |_: &str| IssuedApproval {
+                    nonce: buro_remote_crypto::random_token().unwrap_or_default(),
+                    expires_at: chrono::Utc::now() + chrono::Duration::seconds(bus::APPROVAL_TTL_SECS),
+                };
+                let asset = |asset_id: &str| -> Option<(String, u64)> {
+                    let a = state.store().ok()?.get_asset(asset_id).ok()?;
+                    let path = std::path::Path::new(&a.path);
+                    let size = std::fs::metadata(path).ok()?.len();
+                    let name = path.file_name()?.to_string_lossy().to_string();
+                    Some((name, size))
+                };
+                for m in mapper.map(&ev, &mut issue, &asset) {
+                    if let buro_remote_protocol::Message::MessageDelta { message_id, text } = &m {
+                        match &mut pending {
+                            Some(p) if p.cid == cid && p.message_id == *message_id => {
+                                p.text.push_str(text);
+                                if p.text.len() >= DELTA_MAX_BYTES {
+                                    flush(&app, &mut pending);
+                                }
+                            }
+                            _ => {
+                                flush(&app, &mut pending);
+                                pending = Some(PendingDelta {
+                                    cid: cid.clone(),
+                                    message_id: message_id.clone(),
+                                    text: text.clone(),
+                                    since: tokio::time::Instant::now(),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    // Anything else keeps its order after the text before it.
+                    flush(&app, &mut pending);
+                    record_and_send(&app, &cid, m);
+                }
+                if matches!(ev, ChatEvent::Finished { .. } | ChatEvent::Failed { .. }) {
+                    mappers.remove(&cid);
+                }
             }
-            let kind = bus::kind_of(&m);
-            let mid = bus::message_id_of(&m).map(String::from);
-            let body = match serde_json::to_value(&m) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            let finished = matches!(
-                m,
-                buro_remote_protocol::Message::TurnCompleted { .. }
-                    | buro_remote_protocol::Message::TurnFailed { .. }
-            );
-            let seq = match state.store().and_then(|s| {
-                let seq = s.append_event(&cid, &kind, mid.as_deref(), &body)?;
-                if let (true, Some(mid)) = (finished, mid.as_deref()) {
-                    s.compact_events(&cid, mid)?;
-                }
-                Ok(seq)
-            }) {
-                Ok(seq) => seq,
-                Err(e) => {
-                    // The conversation may have been deleted meanwhile.
-                    tracing::debug!(error = %e.message, "remote event not recorded");
-                    continue;
-                }
-            };
-            push::maybe_notify(&app, &cid, &m);
-            rt.send(HostCmd::Broadcast {
-                conversation_id: cid.clone(),
-                seq,
-                message: m,
-            });
-        }
-        if matches!(ev, ChatEvent::Finished { .. } | ChatEvent::Failed { .. }) {
-            mappers.remove(&cid);
+            _ = tokio::time::sleep_until(deadline), if pending.is_some() => {
+                flush(&app, &mut pending);
+            }
         }
     }
+}
+
+/// Streamed text waiting to be sent as one `MessageDelta`.
+struct PendingDelta {
+    cid: String,
+    message_id: String,
+    text: String,
+    since: tokio::time::Instant,
+}
+
+impl PendingDelta {
+    fn into_message(self) -> buro_remote_protocol::Message {
+        buro_remote_protocol::Message::MessageDelta {
+            message_id: self.message_id,
+            text: self.text,
+        }
+    }
+}
+
+/// Sends the waiting streamed text, if any.
+fn flush(app: &AppHandle, pending: &mut Option<PendingDelta>) {
+    if let Some(p) = pending.take() {
+        let cid = p.cid.clone();
+        record_and_send(app, &cid, p.into_message());
+    }
+}
+
+/// How long streamed text may wait before it is sent.
+const DELTA_FLUSH: Duration = Duration::from_millis(120);
+/// Sent at once beyond this size.
+const DELTA_MAX_BYTES: usize = 4096;
+
+/// Numbers one event in its conversation's log and sends it to phones.
+fn record_and_send(app: &AppHandle, cid: &str, m: buro_remote_protocol::Message) {
+    let state = app.state::<AppState>();
+    let rt = &state.remote;
+    if let buro_remote_protocol::Message::ApprovalRequired {
+        approval_id,
+        nonce,
+        expires_at,
+        risk,
+        ..
+    } = &m
+    {
+        lock(&rt.approvals).insert(
+            approval_id.clone(),
+            (
+                IssuedApproval {
+                    nonce: nonce.clone(),
+                    expires_at: *expires_at,
+                },
+                *risk,
+            ),
+        );
+    }
+    let kind = bus::kind_of(&m);
+    let mid = bus::message_id_of(&m).map(String::from);
+    let Ok(body) = serde_json::to_value(&m) else {
+        return;
+    };
+    let finished = matches!(
+        m,
+        buro_remote_protocol::Message::TurnCompleted { .. }
+            | buro_remote_protocol::Message::TurnFailed { .. }
+    );
+    let seq = match state.store().and_then(|s| {
+        let seq = s.append_event(cid, &kind, mid.as_deref(), &body)?;
+        if let (true, Some(mid)) = (finished, mid.as_deref()) {
+            s.compact_events(cid, mid)?;
+        }
+        Ok(seq)
+    }) {
+        Ok(seq) => seq,
+        Err(e) => {
+            // The conversation may have been deleted meanwhile.
+            tracing::debug!(error = %e.message, "remote event not recorded");
+            return;
+        }
+    };
+    push::maybe_notify(app, cid, &m);
+    rt.send(HostCmd::Broadcast {
+        conversation_id: cid.to_string(),
+        seq,
+        message: m,
+    });
 }
 
 fn config(state: &AppState) -> CmdResult<RemoteConfig> {

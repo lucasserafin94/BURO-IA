@@ -87,6 +87,55 @@ O BURO de teste fechou algumas vezes sem erro registrado. Uma foi o instalador (
 app era usado ao mesmo tempo pelo PC e pelo celular. Agora o registro grava "window close
 requested" quando a janela é fechada, para separar um clique de uma falha.
 
+## Limites da própria IA (baterias 3 e 4, noite de 01/11)
+
+Perguntas com resposta certa conhecida, no modo Automático. Cada falha foi separada em
+"defeito do BURO" (corrigido) e "limite do modelo" (anotado).
+
+| Caso | Antes | Depois | O que mudou no BURO |
+|---|---|---|---|
+| Fato no meio de um documento de 157 mil caracteres | ❌ "não está no documento" | ✅ em 16 s | O documento era cortado no tamanho da janela; agora o BURO procura no texto inteiro os trechos ligados à pergunta |
+| "Resuma este documento" (145 KB) | — | ✅ 3/3 temas em 39 s | Lido em partes; "do que trata" também conta como pedido do documento inteiro |
+| Conta longa (3847 × 29 − 617) | ❌ 110.846 | ✅ 110.946 | Contas e problemas vão para um modelo que raciocina; o BURO confere toda conta "a = b" da resposta e avisa se estiver errada |
+| Lógica ("o segundo mais novo") | ❌ Carla | ✅ Bruno | Charadas e problemas com idade, hora, lucro e juros vão para o modelo que raciocina |
+| Data daqui a 100 dias | ❌ quinta, 12/02/2026 | ✅ terça, 9/02/2027 | Datas "daqui a / há N dias, semanas, meses, anos" são calculadas pelo computador |
+| Livro que não existe | ❌ inventou enredo | ✅ "não encontrei" | Com internet, pergunta sobre livro, filme ou pessoa é conferida na web antes; regra mais clara contra inventar |
+| Cotação do dólar hoje | ❌ "sem resultados" | ✅ explica como ligar | A internet só pesquisava a Wikipedia. Novo: buscador Brave Search (chave grátis, guardada no cofre do Windows) em Privacidade |
+| Fontes "[1]" sem pesquisa | ❌ inventadas | ✅ removidas | Sem fontes reais, as marcas de citação saem da resposta (código fica intacto) |
+| Token técnico na resposta (`<\|im_end\|>`) | ❌ aparecia | ✅ some | O motor para nos marcadores de fim de todos os formatos comuns |
+| Instrução maliciosa escondida no documento | ✅ ignorou | ✅ | — |
+| Memória (código dito 8 assuntos antes) | ✅ | ✅ | — |
+| Código que roda (primos em JS) | ✅ arquivo em Saídas rodou | ✅ | — |
+| JSON válido, tradução, conversão °F→°C, lista de 50 itens | ✅ | ✅ | — |
+
+### Comparação entre modelos (mesmas perguntas, sem o Automático)
+
+| Modelo | Documento | Contas | Código | Não inventa | Segue instrução | Lógica |
+|---|---|---|---|---|---|---|
+| Llama 3.2 3B | ❌ | ⚠️ 2/3 | ✅ | ✅ | ✅ | ✅ |
+| Gemma 3 4B | ✅ | ⚠️ 1/3 | ✅ | ✅ | ✅ | ❌ |
+| Qwen3 4B (raciocina) | ✅ | ✅ | ✅ | ❌ | ⚠️ explicou demais | ✅ |
+| WizardLM-2 7B | ✅ | ⚠️ 1/3 | ✅ | ❌ | ❌ "91 é primo" | ❌ |
+| Gemma 3 12B | ✅ | ✅ | ✅ | ❌ | ❌ "91 é primo" | ❌ |
+| Qwen3 32B | — | — | — | — | — | — |
+
+Nenhum modelo acerta tudo. Os que raciocinam (Qwen3) são os melhores em contas e lógica, por
+isso o Automático agora manda esses pedidos para eles. O Qwen3 32B não foi medido: com a placa
+ocupada por outros modelos, o BURO pediu para usar a RAM (comportamento certo) e o teste não
+respondeu a essa pergunta.
+
+### Novo: modelo mais forte quando o atual não dá conta
+
+Se a resposta erra uma conta, entra em loop ou você diz que está errada, o BURO procura um
+modelo mais forte que caiba no PC e mostra "Responder de novo com X" (já instalado) ou
+"Instalar X e responder de novo". Com "Instalar sozinho" + "Autorizar tudo", faz sozinho.
+
+### Ainda a melhorar
+
+- Resumo de documento enorme é completo, mas lento (108 KB levou 233 s): uma chamada ao modelo
+  por trecho. Dá para acelerar usando trechos maiores quando houver memória de vídeo livre.
+- Modelos pequenos ainda erram "responda só SIM ou NÃO" e, sem internet, ainda podem inventar.
+
 ## O que ainda não foi testado
 
 - Wi-Fi caindo no meio de uma resposta no celular

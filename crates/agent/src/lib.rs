@@ -22,6 +22,12 @@ pub use tools::{
 };
 
 pub const DEFAULT_MAX_STEPS: usize = 12;
+/// Calls repeated with the same arguments before the model must answer.
+const MAX_REPEATS: usize = 2;
+/// Failed steps in a row before BURO stops and says what went wrong.
+const MAX_FAILURES_IN_A_ROW: usize = 4;
+const REPEAT_NOTE: &str = "Você já fez exatamente esta chamada e o resultado está acima. \
+     Não repita: responda ao usuário agora com base nele.";
 
 /// One model step with function calling.
 #[async_trait]
@@ -153,6 +159,10 @@ pub async fn run_agent(
     let specs: Vec<ToolSpec> = ctx.tools.specs();
     let mut steps = Vec::new();
     let mut tainted = false;
+    // Small models call the same tool with the same arguments again and
+    // again: those calls are answered from what is already above.
+    let mut done_calls: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut repeats = 0;
     let emit = ctx.on_event;
     for _ in 0..ctx.max_steps {
         if cancel.is_cancelled() {
@@ -213,7 +223,16 @@ pub async fn run_agent(
         });
         let batch_start = steps.len();
         for call in out.tool_calls {
+            let key = (call.name.clone(), call.arguments.clone());
+            if done_calls.contains(&key) {
+                repeats += 1;
+                messages.push(AgentMessage::tool_result(&call.name, REPEAT_NOTE));
+                continue;
+            }
             let record = run_call(&ctx, &call, &cancel, &mut tainted).await;
+            if record.0.ok {
+                done_calls.push(key);
+            }
             let mut result = AgentMessage::tool_result(&call.name, record.1);
             if ctx.tool_ctx.vision {
                 result.images = images_for_model(&record.0.images);
@@ -253,6 +272,39 @@ pub async fn run_agent(
                 steps,
                 stopped_reason: Some("denied_by_user".into()),
                 cancelled: false,
+            });
+        }
+        // The same tool keeps failing: say what happened instead of
+        // guessing on until the step limit.
+        let failing = steps.iter().rev().take_while(|s| !s.ok).count();
+        if failing >= MAX_FAILURES_IN_A_ROW {
+            let answer = failure_answer(&steps[steps.len() - failing..]);
+            emit(AgentEvent::TextReset);
+            emit(AgentEvent::Text {
+                delta: answer.clone(),
+            });
+            return Ok(AgentRun {
+                answer,
+                steps,
+                stopped_reason: Some("repeated_failures".into()),
+                cancelled: false,
+            });
+        }
+        // Looping on calls already made: one last turn with no tools, so
+        // the model answers from the results it has.
+        if repeats >= MAX_REPEATS {
+            emit(AgentEvent::TextReset);
+            let on_delta = |d: &str| {
+                emit(AgentEvent::Text {
+                    delta: d.to_string(),
+                })
+            };
+            let out = llm.step(&messages, &[], &on_delta, cancel.clone()).await?;
+            return Ok(AgentRun {
+                answer: out.content,
+                steps,
+                stopped_reason: Some("repeated_calls".into()),
+                cancelled: out.cancelled,
             });
         }
     }

@@ -311,8 +311,13 @@ async fn shell_runs_only_after_approval() {
 async fn stops_at_max_steps() {
     let dir = tempfile::tempdir().unwrap();
     let allow = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    // Different folders each time: identical calls are cut short instead.
     let script: Vec<_> = (0..6)
-        .map(|_| call("fs_list", json!({"path": "~"})))
+        .map(|i| {
+            let d = dir.path().join(format!("d{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            call("fs_list", json!({"path": d.display().to_string()}))
+        })
         .collect();
     let (r, _) = run(script, &allow, &ctx(dir.path()), &engine()).await;
     assert_eq!(r.stopped_reason.as_deref(), Some("max_steps"));
@@ -626,6 +631,36 @@ impl Tool for Named {
             images: Vec::new(),
         }
     }
+}
+
+/// A model that calls the same read again and again gets the result once,
+/// then a last turn without tools, and answers.
+#[tokio::test]
+async fn repeated_calls_run_once_then_the_model_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
+    let list = || call("fs_list", json!({"path": dir.path().display().to_string()}));
+    let llm = Recording::new(vec![list(), list(), list(), answer("Há 1 arquivo.")]);
+    let approver = ModeAllowAll(StdMutex::new(Vec::new()));
+    let r = run_with(&llm, &default_tools(), &approver, dir.path()).await;
+    assert_eq!(r.steps.len(), 1, "the tool ran once");
+    assert_eq!(r.answer, "Há 1 arquivo.");
+    assert_eq!(r.stopped_reason.as_deref(), Some("repeated_calls"));
+    // The last turn offered no tools.
+    assert!(llm.offered.lock().unwrap().last().unwrap().is_empty());
+}
+
+/// Failing again and again stops early with what went wrong.
+#[tokio::test]
+async fn repeated_failures_stop_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |n: u32| call("fs_read", json!({"path": format!("nao-existe-{n}.txt")}));
+    let llm = Recording::new((0..8).map(read).collect());
+    let approver = ModeAllowAll(StdMutex::new(Vec::new()));
+    let r = run_with(&llm, &default_tools(), &approver, dir.path()).await;
+    assert_eq!(r.steps.len(), 4);
+    assert_eq!(r.stopped_reason.as_deref(), Some("repeated_failures"));
+    assert!(r.answer.starts_with("Não consegui"), "{}", r.answer);
 }
 
 #[test]

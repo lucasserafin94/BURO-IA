@@ -13,7 +13,7 @@ import {
 } from 'react-native';
 import { Stack, router, useLocalSearchParams } from 'expo-router';
 import type { AttachmentRef, ChatMessage } from '@buro/protocol';
-import { emptyConversation, visibleText, type Approval, type ToolStep } from '../../lib/chat';
+import { emptyConversation, thinkingText, visibleText, type Approval, type ToolStep } from '../../lib/chat';
 import { useRemote } from '../../lib/remote';
 import { useTheme } from '../../lib/theme';
 import { ApprovalCard } from '../../components/ApprovalCard';
@@ -22,6 +22,7 @@ import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
 import { Composer } from '../../components/Composer';
 import { ModelPicker } from '../../components/ModelPicker';
+import { ErrorBanner, QuickSettings, Suggestions, Thinking, Working } from '../../components/ChatExtras';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, ContextUsage } from '@buro/shared-types';
 import {
@@ -52,7 +53,7 @@ export default function Chat() {
   const isNew = id === 'new';
   const conv = useRemote((s) => (isNew ? undefined : s.chats[id])) ?? emptyConversation();
   const title = useRemote((s) => s.conversations.find((c) => c.id === id)?.title);
-  const { connection, host, openConversation, sendText, answerApproval, cancel, notice } = useRemote();
+  const { connection, host, openConversation, sendText, answerApproval, cancel, notice, clearError } = useRemote();
   const lastAccepted = useRemote((s) => s.lastAccepted);
   const [pendingTurn, setPendingTurn] = useState<string | null>(null);
   const list = useRef<FlatList<Row>>(null);
@@ -128,7 +129,15 @@ export default function Chat() {
 
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = conv.messages
-      .filter((m) => m.role !== 'assistant' || visibleText(m.content) || m.status !== 'complete' || conv.assets[m.id])
+      .filter(
+        (m) =>
+          m.role !== 'assistant' ||
+          visibleText(m.content) ||
+          m.status !== 'complete' ||
+          conv.assets[m.id] ||
+          // Image/video answers, also when they failed: never hidden.
+          ['image', 'video'].includes(String((m.meta as { type?: string } | undefined)?.type)),
+      )
       .map((m) => ({ kind: 'message', key: m.id, message: m }));
     // Agent steps and approval cards sit between the request and the answer.
     const turn: Row[] = [];
@@ -160,7 +169,12 @@ export default function Chat() {
         const asset: AssetInfo | undefined =
           conv.assets[m.id] ??
           (meta && (meta.type === 'image' || meta.type === 'video') && typeof meta.assetId === 'string'
-            ? { assetId: meta.assetId, kind: meta.type, name: `${meta.type}`, size: 0 }
+            ? {
+                assetId: meta.assetId,
+                kind: meta.type,
+                name: meta.type === 'image' ? 'imagem.png' : 'video.webm',
+                size: 0,
+              }
             : undefined);
         const attached = mine && meta?.type === 'attachments' ? ((meta.items as { name: string }[]) ?? []) : [];
         const progress = conv.progress[m.id];
@@ -182,16 +196,19 @@ export default function Chat() {
             {attached.length ? (
               <Text style={{ color: t.textSoft, fontSize: 12 }}>📎 {attached.map((a) => a.name).join(', ')}</Text>
             ) : null}
+            {m.role === 'assistant' ? (
+              <Thinking text={thinkingText(m.content)} live={m.status === 'streaming' && !body} />
+            ) : null}
             {body && !mine ? (
               <Markdown text={body} />
             ) : body ? (
               <Text style={{ color: t.text, fontSize: 15, lineHeight: 21 }} selectable>
                 {body}
               </Text>
-            ) : m.status === 'streaming' ? (
-              <Text style={{ color: t.textFaint }}>{progress ?? 'Pensando…'}</Text>
             ) : null}
-            {progress && body ? <Text style={{ color: t.textFaint, fontSize: 12 }}>{progress}</Text> : null}
+            {m.status === 'streaming' && (!body || progress) ? (
+              <Working progress={progress} since={conv.startedAt} />
+            ) : null}
             {asset ? <AssetView asset={asset} /> : null}
             {isInstallMeta(m.meta) ? <InstallCard meta={m.meta} /> : null}
             {meta ? <MemorySplitCard meta={meta} /> : null}
@@ -200,6 +217,9 @@ export default function Chat() {
             {meta ? <AppActionCard meta={meta} /> : null}
             {meta ? <AudioAnswer meta={meta} createdAt={m.createdAt} /> : null}
             {meta ? <Sources meta={meta} /> : null}
+            {meta?.type === 'answer' && typeof meta.skill === 'string' ? (
+              <Text style={{ color: t.textFaint, fontSize: 11 }}>⚡ Skill: {meta.skill}</Text>
+            ) : null}
             {meta ? <AnswerFiles meta={meta} /> : null}
             {m.role === 'assistant' && body && m.status === 'complete' ? (
               <AnswerActions text={body} conversationId={id} messageId={m.id} />
@@ -288,16 +308,22 @@ export default function Chat() {
         contentContainerStyle={{ padding: 12, gap: 8 }}
         onContentSizeChange={() => list.current?.scrollToEnd({ animated: false })}
         ListEmptyComponent={
-          <Text style={{ color: t.textFaint, textAlign: 'center', marginTop: 40, paddingHorizontal: 24 }}>
-            Peça qualquer coisa: o {host?.hostName ?? 'computador'} responde com o modelo local dele e pode trabalhar em
-            arquivos, terminal e navegador, sempre pedindo sua autorização. Toque em 📎 para enviar fotos e arquivos, e
-            em 🎤 para falar.
-          </Text>
+          <View style={{ marginTop: 32, paddingHorizontal: 12 }}>
+            <Text style={{ color: t.textFaint, textAlign: 'center' }}>
+              Peça qualquer coisa: o {host?.hostName ?? 'computador'} responde com o modelo local dele e pode trabalhar
+              em arquivos, terminal e navegador, sempre pedindo sua autorização. Toque em 📎 para enviar fotos e
+              arquivos, e em 🎤 para falar.
+            </Text>
+            {connected ? <Suggestions onPick={(text) => void send(text, [])} /> : null}
+          </View>
         }
       />
-      {conv.error ? <Text style={[styles.err, { color: t.danger }]}>{conv.error}</Text> : null}
+      {conv.error && !isNew ? <ErrorBanner text={conv.error} onClose={() => clearError(id)} /> : null}
       {notice ? <Text style={[styles.err, { color: t.textSoft }]}>{notice}</Text> : null}
-      <ModelPicker />
+      <View style={styles.pickers}>
+        <ModelPicker />
+        <QuickSettings />
+      </View>
       <Composer
         connected={connected}
         busy={conv.busy && !!conv.turnId}
@@ -312,6 +338,7 @@ const styles = StyleSheet.create({
   bubble: { maxWidth: '88%', padding: 12, borderRadius: 14, gap: 4 },
   steps: { borderLeftWidth: 2, paddingLeft: 10, gap: 3 },
   err: { paddingHorizontal: 12, paddingBottom: 4, fontSize: 13 },
+  pickers: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 10, paddingTop: 6 },
   rename: {
     flexDirection: 'row',
     alignItems: 'center',

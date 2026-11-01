@@ -1,5 +1,5 @@
-import { useEffect } from 'react';
-import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import type { AssetInfo } from '../lib/chat';
 import { useRemote } from '../lib/remote';
@@ -8,6 +8,54 @@ import { useTheme } from '../lib/theme';
 const MB = 1024 * 1024;
 /** Images up to this size load by themselves; bigger files on tap. */
 const AUTO_LOAD = 4 * MB;
+
+/** Saves or shares the file from this phone (gallery, WhatsApp, Drive…). */
+async function share(uri: string, name: string) {
+  if (Platform.OS === 'web') {
+    const a = document.createElement('a');
+    a.href = uri;
+    a.download = name;
+    a.click();
+    return;
+  }
+  let fileUri = uri;
+  if (uri.startsWith('data:')) {
+    // Images arrive as data: URIs; sharing needs a file.
+    const { File, Paths } = await import('expo-file-system');
+    const { fromBase64 } = await import('@buro/protocol');
+    const f = new File(Paths.cache, `${Date.now()}-${name.replace(/[^w.-]/g, '_') || 'imagem.png'}`);
+    f.create();
+    f.write(fromBase64(uri.slice(uri.indexOf(',') + 1)));
+    fileUri = f.uri;
+  }
+  const Sharing = await import('expo-sharing');
+  await Sharing.shareAsync(fileUri, { dialogTitle: name });
+}
+
+function Actions({ asset, uri }: { asset: AssetInfo; uri: string }) {
+  const t = useTheme();
+  const call = useRemote((s) => s.call);
+  const [note, setNote] = useState<string | null>(null);
+  return (
+    <View style={styles.actions}>
+      <Pressable accessibilityRole="button" onPress={() => void share(uri, asset.name)}>
+        <Text style={{ color: t.accentStrong, fontSize: 13 }}>Salvar / compartilhar</Text>
+      </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        onPress={() =>
+          void call('openOutput', { id: asset.assetId }).then(
+            () => setNote('Aberto no computador'),
+            (e) => setNote(e instanceof Error ? e.message : String(e)),
+          )
+        }
+      >
+        <Text style={{ color: t.textFaint, fontSize: 13 }}>Abrir no computador</Text>
+      </Pressable>
+      {note ? <Text style={{ color: t.textFaint, fontSize: 12 }}>{note}</Text> : null}
+    </View>
+  );
+}
 
 function Video({ uri }: { uri: string }) {
   const player = useVideoPlayer(uri);
@@ -26,10 +74,15 @@ export function AssetView({ asset }: { asset: AssetInfo }) {
   }, [auto, data, load, asset]);
 
   if (data?.status === 'ready' && data.uri) {
-    return asset.kind === 'video' ? (
-      <Video uri={data.uri} />
-    ) : (
-      <Image source={{ uri: data.uri }} style={styles.media} resizeMode="contain" accessibilityLabel={asset.name} />
+    return (
+      <View>
+        {asset.kind === 'video' ? (
+          <Video uri={data.uri} />
+        ) : (
+          <Image source={{ uri: data.uri }} style={styles.media} resizeMode="contain" accessibilityLabel={asset.name} />
+        )}
+        <Actions asset={asset} uri={data.uri} />
+      </View>
     );
   }
   if (data?.status === 'loading') {
@@ -56,6 +109,7 @@ export function AssetView({ asset }: { asset: AssetInfo }) {
 }
 
 const styles = StyleSheet.create({
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 16, marginTop: 6 },
   media: { width: '100%', aspectRatio: 1, borderRadius: 10, marginTop: 6 },
   placeholder: { padding: 16, borderRadius: 10, alignItems: 'center', gap: 6, marginTop: 6 },
 });

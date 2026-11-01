@@ -46,6 +46,8 @@ interface Store {
   /** Model picked on this phone (null = automatic), sent with each request. */
   modelChoice: string | null;
   setModelChoice: (m: string | null) => void;
+  /** Hides a conversation's error banner. */
+  clearError: (conversationId: string) => void;
 
   init: () => Promise<void>;
   pair: (link: string) => Promise<string | null>;
@@ -255,7 +257,13 @@ export const useRemote = create<Store>((set, get) => {
       if (meta && meta.kind !== 'image') {
         // Videos play from a file; other files (texts, transcripts) are shared from one.
         const mime =
-          meta.kind === 'video' ? 'video/mp4' : meta.kind === 'audio' ? 'audio/wav' : 'application/octet-stream';
+          meta.kind === 'video'
+            ? meta.name.toLowerCase().endsWith('.webm')
+              ? 'video/webm'
+              : 'video/mp4'
+            : meta.kind === 'audio'
+              ? 'audio/wav'
+              : 'application/octet-stream';
         uri = await saveFile(bytes, meta.name, mime);
       } else {
         const ext = (meta?.name.split('.').pop() ?? 'png').toLowerCase();
@@ -305,6 +313,8 @@ export const useRemote = create<Store>((set, get) => {
     notice: null,
     modelChoice: null,
     setModelChoice: (modelChoice) => set({ modelChoice }),
+    clearError: (cid) =>
+      set((s) => (s.chats[cid] ? { chats: { ...s.chats, [cid]: { ...s.chats[cid]!, error: undefined } } } : {})),
 
     init: async () => {
       identity = await ensureIdentity();

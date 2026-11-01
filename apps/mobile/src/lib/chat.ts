@@ -23,6 +23,13 @@ export interface Approval {
   status: 'pending' | 'sending' | 'allowed' | 'denied';
 }
 
+/** A long step (image, video, install): label and, when known, N of total. */
+export interface Progress {
+  label: string;
+  current?: number;
+  total?: number;
+}
+
 export interface AssetInfo {
   assetId: string;
   kind: string;
@@ -36,7 +43,9 @@ export interface ConversationState {
   lastSeq: number;
   steps: ToolStep[];
   approvals: Approval[];
-  progress: Record<string, string>;
+  progress: Record<string, Progress>;
+  /** When the current turn started (for the elapsed timer). */
+  startedAt?: number;
   assets: Record<string, AssetInfo>;
   /** Text the phone sent, shown until the computer confirms it. */
   outgoing: { clientTurnId: string; text: string; at: string }[];
@@ -103,6 +112,7 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
           ...s,
           busy: true,
           error: undefined,
+          startedAt: Date.now(),
           // Steps and cards belong to the turn on screen.
           steps: [],
           approvals: s.approvals.filter((x) => x.status === 'pending'),
@@ -133,7 +143,20 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
         gap,
       };
     case 'ProgressUpdated':
-      return { state: { ...s, progress: { ...s.progress, [env.payload.messageId]: env.payload.label } }, gap };
+      return {
+        state: {
+          ...s,
+          progress: {
+            ...s.progress,
+            [env.payload.messageId]: {
+              label: env.payload.label,
+              current: env.payload.current,
+              total: env.payload.total,
+            },
+          },
+        },
+        gap,
+      };
     case 'ToolStarted':
       return {
         state: {
@@ -205,6 +228,14 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
     default:
       return { state: s, gap: false };
   }
+}
+
+/** The model's reasoning (`<think>…</think>`), shown folded like on the computer. */
+export function thinkingText(content: string): string {
+  return [...content.matchAll(/<think>([\s\S]*?)(<\/think>|$)/g)]
+    .map((m) => m[1]?.trim() ?? '')
+    .join('\n')
+    .trim();
 }
 
 /** Removes the model's private reasoning (`<think>…</think>`) for display. */

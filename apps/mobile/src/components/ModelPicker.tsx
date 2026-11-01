@@ -98,8 +98,6 @@ export function ModelPicker() {
 const styles = StyleSheet.create({
   chip: {
     alignSelf: 'flex-start',
-    marginHorizontal: 10,
-    marginTop: 6,
     paddingHorizontal: 10,
     paddingVertical: 5,
     borderRadius: 14,

@@ -151,7 +151,8 @@ export function Composer({
           setError('Não entendi o áudio. Tente de novo.');
           return;
         }
-        if (!onSend(spoken, [])) setText(spoken);
+        // Like the computer's microphone: the text lands in the box to review.
+        setText((cur) => (cur.trim() ? `${cur.trim()} ${spoken}` : spoken));
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
       } finally {

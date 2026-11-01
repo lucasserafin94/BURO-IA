@@ -10,8 +10,8 @@ use buro_model_manager::archive::extract;
 use buro_model_manager::http::download_file;
 use buro_model_registry::{HuggingFaceRef, ModelRegistry, LLAMACPP_REF_PREFIX};
 use buro_runtime::{
-    ChatOutcome, ChatRequest, InstalledModel, LlamaCppAdapter, LoadedModel, PullProgress,
-    RuntimeAdapter, RuntimeCapabilities, RuntimeError, RuntimeResult, RuntimeStatus,
+    ChatOutcome, ChatRequest, InstalledModel, KvCacheType, LlamaCppAdapter, LoadedModel,
+    PullProgress, RuntimeAdapter, RuntimeCapabilities, RuntimeError, RuntimeResult, RuntimeStatus,
     ToolChatOutcome, ToolChatRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,10 @@ const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const HF_BASE: &str = "https://huggingface.co";
 const MANIFEST: &str = ".verified";
 const STDERR_LINES: usize = 40;
+const LOAD_TIMEOUT: &str = "o modelo não terminou de carregar em 5 minutos";
+/// `--cache-reuse`: smallest chunk of an earlier prompt reused by shifting
+/// the KV cache, so a long conversation is not processed again each turn.
+const CACHE_REUSE: u32 = 256;
 
 fn err(e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Remote(e.to_string())
@@ -75,20 +79,95 @@ struct Manifest {
     family: Option<String>,
 }
 
+/// Memory choices for a model, made by the desktop's memory connector from
+/// the free VRAM (the engine does not know the budget).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tuning {
+    /// KV cache type: q8_0 when the context does not fit in f16.
+    pub cache: KvCacheType,
+    /// `--n-cpu-moe`: expert weights of the first N layers stay in RAM, so
+    /// a Mixture-of-Experts model larger than the VRAM keeps its attention
+    /// and the other layers on the GPU.
+    pub cpu_moe_layers: Option<u32>,
+}
+
 /// How a server was started; a request with other settings restarts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchSettings {
     /// `-ngl`; `None` lets llama.cpp fit as many layers as the GPU holds.
     pub gpu_layers: Option<u32>,
     pub context: u32,
+    pub tuning: Tuning,
+    /// `-fa on`; `false` leaves it to llama.cpp (`auto`).
+    pub flash_attention: bool,
+    /// Speculative decoding with the model's own MTP head.
+    pub mtp: bool,
 }
 
 impl LaunchSettings {
+    /// Plain settings: what BURO ran before choosing speed options.
+    pub fn basic(gpu_layers: Option<u32>, context: u32) -> Self {
+        Self {
+            gpu_layers,
+            context,
+            tuning: Tuning::default(),
+            flash_attention: false,
+            mtp: false,
+        }
+    }
+
     /// Whether a running server can answer a request that wants
-    /// `gpu_layers` / `context` (`None` = no preference).
-    fn serves(&self, gpu_layers: Option<u32>, context: Option<u32>) -> bool {
+    /// `gpu_layers` / `context` (`None` = no preference) with `tuning`.
+    fn serves(&self, gpu_layers: Option<u32>, context: Option<u32>, tuning: Tuning) -> bool {
         gpu_layers.is_none_or(|g| Some(g) == self.gpu_layers)
             && context.is_none_or(|c| c == self.context)
+            && tuning == self.tuning
+    }
+
+    /// Without the options a build or a GPU may not support (flash
+    /// attention forced on, quantized cache, MTP): the retry after a failed
+    /// start. Layer placement stays, since it is what makes the model fit.
+    fn conservative(self) -> Self {
+        Self {
+            tuning: Tuning {
+                cache: KvCacheType::F16,
+                ..self.tuning
+            },
+            flash_attention: false,
+            mtp: false,
+            ..self
+        }
+    }
+
+    fn accelerated(&self) -> bool {
+        *self != self.conservative()
+    }
+
+    /// One honest sentence on what is on, for the answer details.
+    pub fn describe(&self) -> String {
+        let mut on: Vec<String> = Vec::new();
+        if self.flash_attention {
+            on.push("flash attention".into());
+        }
+        match self.tuning.cache {
+            KvCacheType::F16 => {}
+            KvCacheType::Q8_0 => on.push("memória do contexto em 8 bits".into()),
+            KvCacheType::Q4_0 => on.push("memória do contexto em 4 bits".into()),
+        }
+        if self.mtp {
+            on.push("previsão de vários tokens por vez (MTP)".into());
+        }
+        if let Some(n) = self.tuning.cpu_moe_layers.filter(|n| *n > 0) {
+            on.push(format!(
+                "especialistas de {n} {} na memória RAM",
+                if n == 1 { "camada" } else { "camadas" }
+            ));
+        }
+        match on.as_slice() {
+            [] => "Configuração padrão do llama.cpp.".into(),
+            [one] => format!("Ligado: {one}."),
+            [rest @ .., last] => format!("Ligado: {} e {last}.", rest.join(", ")),
+        }
     }
 }
 
@@ -128,6 +207,8 @@ pub struct LlamaEngine {
     /// Devices reported by `--list-devices`, read once.
     devices: tokio::sync::OnceCell<Vec<(String, String)>>,
     info: std::sync::Mutex<HashMap<String, GgufInfo>>,
+    /// Memory choices per model (see [`Tuning`]).
+    tuning: std::sync::Mutex<HashMap<String, Tuning>>,
     stderr_tail: Arc<std::sync::Mutex<VecDeque<String>>>,
     /// Windows job object that kills `llama-server` when BURO exits for any
     /// reason (crash, Task Manager): the handle closes with the process.
@@ -147,6 +228,7 @@ impl LlamaEngine {
             gpu_hint: std::sync::Mutex::new(None),
             devices: tokio::sync::OnceCell::new(),
             info: std::sync::Mutex::new(HashMap::new()),
+            tuning: std::sync::Mutex::new(HashMap::new()),
             stderr_tail: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             #[cfg(windows)]
             job: kill_on_close_job(),
@@ -166,6 +248,28 @@ impl LlamaEngine {
         if let Ok(mut g) = self.gpu_hint.lock() {
             *g = name;
         }
+    }
+
+    /// Memory choices for `reference`'s next start (a running server with
+    /// other choices is restarted on its next request).
+    pub fn set_tuning(&self, reference: &str, tuning: Tuning) {
+        if let Ok(mut t) = self.tuning.lock() {
+            t.insert(reference.to_string(), tuning);
+        }
+    }
+
+    fn tuning_for(&self, reference: &str) -> Tuning {
+        self.tuning
+            .lock()
+            .ok()
+            .and_then(|t| t.get(reference).copied())
+            .unwrap_or_default()
+    }
+
+    /// What the GGUF header says about an installed model (layers, KV
+    /// cost, MoE experts, MTP head).
+    pub fn model_info(&self, reference: &str) -> RuntimeResult<GgufInfo> {
+        self.gguf_info(reference)
     }
 
     pub fn root(&self) -> &Path {
@@ -554,7 +658,30 @@ impl LlamaEngine {
             "1".into(),
             "--jinja".into(),
             "--no-webui".into(),
+            "-fa".into(),
+            if settings.flash_attention {
+                "on"
+            } else {
+                "auto"
+            }
+            .into(),
+            "--cache-reuse".into(),
+            CACHE_REUSE.to_string(),
         ];
+        if settings.tuning.cache != KvCacheType::F16 {
+            for flag in ["-ctk", "-ctv"] {
+                a.push(flag.into());
+                a.push(settings.tuning.cache.arg().into());
+            }
+        }
+        if let Some(n) = settings.tuning.cpu_moe_layers.filter(|n| *n > 0) {
+            a.push("--n-cpu-moe".into());
+            a.push(n.to_string());
+        }
+        if settings.mtp {
+            a.push("--spec-type".into());
+            a.push("draft-mtp".into());
+        }
         if let Some(mm) = mmproj {
             a.push("--mmproj".into());
             a.push(mm.display().to_string());
@@ -579,9 +706,10 @@ impl LlamaEngine {
         gpu_layers: Option<u32>,
         context: Option<u32>,
     ) -> RuntimeResult<LlamaCppAdapter> {
+        let tuning = self.tuning_for(reference);
         let mut guard = self.server.lock().await;
         if let Some(s) = guard.as_mut() {
-            if s.model == reference && s.settings.serves(gpu_layers, context) {
+            if s.model == reference && s.settings.serves(gpu_layers, context, tuning) {
                 if s.alive() {
                     return Ok(s.api.clone());
                 }
@@ -595,13 +723,25 @@ impl LlamaEngine {
         if let Some(mut old) = guard.take() {
             let _ = old.child.kill().await;
         }
+        let mtp = self.gguf_info(reference).is_ok_and(|i| i.mtp_layers > 0);
         let settings = LaunchSettings {
             gpu_layers: gpu_layers.or(keep.and_then(|k| k.gpu_layers)),
             context: context
                 .or(keep.map(|k| k.context))
                 .unwrap_or(DEFAULT_CONTEXT),
+            tuning,
+            flash_attention: true,
+            mtp,
         };
-        let server = self.spawn(reference, settings).await?;
+        let server = match self.spawn(reference, settings).await {
+            Err(RuntimeError::StartFailed(reason))
+                if settings.accelerated() && reason != LOAD_TIMEOUT =>
+            {
+                tracing::warn!(model = %reference, %reason, "llama-server failed with speed options; retrying without them");
+                self.spawn(reference, settings.conservative()).await?
+            }
+            other => other?,
+        };
         let api = server.api.clone();
         *guard = Some(server);
         Ok(api)
@@ -683,9 +823,7 @@ impl LlamaEngine {
             }
             if Instant::now() > deadline {
                 let _ = server.child.kill().await;
-                return Err(RuntimeError::StartFailed(
-                    "o modelo não terminou de carregar em 5 minutos".into(),
-                ));
+                return Err(RuntimeError::StartFailed(LOAD_TIMEOUT.into()));
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -970,12 +1108,16 @@ impl RuntimeAdapter for LlamaEngine {
             return Ok(Vec::new());
         };
         let info = self.gguf_info(&model).ok();
-        let kv = info
-            .as_ref()
-            .and_then(|i| i.kv_bytes_per_token)
-            .unwrap_or(0)
-            * u64::from(settings.context);
+        let kv = settings.tuning.cache.from_f16(
+            info.as_ref()
+                .and_then(|i| i.kv_bytes_per_token)
+                .unwrap_or(0),
+        ) * u64::from(settings.context);
         let size = weights + kv;
+        let experts_in_ram: u64 = match (&info, settings.tuning.cpu_moe_layers) {
+            (Some(i), Some(n)) => i.expert_bytes.iter().take(n as usize).sum(),
+            _ => 0,
+        };
         let on_cpu = self
             .installed_package()
             .is_some_and(|p| p.backend == crate::release::LlamaBackend::Cpu);
@@ -987,7 +1129,7 @@ impl RuntimeAdapter for LlamaEngine {
             }
             // llama.cpp fits what the GPU holds; BURO only lets that happen
             // for models that fit (see the desktop memory connector).
-            _ => size,
+            _ => size.saturating_sub(experts_in_ram),
         };
         Ok(vec![LoadedModel {
             name: model,
@@ -1170,10 +1312,7 @@ mod tests {
             Some(Path::new("mm.gguf")),
             5000,
             "k",
-            LaunchSettings {
-                gpu_layers: Some(20),
-                context: 8192,
-            },
+            LaunchSettings::basic(Some(20), 8192),
             Some("Vulkan0"),
         );
         let joined = a.join(" ");
@@ -1189,27 +1328,123 @@ mod tests {
             None,
             5000,
             "k",
-            LaunchSettings {
-                gpu_layers: None,
-                context: 4096,
-            },
+            LaunchSettings::basic(None, 4096),
             None,
         );
         assert!(!auto
             .iter()
             .any(|x| x == "-ngl" || x == "--mmproj" || x == "--device"));
+        let joined = auto.join(" ");
+        assert!(joined.contains("-fa auto"));
+        assert!(joined.contains("--cache-reuse 256"));
+        assert!(!auto
+            .iter()
+            .any(|x| x == "-ctk" || x == "--n-cpu-moe" || x == "--spec-type"));
+    }
+
+    fn args(settings: LaunchSettings) -> String {
+        LlamaEngine::server_args(
+            "llamacpp:x/q4",
+            Path::new("m.gguf"),
+            None,
+            5000,
+            "k",
+            settings,
+            None,
+        )
+        .join(" ")
+    }
+
+    #[test]
+    fn speed_options_become_server_flags() {
+        let fast = LaunchSettings {
+            tuning: Tuning {
+                cache: KvCacheType::Q8_0,
+                cpu_moe_layers: Some(12),
+            },
+            flash_attention: true,
+            mtp: true,
+            ..LaunchSettings::basic(None, 32_768)
+        };
+        let a = args(fast);
+        assert!(a.contains("-fa on"));
+        assert!(a.contains("-ctk q8_0 -ctv q8_0"));
+        assert!(a.contains("--n-cpu-moe 12"));
+        assert!(a.contains("--spec-type draft-mtp"));
+        assert!(a.contains("-c 32768"));
+        // No experts in RAM: no flag.
+        let none = LaunchSettings {
+            tuning: Tuning {
+                cpu_moe_layers: Some(0),
+                ..Tuning::default()
+            },
+            ..LaunchSettings::basic(None, 8192)
+        };
+        assert!(!args(none).contains("--n-cpu-moe"));
+    }
+
+    #[test]
+    fn a_failed_start_retries_without_the_risky_options() {
+        let fast = LaunchSettings {
+            tuning: Tuning {
+                cache: KvCacheType::Q8_0,
+                cpu_moe_layers: Some(4),
+            },
+            flash_attention: true,
+            mtp: true,
+            ..LaunchSettings::basic(Some(30), 8192)
+        };
+        let safe = fast.conservative();
+        assert!(fast.accelerated());
+        assert!(!safe.accelerated());
+        assert_eq!(safe.tuning.cache, KvCacheType::F16);
+        assert!(!safe.flash_attention && !safe.mtp);
+        // What makes the model fit stays.
+        assert_eq!(safe.tuning.cpu_moe_layers, Some(4));
+        assert_eq!(safe.gpu_layers, Some(30));
+        assert!(!LaunchSettings::basic(None, 8192).accelerated());
+    }
+
+    #[test]
+    fn the_sentence_says_what_is_on() {
+        assert_eq!(
+            LaunchSettings::basic(None, 8192).describe(),
+            "Configuração padrão do llama.cpp."
+        );
+        let fa = LaunchSettings {
+            flash_attention: true,
+            ..LaunchSettings::basic(None, 8192)
+        };
+        assert_eq!(fa.describe(), "Ligado: flash attention.");
+        let all = LaunchSettings {
+            tuning: Tuning {
+                cache: KvCacheType::Q8_0,
+                cpu_moe_layers: Some(1),
+            },
+            mtp: true,
+            ..fa
+        };
+        assert_eq!(
+            all.describe(),
+            "Ligado: flash attention, memória do contexto em 8 bits, previsão de vários \
+             tokens por vez (MTP) e especialistas de 1 camada na memória RAM."
+        );
     }
 
     #[test]
     fn settings_reuse() {
-        let s = LaunchSettings {
-            gpu_layers: Some(10),
-            context: 8192,
+        let s = LaunchSettings::basic(Some(10), 8192);
+        let t = Tuning::default();
+        assert!(s.serves(None, None, t));
+        assert!(s.serves(Some(10), Some(8192), t));
+        assert!(!s.serves(Some(11), None, t));
+        assert!(!s.serves(None, Some(4096), t));
+        // New memory choices (e.g. a compressed cache) restart the server.
+        let q8 = Tuning {
+            cache: KvCacheType::Q8_0,
+            ..t
         };
-        assert!(s.serves(None, None));
-        assert!(s.serves(Some(10), Some(8192)));
-        assert!(!s.serves(Some(11), None));
-        assert!(!s.serves(None, Some(4096)));
+        assert!(!s.serves(None, None, q8));
     }
 
     #[test]

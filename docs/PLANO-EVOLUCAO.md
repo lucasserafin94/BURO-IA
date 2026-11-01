@@ -300,6 +300,17 @@ com um papel. Eles conversam entre si dentro do mesmo chat, e o usuário vê que
 8. **Controles por modelo**: embaixo do chat, cada modelo do time mostra os próprios
    controles (esforço, pensar, modo rápido) e, se for de nuvem, o botão de uso e limites.
    Só aparece o que aquele modelo suporta. Na F12 isso existe para um modelo; aqui vira lista.
+9. **Contexto por modelo**: com mais de um modelo no time, a seção Contexto do painel lista
+   cada um (uso, janela, o que já foi compactado). Cada modelo tem "Compactar agora", e há
+   "Compactar todos". A compactação de um modelo só é feita antes (ver "Compactar contexto"
+   abaixo) e aqui vira lista.
+
+## Compactar contexto (um modelo)
+
+Quando a conversa enche a janela do modelo, as mensagens antigas viram um resumo fiel
+(decisões, fatos, nomes, números, arquivos, pedidos em aberto) e as recentes ficam
+inteiras. Automático perto do limite, e botão "Compactar agora" na seção Contexto do painel.
+O original nunca é apagado: o usuário vê o resumo e pode desfazer. Base para o item 9 da F13.
 
 **Além dos concorrentes:** o Msty compara modelos lado a lado, mas não os faz trabalhar
 juntos; nenhum app local tem um coordenador que mistura nuvem e locais, com tarefas em

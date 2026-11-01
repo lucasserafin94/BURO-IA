@@ -262,6 +262,12 @@ usuário direto ao provedor. O BURO não cobra nem intermedeia pagamento.
    conversa sai do computador; custo estimado por resposta e **limite de gasto** por dia
    e por conversa; nada de conteúdo de mensagens nos logs.
 6. **Celular**: escolher modelo de nuvem e ver o custo; quem chama a nuvem é sempre o PC.
+7. **Uso e limites**: botão no composer (só com modelo de nuvem) que abre um painel com o
+   gasto e os limites do período, com barras e quando reinicia, usando só o que o provedor
+   informa (OpenRouter: `/api/v1/key`) mais o gasto contado pelo BURO.
+8. **Controles do modelo embaixo do chat**: seletor de modelo, esforço (baixo/médio/alto ou
+   pensar ligado/desligado) e modo rápido, cada um só quando o modelo suporta. Vale para
+   nuvem e para locais (`enable_thinking`, `reasoning_effort`).
 
 **Aceite:** conversa, agente com ferramentas e imagem anexada funcionando com 3 modelos de
 nuvem; o limite de gasto para a conversa quando atingido; sem chave, nada de nuvem aparece
@@ -291,6 +297,9 @@ com um papel. Eles conversam entre si dentro do mesmo chat, e o usuário vê que
    mostra quais modelos viram aquele conteúdo.
 7. **Interface**: cada resposta mostra o autor (nome, local ou nuvem, custo); painel do time
    com o que cada modelo está fazendo agora; no celular, o mesmo.
+8. **Controles por modelo**: embaixo do chat, cada modelo do time mostra os próprios
+   controles (esforço, pensar, modo rápido) e, se for de nuvem, o botão de uso e limites.
+   Só aparece o que aquele modelo suporta. Na F12 isso existe para um modelo; aqui vira lista.
 
 **Além dos concorrentes:** o Msty compara modelos lado a lado, mas não os faz trabalhar
 juntos; nenhum app local tem um coordenador que mistura nuvem e locais, com tarefas em

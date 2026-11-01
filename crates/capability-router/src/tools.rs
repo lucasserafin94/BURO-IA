@@ -1,0 +1,425 @@
+//! Tool selection per request.
+//!
+//! Small models (3B–8B) call the wrong tool, or none, when the prompt lists
+//! dozens of them. So the agent never sees every tool: for each request
+//! BURO picks the few that matter (at most [`MAX_TOOLS`]) by rules — words
+//! of the request against each family's keywords and each tool's name and
+//! description. No model is involved, so it works the same with any model.
+
+use crate::{any, normalize};
+
+/// Upper bound of tools offered to the model in one request.
+pub const MAX_TOOLS: usize = 10;
+
+/// A tool the router may offer.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolCandidate<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    /// Family: "files", "shell", "apps", "web", "browser" for BURO's tools,
+    /// "mcp:<server>" for a server's.
+    pub group: &'a str,
+    /// Extra words for the family (an MCP server's catalog keywords and
+    /// name). BURO's own families have theirs below.
+    pub keywords: &'a [String],
+}
+
+/// Words that point at BURO's own tool families (normalized, no accents).
+fn builtin_keywords(group: &str) -> &'static [&'static str] {
+    match group {
+        "files" => &[
+            "arquivo",
+            "arquivos",
+            "pasta",
+            "pastas",
+            "documento",
+            "documentos",
+            "planilha",
+            ".txt",
+            ".csv",
+            ".pdf",
+            ".docx",
+            "salve",
+            "salvar",
+            "apague",
+            "apagar",
+            "exclua",
+            "excluir",
+            "lixeira",
+            "renomeie",
+            "mova",
+            "area de trabalho",
+            "downloads",
+            "desktop",
+            "file",
+            "files",
+            "folder",
+        ],
+        "shell" => &[
+            "comando",
+            "terminal",
+            "powershell",
+            "cmd",
+            "script",
+            "ipconfig",
+            "processo",
+            "processos",
+            "command",
+        ],
+        "apps" => &[
+            "instale",
+            "instalar",
+            "instala",
+            "desinstale",
+            "programa",
+            "aplicativo",
+            "winget",
+            "install",
+        ],
+        "web" => &[
+            "pesquise",
+            "pesquisa",
+            "pesquisar",
+            "busque na internet",
+            "procure na internet",
+            "na internet",
+            "na web",
+            "noticia",
+            "noticias",
+            "search the web",
+        ],
+        "browser" => &[
+            "site",
+            "navegador",
+            "pagina",
+            "http",
+            "www",
+            ".com",
+            "clique",
+            "formulario",
+            "youtube",
+            "website",
+            "browser",
+        ],
+        _ => &[],
+    }
+}
+
+/// BURO's families, offered when nothing in the request points anywhere
+/// (the agent was chosen by the router, so something on the computer is
+/// wanted): files and the terminal, the most common.
+const FALLBACK_GROUPS: &[&str] = &["files", "shell"];
+
+const STOPWORDS: &[&str] = &[
+    "que", "para", "com", "uma", "por", "dos", "das", "nos", "nas", "meu", "minha", "meus",
+    "minhas", "esse", "essa", "este", "esta", "isso", "isto", "the", "and", "for", "with", "you",
+    "your", "from", "this", "that", "como", "qual", "quais", "tem", "ter", "sao", "foi", "ser",
+    "mais", "sobre", "quero", "pode", "voce",
+];
+
+fn words(text: &str) -> Vec<String> {
+    normalize(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !STOPWORDS.contains(w))
+        .map(str::to_string)
+        .collect()
+}
+
+/// How strongly the request points at a family: 3 per keyword found.
+fn group_score(text: &str, group: &str, extra: &[String]) -> u32 {
+    let builtin = builtin_keywords(group)
+        .iter()
+        .filter(|k| any(text, &[k]))
+        .count();
+    let extra = extra
+        .iter()
+        .map(|k| normalize(k))
+        .filter(|k| !k.trim().is_empty() && any(text, &[k.as_str()]))
+        .count();
+    3 * (builtin + extra) as u32
+}
+
+/// Most servers describe their tools in English: Portuguese words of the
+/// request also count as their English counterparts.
+const PT_EN: &[(&str, &str)] = &[
+    ("tabela", "table"),
+    ("tabelas", "tables"),
+    ("arquivo", "file"),
+    ("arquivos", "files"),
+    ("pasta", "directory"),
+    ("pastas", "directories"),
+    ("leia", "read"),
+    ("ler", "read"),
+    ("liste", "list"),
+    ("listar", "list"),
+    ("quais", "list"),
+    ("crie", "create"),
+    ("criar", "create"),
+    ("apague", "delete"),
+    ("exclua", "delete"),
+    ("consulta", "query"),
+    ("consulte", "query"),
+    ("hora", "time"),
+    ("horas", "time"),
+    ("horario", "time"),
+    ("fuso", "timezone"),
+    ("converta", "convert"),
+    ("procure", "search"),
+    ("busque", "search"),
+    ("escreva", "write"),
+    ("salve", "write"),
+    ("pagina", "page"),
+    ("paginas", "pages"),
+    ("banco", "database"),
+    ("estrutura", "schema"),
+    ("colunas", "schema"),
+    ("edite", "edit"),
+    ("mova", "move"),
+];
+
+fn with_english(words: Vec<String>) -> Vec<String> {
+    let mut out = words.clone();
+    for w in &words {
+        out.extend(
+            PT_EN
+                .iter()
+                .filter(|(pt, _)| pt == w)
+                .map(|(_, en)| en.to_string()),
+        );
+    }
+    out
+}
+
+/// Words of the request found in the tool's name or description.
+fn tool_score(request: &[String], name: &str, description: &str) -> u32 {
+    let own: Vec<String> = words(&format!("{} {description}", name.replace(['_', '-'], " ")));
+    request
+        .iter()
+        .filter(|w| {
+            own.iter()
+                .any(|o| o == *w || (w.len() >= 5 && o.starts_with(w.as_str())))
+        })
+        .count() as u32
+}
+
+/// Names of the tools to offer for `message`, best first, at most `max`.
+pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize) -> Vec<String> {
+    let text = format!(" {} ", normalize(message));
+    let request = with_english(words(message));
+    let mut scored: Vec<(u32, u32, usize, &str)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let g = group_score(&text, c.group, c.keywords);
+            let t = tool_score(&request, c.name, c.description);
+            (g, t, i, c.name)
+        })
+        .filter(|(g, t, _, _)| *g > 0 || *t >= 2)
+        .collect();
+    if scored.is_empty() {
+        return candidates
+            .iter()
+            .filter(|c| FALLBACK_GROUPS.contains(&c.group))
+            .take(max)
+            .map(|c| c.name.to_string())
+            .collect();
+    }
+    // Family first, then the tool's own match, then registry order.
+    scored.sort_by(|a, b| (b.0 + b.1).cmp(&(a.0 + a.1)).then(a.2.cmp(&b.2)));
+    scored
+        .into_iter()
+        .take(max)
+        .map(|(_, _, _, n)| n.to_string())
+        .collect()
+}
+
+/// Whether the request clearly points at one of the given (MCP) families:
+/// such a request goes to the agent even if it reads like a question
+/// ("quantos clientes tem no banco?").
+pub fn points_at(message: &str, candidates: &[ToolCandidate<'_>]) -> bool {
+    let text = format!(" {} ", normalize(message));
+    candidates
+        .iter()
+        .any(|c| group_score(&text, c.group, c.keywords) > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn builtins() -> Vec<ToolCandidate<'static>> {
+        [
+            (
+                "fs_list",
+                "Lista arquivos e pastas de um diretório.",
+                "files",
+            ),
+            ("fs_read", "Lê um arquivo de texto.", "files"),
+            ("fs_search", "Procura arquivos/pastas pelo nome.", "files"),
+            (
+                "fs_write",
+                "Cria ou substitui um arquivo de texto.",
+                "files",
+            ),
+            ("fs_delete", "Exclui um arquivo ou pasta.", "files"),
+            ("shell_run", "Executa um comando no terminal.", "shell"),
+            (
+                "app_search",
+                "Procura programas no catálogo do Windows.",
+                "apps",
+            ),
+            ("app_install", "Instala um programa pelo ID.", "apps"),
+            ("web_search", "Pesquisa na internet.", "web"),
+            (
+                "web_fetch",
+                "Abre uma página da web e devolve o texto.",
+                "web",
+            ),
+            ("browser_open", "Abre um site no navegador.", "browser"),
+            ("browser_read", "Lê a página aberta.", "browser"),
+            ("browser_click", "Clica num elemento.", "browser"),
+            ("browser_type", "Digita num campo.", "browser"),
+            ("browser_scroll", "Rola a página.", "browser"),
+        ]
+        .into_iter()
+        .map(|(name, description, group)| ToolCandidate {
+            name,
+            description,
+            group,
+            keywords: &[],
+        })
+        .collect()
+    }
+
+    fn with_sqlite(keywords: &[String]) -> Vec<ToolCandidate<'_>> {
+        let mut all = builtins();
+        for (name, description) in [
+            (
+                "mcp_sqlite_read_query",
+                "[SQLite] Execute a SELECT query on the SQLite database",
+            ),
+            (
+                "mcp_sqlite_write_query",
+                "[SQLite] Execute an INSERT, UPDATE, or DELETE query",
+            ),
+            (
+                "mcp_sqlite_create_table",
+                "[SQLite] Create a new table in the SQLite database",
+            ),
+            (
+                "mcp_sqlite_list_tables",
+                "[SQLite] List all tables in the SQLite database",
+            ),
+            (
+                "mcp_sqlite_describe_table",
+                "[SQLite] Get the schema information for a specific table",
+            ),
+            (
+                "mcp_sqlite_append_insight",
+                "[SQLite] Add a business insight to the memo",
+            ),
+        ] {
+            all.push(ToolCandidate {
+                name,
+                description,
+                group: "mcp:sqlite",
+                keywords,
+            });
+        }
+        all
+    }
+
+    fn kw() -> Vec<String> {
+        [
+            "sqlite",
+            "banco de dados",
+            "banco",
+            "tabela",
+            "tabelas",
+            "sql",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn database_request_gets_the_database_tools() {
+        let k = kw();
+        let c = with_sqlite(&k);
+        let s = select_tools(
+            "quais tabelas existem no meu banco de dados?",
+            &c,
+            MAX_TOOLS,
+        );
+        assert!(s.len() <= MAX_TOOLS);
+        assert_eq!(
+            s.iter().filter(|n| n.starts_with("mcp_sqlite")).count(),
+            6,
+            "{s:?}"
+        );
+        assert!(!s.iter().any(|n| n.starts_with("browser")), "{s:?}");
+        assert_eq!(s[0], "mcp_sqlite_list_tables", "{s:?}");
+    }
+
+    #[test]
+    fn file_request_does_not_get_the_database() {
+        let k = kw();
+        let c = with_sqlite(&k);
+        let s = select_tools("liste os arquivos da pasta Downloads", &c, MAX_TOOLS);
+        assert!(s.contains(&"fs_list".to_string()), "{s:?}");
+        assert!(!s.iter().any(|n| n.starts_with("mcp_")), "{s:?}");
+        assert!(s.len() <= MAX_TOOLS);
+    }
+
+    #[test]
+    fn browser_request_gets_browser_tools() {
+        let s = select_tools(
+            "abra o site www.exemplo.com e clique em entrar",
+            &builtins(),
+            10,
+        );
+        assert!(s.contains(&"browser_open".to_string()), "{s:?}");
+        assert!(s.contains(&"browser_click".to_string()), "{s:?}");
+        assert!(!s.contains(&"fs_delete".to_string()), "{s:?}");
+    }
+
+    #[test]
+    fn nothing_matches_falls_back_to_files_and_terminal() {
+        let s = select_tools("faça aquilo de novo", &builtins(), 10);
+        assert_eq!(s.len(), 6);
+        assert!(s.iter().all(|n| n.starts_with("fs_") || n == "shell_run"));
+    }
+
+    #[test]
+    fn many_tools_are_capped() {
+        let names: Vec<String> = (0..40).map(|i| format!("mcp_x_get_item_{i}")).collect();
+        let k = vec!["github".to_string()];
+        let c: Vec<ToolCandidate> = names
+            .iter()
+            .map(|n| ToolCandidate {
+                name: n,
+                description: "Gets an item",
+                group: "mcp:github",
+                keywords: &k,
+            })
+            .collect();
+        assert_eq!(
+            select_tools("liste minhas issues do github", &c, 8).len(),
+            8
+        );
+    }
+
+    #[test]
+    fn points_at_needs_a_keyword_word() {
+        let k = kw();
+        let c = with_sqlite(&k);
+        let mcp: Vec<ToolCandidate> = c
+            .into_iter()
+            .filter(|t| t.group.starts_with("mcp:"))
+            .collect();
+        assert!(points_at("quantos clientes tem no banco?", &mcp));
+        // "bancos" is not "banco" followed by a word boundary in "embancado".
+        assert!(!points_at("conte uma piada", &mcp));
+        assert!(!points_at("o desembancado", &mcp));
+    }
+}

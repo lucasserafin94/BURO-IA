@@ -9,6 +9,8 @@
 //! Phase 1 classification is rule-based (pt-BR + en). It is deliberately
 //! conservative: when unsure, it routes to CHAT, which always works.
 
+pub mod tools;
+
 use buro_core::Capability;
 use serde::Serialize;
 use std::collections::BTreeSet;

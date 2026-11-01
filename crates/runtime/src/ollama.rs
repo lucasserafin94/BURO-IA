@@ -255,7 +255,15 @@ pub fn kv_bytes_from_info(info: &serde_json::Map<String, serde_json::Value>) -> 
                 .and_then(|a| a.iter().filter_map(|x| x.as_u64()).max())
         })
     };
-    let blocks = get(".block_count").and_then(num)?;
+    let mut blocks = get(".block_count").and_then(num)?;
+    // Hybrid models (Qwen 3.5+): only every N-th layer has attention and a
+    // KV cache; the others keep a small fixed recurrent state.
+    if let Some(n) = get(".full_attention_interval")
+        .and_then(num)
+        .filter(|n| *n > 1)
+    {
+        blocks /= n;
+    }
     let heads = get(".attention.head_count").and_then(num)?;
     let kv_heads = get(".attention.head_count_kv")
         .and_then(num)
@@ -268,7 +276,43 @@ pub fn kv_bytes_from_info(info: &serde_json::Map<String, serde_json::Value>) -> 
     let v = get(".attention.value_length")
         .and_then(num)
         .unwrap_or(head_dim);
-    Some(2 * blocks * kv_heads * (k + v))
+    Some(KvCacheType::F16.bytes(blocks * kv_heads * (k + v)))
+}
+
+/// Data type of the KV cache (`--cache-type-k/-v` of llama.cpp).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvCacheType {
+    #[default]
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+impl KvCacheType {
+    /// The value llama.cpp takes.
+    pub fn arg(self) -> &'static str {
+        match self {
+            KvCacheType::F16 => "f16",
+            KvCacheType::Q8_0 => "q8_0",
+            KvCacheType::Q4_0 => "q4_0",
+        }
+    }
+
+    /// Bytes for `elements` cached values. Quantized types store blocks of
+    /// 32 values plus an f16 scale: q8_0 34 bytes, q4_0 18 bytes per block.
+    pub fn bytes(self, elements: u64) -> u64 {
+        match self {
+            KvCacheType::F16 => elements * 2,
+            KvCacheType::Q8_0 => elements.div_ceil(32) * 34,
+            KvCacheType::Q4_0 => elements.div_ceil(32) * 18,
+        }
+    }
+
+    /// The same cache in this type, from its f16 size (what
+    /// [`kv_bytes_from_info`] reports).
+    pub fn from_f16(self, f16_bytes: u64) -> u64 {
+        self.bytes(f16_bytes / 2)
+    }
 }
 
 fn error_message(text: &str) -> Option<String> {
@@ -952,6 +996,34 @@ mod tests {
         // 2 bytes × 36 layers × 8 KV heads × (128 + 128) = 144 KiB/token.
         assert_eq!(kv_bytes_from_info(info.as_object().unwrap()), Some(147_456));
         assert_eq!(kv_bytes_from_info(&serde_json::Map::new()), None);
+    }
+
+    #[test]
+    fn kv_bytes_for_a_hybrid_model() {
+        // Qwen 3.6 35B-A3B: 40 layers, attention in one of every 4.
+        let info = serde_json::json!({
+            "general.architecture": "qwen35moe",
+            "qwen35moe.block_count": 40,
+            "qwen35moe.full_attention_interval": 4,
+            "qwen35moe.embedding_length": 2048,
+            "qwen35moe.attention.head_count": 16,
+            "qwen35moe.attention.head_count_kv": 2,
+            "qwen35moe.attention.key_length": 256,
+            "qwen35moe.attention.value_length": 256
+        });
+        // 2 bytes × 10 layers × 2 KV heads × (256 + 256) = 20 KiB/token.
+        assert_eq!(kv_bytes_from_info(info.as_object().unwrap()), Some(20_480));
+    }
+
+    #[test]
+    fn cache_types_size_the_kv_cache() {
+        let f16 = 147_456; // Qwen3 8B, per token
+        assert_eq!(KvCacheType::F16.from_f16(f16), f16);
+        // q8_0: 34 bytes per 32 values (≈ 1.06 byte), q4_0: 18 (≈ 0.56).
+        assert_eq!(KvCacheType::Q8_0.from_f16(f16), 78_336);
+        assert_eq!(KvCacheType::Q4_0.from_f16(f16), 41_472);
+        assert_eq!(KvCacheType::Q8_0.arg(), "q8_0");
+        assert_eq!(KvCacheType::default(), KvCacheType::F16);
     }
 
     #[test]

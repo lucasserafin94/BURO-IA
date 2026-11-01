@@ -59,6 +59,10 @@ pub enum RemoteMethod {
     /// Speech to text of a voice message sent with `UploadChunk`.
     TranscribeUpload,
     GetSpeechStatus,
+    /// Natural-voice status (Piper) and the voice to install.
+    GetTtsStatus,
+    /// Reads a message aloud with the computer's natural voice: returns a WAV asset id.
+    SpeakMessage,
     /// How full the model's context is (the side panel's "Contexto").
     GetContextUsage,
     /// Generated files (the side panel's "Saídas").
@@ -119,7 +123,8 @@ impl RemoteMethod {
         use RemoteMethod::*;
         Some(match self {
             GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
-            | TranscribeUpload | GetSpeechStatus | GetContextUsage | ListOutputs => return None,
+            | TranscribeUpload | GetSpeechStatus | GetTtsStatus | SpeakMessage
+            | GetContextUsage | ListOutputs => return None,
             GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
             | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel | PrepareSpeech

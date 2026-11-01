@@ -320,6 +320,14 @@ async function ensureModel(app) {
     );
 
     step('every panel and setting of the computer, from the phone');
+    const answerId = fin.payload.message?.id;
+    if (answerId) {
+      const spoken = await call('speakMessage', { conversationId: cid, messageId: answerId });
+      check(
+        spoken.ok && typeof spoken.result === 'string',
+        `'Ouvir' with the computer's natural voice: ${spoken.ok ? 'WAV ready' : spoken.error}`,
+      );
+    }
     const ctx = await call('getContextUsage', { conversationId: cid });
     check(
       ctx.ok && ctx.result.contextWindow > 0,
@@ -478,8 +486,9 @@ async function ensureModel(app) {
     });
     const fileAns = await p1.waitEvent(
       (e) =>
-        (e.type === 'TurnCompleted' && e.payload.message.role === 'assistant') ||
-        e.type === 'TurnFailed' ||
+        // Only this conversation: a request resumed elsewhere must not count.
+        (e.conversationId === cid && e.type === 'TurnCompleted' && e.payload.message.role === 'assistant') ||
+        (e.conversationId === cid && e.type === 'TurnFailed') ||
         e.type === 'Error',
       5 * 60 * 1000,
     );

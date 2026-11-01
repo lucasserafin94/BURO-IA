@@ -28,6 +28,8 @@ export const RemoteMethod = z.enum([
   'getRuntimeStatus',
   'transcribeUpload',
   'getSpeechStatus',
+  'getTtsStatus',
+  'speakMessage',
   'getContextUsage',
   'listOutputs',
   'prepareSpeech',

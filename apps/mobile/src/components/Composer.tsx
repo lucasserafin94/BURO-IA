@@ -71,6 +71,17 @@ export function Composer({
     for (const a of r.assets) await add(a.uri, a.fileName ?? `foto-${Date.now()}.jpg`, a.mimeType);
   };
 
+  const takePhoto = async () => {
+    const perm = await ImagePicker.requestCameraPermissionsAsync();
+    if (!perm.granted) {
+      setError('Sem acesso à câmera. Libere nas configurações do celular.');
+      return;
+    }
+    const r = await ImagePicker.launchCameraAsync({ mediaTypes: ['images'], quality: 0.8 });
+    if (r.canceled) return;
+    for (const a of r.assets) await add(a.uri, a.fileName ?? `foto-${Date.now()}.jpg`, a.mimeType);
+  };
+
   const pickFile = async () => {
     const r = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
     if (r.canceled) return;
@@ -83,9 +94,10 @@ export function Composer({
       void pickFile();
       return;
     }
-    Alert.alert('Anexar', undefined, [
-      { text: 'Foto', onPress: () => void pickPhoto() },
-      { text: 'Arquivo', onPress: () => void pickFile() },
+    Alert.alert('Enviar ao computador', 'O arquivo vai cifrado e o BURO lê no computador.', [
+      { text: 'Tirar foto', onPress: () => void takePhoto() },
+      { text: 'Foto da galeria', onPress: () => void pickPhoto() },
+      { text: 'Arquivo (PDF, texto, áudio…)', onPress: () => void pickFile() },
       { text: 'Cancelar', style: 'cancel' },
     ]);
   };
@@ -193,7 +205,7 @@ export function Composer({
           onPress={attach}
           style={[styles.icon, { borderColor: t.border }]}
         >
-          <Text style={{ color: t.text, fontSize: 20 }}>＋</Text>
+          <Text style={{ color: t.text, fontSize: 20 }}>📎</Text>
         </Pressable>
         <TextInput
           value={text}

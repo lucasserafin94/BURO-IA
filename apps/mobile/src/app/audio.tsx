@@ -9,6 +9,20 @@ import { Btn, Label, Row, Section, Segmented, Status, useAction, useCallData } f
 export default function Audio() {
   const status = useCallData<SpeechStatus>('getSpeechStatus');
   const settings = useCallData<AppSettings>('getSettings');
+  const tts = useCallData<{
+    supported: boolean;
+    ready: boolean;
+    recommendedRef: string | null;
+    recommendedName: string | null;
+    recommendedSize: number | null;
+  }>('getTtsStatus');
+  const installVoice = async () => {
+    const ref = tts.data?.recommendedRef;
+    if (!ref) return;
+    if ((await action.run('startModelDownload', { modelRef: ref, modelId: null }, '')) !== null) {
+      setTimeout(() => void tts.reload(), 5000);
+    }
+  };
   const action = useAction();
   const [voices, setVoices] = useState<Speech.Voice[]>([]);
   const s = status.data;
@@ -36,6 +50,25 @@ export default function Audio() {
               }
             />
             {!s.ready && s.supported ? <Btn title="Instalar" onPress={() => void install()} /> : null}
+          </Row>
+        </Section>
+      ) : null}
+      {tts.data ? (
+        <Section title="Voz natural (no computador)">
+          <Row last>
+            <Label
+              title={
+                tts.data.ready ? 'Instalada' : tts.data.supported ? 'Não instalada' : 'Indisponível neste computador'
+              }
+              detail={
+                tts.data.ready
+                  ? '"Ouvir" e "me mande um áudio" usam esta voz; o áudio é feito no computador.'
+                  : `${tts.data.recommendedName ?? 'Voz Piper'}${tts.data.recommendedSize ? ` · ${Math.round(tts.data.recommendedSize / 1024 ** 2)} MB` : ''}`
+              }
+            />
+            {!tts.data.ready && tts.data.supported && tts.data.recommendedRef ? (
+              <Btn title="Instalar" onPress={() => void installVoice()} disabled={action.busy} />
+            ) : null}
           </Row>
         </Section>
       ) : null}

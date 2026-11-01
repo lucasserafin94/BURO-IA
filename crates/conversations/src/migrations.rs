@@ -143,4 +143,24 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (conversation_id, seq)
     );
     "#,
+    // 6 — context compaction: old messages summarized for the prompt, per
+    // model of the conversation (`member`); the messages themselves stay
+    r#"
+    CREATE TABLE context_compactions (
+        id                  TEXT PRIMARY KEY,
+        conversation_id     TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        member              TEXT NOT NULL,
+        model               TEXT,
+        through_message_id  TEXT NOT NULL,
+        message_count       INTEGER NOT NULL,
+        summary             TEXT NOT NULL,
+        tokens_before       INTEGER NOT NULL,
+        tokens_after        INTEGER NOT NULL,
+        automatic           INTEGER NOT NULL DEFAULT 0,
+        notice_message_id   TEXT,
+        created_at          TEXT NOT NULL,
+        undone_at           TEXT
+    );
+    CREATE INDEX idx_compactions_conversation ON context_compactions(conversation_id, member, created_at);
+    "#,
 ];

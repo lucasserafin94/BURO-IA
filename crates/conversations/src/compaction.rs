@@ -1,0 +1,221 @@
+//! Context compactions: the old messages of a conversation summarized for
+//! the prompt. The messages are never deleted; undoing a compaction only
+//! marks it undone, and the one before it (if any) applies again.
+//!
+//! Each model of a conversation has its own window, so a compaction belongs
+//! to a `member`: today one model per conversation ([`MAIN_MEMBER`]); with a
+//! team of models (Guru), one per model.
+
+use super::{new_id, now, ts, Store, StoreError, StoreResult};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
+
+/// The conversation's own model.
+pub const MAIN_MEMBER: &str = "main";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Compaction {
+    pub id: String,
+    pub conversation_id: String,
+    pub member: String,
+    /// Model that wrote the summary.
+    pub model: Option<String>,
+    /// Last message summarized (inclusive); later messages go whole.
+    pub through_message_id: String,
+    /// Messages covered, counting those of earlier compactions it folds in.
+    pub message_count: u32,
+    pub summary: String,
+    /// Estimated prompt tokens of the covered messages, before and after.
+    pub tokens_before: u32,
+    pub tokens_after: u32,
+    pub automatic: bool,
+    /// The "Contexto compactado" line in the conversation.
+    pub notice_message_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub undone_at: Option<DateTime<Utc>>,
+}
+
+const COLUMNS: &str =
+    "id, conversation_id, member, model, through_message_id, message_count, summary,
+     tokens_before, tokens_after, automatic, notice_message_id, created_at, undone_at";
+
+fn row(r: &Row<'_>) -> rusqlite::Result<Compaction> {
+    Ok(Compaction {
+        id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        member: r.get(2)?,
+        model: r.get(3)?,
+        through_message_id: r.get(4)?,
+        message_count: r.get(5)?,
+        summary: r.get(6)?,
+        tokens_before: r.get(7)?,
+        tokens_after: r.get(8)?,
+        automatic: r.get(9)?,
+        notice_message_id: r.get(10)?,
+        created_at: ts(r.get(11)?),
+        undone_at: r.get::<_, Option<String>>(12)?.map(ts),
+    })
+}
+
+impl Store {
+    /// Stores a new compaction; it replaces the member's active one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_compaction(
+        &self,
+        conversation_id: &str,
+        member: &str,
+        model: Option<&str>,
+        through_message_id: &str,
+        message_count: u32,
+        summary: &str,
+        tokens_before: u32,
+        tokens_after: u32,
+        automatic: bool,
+    ) -> StoreResult<Compaction> {
+        if summary.trim().is_empty() {
+            return Err(StoreError::Invalid("empty summary".into()));
+        }
+        let id = new_id();
+        self.conn.execute(
+            &format!(
+                "INSERT INTO context_compactions ({COLUMNS}) VALUES
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL)"
+            ),
+            params![
+                id,
+                conversation_id,
+                member,
+                model,
+                through_message_id,
+                message_count,
+                summary,
+                tokens_before,
+                tokens_after,
+                automatic,
+                now()
+            ],
+        )?;
+        self.get_compaction(&id)
+    }
+
+    pub fn get_compaction(&self, id: &str) -> StoreResult<Compaction> {
+        self.conn
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM context_compactions WHERE id = ?1"),
+                [id],
+                row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("compaction {id}")))
+    }
+
+    pub fn set_compaction_notice(&self, id: &str, notice_message_id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE context_compactions SET notice_message_id = ?2 WHERE id = ?1",
+            params![id, notice_message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Every compaction of a conversation, oldest first (undone included).
+    pub fn list_compactions(&self, conversation_id: &str) -> StoreResult<Vec<Compaction>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM context_compactions WHERE conversation_id = ?1
+             ORDER BY created_at ASC, rowid ASC"
+        ))?;
+        let rows = st.query_map([conversation_id], row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The compaction the member's prompt uses now: the newest not undone.
+    pub fn active_compaction(
+        &self,
+        conversation_id: &str,
+        member: &str,
+    ) -> StoreResult<Option<Compaction>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM context_compactions
+                     WHERE conversation_id = ?1 AND member = ?2 AND undone_at IS NULL
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1"
+                ),
+                params![conversation_id, member],
+                row,
+            )
+            .optional()?)
+    }
+
+    /// Marks a compaction undone. Returns it as it is now.
+    pub fn undo_compaction(&self, conversation_id: &str, id: &str) -> StoreResult<Compaction> {
+        let n = self.conn.execute(
+            "UPDATE context_compactions SET undone_at = ?3
+             WHERE id = ?1 AND conversation_id = ?2 AND undone_at IS NULL",
+            params![id, conversation_id, now()],
+        )?;
+        let c = self.get_compaction(id)?;
+        if c.conversation_id != conversation_id {
+            return Err(StoreError::NotFound(format!("compaction {id}")));
+        }
+        if n == 0 && c.undone_at.is_none() {
+            return Err(StoreError::Invalid("compaction not undone".into()));
+        }
+        Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MessageStatus, Role};
+
+    #[test]
+    fn compactions_stack_and_undo_brings_back_the_previous_one() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let other = s.create_conversation("o").unwrap();
+        let m1 = s
+            .add_message(&c.id, Role::User, "a", MessageStatus::Complete)
+            .unwrap();
+        let m2 = s
+            .add_message(&c.id, Role::User, "b", MessageStatus::Complete)
+            .unwrap();
+        assert!(s.active_compaction(&c.id, MAIN_MEMBER).unwrap().is_none());
+        assert!(s
+            .add_compaction(&c.id, MAIN_MEMBER, None, &m1.id, 1, "  ", 10, 2, false)
+            .is_err());
+        let first = s
+            .add_compaction(&c.id, MAIN_MEMBER, Some("m"), &m1.id, 1, "r1", 10, 2, true)
+            .unwrap();
+        let second = s
+            .add_compaction(&c.id, MAIN_MEMBER, Some("m"), &m2.id, 2, "r2", 20, 3, false)
+            .unwrap();
+        assert!(first.automatic && !second.automatic);
+        assert_eq!(
+            s.active_compaction(&c.id, MAIN_MEMBER).unwrap().unwrap().id,
+            second.id
+        );
+        // Another member and another conversation are separate.
+        assert!(s.active_compaction(&c.id, "other").unwrap().is_none());
+        assert!(s.undo_compaction(&other.id, &second.id).is_err());
+
+        s.set_compaction_notice(&second.id, &m2.id).unwrap();
+        let undone = s.undo_compaction(&c.id, &second.id).unwrap();
+        assert!(undone.undone_at.is_some());
+        assert_eq!(undone.notice_message_id.as_deref(), Some(m2.id.as_str()));
+        assert_eq!(
+            s.active_compaction(&c.id, MAIN_MEMBER).unwrap().unwrap().id,
+            first.id
+        );
+        // Undoing twice is harmless; the messages were never touched.
+        assert!(s.undo_compaction(&c.id, &second.id).is_ok());
+        assert_eq!(s.list_messages(&c.id).unwrap().len(), 2);
+        assert_eq!(s.list_compactions(&c.id).unwrap().len(), 2);
+
+        s.delete_conversation(&c.id).unwrap();
+        assert!(s.list_compactions(&c.id).unwrap().is_empty());
+    }
+}

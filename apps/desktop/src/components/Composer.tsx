@@ -140,7 +140,7 @@ interface Props {
   onStop: () => void;
   /** The conversation on screen: a queued message never goes to another one. */
   conversationKey?: string | null;
-  /** Model, effort, fast mode and usage, under the message box. */
+  /** The chosen model's effort, fast mode and usage, under the message box. */
   controls?: ReactNode;
 }
 

@@ -5,7 +5,7 @@ import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
-import { ModelControlsBar } from './ModelControls';
+import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { useChat, useComposerFiles, useUi } from '../store/ui';
 import { Composer } from './Composer';
 import { Activity } from './Activity';
@@ -158,6 +158,7 @@ export function ChatView() {
       <header className="chat-head">
         <div className="chat-title">{conversation?.title ?? 'Nova conversa'}</div>
         <div className="chat-head-actions">
+          <ModelPicker value={modelOverride} onChange={setModelOverride} />
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
           <button
             type="button"
@@ -267,9 +268,7 @@ export function ChatView() {
           onSend={(t, files) => void send(t, files)}
           onStop={stop}
           conversationKey={activeId}
-          controls={
-            <ModelControlsBar conversationId={activeId} model={modelOverride} onModelChange={setModelOverride} />
-          }
+          controls={<ModelControlsBar conversationId={activeId} model={modelOverride} />}
           internet={settings?.internet ?? 'off'}
           onInternetChange={(internet) => {
             if (settings)

@@ -1,7 +1,8 @@
-// Controls under the message box, as in ChatGPT and Claude: the model,
-// its reasoning effort, fast mode and, for cloud models, the usage
-// popover. A control shows only when the model supports it. The bar takes
-// a list of models so a conversation with a team (F13) gets one row each.
+// The model picker (top of the chat) and, under the message box, the
+// chosen model's extra controls: reasoning effort, fast mode and, for cloud
+// models, the usage popover. Each shows only when the model supports it;
+// a model with nothing to adjust shows nothing there. The bar takes a list
+// of models so a conversation with a team (F13) gets one row each.
 
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -42,7 +43,7 @@ export function CloudOptions() {
   );
 }
 
-function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
+export function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
   const { data: models = [] } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
   const chat = models.filter((m) => m.capabilities.some((c) => c === 'CHAT' || c === 'CODING' || c === 'REASONING'));
   return (
@@ -67,23 +68,16 @@ function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: 
   );
 }
 
-export function ModelControlsBar({
-  conversationId,
-  model,
-  onModelChange,
-}: {
-  conversationId: string | null;
-  model: string | null;
-  onModelChange: (v: string | null) => void;
-}) {
+export function ModelControlsBar({ conversationId, model }: { conversationId: string | null; model: string | null }) {
   const { data } = useQuery({
     queryKey: controlsKey(conversationId, model),
     queryFn: () => api.getModelControls(conversationId, model),
   });
+  const adjustable = (data?.models ?? []).filter((e) => e.spec.effort || e.spec.fast || e.cloud);
+  if (adjustable.length === 0) return null;
   return (
     <div className="model-controls">
-      <ModelPicker value={model} onChange={onModelChange} />
-      {data?.models.map((e) => (
+      {adjustable.map((e) => (
         <ModelControlRow key={e.model} entry={e} conversationId={conversationId} requested={model} />
       ))}
     </div>

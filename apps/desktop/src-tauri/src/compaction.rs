@@ -88,10 +88,10 @@ pub fn after<'a>(messages: &'a [Message], c: Option<&Compaction>) -> &'a [Messag
 /// The system-prompt section that stands in for the compacted messages.
 pub fn prompt_section(summary: &str) -> String {
     format!(
-        "\n\n## Resumo da conversa até aqui\nAs mensagens mais antigas desta conversa foram \
-         compactadas no resumo abaixo, fiel ao que foi dito. Use-o como se tivesse lido essas \
-         mensagens: os fatos, nomes, números, decisões e pedidos dele continuam valendo. As \
-         mensagens depois dele estão inteiras.\n\n{summary}"
+        "\n\n## O que já foi dito nesta conversa\nAs primeiras mensagens desta conversa estão \
+         resumidas abaixo, fielmente. Tudo o que está aqui foi dito pelo usuário ou por você nesta \
+         mesma conversa: quando ele perguntar algo que está aqui, responda direto com o dado, sem \
+         dizer que não tem a informação. As mensagens depois deste resumo estão inteiras.\n\n{summary}"
     )
 }
 
@@ -271,7 +271,23 @@ fn is_path_or_url(w: &str) -> bool {
             && e.chars().all(|c| c.is_ascii_alphanumeric())
             && e.chars().any(|c| c.is_ascii_alphabetic())
     });
-    drive || w.starts_with("~/") || w.starts_with("./") || (has_sep && file_ext)
+    drive || w.starts_with("~/") || w.starts_with("./") || (has_sep && file_ext) || is_file_name(w)
+}
+
+/// Extensions of files people name in a conversation ("relatorio.pdf").
+const FILE_EXTENSIONS: &[&str] = &[
+    "xlsx", "xls", "csv", "docx", "doc", "odt", "pdf", "txt", "md", "pptx", "ppt", "json", "xml",
+    "yaml", "yml", "toml", "html", "css", "js", "ts", "tsx", "py", "rs", "java", "go", "sql", "sh",
+    "ps1", "bat", "exe", "msi", "zip", "rar", "7z", "png", "jpg", "jpeg", "gif", "svg", "mp3",
+    "mp4", "wav", "mov", "log", "ini", "cfg",
+];
+
+/// A bare file name: `inventario.xlsx`, `main.rs`.
+fn is_file_name(w: &str) -> bool {
+    w.rsplit_once('.').is_some_and(|(stem, ext)| {
+        stem.chars().any(|c| c.is_alphanumeric())
+            && FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    })
 }
 
 fn has_number(w: &str) -> bool {
@@ -319,8 +335,13 @@ pub fn missing_details(messages: &[Message], summary: &str, max_chars: usize) ->
         let Some((role, content)) = prompt_content(m) else {
             continue;
         };
-        // Short code blocks, whole.
-        let mut rest = content.as_str();
+        // The user's short code blocks, whole (the model judges the
+        // answers' code: much of it is not worth keeping).
+        let mut rest = if role == ChatRole::User {
+            content.as_str()
+        } else {
+            ""
+        };
         while let Some(start) = rest.find("```") {
             let after_fence = &rest[start + 3..];
             let Some(end) = after_fence.find("```") else {
@@ -364,9 +385,11 @@ const SUMMARY_SYSTEM: &str = "Você resume uma conversa entre o usuário e o BUR
 para que ela continue sem as mensagens antigas. O resumo SUBSTITUI essas mensagens: o que não \
 estiver nele será esquecido. Seja fiel: não invente, não opine, não generalize, não responda aos \
 pedidos. Copie exatamente: nomes de pessoas, empresas, projetos e lugares; números, valores, \
-datas, prazos e medidas; caminhos de arquivos, links e comandos; trechos de código importantes \
-(em bloco de código); decisões tomadas, preferências e restrições do usuário; pedidos que ainda \
-estão em aberto. Escreva em tópicos curtos, no idioma da conversa, com estas seções (omita as \
+datas, prazos e medidas; caminhos de arquivos, links e comandos; decisões tomadas, preferências \
+e restrições do usuário; pedidos que ainda estão em aberto. Código: só o que o usuário pediu, \
+escolheu ou ainda vai usar, cada trecho uma vez, em bloco de código; o resto das respostas do \
+BURO vira uma linha sobre o que foi entregue. Assuntos sem dados para guardar (textos só para \
+registro, conversa solta) viram uma linha cada. Escreva em tópicos curtos, no idioma da conversa, com estas seções (omita as \
 vazias):\n## Assunto\n## Fatos e dados\n## Decisões e preferências\n## Arquivos, código e \
 comandos\n## Pedidos em aberto\n## Onde a conversa parou";
 
@@ -487,7 +510,7 @@ async fn summarize(
             s
         })
     };
-    let mut summary = summary.trim().to_string();
+    let mut summary = clean_summary(&summary);
     let extra = missing_details(messages, &summary, (target as usize * 35 / 10) * 4 / 10);
     if !extra.is_empty() {
         summary.push_str("\n\n## Detalhes exatos citados (cópia literal)\n");
@@ -496,6 +519,23 @@ async fn summarize(
         }
     }
     Some(summary)
+}
+
+/// What the model wrote, without the input it sometimes echoes after the
+/// summary (small models copy "Mensagens a resumir: …" back).
+pub fn clean_summary(text: &str) -> String {
+    let mut out = text;
+    for marker in [
+        "Mensagens a resumir",
+        "Anotações das mensagens seguintes",
+        "Resumo anterior desta conversa",
+        "Trecho 1/",
+    ] {
+        if let Some(i) = out.find(marker).filter(|&i| i > 0) {
+            out = &out[..i];
+        }
+    }
+    out.trim().to_string()
 }
 
 // ---------------------------------------------------------- compaction
@@ -1203,8 +1243,9 @@ mod tests {
             msg(
                 "b",
                 Role::Assistant,
-                "Combinado. Veja https://exemplo.com/doc e rode:\n```bash\nnpm run build\n```",
+                "Combinado. Veja https://exemplo.com/doc e rode:\n```bash\nnpm run lint\n```",
             ),
+            msg("c", Role::User, "Vou usar este:\n```bash\nnpm run build\n```"),
         ];
         let summary = "## Fatos e dados\n- Prazo: 15/03";
         let got = missing_details(&msgs, summary, 2000);
@@ -1215,12 +1256,36 @@ mod tests {
         assert!(got.iter().any(|g| g.contains("https://exemplo.com/doc")));
         assert!(got.iter().any(|g| g.contains("npm run build")));
         assert!(!got.iter().any(|g| g.contains("Obrigado")));
+        // The answers' code is the model's call.
+        assert!(!got.iter().any(|g| g.contains("npm run lint")));
         // Everything present: nothing added.
         let full = "R$ 48.350,00, prazo 15/03, C:\\Projetos\\atlas\\plano.docx, \
                     https://exemplo.com/doc, npm run build";
         assert!(missing_details(&msgs, full, 2000).is_empty());
         // The budget is respected.
         assert!(missing_details(&msgs, "", 10).is_empty());
+    }
+
+    #[test]
+    fn bare_file_names_count_and_echoed_input_is_cut() {
+        let msgs = vec![msg(
+            "a",
+            Role::User,
+            "A planilha se chama inventario-lumen.xlsx e quem cuida dela é o Rodrigo.",
+        )];
+        let got = missing_details(&msgs, "Responsável: Rodrigo", 2000);
+        assert!(
+            got.iter().any(|g| g.contains("inventario-lumen.xlsx")),
+            "{got:?}"
+        );
+        assert!(missing_details(&msgs, "planilha inventario-lumen.xlsx", 2000).is_empty());
+        // Abbreviations and decimals are not files.
+        assert!(!is_file_name("Sr.Silva") && !is_file_name("3.5") && !is_file_name("Curitiba"));
+
+        let echoed =
+            "## Fatos e dados\n- Rodrigo\n\nMensagens a resumir:\n\nUsuário: Só para registro…";
+        assert_eq!(clean_summary(echoed), "## Fatos e dados\n- Rodrigo");
+        assert_eq!(clean_summary("  ok  "), "ok");
     }
 
     #[test]

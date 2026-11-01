@@ -6,6 +6,7 @@ import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import type { AgentPermissions, AppSettings, InternetAccess } from '@buro/shared-types';
 import type { Progress } from '../lib/chat';
+import { elapsed } from '../lib/labels';
 import { useTheme } from '../lib/theme';
 import { useAction, useCallData } from './ui';
 
@@ -44,7 +45,7 @@ export function Working({ progress, since }: { progress?: Progress; since?: numb
       <Text style={{ color: t.textFaint }}>
         {progress?.label ?? 'Pensando'}
         {steps}
-        {secs != null ? ` · ${secs} s` : '…'}
+        {secs != null ? ` · ${elapsed(secs)}` : '…'}
       </Text>
       {progress?.total ? (
         <View style={[styles.bar, { backgroundColor: t.bgSunken }]}>

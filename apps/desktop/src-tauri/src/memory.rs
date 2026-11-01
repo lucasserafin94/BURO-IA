@@ -24,6 +24,12 @@ const LIVE_VRAM_RESERVE: u64 = 512 * 1024 * 1024;
 const CATALOG_CONTEXT: u32 = 4096;
 /// Kept free on the GPU when MoE experts go to RAM (staging buffers).
 const MOE_MARGIN: u64 = 512 * 1024 * 1024;
+/// GPU memory beyond weights and KV cache (compute buffers), measured
+/// under 0.5 GB on 27B–35B models at 8k tokens; kept on the safe side.
+const COMPUTE_RESERVE: u64 = 1 << 30;
+/// Speculative decoding with the MTP head: its own context and buffers
+/// (measured 0.9 GB on Qwen 3.8 27B).
+const MTP_RESERVE: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,11 +82,12 @@ fn vram_budget(state: &AppState) -> u64 {
         .unwrap_or(0)
 }
 
-/// Memory to run a model at the catalog's context: catalog estimate (else
-/// size + 20%). [`plan_memory`] adds the rest of the context window, which
-/// llama.cpp allocates up front.
-fn base_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
-    state
+/// Memory to run a model at the catalog's context: the estimate from its
+/// installed files when it is lower than the catalog's (else size + 20%).
+/// [`plan_memory`] adds the rest of the context window, which llama.cpp
+/// allocates up front.
+fn base_bytes(state: &AppState, model: &RuntimeModel, kv_per_token: Option<u64>, mtp: bool) -> u64 {
+    let catalog = state
         .registry
         .read()
         .ok()
@@ -88,7 +95,22 @@ fn base_bytes(state: &AppState, model: &RuntimeModel) -> u64 {
             r.match_install_ref(&model.model.name)
                 .map(|(_, v)| v.memory_required)
         })
-        .unwrap_or(model.model.size / 10 * 12)
+        .unwrap_or(model.model.size / 10 * 12);
+    if model.model.size == 0 {
+        return catalog;
+    }
+    catalog.min(files_estimate(model.model.size, kv_per_token, mtp))
+}
+
+/// Memory at [`CATALOG_CONTEXT`] from the installed files (weights and
+/// vision projector), the f16 cache and the compute buffers. The catalog
+/// rounds up a lot for some models (Qwen 3.6 35B: 28.7 GB listed, about
+/// 22.6 GB measured): planning with it kept 15 layers of experts in RAM
+/// instead of 3 and cut the speed in half.
+pub fn files_estimate(size: u64, kv_per_token: Option<u64>, mtp: bool) -> u64 {
+    size + COMPUTE_RESERVE
+        + if mtp { MTP_RESERVE } else { 0 }
+        + kv_per_token.unwrap_or(0) * u64::from(CATALOG_CONTEXT)
 }
 
 /// KV cache for the tokens of `num_ctx` beyond [`CATALOG_CONTEXT`], with
@@ -268,7 +290,8 @@ pub async fn decide(
         .as_ref()
         .map(|i| i.expert_bytes.as_slice())
         .unwrap_or(&[]);
-    let base = base_bytes(state, model);
+    let mtp = info.as_ref().is_some_and(|i| i.mtp_layers > 0);
+    let base = base_bytes(state, model, kv, mtp);
     // A model the user split by hand keeps its layers; only the cache type
     // is chosen for it.
     let chosen = settings.model_gpu_percent.get(name).copied();
@@ -690,6 +713,24 @@ mod tests {
         assert_eq!(big.tuning.cache, KvCacheType::Q8_0);
         assert_eq!(big.tuning.cpu_moe_layers, None);
         assert!(big.vram > 22 * GB);
+    }
+
+    #[test]
+    fn qwen36_moe_on_a_24gb_laptop_keeps_three_layers_of_experts_in_ram() {
+        // Measured case (RTX 5090 Laptop, 22.8 GB free): model + vision
+        // 22.61 GB, 40 layers of 0.47 GB of experts, 20 KiB of cache/token.
+        let base = files_estimate(22_605_428_416, Some(20_480), false);
+        let budget = 23_870_000_000 - LIVE_VRAM_RESERVE;
+        let plan = plan_memory(base, Some(20_480), 8192, budget, &[469_762_048; 40]);
+        assert_eq!(plan.tuning.cache, KvCacheType::Q8_0);
+        // 3 layers: 90.6 tok/s; the catalog estimate gave 15 (55.8 tok/s).
+        assert_eq!(plan.tuning.cpu_moe_layers, Some(3));
+        assert!(plan.vram + MOE_MARGIN <= budget);
+        // The MTP head reserves its draft context too.
+        assert_eq!(
+            files_estimate(10, None, true) - files_estimate(10, None, false),
+            MTP_RESERVE
+        );
     }
 
     #[test]

@@ -665,9 +665,12 @@ impl LlamaEngine {
                 "auto"
             }
             .into(),
-            "--cache-reuse".into(),
-            CACHE_REUSE.to_string(),
         ];
+        // llama-server turns it off for multimodal models (it says so).
+        if mmproj.is_none() {
+            a.push("--cache-reuse".into());
+            a.push(CACHE_REUSE.to_string());
+        }
         if settings.tuning.cache != KvCacheType::F16 {
             for flag in ["-ctk", "-ctv"] {
                 a.push(flag.into());
@@ -1322,6 +1325,8 @@ mod tests {
         assert!(joined.contains("--mmproj mm.gguf"));
         assert!(joined.contains("-ngl 20"));
         assert!(joined.contains("--device Vulkan0"));
+        // Multimodal: llama-server would turn cache reuse off anyway.
+        assert!(!joined.contains("--cache-reuse"));
         let auto = LlamaEngine::server_args(
             "llamacpp:x/q4",
             Path::new("m.gguf"),

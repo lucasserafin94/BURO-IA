@@ -1698,7 +1698,11 @@ pub async fn orchestrate(
         think: None,
         images,
         num_gpu,
-        effort: None,
+        // Effort chosen under the message box (cloud adapters already
+        // carry it; for local models it goes to the chat template).
+        effort: crate::model_controls::choice_for(state, &conversation_id, &chosen.model.name)
+            .await
+            .and_then(|c| c.effort),
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses

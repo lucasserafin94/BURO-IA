@@ -12,6 +12,9 @@ import type {
   Capability,
   ChatEvent,
   CloudModelsView,
+  CloudUsageView,
+  Effort,
+  ModelControlsView,
   CloudProvider,
   CloudStatus,
   CommandError,
@@ -100,6 +103,13 @@ export const api = {
   refreshCloudModels: (provider: CloudProvider) => invoke<CloudStatus>('refresh_cloud_models', { provider }),
   /** all = every cached model (settings); otherwise the picker's list. */
   listCloudModels: (all = false) => invoke<CloudModelsView>('list_cloud_models', { all }),
+  cloudUsage: (conversationId: string | null, model: string) =>
+    invoke<CloudUsageView>('cloud_usage', { conversationId, model }),
+  // effort / fast mode under the message box, per conversation and model
+  getModelControls: (conversationId: string | null, model: string | null) =>
+    invoke<ModelControlsView>('get_model_controls', { conversationId, model }),
+  setModelControls: (conversationId: string, model: string, effort: Effort | null, fast: boolean) =>
+    invoke<ModelControlsView>('set_model_controls', { conversationId, model, effort, fast }),
   addHfModel: (repo: string, file: string, mmproj: string | null) =>
     invoke<CustomModelAdded>('add_hf_model', { repo, file, mmproj }),
   /** Opens the native file picker in the backend; null = cancelled. */

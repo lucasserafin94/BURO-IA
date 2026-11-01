@@ -14,7 +14,7 @@ use buro_conversations::CloudUsage;
 use buro_core::{Capability, RuntimeKind};
 use buro_runtime::{
     parse_cloud_ref, size_label, usd, CloudAdapter, CloudModelCard, CloudProvider, InstalledModel,
-    Meter, ModelRole, Tier,
+    Meter, ModelRole, Tier, UsageBar, UsageUnit,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -362,11 +362,16 @@ pub fn adapter_for(
     if paid && left <= 0.0 {
         return Err(CommandError::new("spend_limit", limit_message(settings, s)));
     }
+    // Effort and fast mode chosen under the message box, for this model in
+    // this conversation (agent steps included).
+    let choice = crate::model_controls::cloud_choice(state, conversation_id, reference);
     Ok(Arc::new(
         CloudAdapter::new(provider, base, key)
             .with_pricing(pricing)
             .with_budget(paid.then_some(left))
-            .with_max_output(card.and_then(|c| c.max_output_tokens)),
+            .with_max_output(card.and_then(|c| c.max_output_tokens))
+            .with_effort(choice.as_ref().and_then(|c| c.effort))
+            .with_fast(choice.is_some_and(|c| c.fast)),
     ))
 }
 
@@ -575,6 +580,91 @@ pub async fn refresh_cloud_models(
         )
     });
     status(&state, &state.settings()?, None)
+}
+
+/// The usage popover of the composer: BURO's own limits (always) and what
+/// the provider reports about the key (when it has an API for it).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudUsageView {
+    pub provider: CloudProvider,
+    pub provider_label: &'static str,
+    /// Spending counted by BURO against its limits.
+    pub buro: Vec<UsageBar>,
+    /// What the provider reports (empty when it reports nothing).
+    pub provider_bars: Vec<UsageBar>,
+    pub notes: Vec<String>,
+}
+
+pub async fn usage(
+    state: &AppState,
+    settings: &AppSettings,
+    conversation_id: Option<&str>,
+    model: &str,
+) -> CmdResult<CloudUsageView> {
+    let (provider, _) = parse_cloud_ref(model)
+        .ok_or_else(|| CommandError::invalid("Escolha um modelo de nuvem."))?;
+    let s = spend(state, conversation_id)?;
+    let mut buro = vec![UsageBar {
+        label: "Limite do BURO hoje".into(),
+        used: s.today_usd,
+        limit: Some(cents(settings.cloud.daily_limit_cents)),
+        unit: UsageUnit::Usd,
+        resets_at: Some(start_of_today() + chrono::Duration::days(1)),
+    }];
+    if conversation_id.is_some() {
+        buro.push(UsageBar {
+            label: "Limite do BURO nesta conversa".into(),
+            used: s.conversation_usd,
+            limit: Some(cents(settings.cloud.conversation_limit_cents)),
+            unit: UsageUnit::Usd,
+            resets_at: None,
+        });
+    }
+    let mut notes = Vec::new();
+    if state.cloud.card(model).is_some_and(|c| c.pricing.is_none()) {
+        notes.push(format!(
+            "O {} cobra pelo plano, sem preço por token: o BURO não sabe o custo de cada resposta,              então os limites do BURO não se aplicam a ele.",
+            provider.label()
+        ));
+    }
+    let mut provider_bars = Vec::new();
+    if settings.internet == InternetAccess::Off {
+        notes.push("Ligue a internet para ver o uso informado pelo provedor.".into());
+    } else if let Some(base) = base_url(provider, settings) {
+        match CloudAdapter::new(provider, base, key(provider)).fetch_usage().await {
+            Ok(u) => {
+                provider_bars = u.bars;
+                notes.extend(u.notes);
+            }
+            Err(buro_runtime::RuntimeError::Unsupported(_)) => notes.push(
+                "Este provedor não informa o uso por API; os números acima são os contados pelo BURO."
+                    .into(),
+            ),
+            Err(e) => notes.push(format!(
+                "Não consegui ler o uso no {}: {}",
+                provider.label(),
+                CommandError::from(e).message
+            )),
+        }
+    }
+    Ok(CloudUsageView {
+        provider,
+        provider_label: provider.label(),
+        buro,
+        provider_bars,
+        notes,
+    })
+}
+
+#[tauri::command]
+pub async fn cloud_usage(
+    state: tauri::State<'_, AppState>,
+    conversation_id: Option<String>,
+    model: String,
+) -> CmdResult<CloudUsageView> {
+    let settings = state.settings()?;
+    usage(&state, &settings, conversation_id.as_deref(), &model).await
 }
 
 /// One model as the UI shows it.

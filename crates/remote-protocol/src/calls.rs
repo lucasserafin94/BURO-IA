@@ -72,6 +72,11 @@ pub enum RemoteMethod {
     /// Cloud models the computer offers in the picker, with their price and
     /// whether they can answer now. The computer is the one that calls them.
     ListCloudModels,
+    /// Usage popover of a cloud model: BURO's limits and the provider's.
+    GetCloudUsage,
+    /// Effort and fast mode under the message box, per conversation.
+    GetModelControls,
+    SetModelControls,
     // settings
     GetSettings,
     UpdateSettings,
@@ -131,7 +136,8 @@ impl RemoteMethod {
         Some(match self {
             GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
             | TranscribeUpload | GetSpeechStatus | GetTtsStatus | SpeakMessage
-            | GetContextUsage | ListOutputs | ListCloudModels => return None,
+            | GetContextUsage | ListOutputs | ListCloudModels | GetCloudUsage
+            | GetModelControls | SetModelControls => return None,
             GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
             | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel | PrepareSpeech

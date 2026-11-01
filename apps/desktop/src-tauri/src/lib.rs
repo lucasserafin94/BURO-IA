@@ -17,6 +17,7 @@ mod escalation;
 mod image;
 mod longtext;
 mod memory;
+mod model_controls;
 mod remote;
 mod resume;
 mod secrets;
@@ -148,6 +149,9 @@ pub fn run() {
             cloud::set_cloud_key,
             cloud::refresh_cloud_models,
             cloud::list_cloud_models,
+            cloud::cloud_usage,
+            model_controls::get_model_controls,
+            model_controls::set_model_controls,
             custom_models::hf_search,
             custom_models::hf_repo_files,
             custom_models::add_hf_model,

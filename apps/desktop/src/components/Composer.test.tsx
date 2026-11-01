@@ -58,6 +58,21 @@ describe('Composer', () => {
     expect(onSend).toHaveBeenCalledWith('depois', []);
   });
 
+  it('a second message while one waits joins the queue', async () => {
+    const onSend = vi.fn();
+    const { rerender } = wrap(<Composer busy onSend={onSend} onStop={() => {}} />);
+    const box = screen.getByLabelText('Mensagem');
+    await userEvent.type(box, 'primeira{Enter}');
+    await userEvent.type(box, 'segunda{Enter}');
+    expect(box).toHaveValue('');
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <Composer busy={false} onSend={onSend} onStop={() => {}} />
+      </QueryClientProvider>,
+    );
+    expect(onSend).toHaveBeenCalledWith('primeira\n\nsegunda', []);
+  });
+
   it('a queued message can be taken back', async () => {
     const onSend = vi.fn();
     wrap(<Composer busy onSend={onSend} onStop={() => {}} />);

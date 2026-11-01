@@ -241,8 +241,12 @@ export function Composer({
     }
     if (busy) {
       const t = text.trim();
-      if ((!t && files.length === 0) || recording || queued) return;
-      setQueued({ text: t, files: files.map((f) => f.id) });
+      if ((!t && files.length === 0) || recording) return;
+      // A second message while one waits joins it (Enter used to do nothing).
+      setQueued((q) => ({
+        text: q ? [q.text, t].filter(Boolean).join('\n\n') : t,
+        files: [...(q?.files ?? []), ...files.map((f) => f.id)],
+      }));
       setText('');
       clearFiles();
       return;

@@ -10,6 +10,28 @@ import { qk } from '../lib/chat';
 import { contextLabel, formatUsd, sizeLabel } from '../lib/cloud';
 
 const CLOUD_STATUS = ['cloud-status'] as const;
+
+const PROVIDER_SHORT: Record<CloudProvider, string> = {
+  openrouter: 'OpenRouter',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  google: 'Google',
+  ollama: 'Ollama Cloud',
+  custom: 'Compatível',
+};
+
+// Only API keys: signing in with a Claude, ChatGPT or Gemini subscription
+// is not offered (their terms forbid it in third-party apps).
+const PROVIDER_HELP: Record<CloudProvider, string> = {
+  openrouter: 'Uma chave dá acesso a centenas de modelos, pagos por token.',
+  anthropic:
+    'Claude pela API oficial, pago por token com uma chave de API. Não usa a assinatura Claude Pro/Max: ela não vale para outros apps.',
+  openai: 'Modelos GPT pela API oficial, pagos por token com uma chave de API. A assinatura do ChatGPT não vale aqui.',
+  google:
+    'Gemini pela API do Google AI Studio, com uma chave de API (há faixa grátis com limites). A assinatura Gemini AI Pro/Ultra não vale aqui.',
+  ollama: 'Modelos grandes hospedados pelo Ollama, pagos pelo plano da sua conta.',
+  custom: 'Qualquer serviço com a API de chat da OpenAI: informe o endereço (termina em /v1) e a chave, se houver.',
+};
 const CLOUD_ALL = ['cloud-models', 'all'] as const;
 
 function useCloudInvalidate() {
@@ -143,8 +165,8 @@ function Limits({
       <div>
         <div className="field-label">Limite de gasto (US$)</div>
         <div className="field-help">
-          Quando o limite é atingido, a resposta para com um aviso. Vale para modelos com preço por token (OpenRouter e
-          provedores compatíveis); no Ollama Cloud o uso é pelo plano da sua conta.
+          Quando o limite é atingido, a resposta para com um aviso. Vale para modelos com preço por token (OpenRouter,
+          Anthropic, OpenAI, Google e compatíveis com preço conhecido); no Ollama Cloud o uso é pelo plano da sua conta.
           {status.data ? ` Gasto hoje: ${formatUsd(status.data.spentTodayUsd)}.` : ''}
         </div>
       </div>
@@ -202,12 +224,7 @@ function ProviderRow({
   });
   const refresh = useMutation({ mutationFn: (id: CloudProvider) => api.refreshCloudModels(id), ...onStatus });
   const ready = p.baseUrl !== null && (p.hasKey || !p.requiresKey);
-  const help =
-    p.id === 'openrouter'
-      ? 'Uma chave dá acesso a centenas de modelos, pagos por token.'
-      : p.id === 'ollama'
-        ? 'Modelos grandes hospedados pelo Ollama, pagos pelo plano da sua conta.'
-        : 'Qualquer serviço com a API de chat da OpenAI: informe o endereço (termina em /v1) e a chave, se houver.';
+  const help = PROVIDER_HELP[p.id];
   return (
     <div className="field cloud-provider">
       <div>
@@ -326,7 +343,7 @@ function ModelList({ settings, onPin }: { settings: AppSettings; onPin: (pinned:
               <b>☁ {m.displayName}</b>
               <span className="muted small">
                 {[
-                  m.provider === 'openrouter' ? 'OpenRouter' : m.provider === 'ollama' ? 'Ollama Cloud' : 'Compatível',
+                  PROVIDER_SHORT[m.provider],
                   sizeLabel(m.parametersB),
                   m.contextLength ? `contexto ${contextLabel(m.contextLength)}` : null,
                   m.priceLabel,

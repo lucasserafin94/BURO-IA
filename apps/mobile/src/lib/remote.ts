@@ -21,6 +21,8 @@ const KEY_IDENTITY = 'buro.identity';
 const KEY_HOST = 'buro.host';
 const APP_VERSION = '0.1.0';
 const ASSET_CHUNK = 256 * 1024;
+/** At most ~12 redraws a second while text streams in. */
+const FLUSH_MS = 80;
 
 export interface AssetData {
   status: 'loading' | 'ready' | 'error';
@@ -173,11 +175,43 @@ export const useRemote = create<Store>((set, get) => {
       get().refreshConversations();
     }
     if (env.type === 'Messages' || env.seq !== undefined) {
-      const { state, gap } = applyEvent(chat(cid), env);
-      set((s) => ({ chats: { ...s.chats, [cid]: state } }));
-      if (gap) client?.send({ type: 'Resume', payload: { conversationId: cid, afterSeq: chat(cid).lastSeq } });
-      if (env.type === 'TurnCompleted' || env.type === 'TurnFailed') get().refreshConversations();
+      // Batched: a computer streaming token by token would otherwise make
+      // the phone redraw for every word and fall far behind.
+      queued.push(env);
+      const urgent =
+        env.type === 'TurnCompleted' ||
+        env.type === 'TurnFailed' ||
+        env.type === 'ApprovalRequired' ||
+        env.type === 'Messages';
+      if (urgent) flushQueued();
+      else if (!flushTimer) flushTimer = setTimeout(flushQueued, FLUSH_MS);
     }
+  };
+
+  const queued: Envelope[] = [];
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Applies every queued event in order, then redraws once. */
+  const flushQueued = () => {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = null;
+    if (!queued.length) return;
+    const batch = queued.splice(0);
+    const chats = { ...get().chats };
+    const gaps = new Set<string>();
+    let finished = false;
+    for (const env of batch) {
+      const cid = env.conversationId;
+      if (!cid) continue;
+      const { state, gap } = applyEvent(chats[cid] ?? emptyConversation(), env);
+      chats[cid] = state;
+      if (gap) gaps.add(cid);
+      if (env.type === 'TurnCompleted' || env.type === 'TurnFailed') finished = true;
+    }
+    set({ chats });
+    for (const cid of gaps) {
+      client?.send({ type: 'Resume', payload: { conversationId: cid, afterSeq: chats[cid]?.lastSeq ?? 0 } });
+    }
+    if (finished) get().refreshConversations();
   };
 
   const assetMeta = new Map<string, { kind: string; name: string }>();

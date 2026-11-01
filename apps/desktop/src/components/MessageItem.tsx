@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
+import { formatUsd } from '../lib/cloud';
 import { Markdown } from './Markdown';
 import { Activity } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
@@ -414,8 +415,18 @@ function Details({ message }: { message: Message }) {
       )}
       <dt>Execução</dt>
       <dd>
-        <span className="badge local">{e.locality === 'LOCAL' ? 'LOCAL' : 'CLOUD'}</span>
+        {e.locality === 'LOCAL' ? (
+          <span className="badge local">LOCAL</span>
+        ) : (
+          <span className="badge cloud">☁ NUVEM</span>
+        )}
       </dd>
+      {e.locality === 'CLOUD' && (
+        <>
+          <dt>Custo</dt>
+          <dd>{e.costUsd != null ? `≈ ${formatUsd(e.costUsd)}` : 'pelo plano do provedor'}</dd>
+        </>
+      )}
       {e.completionTokens !== null && (
         <>
           <dt>Tokens</dt>

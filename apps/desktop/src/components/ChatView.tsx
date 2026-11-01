@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
+import { CLOUD_PICKER_KEY, isCloudRef, shortPrice } from '../lib/cloud';
 import { useChat, useComposerFiles, useUi } from '../store/ui';
 import { Composer } from './Composer';
 import { Activity } from './Activity';
@@ -16,19 +17,41 @@ const SUGGESTIONS = [
   'Me ajude a planejar uma semana de estudos',
 ];
 
+/** Cloud models of the picker, as a separate "☁ Nuvem" group with prices.
+ *  Empty (nothing rendered) while cloud models are off. */
+export function CloudOptions() {
+  const { data } = useQuery({ queryKey: CLOUD_PICKER_KEY, queryFn: () => api.listCloudModels(false) });
+  if (!data?.available || data.models.length === 0) return null;
+  return (
+    <optgroup label="☁ Nuvem (sai do computador)">
+      {data.models.map((m) => (
+        <option key={m.reference} value={m.reference} title={m.priceLabel}>
+          ☁ {m.displayName} · {shortPrice(m)}
+        </option>
+      ))}
+    </optgroup>
+  );
+}
+
 function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
   const { data: models = [] } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
   const chat = models.filter((m) => m.capabilities.some((c) => c === 'CHAT' || c === 'CODING' || c === 'REASONING'));
   return (
-    <label className="model-picker" title="Modelo usado nesta conversa">
+    <label
+      className={`model-picker${isCloudRef(value) ? ' cloud' : ''}`}
+      title={isCloudRef(value) ? 'Modelo de nuvem: esta conversa sai do computador' : 'Modelo usado nesta conversa'}
+    >
       <Icon name="bolt" size={14} />
       <select value={value ?? ''} onChange={(e) => onChange(e.target.value || null)} aria-label="Modelo">
         <option value="">Automático</option>
-        {chat.map((m) => (
-          <option key={m.name} value={m.name}>
-            {m.displayName}
-          </option>
-        ))}
+        <optgroup label="Neste computador">
+          {chat.map((m) => (
+            <option key={m.name} value={m.name}>
+              {m.displayName}
+            </option>
+          ))}
+        </optgroup>
+        <CloudOptions />
       </select>
       <Icon name="chevronDown" size={14} />
     </label>

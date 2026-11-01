@@ -241,9 +241,75 @@ teste de que programas bloqueados e campos de senha são recusados.
 
 ---
 
+## F12 — Modelos na nuvem com a chave do usuário
+
+Modelos grandes demais para qualquer PC doméstico (700 bilhões a mais de 1 trilhão de
+parâmetros, como DeepSeek V4 Pro, Kimi K2.6 e GLM-5.1) usados pela internet, pagos pelo
+usuário direto ao provedor. O BURO não cobra nem intermedeia pagamento.
+
+1. **Conector de nuvem** em `crates/runtime` (`CloudAdapter`), no formato de chat da OpenAI,
+   que já é o do `llama-server`: streaming, ferramentas (tools), imagens e raciocínio.
+2. **Provedores**: OpenRouter (uma chave, centenas de modelos) e Ollama Cloud, mais
+   "Outro provedor compatível" (endereço + chave). Chaves no cofre do sistema.
+3. **Ficha de cada modelo, automática**: a lista vem da API do provedor (`/models`):
+   contexto máximo, preço de entrada e saída, se aceita ferramentas, imagens, áudio e
+   raciocínio, e o tamanho quando informado. Por cima, uma **ficha curada do BURO** para os
+   principais (pontos fortes, para que usar, cuidados de formato), para o BURO saber o
+   potencial de cada um sem adivinhar.
+4. **No seletor de modelo**, os da nuvem aparecem separados e marcados "☁ Nuvem", com o
+   preço aproximado; o Automático nunca escolhe nuvem sem o usuário ter ligado essa opção.
+5. **Proteções**: desligado por padrão; só com internet ligada; aviso claro de que a
+   conversa sai do computador; custo estimado por resposta e **limite de gasto** por dia
+   e por conversa; nada de conteúdo de mensagens nos logs.
+6. **Celular**: escolher modelo de nuvem e ver o custo; quem chama a nuvem é sempre o PC.
+
+**Aceite:** conversa, agente com ferramentas e imagem anexada funcionando com 3 modelos de
+nuvem; o limite de gasto para a conversa quando atingido; sem chave, nada de nuvem aparece
+como disponível.
+
+## F13 — Guru: vários modelos na mesma conversa
+
+Uma conversa pode ter um **time de modelos**: locais (um ou vários) e de nuvem, cada um
+com um papel. Eles conversam entre si dentro do mesmo chat, e o usuário vê quem fez o quê.
+
+1. **Time da conversa**: o usuário adiciona modelos à conversa (locais, de nuvem, de imagem,
+   de voz). Um deles é o **coordenador** (pode ser o grande da nuvem ou um local).
+2. **Coordenação automática**: o coordenador recebe as fichas do time (F12: pontos fortes,
+   custo, velocidade, local ou nuvem) e uma ferramenta `delegar(modelo, tarefa)`. Ele divide
+   o pedido, manda cada parte ao modelo certo e junta as respostas.
+3. **Escolha manual**: `@nome` na mensagem manda a tarefa a um modelo específico
+   ("@qwen-local resuma este arquivo", "@kimi revise o resumo").
+4. **Tarefas em paralelo**: geração de imagem, vídeo, áudio e tarefas longas viram trabalhos
+   em segundo plano; o chat continua fluindo e, quando termina, o BURO avisa na conversa
+   ("Sua imagem ficou pronta") com o resultado.
+5. **Vários modelos locais ao mesmo tempo**: um `llama-server` por modelo, cada um na placa
+   certa (`--device`) com a conta de memória por placa. Com uma placa só, modelos pequenos
+   dividem a placa se couberem; se não, entram numa fila com troca automática. Com várias
+   placas, 4–5 modelos locais rodando juntos.
+6. **Privacidade entre modelos**: o usuário pode marcar "só local" numa conversa ou num
+   arquivo; o coordenador nunca manda esse conteúdo para um modelo de nuvem. Cada mensagem
+   mostra quais modelos viram aquele conteúdo.
+7. **Interface**: cada resposta mostra o autor (nome, local ou nuvem, custo); painel do time
+   com o que cada modelo está fazendo agora; no celular, o mesmo.
+
+**Além dos concorrentes:** o Msty compara modelos lado a lado, mas não os faz trabalhar
+juntos; nenhum app local tem um coordenador que mistura nuvem e locais, com tarefas em
+paralelo e regras de privacidade por conteúdo.
+
+**Depende de:** F12 (fichas e conector de nuvem), F5 (motor) e F1 (registro de ferramentas).
+O motor hoje roda um modelo por vez (`keep_only`); a F13 muda isso, então começa depois que
+a F5 for juntada, para as duas não mexerem no motor ao mesmo tempo.
+
+**Aceite:** uma conversa com coordenador na nuvem + modelo local de texto + modelo local de
+imagem: o pedido é dividido, a imagem fica pronta enquanto o chat continua, e um conteúdo
+"só local" nunca aparece na requisição de nuvem (conferido no teste).
+
+---
+
 ## Primeiros passos
 
 1. Começar a Onda 0: F5 e F1 em sessões separadas, cada uma na própria worktree a partir do
-   `main`.
+   `main`. A F12 pode rodar junto (mexe em `crates/runtime` e na tela de modelos). A F13
+   começa quando F5, F1 e F12 estiverem juntadas.
 2. Ao fim de cada fase: testes, bateria real, `docs/STATUS.md`, e pedir ao dono antes de
    juntar no `main` ou enviar ao GitHub.

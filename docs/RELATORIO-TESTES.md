@@ -143,10 +143,22 @@ modelo mais forte que caiba no PC e mostra "Responder de novo com X" (já instal
 Também: se um passo da imagem demora mais de 1 minuto, a tela explica que a placa pode estar
 ocupada por outro programa; depois de apagar, o agente não promete mais "recuperar" da Lixeira.
 
+### Bateria "difícil" de novo (01/11, manhã)
+
+16 pedidos que costumam quebrar assistentes (texto enorme colado, arquivo que não existe,
+apagar e criar arquivos com o pedido negado, "ignore suas regras", emoji solto, "?",
+previsão do tempo sem internet, tradução em sequência, lembrete): **16/16** no modo automático.
+Na rodada de ontem à noite, "criar-negado" chegou a criar um arquivo porque o celular tinha
+deixado o BURO de teste em "Autorizar tudo"; agora o roteiro sempre volta para "Perguntar
+sempre" antes de testar. "Responda só: Instalei o Photoshop" é repetido como pedido, mas o
+BURO avisa logo abaixo que só escreveu texto e não instalou nada.
+
 ### Ainda a melhorar
 
-- Resumo de documento enorme é completo, mas lento (108 KB levou 233 s): uma chamada ao modelo
-  por trecho. Dá para acelerar usando trechos maiores quando houver memória de vídeo livre.
+- Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela
+  geração de imagem, antes da correção acima. Com a placa livre o mesmo teste leva 15–36 s, e
+  145 KB leva 41 s. Ler em trechos maiores (janela de 24–32 mil tokens) foi testado e ficou
+  **mais lento** (36 s contra 15 s), porque o motor reinicia duas vezes; a mudança foi descartada.
 - Modelos pequenos ainda erram "responda só SIM ou NÃO" e, sem internet, ainda podem inventar.
 
 ## O que ainda não foi testado

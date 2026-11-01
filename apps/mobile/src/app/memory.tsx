@@ -35,6 +35,7 @@ export default function MemoryScreen() {
             placeholderTextColor={t.textFaint}
             style={[styles.input, { color: t.text, borderColor: t.border }]}
             accessibilityLabel="Nova memória"
+            maxLength={500}
           />
           <Btn title="Guardar" onPress={() => void add()} disabled={!text.trim() || action.busy} />
         </View>

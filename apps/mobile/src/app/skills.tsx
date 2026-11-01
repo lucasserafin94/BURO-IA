@@ -4,6 +4,9 @@ import type { SkillView } from '@buro/shared-types';
 import { useTheme } from '../lib/theme';
 import { Btn, Label, Row, Section, Status, Toggle, useAction, useCallData } from '../components/ui';
 
+const LIMIT = { name: 60, description: 200, instructions: 4000, triggers: 500 };
+const BUILTIN = 'automática no computador';
+
 const EMPTY = { name: '', description: '', instructions: '', triggers: '' };
 
 export default function Skills() {
@@ -26,7 +29,7 @@ export default function Skills() {
       category: 'Minhas',
       instructions: draft.instructions.trim(),
       triggers: draft.triggers
-        .split(',')
+        .split(/[,\n]/)
         .map((s) => s.trim())
         .filter(Boolean),
       official: false,
@@ -52,6 +55,7 @@ export default function Skills() {
       multiline={multiline}
       style={[styles.input, { color: t.text, borderColor: t.border }, multiline && { minHeight: 90 }]}
       accessibilityLabel={placeholder}
+      maxLength={LIMIT[key]}
     />
   );
 
@@ -87,13 +91,19 @@ export default function Skills() {
         </View>
       )}
       <Status loading={!list.data && !list.error} error={list.error ?? action.error} />
-      {list.data ? (
-        <Section title="Skills">
-          {list.data.map((s, i) => (
-            <Row key={s.id} last={i === list.data!.length - 1}>
+      {groups(list.data ?? []).map(([category, skills]) => (
+        <Section key={category} title={category}>
+          {skills.map((s, i) => (
+            <Row key={s.id} last={i === skills.length - 1}>
               <Label
-                title={s.official ? s.name : `${s.name} · sua`}
-                detail={s.missing.length ? `${s.description} · Falta: ${s.missing.join(', ')}` : s.description}
+                title={`${s.name}${s.official ? '' : ' · sua'}${s.builtin ? ` · ${BUILTIN}` : ''}`}
+                detail={[
+                  s.description,
+                  s.examples[0] ? `Ex.: "${s.examples[0]}"` : null,
+                  s.missing.length ? `Falta: ${s.missing.join(', ')}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               />
               {!s.official ? (
                 <>
@@ -117,9 +127,19 @@ export default function Skills() {
             </Row>
           ))}
         </Section>
-      ) : null}
+      ))}
     </ScrollView>
   );
+}
+
+/** By category, like the computer; yours first. */
+function groups(list: SkillView[]): [string, SkillView[]][] {
+  const by = new Map<string, SkillView[]>();
+  for (const s of list) {
+    const c = s.official ? s.category || 'Outras' : 'Minhas';
+    by.set(c, [...(by.get(c) ?? []), s]);
+  }
+  return [...by.entries()].sort(([a], [b]) => (a === 'Minhas' ? -1 : b === 'Minhas' ? 1 : a.localeCompare(b)));
 }
 
 const styles = StyleSheet.create({

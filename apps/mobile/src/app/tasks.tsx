@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import type { TaskView } from '@buro/shared-types';
 import { useTheme } from '../lib/theme';
@@ -9,6 +9,12 @@ export default function Tasks() {
   const list = useCallData<TaskView[]>('listTasks');
   const action = useAction();
   const [text, setText] = useState('');
+  // Runs, next time and failures change on the computer: keep them fresh.
+  const { reload } = list;
+  useEffect(() => {
+    const id = setInterval(() => void reload(), 15_000);
+    return () => clearInterval(id);
+  }, [reload]);
 
   const create = async () => {
     if (!text.trim()) return;
@@ -38,6 +44,11 @@ export default function Tasks() {
             Também vale: "todo dia às 8h resuma as notícias", "a cada 2 horas…", "dias úteis às 18h…". As tarefas rodam
             no computador, que precisa estar ligado com o BURO aberto.
           </Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            {EXAMPLES.map((e) => (
+              <Btn key={e} title={e} kind="ghost" onPress={() => setText(e)} />
+            ))}
+          </View>
           <Btn title="Criar" onPress={() => void create()} disabled={!text.trim() || action.busy} />
         </View>
       </Section>
@@ -51,10 +62,7 @@ export default function Tasks() {
           ) : (
             list.data.map((task, i) => (
               <Row key={task.id} last={i === list.data!.length - 1}>
-                <Label
-                  title={`${task.kind === 'reminder' ? '⏰' : '▶'} ${task.title}`}
-                  detail={`${task.when}${task.nextRun ? ` · próxima: ${new Date(task.nextRun).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}` : ''}`}
-                />
+                <Label title={`${task.kind === 'reminder' ? '⏰' : '▶'} ${task.title}`} detail={detail(task)} />
                 <Toggle
                   label={`Ativar ${task.title}`}
                   value={task.enabled}
@@ -69,6 +77,22 @@ export default function Tasks() {
       ) : null}
     </ScrollView>
   );
+}
+
+const EXAMPLES = ['me lembre em 10 minutos de…', 'todo dia às 8h resuma as notícias', 'dias úteis às 18h…'];
+
+const when = (iso: string) => new Date(iso).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+
+/** "todo dia às 08:00 · próxima: … · rodou 3× · última falhou". */
+function detail(task: TaskView): string {
+  const parts = [task.when];
+  if (!task.enabled) parts.push(task.nextRun ? 'pausada' : 'concluída');
+  else if (task.nextRun) parts.push(`próxima: ${when(task.nextRun)}`);
+  if (task.runCount) parts.push(`rodou ${task.runCount}×`);
+  if (task.lastStatus === 'executando') parts.push('rodando agora');
+  else if (task.lastStatus === 'erro' && task.lastRun) parts.push(`a última falhou (${when(task.lastRun)})`);
+  else if (task.lastRun) parts.push(`última: ${when(task.lastRun)}`);
+  return parts.join(' · ');
 }
 
 const styles = StyleSheet.create({

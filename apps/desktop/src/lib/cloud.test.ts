@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { contextLabel, formatUsd, isCloudRef, shortPrice, sizeLabel } from './cloud';
+import { amountLabel, contextLabel, formatUsd, isCloudRef, resetLabel, shortPrice, sizeLabel } from './cloud';
 
 describe('cloud formatting', () => {
   it('recognizes cloud references', () => {
@@ -26,5 +26,22 @@ describe('cloud formatting', () => {
     expect(sizeLabel(null)).toBeNull();
     expect(contextLabel(1_048_576)).toBe('1M');
     expect(contextLabel(262_144)).toBe('262 mil');
+  });
+});
+
+describe('usage popover', () => {
+  it('says when a limit resets', () => {
+    const now = new Date('2026-11-01T12:00:00Z');
+    expect(resetLabel(null, now)).toBeNull();
+    expect(resetLabel('2026-11-02T03:00:00Z', now)).toMatch(/^reinicia \S+ \d\d:\d\d$/);
+    expect(resetLabel('2026-12-01T00:00:00Z', now)).toMatch(/^reinicia \d\d\/\d\d$/);
+  });
+
+  it('shows amounts with and without a limit', () => {
+    const bar = { label: 'x', used: 2.5, limit: 10, unit: 'usd' as const, resetsAt: null };
+    expect(amountLabel(bar)).toBe('US$ 2,50 de US$ 10,00');
+    expect(amountLabel({ ...bar, limit: null })).toBe('US$ 2,50');
+    expect(amountLabel({ ...bar, unit: 'percent', used: 25, limit: 100 })).toBe('25% usado');
+    expect(amountLabel({ ...bar, unit: 'requests', used: 12, limit: 50 })).toBe('12 de 50 pedidos');
   });
 });

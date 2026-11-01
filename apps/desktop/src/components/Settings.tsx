@@ -13,7 +13,7 @@ import { SkillsSettings } from './SkillsSettings';
 import { TasksSettings } from './TasksSettings';
 import { HuggingFaceBrowser } from './HuggingFace';
 import { CloudSettings } from './CloudSettings';
-import { CloudOptions } from './ChatView';
+import { CloudOptions } from './ModelControls';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },

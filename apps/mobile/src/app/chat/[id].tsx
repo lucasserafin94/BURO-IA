@@ -22,6 +22,7 @@ import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
 import { Composer } from '../../components/Composer';
 import { ModelPicker } from '../../components/ModelPicker';
+import { ModelControls } from '../../components/ModelControls';
 import { ErrorBanner, QuickSettings, Suggestions, Thinking, Working } from '../../components/ChatExtras';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, ContextUsage } from '@buro/shared-types';
@@ -360,6 +361,7 @@ export default function Chat() {
       {notice ? <Text style={[styles.err, { color: t.textSoft }]}>{notice}</Text> : null}
       <View style={styles.pickers}>
         <ModelPicker />
+        {!isNew ? <ModelControls conversationId={id} /> : null}
         <QuickSettings />
       </View>
       <Composer

@@ -4,7 +4,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
-import { CLOUD_PICKER_KEY, isCloudRef, shortPrice } from '../lib/cloud';
+import { isCloudRef } from '../lib/cloud';
+import { ModelControlsBar } from './ModelControls';
 import { useChat, useComposerFiles, useUi } from '../store/ui';
 import { Composer } from './Composer';
 import { Activity } from './Activity';
@@ -16,47 +17,6 @@ const SUGGESTIONS = [
   'Escreva uma função em Python que remove duplicados de uma lista',
   'Me ajude a planejar uma semana de estudos',
 ];
-
-/** Cloud models of the picker, as a separate "☁ Nuvem" group with prices.
- *  Empty (nothing rendered) while cloud models are off. */
-export function CloudOptions() {
-  const { data } = useQuery({ queryKey: CLOUD_PICKER_KEY, queryFn: () => api.listCloudModels(false) });
-  if (!data?.available || data.models.length === 0) return null;
-  return (
-    <optgroup label="☁ Nuvem (sai do computador)">
-      {data.models.map((m) => (
-        <option key={m.reference} value={m.reference} title={m.priceLabel}>
-          ☁ {m.displayName} · {shortPrice(m)}
-        </option>
-      ))}
-    </optgroup>
-  );
-}
-
-function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
-  const { data: models = [] } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
-  const chat = models.filter((m) => m.capabilities.some((c) => c === 'CHAT' || c === 'CODING' || c === 'REASONING'));
-  return (
-    <label
-      className={`model-picker${isCloudRef(value) ? ' cloud' : ''}`}
-      title={isCloudRef(value) ? 'Modelo de nuvem: esta conversa sai do computador' : 'Modelo usado nesta conversa'}
-    >
-      <Icon name="bolt" size={14} />
-      <select value={value ?? ''} onChange={(e) => onChange(e.target.value || null)} aria-label="Modelo">
-        <option value="">Automático</option>
-        <optgroup label="Neste computador">
-          {chat.map((m) => (
-            <option key={m.name} value={m.name}>
-              {m.displayName}
-            </option>
-          ))}
-        </optgroup>
-        <CloudOptions />
-      </select>
-      <Icon name="chevronDown" size={14} />
-    </label>
-  );
-}
 
 function ExportMenu({ conversationId }: { conversationId: string }) {
   const qc = useQueryClient();
@@ -130,8 +90,11 @@ export function ChatView() {
   const send = async (text: string, attachments: string[] = []) => {
     let id = activeId;
     if (!id) {
+      // Effort chosen before the conversation existed goes with it.
+      const draft = useUi.getState().controlsDraft;
       const c = await create.mutateAsync();
       id = c.id;
+      if (draft) await api.setModelControls(id, draft.model, draft.effort, draft.fast).catch(() => {});
       setActive(id);
       qc.setQueryData<Message[]>(qk.messages(id), []);
     }
@@ -186,6 +149,7 @@ export function ChatView() {
   }, [rendered.length, stream?.text, stream?.pendingUserText]);
 
   const showDetails = settings?.showDetails ?? false;
+  const cloudChosen = isCloudRef(modelOverride) || (!!settings && !settings.autoMode && isCloudRef(settings.chatModel));
   const empty = rendered.length === 0 && !stream?.pendingUserText;
   const assistantInList = stream?.assistantId ? rendered.some((m) => m.id === stream.assistantId) : false;
 
@@ -194,7 +158,6 @@ export function ChatView() {
       <header className="chat-head">
         <div className="chat-title">{conversation?.title ?? 'Nova conversa'}</div>
         <div className="chat-head-actions">
-          <ModelPicker value={modelOverride} onChange={setModelOverride} />
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
           <button
             type="button"
@@ -304,6 +267,9 @@ export function ChatView() {
           onSend={(t, files) => void send(t, files)}
           onStop={stop}
           conversationKey={activeId}
+          controls={
+            <ModelControlsBar conversationId={activeId} model={modelOverride} onModelChange={setModelOverride} />
+          }
           internet={settings?.internet ?? 'off'}
           onInternetChange={(internet) => {
             if (settings)
@@ -317,9 +283,11 @@ export function ChatView() {
         />
         <div className="composer-hint">
           <Icon name="lock" size={11} />{' '}
-          {settings?.internet && settings.internet !== 'off'
-            ? 'Modelo local · internet ligada para pesquisas.'
-            : 'Processado localmente.'}{' '}
+          {cloudChosen
+            ? '☁ Modelo de nuvem: esta conversa vai para o provedor escolhido.'
+            : settings?.internet && settings.internet !== 'off'
+              ? 'Modelo local · internet ligada para pesquisas.'
+              : 'Processado localmente.'}{' '}
           O BURO pode errar; confira informações importantes.
         </div>
       </div>

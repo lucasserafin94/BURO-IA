@@ -1,6 +1,6 @@
 // Formatting for cloud models (prices in US dollars, pt-BR numbers).
 
-import type { CloudModelCard } from '@buro/shared-types';
+import type { CloudModelCard, UsageBar } from '@buro/shared-types';
 
 export const isCloudRef = (name: string | null | undefined): boolean => !!name && name.startsWith('cloud:');
 
@@ -31,3 +31,28 @@ export function contextLabel(tokens: number | null): string | null {
 }
 
 export const CLOUD_PICKER_KEY = ['cloud-models', 'picker'] as const;
+
+/** "reinicia seg. 02:30" (or the date when it is more than a week away). */
+export function resetLabel(iso: string | null, now = new Date()): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const time = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  const days = (d.getTime() - now.getTime()) / 86_400_000;
+  const when =
+    days < 6.5
+      ? `${d.toLocaleDateString('pt-BR', { weekday: 'short' })} ${time}`
+      : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+  return `reinicia ${when}`;
+}
+
+export function amountLabel(b: UsageBar): string {
+  switch (b.unit) {
+    case 'usd':
+      return b.limit != null ? `${formatUsd(b.used)} de ${formatUsd(b.limit)}` : formatUsd(b.used);
+    case 'percent':
+      return `${Math.round(b.used)}% usado`;
+    case 'requests':
+      return b.limit != null ? `${Math.round(b.used)} de ${Math.round(b.limit)} pedidos` : `${Math.round(b.used)}`;
+  }
+}

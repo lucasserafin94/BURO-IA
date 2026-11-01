@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react';
 import type { AgentPermissions, InternetAccess } from '@buro/shared-types';
 import { Icon } from './Icon';
 import { MicButton, Waveform, useVoice } from './MicButton';
@@ -140,6 +140,8 @@ interface Props {
   onStop: () => void;
   /** The conversation on screen: a queued message never goes to another one. */
   conversationKey?: string | null;
+  /** Model, effort, fast mode and usage, under the message box. */
+  controls?: ReactNode;
 }
 
 /** Pasted text longer than this becomes a "texto-colado.txt" attachment. */
@@ -163,6 +165,7 @@ export function Composer({
   permissions,
   onPermissionsChange,
   conversationKey,
+  controls,
 }: Props) {
   const [text, setText] = useState('');
   // Sent while an answer is still coming: it waits here and goes out by itself
@@ -356,6 +359,7 @@ export function Composer({
           </button>
           <MicButton voice={voice} disabled={disabled} />
         </div>
+        {controls && <div className="composer-models">{controls}</div>}
         {busy ? (
           <button type="button" className="send-btn stop" onClick={onStop} aria-label="Parar geração">
             <Icon name="stop" size={16} />

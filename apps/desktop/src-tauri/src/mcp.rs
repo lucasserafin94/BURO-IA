@@ -416,9 +416,11 @@ pub fn prompt_section(state: &AppState) -> String {
                 .params
                 .iter()
                 .filter_map(|p| {
+                    // Forward slashes: Windows accepts them, and small
+                    // models copy `C:\t…` into JSON, where `\t` is a tab.
                     s.values
                         .get(&p.key)
-                        .map(|v| format!("{}: {v}", p.label.to_lowercase()))
+                        .map(|v| format!("{}: {}", p.label.to_lowercase(), v.replace('\\', "/")))
                 })
                 .collect();
             let prefix = buro_mcp::tool::exposed_name(&s.id, "");
@@ -439,7 +441,8 @@ pub fn prompt_section(state: &AppState) -> String {
     format!(
         "\n\nServidores MCP conectados pelo usuário:\n{}\nPara pedidos sobre eles, use as \
          ferramentas deles (não fs_* nem shell_run). Use os nomes reais (tabelas, arquivos) que \
-         as ferramentas mostrarem; se não souber, liste primeiro.",
+         as ferramentas mostrarem; se não souber, liste primeiro. Em SQL, escreva textos entre \
+         aspas simples ('São Paulo'), nunca aspas duplas.",
         lines.join("\n")
     )
 }

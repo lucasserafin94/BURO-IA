@@ -246,7 +246,7 @@ export interface CloudSettings {
 
 // ---------------------------------------------------------------- cloud
 
-export type CloudProvider = 'openrouter' | 'ollama' | 'custom';
+export type CloudProvider = 'openrouter' | 'anthropic' | 'openai' | 'google' | 'ollama' | 'custom';
 export type ModelRole =
   | 'coordinator'
   | 'reasoning'
@@ -300,6 +300,8 @@ export interface CloudModelCard {
   curated: CuratedNotes | null;
   /** Reasoning effort the provider lets BURO choose. */
   effort: EffortControl | null;
+  /** The provider has a paid fast mode for it (Claude Opus). */
+  fastMode: boolean;
 }
 
 // ------------------------------------------------- controls under the message box

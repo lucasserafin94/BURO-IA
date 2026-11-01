@@ -85,13 +85,23 @@ async fn local_effort(state: &AppState, model: &str) -> Option<EffortControl> {
     control
 }
 
+/// Fast mode exists on OpenRouter (fastest provider) and on the Claude
+/// models with a paid fast mode.
+fn fast_mode(model: &str, card: Option<&buro_runtime::CloudModelCard>) -> bool {
+    match parse_cloud_ref(model) {
+        Some((CloudProvider::OpenRouter, _)) => true,
+        Some((CloudProvider::Anthropic, _)) => card.is_some_and(|c| c.fast_mode),
+        _ => false,
+    }
+}
+
 /// What can be set for a model.
 pub async fn spec_for(state: &AppState, model: &str) -> ModelControlSpec {
     if is_cloud_ref(model) {
         let card = state.cloud.card(model);
         return ModelControlSpec {
             effort: card.as_ref().and_then(|c| c.effort.clone()),
-            fast: parse_cloud_ref(model).is_some_and(|(p, _)| p == CloudProvider::OpenRouter),
+            fast: fast_mode(model, card.as_ref()),
         };
     }
     ModelControlSpec {
@@ -138,7 +148,7 @@ pub fn cloud_choice(state: &AppState, conversation_id: &str, model: &str) -> Opt
     if !c.effort.is_some_and(accepts) {
         c.effort = None;
     }
-    c.fast &= parse_cloud_ref(model).is_some_and(|(p, _)| p == CloudProvider::OpenRouter);
+    c.fast &= fast_mode(model, card.as_ref());
     Some(c)
 }
 

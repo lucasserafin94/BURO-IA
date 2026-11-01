@@ -9,6 +9,7 @@
 mod adapter;
 mod cloud;
 mod cloud_catalog;
+mod cloud_native;
 mod cloud_usage;
 mod controls;
 mod llamacpp;
@@ -18,12 +19,12 @@ mod process;
 
 pub use adapter::*;
 pub use cloud::{
-    api_model, cloud_ref, is_cloud_ref, parse_cloud_ref, CloudAdapter, CloudProvider, Meter,
-    Pricing, CLOUD_REF_PREFIX,
+    api_model, cloud_ref, is_cloud_ref, parse_cloud_ref, CloudAdapter, CloudProvider, Dialect,
+    Meter, Pricing, CLOUD_REF_PREFIX,
 };
 pub use cloud_catalog::{
-    apply_curated, curated_families, size_label, tokens_label, usd, CloudModelCard, CuratedNotes,
-    Modalities, ModelRole, Tier,
+    apply_curated, apply_known, curated_families, known_models, size_label, tokens_label, usd,
+    CloudModelCard, CuratedNotes, KnownModel, Modalities, ModelRole, Tier,
 };
 pub use cloud_usage::{ProviderUsage, UsageBar, UsageUnit};
 pub use controls::{effort_from_template, Effort, EffortControl, ModelControlSpec};

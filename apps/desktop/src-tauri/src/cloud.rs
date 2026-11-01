@@ -185,6 +185,9 @@ pub fn picker_models(state: &AppState, settings: &AppSettings) -> Vec<CloudModel
         .filter_map(|p| state.cloud.catalog(p))
         .flat_map(|c| c.models)
         .filter(|m| m.curated.is_some() || settings.cloud.pinned.contains(&m.reference))
+        // A per-token model with no known price could not be held to the
+        // spending limit: it is not offered.
+        .filter(|m| !m.provider.priced_per_token() || m.pricing.is_some())
         .collect();
     let quality = |m: &CloudModelCard| match m.curated.as_ref().map(|c| c.quality) {
         Some(Tier::High) => 0,
@@ -358,6 +361,13 @@ pub fn adapter_for(
     let s = spend(state, Some(conversation_id))?;
     let left = (cents(settings.cloud.daily_limit_cents) - s.today_usd)
         .min(cents(settings.cloud.conversation_limit_cents) - s.conversation_usd);
+    if provider.priced_per_token() && pricing.is_none() {
+        return Err(CommandError::new(
+            "cloud_price",
+            "O BURO não sabe o preço deste modelo, então não consegue aplicar o limite de gasto. \
+             Atualize a lista de modelos em Configurações → Nuvem ou escolha outro.",
+        ));
+    }
     let paid = pricing.is_some_and(|p| !p.is_free());
     if paid && left <= 0.0 {
         return Err(CommandError::new("spend_limit", limit_message(settings, s)));
@@ -688,6 +698,7 @@ pub fn price_label(card: &CloudModelCard) -> String {
             usd(p.input_per_million),
             usd(p.output_per_million)
         ),
+        None if card.provider.priced_per_token() => "preço desconhecido".into(),
         None => "pelo plano do provedor".into(),
     }
 }
@@ -774,6 +785,7 @@ mod tests {
             open_weights: Some(true),
             curated: None,
             effort: None,
+            fast_mode: false,
         }
     }
 
@@ -838,7 +850,10 @@ mod tests {
             price_label(&c),
             "US$ 0,65 entrada · US$ 3,41 saída por 1M tokens"
         );
-        let mut plan = c.clone();
+        let mut unknown = c.clone();
+        unknown.pricing = None;
+        assert_eq!(price_label(&unknown), "preço desconhecido");
+        let mut plan = card("cloud:ollama/kimi-k2.6", true);
         plan.pricing = None;
         assert_eq!(price_label(&plan), "pelo plano do provedor");
     }

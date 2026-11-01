@@ -228,6 +228,8 @@ pub(crate) struct SseToolCall {
     #[serde(default)]
     pub(crate) index: usize,
     pub(crate) function: Option<SseFunction>,
+    /// Provider extras to echo back (Gemini's thought signature).
+    pub(crate) extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]

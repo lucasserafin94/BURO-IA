@@ -94,6 +94,9 @@ pub struct CloudModelCard {
     /// Reasoning effort the provider lets BURO choose (levels and default).
     #[serde(default)]
     pub effort: Option<EffortControl>,
+    /// The provider has a paid fast mode for it (Claude Opus).
+    #[serde(default)]
+    pub fast_mode: bool,
 }
 
 impl CloudModelCard {
@@ -404,12 +407,239 @@ pub fn parse_openai_models(
                 open_weights: m.hugging_face_id.map(|h| !h.trim().is_empty()),
                 curated: None,
                 effort,
+                fast_mode: false,
                 id: m.id,
             }
         })
         .collect();
+    if matches!(provider, CloudProvider::OpenAi | CloudProvider::Google) {
+        for c in out.iter_mut() {
+            // Gemini's compatible list names models `models/gemini-…`.
+            if let Some(id) = c.id.strip_prefix("models/").map(String::from) {
+                c.reference = cloud_ref(provider, &id);
+                if c.name == c.id {
+                    c.name = id.clone();
+                }
+                c.id = id;
+            }
+        }
+        out.retain(|c| writes_text(provider, &c.id));
+        apply_known(&mut out);
+    }
     apply_curated(&mut out);
     Ok(out)
+}
+
+/// Chat models of OpenAI's and Google's lists (both also list image,
+/// voice, embedding and moderation models).
+fn writes_text(provider: CloudProvider, id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    if known_models()
+        .iter()
+        .any(|k| k.provider == provider && same_family(&id, &k.id))
+    {
+        return true;
+    }
+    const NOT_CHAT: [&str; 18] = [
+        "audio",
+        "realtime",
+        "tts",
+        "transcribe",
+        "image",
+        "embed",
+        "moderation",
+        "whisper",
+        "dall-e",
+        "davinci",
+        "babbage",
+        "search",
+        "computer-use",
+        "live",
+        "veo",
+        "imagen",
+        "lyria",
+        "aqa",
+    ];
+    let chat_prefix = match provider {
+        CloudProvider::OpenAi => ["gpt-", "o1", "o3", "o4", "chatgpt-"]
+            .iter()
+            .any(|p| id.starts_with(p)),
+        CloudProvider::Google => id.starts_with("gemini-"),
+        _ => true,
+    };
+    chat_prefix && !NOT_CHAT.iter().any(|w| id.contains(w))
+}
+
+// ------------------------------------------------------------ known prices
+
+/// Price, context and effort of models whose providers do not publish
+/// them in `/models` (Anthropic, OpenAI, Google): a snapshot of the list
+/// prices, refreshed with BURO.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownModel {
+    pub provider: CloudProvider,
+    pub id: String,
+    pub name: String,
+    pub input: f64,
+    pub output: f64,
+    pub context: Option<u32>,
+    pub max_output: Option<u32>,
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub file: bool,
+    #[serde(default)]
+    pub tools: bool,
+    pub efforts: Option<Vec<String>>,
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+}
+
+#[derive(Deserialize)]
+struct KnownDoc {
+    models: Vec<KnownModel>,
+}
+
+const KNOWN_JSON: &str = include_str!("cloud_known.json");
+
+pub fn known_models() -> Vec<KnownModel> {
+    match serde_json::from_str::<KnownDoc>(KNOWN_JSON) {
+        Ok(d) => d.models,
+        Err(e) => {
+            tracing::error!(error = %e, "known cloud model prices are malformed");
+            Vec::new()
+        }
+    }
+}
+
+/// Fills price, context, inputs and effort that the provider's list does
+/// not carry, from the known-models snapshot (exact id or dated snapshot).
+pub fn apply_known(cards: &mut [CloudModelCard]) {
+    let known = known_models();
+    for c in cards.iter_mut() {
+        let Some(k) = known
+            .iter()
+            .filter(|k| k.provider == c.provider && same_family(&c.id, &k.id))
+            .max_by_key(|k| k.id.len())
+        else {
+            continue;
+        };
+        if c.pricing.is_none() {
+            c.pricing = Some(Pricing {
+                input_per_million: k.input,
+                output_per_million: k.output,
+            });
+        }
+        c.context_length = c.context_length.or(k.context);
+        c.max_output_tokens = c.max_output_tokens.or(k.max_output);
+        c.input.image |= k.image;
+        c.input.audio |= k.audio;
+        c.input.video |= k.video;
+        c.input.file |= k.file;
+        c.tools |= k.tools;
+        if c.name == c.id {
+            c.name = k.name.clone();
+        }
+        if c.effort.is_none() {
+            if let Some(levels) = &k.efforts {
+                let levels: Vec<Effort> =
+                    levels.iter().filter_map(|l| Effort::from_api(l)).collect();
+                c.effort = EffortControl::new(
+                    levels,
+                    k.default_effort.as_deref().and_then(Effort::from_api),
+                );
+            }
+        }
+        c.reasoning |= c.effort.is_some();
+        c.fast_mode |= k.fast;
+    }
+}
+
+// ------------------------------------------------------------ Anthropic
+
+#[derive(Deserialize)]
+struct AnthropicList {
+    #[serde(default)]
+    data: Vec<AnthropicModel>,
+    #[serde(default)]
+    has_more: bool,
+    last_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicModel {
+    id: String,
+    display_name: Option<String>,
+    max_input_tokens: Option<u64>,
+    max_tokens: Option<u64>,
+    #[serde(default)]
+    capabilities: serde_json::Value,
+}
+
+/// Effort levels from a Claude model's `capabilities`: named levels with
+/// adaptive thinking, or on/off for models that take a thinking budget.
+fn anthropic_effort(caps: &serde_json::Value) -> Option<EffortControl> {
+    let supported = |v: &serde_json::Value| v["supported"].as_bool().unwrap_or(false);
+    let levels: Vec<Effort> = ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|l| supported(&caps["effort"][l]))
+        .filter_map(Effort::from_api)
+        .collect();
+    if supported(&caps["effort"]) && !levels.is_empty() {
+        return EffortControl::new(levels, None);
+    }
+    (supported(&caps["thinking"]["types"]["enabled"])
+        && !supported(&caps["thinking"]["types"]["adaptive"]))
+    .then(|| EffortControl::on_off(Some(false)))
+}
+
+/// Parses one page of Anthropic's `GET /v1/models`. Returns the cards and,
+/// when there are more, the id to continue after.
+pub fn parse_anthropic_models(
+    body: &str,
+) -> Result<(Vec<CloudModelCard>, Option<String>), serde_json::Error> {
+    let list: AnthropicList = serde_json::from_str(body)?;
+    let next = list.has_more.then_some(list.last_id).flatten();
+    let mut out: Vec<CloudModelCard> = list
+        .data
+        .into_iter()
+        .map(|m| {
+            let caps = &m.capabilities;
+            let effort = anthropic_effort(caps);
+            CloudModelCard {
+                reference: cloud_ref(CloudProvider::Anthropic, &m.id),
+                provider: CloudProvider::Anthropic,
+                name: m.display_name.unwrap_or_else(|| m.id.clone()),
+                description: None,
+                context_length: clamp_u32(m.max_input_tokens),
+                max_output_tokens: clamp_u32(m.max_tokens),
+                pricing: None,
+                input: Modalities {
+                    text: true,
+                    image: caps["image_input"]["supported"].as_bool().unwrap_or(false),
+                    ..Default::default()
+                },
+                tools: true,
+                reasoning: caps["thinking"]["supported"].as_bool().unwrap_or(false),
+                parameters_b: None,
+                active_parameters_b: None,
+                open_weights: Some(false),
+                curated: None,
+                effort,
+                fast_mode: false,
+                id: m.id,
+            }
+        })
+        .collect();
+    apply_known(&mut out);
+    apply_curated(&mut out);
+    Ok((out, next))
 }
 
 // ------------------------------------------------------------ Ollama Cloud
@@ -488,6 +718,7 @@ pub fn parse_ollama_tags(body: &str) -> Result<Vec<CloudModelCard>, serde_json::
                 curated: None,
                 // Refined by `/api/show` (named levels) when it answers.
                 effort: has("thinking").then(|| EffortControl::on_off(None)),
+                fast_mode: false,
                 id: m.name,
             }
         })

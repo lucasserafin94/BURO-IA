@@ -693,3 +693,482 @@ async fn ollama_usage_from_balance_and_usage() {
         Err(RuntimeError::Unsupported(_))
     ));
 }
+
+// ------------------------------------------------------------ Anthropic (Claude)
+
+fn named(event: &str, data: serde_json::Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+fn tool_request(model: &str, extra_args: serde_json::Value) -> ToolChatRequest {
+    let mut assistant = AgentMessage::new("assistant", "");
+    assistant.tool_calls = vec![ToolCall {
+        name: "list_dir".into(),
+        arguments: extra_args,
+    }];
+    ToolChatRequest {
+        model: model.into(),
+        messages: vec![
+            AgentMessage::new("user", "liste"),
+            assistant,
+            AgentMessage::tool_result("list_dir", "a.txt"),
+        ],
+        tools: vec![ToolSpec {
+            name: "list_dir".into(),
+            description: "Lista uma pasta".into(),
+            parameters: serde_json::json!({"type":"object"}),
+        }],
+        num_ctx: None,
+        num_gpu: None,
+    }
+}
+
+#[tokio::test]
+async fn claude_streams_thinking_text_and_cost() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":20}}})),
+        named("content_block_start", serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"pensando"}})),
+        named("content_block_start", serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Olá!"}})),
+        named("ping", serde_json::json!({"type":"ping"})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30}})),
+        named("message_stop", serde_json::json!({"type":"message_stop"})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(header("x-api-key", KEY))
+        .and(header("anthropic-version", "2026-10-21"))
+        .and(body_partial_json(serde_json::json!({
+            "model": "claude-opus-5-5",
+            "system": "Seja breve.",
+            "stream": true,
+            "output_config": {"effort": "low"},
+            "thinking": {"type": "adaptive"}
+        })))
+        .respond_with(move |req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(
+                b.get("temperature").is_none(),
+                "2026-10-21 rejects sampling"
+            );
+            assert!(b["max_tokens"].as_u64().unwrap() > 0);
+            assert_eq!(b["messages"][0]["role"], "user");
+            stream_response(body.clone())
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into())).with_pricing(
+        Some(Pricing {
+            input_per_million: 4.0,
+            output_per_million: 20.0,
+        }),
+    );
+    let mut req = chat("cloud:anthropic/claude-opus-5-5", "oi");
+    req.effort = Some(Effort::Low);
+    let (got, on_delta) = collector();
+    let out = a
+        .chat_stream(req, &on_delta, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out.content, "<think>pensando</think>Olá!");
+    assert_eq!(*got.lock().unwrap(), out.content);
+    assert_eq!(out.prompt_tokens, Some(120));
+    assert_eq!(out.completion_tokens, Some(30));
+    assert_eq!(out.done_reason.as_deref(), Some("stop"));
+    let m = a.meter();
+    assert!((m.cost_usd - (120.0 * 4.0 + 30.0 * 20.0) / 1e6).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn claude_tool_use_and_results() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":50}}})),
+        named("content_block_start", serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_x","name":"read_file","input":{}}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a.txt\"}"}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(body_partial_json(serde_json::json!({
+            "tools": [{"name": "list_dir", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1_0", "name": "list_dir"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1_0", "content": "a.txt"}]}
+            ]
+        })))
+        .respond_with(stream_response(body))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let out = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()))
+        .chat_tools(
+            tool_request(
+                "cloud:anthropic/claude-sonnet-5-5",
+                serde_json::json!({"path": "."}),
+            ),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.tool_calls.len(), 1);
+    assert_eq!(out.tool_calls[0].name, "read_file");
+    assert_eq!(out.tool_calls[0].arguments["path"], "a.txt");
+}
+
+#[tokio::test]
+async fn claude_errors() {
+    let cases: [(u16, &str, &str); 3] = [
+        (
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            "key",
+        ),
+        (
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+            "credit",
+        ),
+        (
+            529,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            "busy",
+        ),
+    ];
+    for (status, body, check) in cases {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(ResponseTemplate::new(status).set_body_string(body))
+            .mount(&s)
+            .await;
+        let e = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()))
+            .chat_stream(
+                chat("cloud:anthropic/claude-haiku-5-5", "oi"),
+                &|_| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        let ok = match check {
+            "key" => matches!(e, RuntimeError::KeyRejected),
+            "credit" => matches!(e, RuntimeError::NoCredit(_)),
+            _ => matches!(e, RuntimeError::RateLimited(_)),
+        };
+        assert!(ok, "{status}: {e:?}");
+    }
+    // An error event in the middle of the stream.
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(stream_response(named(
+            "error",
+            serde_json::json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+        )))
+        .mount(&s)
+        .await;
+    let e = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()))
+        .chat_stream(chat("m", "oi"), &|_| {}, CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, RuntimeError::RateLimited(_)));
+}
+
+#[tokio::test]
+async fn claude_budget_and_fast_mode() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(header("anthropic-beta", "fast-mode-2026-02-01"))
+        .and(body_partial_json(serde_json::json!({"speed": "fast"})))
+        .respond_with(|req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            // Fast mode doubles the price: $0.01 at $40/M output buys 250 tokens.
+            assert!(b["max_tokens"].as_u64().unwrap() <= 250, "{}", b["max_tokens"]);
+            stream_response(
+                named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"..."}}))
+                    + &named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":240}})),
+            )
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()))
+        .with_pricing(Some(Pricing {
+            input_per_million: 0.0,
+            output_per_million: 20.0,
+        }))
+        .with_budget(Some(0.01))
+        .with_fast(true);
+    let out = a
+        .chat_stream(
+            chat("cloud:anthropic/claude-opus-5-5", "oi"),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.done_reason.as_deref(), Some("spend_limit"));
+}
+
+#[tokio::test]
+async fn claude_catalog_reads_capabilities_and_known_prices() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("x-api-key", KEY))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"data":[
+              {"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","max_input_tokens":1000000,"max_tokens":128000,
+               "capabilities":{"image_input":{"supported":true},
+                 "thinking":{"supported":true,"types":{"enabled":{"supported":false},"adaptive":{"supported":true}}},
+                 "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"xhigh":{"supported":true},"max":{"supported":true}}}},
+              {"id":"claude-haiku-4-5","display_name":"Claude Haiku 4.5","max_input_tokens":200000,"max_tokens":64000,
+               "capabilities":{"image_input":{"supported":true},
+                 "thinking":{"supported":true,"types":{"enabled":{"supported":true},"adaptive":{"supported":false}}},
+                 "effort":{"supported":false}}}],
+              "has_more":false,"last_id":"claude-haiku-4-5"}"#,
+        ))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let cards = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()))
+        .fetch_catalog()
+        .await
+        .unwrap();
+    let opus = &cards[0];
+    assert_eq!(opus.reference, "cloud:anthropic/claude-opus-5-5");
+    assert_eq!(opus.context_length, Some(1_000_000));
+    assert!(opus.input.image && opus.tools && opus.fast_mode);
+    let p = opus.pricing.unwrap();
+    assert_eq!((p.input_per_million, p.output_per_million), (4.0, 20.0));
+    let e = opus.effort.as_ref().unwrap();
+    assert_eq!(e.levels.len(), 5);
+    assert!(!e.accepts(Effort::Off), "Opus 5.5 cannot turn thinking off");
+    assert_eq!(opus.curated.as_ref().unwrap().family, "claude-opus-5-5");
+    let haiku = &cards[1];
+    assert_eq!(
+        haiku.effort.as_ref().unwrap().levels,
+        vec![Effort::Off, Effort::On]
+    );
+    assert!(!haiku.fast_mode);
+}
+
+// ------------------------------------------------------------ OpenAI (Responses API)
+
+fn events(evs: &[serde_json::Value]) -> String {
+    evs.iter()
+        .map(|e| {
+            format!(
+                "event: {}\ndata: {e}\n\n",
+                e["type"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn openai_responses_stream_text() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .and(body_partial_json(serde_json::json!({
+            "model": "gpt-6-luna",
+            "store": false,
+            "instructions": "Seja breve.",
+            "reasoning": {"effort": "high"},
+            "input": [{"role": "user", "content": "oi"}]
+        })))
+        .respond_with(stream_response(events(&[
+            serde_json::json!({"type":"response.created","response":{}}),
+            serde_json::json!({"type":"response.reasoning_summary_text.delta","delta":"plano"}),
+            serde_json::json!({"type":"response.output_text.delta","delta":"Oi"}),
+            serde_json::json!({"type":"response.output_text.delta","delta":"!"}),
+            serde_json::json!({"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":4}}}),
+        ])))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::OpenAi, s.uri(), Some(KEY.into()))
+        .with_effort(Some(Effort::High));
+    let out = a
+        .chat_stream(
+            chat("cloud:openai/gpt-6-luna", "oi"),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "<think>plano</think>Oi!");
+    assert_eq!(out.prompt_tokens, Some(12));
+}
+
+#[tokio::test]
+async fn openai_responses_tool_calls() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .and(body_partial_json(serde_json::json!({
+            "tools": [{"type": "function", "name": "list_dir"}],
+            "input": [
+                {"role": "user"},
+                {"type": "function_call", "call_id": "call_1_0", "name": "list_dir"},
+                {"type": "function_call_output", "call_id": "call_1_0", "output": "a.txt"}
+            ]
+        })))
+        .respond_with(stream_response(events(&[
+            serde_json::json!({"type":"response.output_item.added","output_index":1,
+                "item":{"type":"function_call","call_id":"call_abc","name":"read_file","arguments":""}}),
+            serde_json::json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":"}),
+            serde_json::json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"b.txt\"}"}),
+            serde_json::json!({"type":"response.completed","response":{"usage":{"input_tokens":30,"output_tokens":8}}}),
+        ])))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let out = CloudAdapter::new(CloudProvider::OpenAi, s.uri(), Some(KEY.into()))
+        .chat_tools(
+            tool_request("cloud:openai/gpt-6.1-sol", serde_json::json!({"path": "."})),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.tool_calls[0].name, "read_file");
+    assert_eq!(out.tool_calls[0].arguments["path"], "b.txt");
+}
+
+#[tokio::test]
+async fn openai_no_quota_and_catalog_filter() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(429).set_body_string(
+            r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota"}}"#,
+        ))
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"object":"list","data":[{"id":"gpt-6.1-sol","object":"model"},{"id":"gpt-image-2","object":"model"},
+               {"id":"whisper-1","object":"model"},{"id":"text-embedding-3-large","object":"model"},{"id":"gpt-6-luna","object":"model"}]}"#,
+        ))
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::OpenAi, s.uri(), Some(KEY.into()));
+    let e = a
+        .chat_stream(
+            chat("cloud:openai/gpt-6-luna", "oi"),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, RuntimeError::NoCredit(_)), "{e:?}");
+    let cards = a.fetch_catalog().await.unwrap();
+    let ids: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-6.1-sol", "gpt-6-luna"]);
+    assert_eq!(cards[0].display_name(), "GPT-6.1 Sol");
+    let p = cards[0].pricing.unwrap();
+    assert_eq!((p.input_per_million, p.output_per_million), (2.0, 10.0));
+    assert!(cards[1].effort.as_ref().unwrap().accepts(Effort::Off));
+}
+
+// ------------------------------------------------------------ Google (Gemini)
+
+#[tokio::test]
+async fn gemini_echoes_thought_signatures_between_agent_steps() {
+    let s = MockServer::start().await;
+    let first = sse(&[
+        serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function",
+        "function":{"name":"list_dir","arguments":"{\"path\":\".\"}"},
+        "extra_content":{"google":{"thought_signature":"SIG123"}}}]},"finish_reason":"tool_calls"}]}),
+    ]);
+    let second = sse(&[delta("Pronto.")]);
+    let calls = Arc::new(Mutex::new(0));
+    let c = calls.clone();
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(move |req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let mut n = c.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                assert_eq!(b["model"], "gemini-3.8-flash");
+                stream_response(first.clone())
+            } else {
+                // The assistant turn carries the signature back.
+                assert_eq!(
+                    b["messages"][1]["tool_calls"][0]["extra_content"]["google"]
+                        ["thought_signature"],
+                    "SIG123"
+                );
+                stream_response(second.clone())
+            }
+        })
+        .expect(2)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Google, s.uri(), Some(KEY.into()));
+    let tool = ToolSpec {
+        name: "list_dir".into(),
+        description: "Lista".into(),
+        parameters: serde_json::json!({"type":"object"}),
+    };
+    let step = |messages: Vec<AgentMessage>| ToolChatRequest {
+        model: "cloud:google/gemini-3.8-flash".into(),
+        messages,
+        tools: vec![tool.clone()],
+        num_ctx: None,
+        num_gpu: None,
+    };
+    let mut history = vec![AgentMessage::new("user", "liste")];
+    let out = a
+        .chat_tools(step(history.clone()), &|_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut assistant = AgentMessage::new("assistant", "");
+    assistant.tool_calls = out.tool_calls;
+    history.push(assistant);
+    history.push(AgentMessage::tool_result("list_dir", "a.txt"));
+    let out = a
+        .chat_tools(step(history), &|_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out.content, "Pronto.");
+}
+
+#[tokio::test]
+async fn gemini_catalog_strips_the_models_prefix() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"object":"list","data":[{"id":"models/gemini-3.8-flash","object":"model","owned_by":"google"},
+               {"id":"models/gemini-embedding-001","object":"model"},{"id":"models/imagen-4.0-generate-001","object":"model"}]}"#,
+        ))
+        .mount(&s)
+        .await;
+    let cards = CloudAdapter::new(CloudProvider::Google, s.uri(), Some(KEY.into()))
+        .fetch_catalog()
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].reference, "cloud:google/gemini-3.8-flash");
+    assert!(cards[0].pricing.is_some() && cards[0].input.image);
+    assert_eq!(
+        cards[0].curated.as_ref().unwrap().family,
+        "gemini-3.8-flash"
+    );
+}

@@ -260,5 +260,159 @@
     "roles": ["writing", "multilingual", "vision"],
     "speed": "medium",
     "quality": "medium"
+  },
+  {
+    "family": "claude-fable-5-1",
+    "name": "Claude Fable 5.1",
+    "maker": "Anthropic",
+    "ids": ["claude-fable-5-1", "anthropic/claude-fable-5.1"],
+    "openWeights": false,
+    "summary": "O modelo mais capaz da Anthropic disponível em geral, para o raciocínio mais exigente e trabalho longo de agente.",
+    "strengths": [
+      "Raciocínio de altíssimo nível",
+      "Tarefas longas de agente",
+      "Documentos, planilhas e pesquisa em várias etapas"
+    ],
+    "bestFor": ["os problemas mais difíceis", "coordenar um time de modelos", "projetos grandes de código"],
+    "cautions": [
+      "Pensa sempre (não dá para desligar) e pode demorar minutos em tarefas difíceis",
+      "Um dos mais caros: use o limite de gasto"
+    ],
+    "roles": ["coordinator", "reasoning", "coding", "agent", "vision", "longContext"],
+    "speed": "low",
+    "quality": "high"
+  },
+  {
+    "family": "claude-opus-5-5",
+    "name": "Claude Opus 5.5",
+    "maker": "Anthropic",
+    "ids": ["claude-opus-5-5", "anthropic/claude-opus-5.5"],
+    "openWeights": false,
+    "summary": "O Opus atual da Anthropic, para programação de agente de longa duração e trabalho de conhecimento, mais barato que o Opus 5.",
+    "strengths": ["Programação de agente", "Contexto de 1 milhão de tokens", "Entende imagens"],
+    "bestFor": ["o agente do BURO em tarefas grandes", "coordenar outros modelos", "revisar e escrever código"],
+    "cautions": [
+      "O pensamento não pode ser desligado: baixe o esforço para respostas rápidas",
+      "O esforço padrão é médio"
+    ],
+    "roles": ["coordinator", "reasoning", "coding", "agent", "vision", "longContext"],
+    "speed": "medium",
+    "quality": "high"
+  },
+  {
+    "family": "claude-sonnet-5-5",
+    "name": "Claude Sonnet 5.5",
+    "maker": "Anthropic",
+    "ids": ["claude-sonnet-5-5", "anthropic/claude-sonnet-5.5"],
+    "openWeights": false,
+    "summary": "Modelo Sonnet da Anthropic para o trabalho do dia a dia bem definido: criar recursos, corrigir bugs e escrever.",
+    "strengths": ["Velocidade e qualidade equilibradas", "Programação", "Entende imagens"],
+    "bestFor": ["conversa e escrita do dia a dia", "corrigir e criar código", "passos do agente"],
+    "cautions": ["Para tarefas simples, comece com esforço baixo ou médio"],
+    "roles": ["coding", "agent", "writing", "vision", "longContext"],
+    "speed": "medium",
+    "quality": "high"
+  },
+  {
+    "family": "claude-haiku-5-5",
+    "name": "Claude Haiku 5.5",
+    "maker": "Anthropic",
+    "ids": ["claude-haiku-5-5", "anthropic/claude-haiku-5.5"],
+    "openWeights": false,
+    "summary": "O modelo pequeno e rápido da Anthropic, para volume alto e baixo custo: resumos, subagentes e navegação.",
+    "strengths": ["Muito barato", "Rápido", "Contexto de 1 milhão de tokens"],
+    "bestFor": ["resumos e extração", "classificar pedidos", "ajudante barato do coordenador"],
+    "cautions": ["Acima de 100 mil tokens de entrada o preço sobe"],
+    "roles": ["fast", "cheap", "agent", "vision"],
+    "speed": "high",
+    "quality": "medium"
+  },
+  {
+    "family": "gpt-6-astra",
+    "name": "GPT-6 Astra",
+    "maker": "OpenAI",
+    "ids": ["gpt-6-astra", "openai/gpt-6-astra"],
+    "openWeights": false,
+    "summary": "O modelo mais capaz da OpenAI, para raciocínio complexo e programação.",
+    "strengths": ["Raciocínio complexo", "Programação", "Entende imagens"],
+    "bestFor": ["os problemas mais difíceis", "coordenar um time de modelos"],
+    "cautions": ["Caro: use o limite de gasto", "Acima de 272 mil tokens de entrada o preço dobra"],
+    "roles": ["coordinator", "reasoning", "coding", "agent", "vision", "longContext"],
+    "speed": "low",
+    "quality": "high"
+  },
+  {
+    "family": "gpt-6.1-sol",
+    "name": "GPT-6.1 Sol",
+    "maker": "OpenAI",
+    "ids": ["gpt-6.1-sol", "openai/gpt-6.1-sol"],
+    "openWeights": false,
+    "summary": "Desempenho próximo do Astra para trabalho complexo, a um custo menor.",
+    "strengths": ["Bom custo para a qualidade", "Programação e agentes", "Entende imagens"],
+    "bestFor": ["o agente do BURO", "trabalho profissional do dia a dia"],
+    "cautions": ["Ferramentas só funcionam pela Responses API (o BURO já usa)"],
+    "roles": ["coordinator", "reasoning", "coding", "agent", "vision"],
+    "speed": "medium",
+    "quality": "high"
+  },
+  {
+    "family": "gpt-6.1-terra",
+    "name": "GPT-6.1 Terra",
+    "maker": "OpenAI",
+    "ids": ["gpt-6.1-terra", "openai/gpt-6.1-terra"],
+    "openWeights": false,
+    "summary": "Modelo rápido e eficiente da OpenAI para raciocínio visual, uso preciso do computador e escrita clara e natural.",
+    "strengths": ["Entende capturas de tela", "Escrita natural", "Rápido"],
+    "bestFor": ["perguntas sobre imagens", "textos e e-mails", "passos do agente"],
+    "cautions": ["Menos profundo que o Sol em problemas difíceis"],
+    "roles": ["vision", "writing", "agent", "fast"],
+    "speed": "high",
+    "quality": "medium"
+  },
+  {
+    "family": "gpt-6-luna",
+    "name": "GPT-6 Luna",
+    "maker": "OpenAI",
+    "ids": ["gpt-6-luna", "openai/gpt-6-luna"],
+    "openWeights": false,
+    "summary": "O modelo mais eficiente da OpenAI, para tarefas focadas e de alto volume.",
+    "strengths": ["Muito barato", "Rápido"],
+    "bestFor": ["conversa rápida", "classificar e resumir", "ajudante barato do coordenador"],
+    "cautions": ["Pequeno: para problemas difíceis, prefira o Sol"],
+    "roles": ["fast", "cheap"],
+    "speed": "high",
+    "quality": "medium"
+  },
+  {
+    "family": "gemini-4-argon",
+    "name": "Gemini 4 Argon",
+    "maker": "Google",
+    "ids": ["gemini-4-argon", "google/gemini-4-argon"],
+    "openWeights": false,
+    "summary": "O principal modelo de raciocínio do Google, para engenharia de software complexa, matemática e ciência, e agentes autônomos de várias etapas.",
+    "strengths": ["Raciocínio profundo", "Entende imagens, áudio e vídeo", "Contexto de 1 milhão de tokens"],
+    "bestFor": [
+      "problemas científicos e matemáticos",
+      "coordenar um time de modelos",
+      "análise de vídeos e documentos longos"
+    ],
+    "cautions": ["O pensamento não pode ser desligado"],
+    "roles": ["coordinator", "reasoning", "coding", "agent", "vision", "longContext"],
+    "speed": "low",
+    "quality": "high"
+  },
+  {
+    "family": "gemini-3.8-flash",
+    "name": "Gemini 3.8 Flash",
+    "maker": "Google",
+    "ids": ["gemini-3.8-flash", "google/gemini-3.8-flash"],
+    "openWeights": false,
+    "summary": "O Flash mais inteligente do Google, com ganhos em engenharia de software, tarefas de agente e raciocínio em várias etapas.",
+    "strengths": ["Rápido e barato", "Entende imagens, áudio e vídeo", "Contexto de 1 milhão de tokens"],
+    "bestFor": ["conversa do dia a dia", "descrever imagens e vídeos", "passos do agente"],
+    "cautions": ["Cobrado por token pelo Google; confira no AI Studio se a sua chave está na faixa grátis"],
+    "roles": ["fast", "cheap", "vision", "agent", "longContext"],
+    "speed": "high",
+    "quality": "medium"
   }
 ]

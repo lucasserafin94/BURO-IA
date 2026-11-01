@@ -29,11 +29,14 @@ use tokio_util::sync::CancellationToken;
 /// Prefix of cloud model references: `cloud:<provider>/<model id>`.
 pub const CLOUD_REF_PREFIX: &str = "cloud:";
 
+/// Anthropic API version sent with every Claude request.
+pub(crate) const ANTHROPIC_VERSION: &str = "2026-10-21";
+
 /// Characters per token used to estimate prompts and answers before the
 /// provider reports the real count (same rule as the chat's context bar).
 const CHARS_PER_TOKEN: f64 = 3.5;
 /// Rough token cost of one attached image.
-const IMAGE_TOKENS: u64 = 1000;
+pub(crate) const IMAGE_TOKENS: u64 = 1000;
 /// Below this many affordable answer tokens a request is not worth sending.
 const MIN_ANSWER_TOKENS: u64 = 64;
 
@@ -42,6 +45,12 @@ const MIN_ANSWER_TOKENS: u64 = 64;
 pub enum CloudProvider {
     /// One key, hundreds of models, paid per token.
     OpenRouter,
+    /// Claude, through the Messages API (its own format).
+    Anthropic,
+    /// ChatGPT models, through the Responses API (tools need it).
+    OpenAi,
+    /// Gemini, through its OpenAI-compatible endpoint.
+    Google,
     /// Ollama's hosted models, paid by plan.
     Ollama,
     /// "Outro provedor compatível": address + key.
@@ -49,8 +58,11 @@ pub enum CloudProvider {
 }
 
 impl CloudProvider {
-    pub const ALL: [CloudProvider; 3] = [
+    pub const ALL: [CloudProvider; 6] = [
         CloudProvider::OpenRouter,
+        CloudProvider::Anthropic,
+        CloudProvider::OpenAi,
+        CloudProvider::Google,
         CloudProvider::Ollama,
         CloudProvider::Custom,
     ];
@@ -59,6 +71,9 @@ impl CloudProvider {
     pub fn id(self) -> &'static str {
         match self {
             CloudProvider::OpenRouter => "openrouter",
+            CloudProvider::Anthropic => "anthropic",
+            CloudProvider::OpenAi => "openai",
+            CloudProvider::Google => "google",
             CloudProvider::Ollama => "ollama",
             CloudProvider::Custom => "custom",
         }
@@ -71,6 +86,9 @@ impl CloudProvider {
     pub fn label(self) -> &'static str {
         match self {
             CloudProvider::OpenRouter => "OpenRouter",
+            CloudProvider::Anthropic => "Anthropic (Claude)",
+            CloudProvider::OpenAi => "OpenAI (ChatGPT)",
+            CloudProvider::Google => "Google (Gemini)",
             CloudProvider::Ollama => "Ollama Cloud",
             CloudProvider::Custom => "Outro provedor compatível",
         }
@@ -80,6 +98,11 @@ impl CloudProvider {
     pub fn default_base_url(self) -> Option<&'static str> {
         match self {
             CloudProvider::OpenRouter => Some("https://openrouter.ai/api/v1"),
+            CloudProvider::Anthropic => Some("https://api.anthropic.com/v1"),
+            CloudProvider::OpenAi => Some("https://api.openai.com/v1"),
+            CloudProvider::Google => {
+                Some("https://generativelanguage.googleapis.com/v1beta/openai")
+            }
             CloudProvider::Ollama => Some("https://ollama.com/v1"),
             CloudProvider::Custom => None,
         }
@@ -89,6 +112,9 @@ impl CloudProvider {
     pub fn keys_url(self) -> Option<&'static str> {
         match self {
             CloudProvider::OpenRouter => Some("https://openrouter.ai/settings/keys"),
+            CloudProvider::Anthropic => Some("https://platform.claude.com/settings/keys"),
+            CloudProvider::OpenAi => Some("https://platform.openai.com/api-keys"),
+            CloudProvider::Google => Some("https://aistudio.google.com/apikey"),
             CloudProvider::Ollama => Some("https://ollama.com/settings/keys"),
             CloudProvider::Custom => None,
         }
@@ -99,6 +125,32 @@ impl CloudProvider {
     pub fn requires_key(self) -> bool {
         self != CloudProvider::Custom
     }
+
+    /// Request format the provider speaks.
+    pub fn dialect(self) -> Dialect {
+        match self {
+            CloudProvider::Anthropic => Dialect::Messages,
+            CloudProvider::OpenAi => Dialect::Responses,
+            _ => Dialect::ChatCompletions,
+        }
+    }
+
+    /// Paid per token with a price BURO knows (from the API or its own
+    /// table). Plan-based Ollama and unknown compatible servers are not.
+    pub fn priced_per_token(self) -> bool {
+        !matches!(self, CloudProvider::Ollama | CloudProvider::Custom)
+    }
+}
+
+/// The three request formats BURO speaks with cloud providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// OpenAI chat completions (OpenRouter, Gemini, Ollama, compatible).
+    ChatCompletions,
+    /// OpenAI's Responses API.
+    Responses,
+    /// Anthropic's Messages API.
+    Messages,
 }
 
 pub fn cloud_ref(provider: CloudProvider, id: &str) -> String {
@@ -154,12 +206,12 @@ pub struct Meter {
 }
 
 /// Answer token cap for one request.
-struct Cap {
-    max_tokens: Option<u64>,
-    by_budget: bool,
+pub(crate) struct Cap {
+    pub(crate) max_tokens: Option<u64>,
+    pub(crate) by_budget: bool,
 }
 
-fn estimate_tokens_of(chars: usize) -> u64 {
+pub(crate) fn estimate_tokens_of(chars: usize) -> u64 {
     (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
 }
 
@@ -188,16 +240,19 @@ fn estimate_prompt(messages: &[serde_json::Value], images: usize) -> u64 {
 /// OpenAI-compatible chat client for a cloud provider.
 #[derive(Clone)]
 pub struct CloudAdapter {
-    provider: CloudProvider,
-    base: String,
+    pub(crate) provider: CloudProvider,
+    pub(crate) base: String,
     key: Option<String>,
     client: reqwest::Client,
     pricing: Option<Pricing>,
     budget_usd: Option<f64>,
-    max_output: Option<u32>,
-    effort: Option<Effort>,
-    fast: bool,
+    pub(crate) max_output: Option<u32>,
+    pub(crate) effort: Option<Effort>,
+    pub(crate) fast: bool,
     meter: Arc<Mutex<Meter>>,
+    /// Gemini's thought signatures of past tool calls (name + arguments →
+    /// `extra_content`), echoed back on the next steps of an agent run.
+    signatures: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>>,
 }
 
 impl std::fmt::Debug for CloudAdapter {
@@ -230,6 +285,7 @@ impl CloudAdapter {
             effort: None,
             fast: false,
             meter: Default::default(),
+            signatures: Default::default(),
         }
     }
 
@@ -277,7 +333,7 @@ impl CloudAdapter {
         self.meter.lock().map(|m| *m).unwrap_or_default()
     }
 
-    fn check_key(&self) -> RuntimeResult<()> {
+    pub(crate) fn check_key(&self) -> RuntimeResult<()> {
         if self.provider.requires_key() && self.key.is_none() {
             return Err(RuntimeError::MissingKey);
         }
@@ -287,15 +343,41 @@ impl CloudAdapter {
         Ok(())
     }
 
-    fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
         let mut req = self.client.request(method, url);
-        if let Some(k) = &self.key {
-            req = req.bearer_auth(k);
+        match (&self.key, self.provider) {
+            // Anthropic: its own key header and an API version (2026-10-21:
+            // sampling parameters are rejected, BURO never sends them).
+            (Some(k), CloudProvider::Anthropic) => {
+                req = req
+                    .header("x-api-key", k)
+                    .header("anthropic-version", ANTHROPIC_VERSION);
+                if self.fast {
+                    req = req.header("anthropic-beta", "fast-mode-2026-02-01");
+                }
+            }
+            (Some(k), _) => req = req.bearer_auth(k),
+            (None, _) => {}
         }
         if self.provider == CloudProvider::OpenRouter {
             req = req.header("X-Title", "BURO AI");
         }
         req
+    }
+
+    /// The price applied to this adapter's requests: Claude's fast mode
+    /// costs twice the standard rate.
+    pub(crate) fn price(&self) -> Option<Pricing> {
+        self.pricing.map(|p| {
+            if self.fast && self.provider == CloudProvider::Anthropic {
+                Pricing {
+                    input_per_million: p.input_per_million * 2.0,
+                    output_per_million: p.output_per_million * 2.0,
+                }
+            } else {
+                p
+            }
+        })
     }
 
     fn spent(&self) -> f64 {
@@ -304,9 +386,9 @@ impl CloudAdapter {
 
     /// How long the answer may be. Refuses the request when the budget does
     /// not even cover the prompt plus a short answer.
-    fn answer_cap(&self, prompt_tokens: u64) -> RuntimeResult<Cap> {
+    pub(crate) fn answer_cap(&self, prompt_tokens: u64) -> RuntimeResult<Cap> {
         let model_cap = self.max_output.map(u64::from);
-        let (Some(budget), Some(p)) = (self.budget_usd, self.pricing) else {
+        let (Some(budget), Some(p)) = (self.budget_usd, self.price()) else {
             return Ok(Cap {
                 max_tokens: model_cap,
                 by_budget: false,
@@ -340,15 +422,15 @@ impl CloudAdapter {
         })
     }
 
-    fn mark_limited(&self) {
+    pub(crate) fn mark_limited(&self) {
         if let Ok(mut m) = self.meter.lock() {
             m.limited = true;
         }
     }
 
     /// Whether `streamed_chars` more answer would go over the budget.
-    fn over_budget(&self, prompt_tokens: u64, streamed_chars: usize) -> bool {
-        match (self.budget_usd, self.pricing) {
+    pub(crate) fn over_budget(&self, prompt_tokens: u64, streamed_chars: usize) -> bool {
+        match (self.budget_usd, self.price()) {
             (Some(b), Some(p)) => {
                 self.spent() + p.cost(prompt_tokens, estimate_tokens_of(streamed_chars)) > b
             }
@@ -358,12 +440,16 @@ impl CloudAdapter {
 
     /// Adds one request to the meter: the provider's usage when it sent
     /// one, an estimate otherwise.
-    fn record(&self, usage: Option<(Option<u64>, Option<u64>, Option<f64>)>, est: (u64, u64)) {
+    pub(crate) fn record(
+        &self,
+        usage: Option<(Option<u64>, Option<u64>, Option<f64>)>,
+        est: (u64, u64),
+    ) {
         let (prompt, completion, charge) = usage.unwrap_or((None, None, None));
         let estimated = prompt.is_none() || completion.is_none();
         let prompt = prompt.unwrap_or(est.0);
         let completion = completion.unwrap_or(est.1);
-        let cost = charge.or_else(|| self.pricing.map(|p| p.cost(prompt, completion)));
+        let cost = charge.or_else(|| self.price().map(|p| p.cost(prompt, completion)));
         if let Ok(mut m) = self.meter.lock() {
             m.requests += 1;
             m.prompt_tokens += prompt;
@@ -410,11 +496,17 @@ impl CloudAdapter {
         model: &str,
         body: serde_json::Value,
     ) -> RuntimeResult<reqwest::Response> {
+        self.post_to("/chat/completions", model, body).await
+    }
+
+    pub(crate) async fn post_to(
+        &self,
+        path: &str,
+        model: &str,
+        body: serde_json::Value,
+    ) -> RuntimeResult<reqwest::Response> {
         let resp = self
-            .request(
-                reqwest::Method::POST,
-                &format!("{}/chat/completions", self.base),
-            )
+            .request(reqwest::Method::POST, &format!("{}{path}", self.base))
             .json(&body)
             .send()
             .await?;
@@ -436,6 +528,9 @@ impl CloudAdapter {
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome> {
         self.check_key()?;
+        if self.provider.dialect() != Dialect::ChatCompletions {
+            return self.native_chat(request, on_delta, cancel).await;
+        }
         let turns = normalize_turns(&request.messages);
         let last_user = turns.iter().rposition(|m| m.role == ChatRole::User);
         let messages: Vec<serde_json::Value> = turns
@@ -541,7 +636,13 @@ impl CloudAdapter {
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome> {
         self.check_key()?;
-        let messages = openai_messages(&request.messages);
+        if self.provider.dialect() != Dialect::ChatCompletions {
+            return self.native_tools(request, on_delta, cancel).await;
+        }
+        let mut messages = openai_messages(&request.messages);
+        if self.provider == CloudProvider::Google {
+            self.attach_signatures(&mut messages);
+        }
         let images: usize = request.messages.iter().map(|m| m.images.len()).sum();
         let tools: Vec<serde_json::Value> = request
             .tools
@@ -568,6 +669,7 @@ impl CloudAdapter {
         let mut finish = None;
         // Tool calls arrive in fragments keyed by index.
         let mut calls: Vec<(String, String)> = Vec::new();
+        let mut extras: Vec<Option<serde_json::Value>> = Vec::new();
         let finished = read_sse(resp, &stop, |chunk| {
             if let Some(u) = chunk.usage {
                 usage = Some((u.prompt_tokens, u.completion_tokens, u.cost));
@@ -589,6 +691,10 @@ impl CloudAdapter {
                 for tc in d.tool_calls {
                     if calls.len() <= tc.index {
                         calls.resize(tc.index + 1, Default::default());
+                        extras.resize(tc.index + 1, None);
+                    }
+                    if tc.extra_content.is_some() {
+                        extras[tc.index] = tc.extra_content;
                     }
                     if let Some(f) = tc.function {
                         if let Some(n) = f.name {
@@ -620,13 +726,56 @@ impl CloudAdapter {
         out.cancelled = !finished;
         out.tool_calls = calls
             .into_iter()
-            .filter(|(name, _)| !name.is_empty())
-            .map(|(name, args)| ToolCall {
-                name,
-                arguments: serde_json::from_str(&args).unwrap_or(json!({})),
+            .zip(extras.into_iter().chain(std::iter::repeat(None)))
+            .filter(|((name, _), _)| !name.is_empty())
+            .map(|((name, args), extra)| {
+                let call = ToolCall {
+                    name,
+                    arguments: serde_json::from_str(&args).unwrap_or(json!({})),
+                };
+                if let Some(e) = extra {
+                    self.remember_signature(&call, e);
+                }
+                call
             })
             .collect();
         Ok(out)
+    }
+
+    fn signature_key(name: &str, arguments: &serde_json::Value) -> String {
+        format!("{name}|{arguments}")
+    }
+
+    fn remember_signature(&self, call: &ToolCall, extra: serde_json::Value) {
+        if let Ok(mut m) = self.signatures.lock() {
+            m.insert(Self::signature_key(&call.name, &call.arguments), extra);
+        }
+    }
+
+    /// Puts back the `extra_content` (Gemini thought signature) of each
+    /// past tool call: Gemini 3 and later refuse a history without it.
+    fn attach_signatures(&self, messages: &mut [serde_json::Value]) {
+        let Ok(sigs) = self.signatures.lock() else {
+            return;
+        };
+        for m in messages.iter_mut() {
+            let Some(calls) = m.get_mut("tool_calls").and_then(|c| c.as_array_mut()) else {
+                continue;
+            };
+            for c in calls {
+                let name = c["function"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let args: serde_json::Value = c["function"]["arguments"]
+                    .as_str()
+                    .and_then(|a| serde_json::from_str(a).ok())
+                    .unwrap_or(json!({}));
+                if let Some(extra) = sigs.get(&Self::signature_key(&name, &args)) {
+                    c["extra_content"] = extra.clone();
+                }
+            }
+        }
     }
 
     /// The provider's model list, as cards with BURO's notes applied.
@@ -634,6 +783,9 @@ impl CloudAdapter {
         self.check_key()?;
         if self.provider == CloudProvider::Ollama {
             return self.fetch_ollama_catalog().await;
+        }
+        if self.provider == CloudProvider::Anthropic {
+            return self.fetch_anthropic_catalog().await;
         }
         let body = self.get_text(&format!("{}/models", self.base)).await?;
         parse_openai_models(self.provider, &body)
@@ -676,13 +828,18 @@ impl CloudAdapter {
                 }
                 Ok(u)
             }
-            CloudProvider::Custom => {
-                Err(RuntimeError::Unsupported("usage of a compatible provider"))
-            }
+            // Anthropic, OpenAI and Google report usage only to admin keys:
+            // the desktop shows BURO's own count.
+            CloudProvider::Anthropic
+            | CloudProvider::OpenAi
+            | CloudProvider::Google
+            | CloudProvider::Custom => Err(RuntimeError::Unsupported(
+                "usage reported to a regular API key",
+            )),
         }
     }
 
-    async fn get_text(&self, url: &str) -> RuntimeResult<String> {
+    pub(crate) async fn get_text(&self, url: &str) -> RuntimeResult<String> {
         let resp = self.request(reqwest::Method::GET, url).send().await?;
         let status = resp.status();
         let text = resp.text().await?;
@@ -691,6 +848,27 @@ impl CloudAdapter {
         } else {
             Err(status_error(status, &text, ""))
         }
+    }
+
+    /// Claude's list is paged (`after_id`); a few pages cover it.
+    async fn fetch_anthropic_catalog(&self) -> RuntimeResult<Vec<CloudModelCard>> {
+        let mut cards = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..5 {
+            let url = match &after {
+                Some(id) => format!("{}/models?limit=1000&after_id={id}", self.base),
+                None => format!("{}/models?limit=1000", self.base),
+            };
+            let body = self.get_text(&url).await?;
+            let (page, next) = crate::cloud_catalog::parse_anthropic_models(&body)
+                .map_err(|e| RuntimeError::Protocol(format!("lista de modelos: {e}")))?;
+            cards.extend(page);
+            match next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+        Ok(cards)
     }
 
     /// Ollama lists capabilities in `/api/tags`; size and context come from
@@ -740,7 +918,7 @@ fn apply_effort(body: &mut serde_json::Value, provider: CloudProvider, e: Effort
                 level => json!({ "effort": level.level_name() }),
             };
         }
-        CloudProvider::Ollama | CloudProvider::Custom => {
+        _ => {
             body["reasoning_effort"] = json!(match e {
                 Effort::Off => "none",
                 Effort::On => "high",
@@ -760,6 +938,11 @@ fn status_error(status: reqwest::StatusCode, text: &str, model: &str) -> Runtime
     match status.as_u16() {
         401 => RuntimeError::KeyRejected,
         402 => RuntimeError::NoCredit(msg),
+        // Anthropic: "credit balance is too low"; OpenAI: "insufficient_quota".
+        400 | 429 if msg.contains("credit balance") || msg.contains("quota") => {
+            RuntimeError::NoCredit(msg)
+        }
+        529 => RuntimeError::RateLimited(msg),
         404 if !model.is_empty() => RuntimeError::ModelNotFound(api_model(model).to_string()),
         429 => RuntimeError::RateLimited(msg),
         _ => RuntimeError::Remote(format!("{status}: {msg}")),

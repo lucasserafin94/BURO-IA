@@ -130,6 +130,19 @@ Se a resposta erra uma conta, entra em loop ou você diz que está errada, o BUR
 modelo mais forte que caiba no PC e mostra "Responder de novo com X" (já instalado) ou
 "Instalar X e responder de novo". Com "Instalar sozinho" + "Autorizar tudo", faz sozinho.
 
+### Regressão da madrugada (baterias 1, 3 e 4 de novo)
+
+17 casos: 14 passaram de primeira. As 3 falhas eram defeitos novos, corrigidos e retestados:
+
+| Defeito | Causa | Correção | Depois |
+|---|---|---|---|
+| Imagem parada 7 min em "passo 1 de 8" | Com o Gemma 12B carregado, o gerador de imagem transbordou 1,7 GB para a memória compartilhada (placa a 99%) | Antes de imagem/vídeo, o modelo de conversa grande sai da placa e volta sozinho depois | ✅ 13,9 s; conversa de volta em 5 s |
+| "Parar" não parava uma imagem esperando a placa | A espera pela placa não escutava o botão | A espera termina ao cancelar | ✅ parou em segundos |
+| Mensagem sumia com outra já "Na fila" | A fila guardava só uma; o segundo Enter era ignorado | A nova mensagem se junta à que está na fila | ✅ memória longa passou de novo |
+
+Também: se um passo da imagem demora mais de 1 minuto, a tela explica que a placa pode estar
+ocupada por outro programa; depois de apagar, o agente não promete mais "recuperar" da Lixeira.
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme é completo, mas lento (108 KB levou 233 s): uma chamada ao modelo

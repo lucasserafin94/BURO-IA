@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
-import type { AppSettings, Message } from '@buro/shared-types';
+import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
 import { Markdown } from './Markdown';
 import { Activity } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
-import type { StreamState } from '../store/ui';
+import { selectDownloadFor, useDownloads, type StreamState } from '../store/ui';
+import { DownloadProgress } from './models';
 import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
-import { formatDuration } from '../lib/format';
+import { formatBytes, formatDuration } from '../lib/format';
 import { api, errorMessage } from '../lib/ipc';
 import { useQueryClient } from '@tanstack/react-query';
 import { qk, sendChat } from '../lib/chat';
@@ -44,6 +45,83 @@ function AppActionCard({ patch, label }: { patch: Partial<AppSettings>; label: s
         {label}
       </button>
       <button type="button" className="ghost-btn small" disabled={state === 'busy'} onClick={() => setState('no')}>
+        Agora não
+      </button>
+      {error && <span className="error-text">{error}</span>}
+    </div>
+  );
+}
+
+/** A stronger model for a question this one got wrong: answer again with
+ *  it, installing it first when needed. Automatic when allowed. */
+function EscalateCard({
+  messageId,
+  conversationId,
+  meta,
+}: {
+  messageId: string;
+  conversationId: string;
+  meta: Extract<MessageMeta, { type: 'escalate' }>;
+}) {
+  const qc = useQueryClient();
+  const [state, setState] = useState<'idle' | 'installing' | 'done' | 'no'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const download = useDownloads((s) => selectDownloadFor(s.byId, meta.modelRef));
+  const upsert = useDownloads((s) => s.upsert);
+  const answer = async () => {
+    setState('done');
+    await sendChat(qc, conversationId, meta.retry, meta.modelRef);
+  };
+  const go = async () => {
+    setError(null);
+    try {
+      if (meta.installed) return await answer();
+      setState('installing');
+      upsert(await api.startModelDownload(meta.modelRef, meta.modelId));
+    } catch (e) {
+      setError(errorMessage(e));
+      setState('idle');
+    }
+  };
+  // Installed: answer again right away.
+  useEffect(() => {
+    if (state === 'installing' && download?.status === 'completed') void answer();
+    if (state === 'installing' && download?.status === 'failed') {
+      setError(download.error ?? 'O download falhou.');
+      setState('idle');
+    }
+  }, [state, download?.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Allowed to act alone: once per card (a reload never repeats it).
+  useEffect(() => {
+    if (!meta.auto) return;
+    const key = `buro.escalated.${messageId}`;
+    try {
+      if (sessionStorage.getItem(key)) return;
+      sessionStorage.setItem(key, '1');
+    } catch {
+      return;
+    }
+    void go();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  if (state === 'no') return <div className="muted small">Ok, continuo com o modelo atual.</div>;
+  if (state === 'done') {
+    return (
+      <div className="install-done-line">
+        <Icon name="check" size={14} /> Respondendo de novo com o {meta.modelName}.
+      </div>
+    );
+  }
+  if (state === 'installing') {
+    return download ? <DownloadProgress d={download} /> : <div className="muted small">Começando o download…</div>;
+  }
+  return (
+    <div className="fix-action">
+      <button type="button" className="primary-btn small" onClick={() => void go()}>
+        {meta.installed
+          ? `Responder de novo com o ${meta.modelName}`
+          : `Instalar o ${meta.modelName} (${formatBytes(meta.downloadSize)}) e responder de novo`}
+      </button>
+      <button type="button" className="ghost-btn small" onClick={() => setState('no')}>
         Agora não
       </button>
       {error && <span className="error-text">{error}</span>}
@@ -405,6 +483,9 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
           <Markdown text={message.content} />
           {meta?.type === 'fix' && <FixAction retry={meta.retry} conversationId={message.conversationId} />}
           {meta?.type === 'appAction' && <AppActionCard patch={meta.patch} label={meta.label} />}
+          {meta?.type === 'escalate' && (
+            <EscalateCard messageId={message.id} conversationId={message.conversationId} meta={meta} />
+          )}
           {meta?.type === 'audio' && <AudioMessage assetId={meta.assetId} autoplay={meta.autoplay} />}
           {meta?.type === 'task' && (
             <button type="button" className="ghost-btn small" onClick={() => useUi.getState().openSettings('tasks')}>

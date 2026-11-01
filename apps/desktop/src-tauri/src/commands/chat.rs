@@ -1770,6 +1770,44 @@ pub async fn orchestrate(
                 )?;
                 send(ChatEvent::Notice { message: m });
             }
+            // The model struggled: offer (or, when allowed, use) a stronger one.
+            let struggle = if !wrong.is_empty() {
+                Some(crate::escalation::Struggle::WrongSum)
+            } else if looped {
+                Some(crate::escalation::Struggle::Loop)
+            } else if crate::escalation::says_wrong(&text) {
+                Some(crate::escalation::Struggle::UserSaysWrong)
+            } else {
+                None
+            };
+            if let Some(struggle) = struggle.filter(|_| !out.cancelled) {
+                let retry = if struggle == crate::escalation::Struggle::UserSaysWrong {
+                    "Responda de novo, com cuidado, à minha pergunta anterior.".to_string()
+                } else {
+                    text.clone()
+                };
+                let reasoning = exec_plan.intent == Intent::Reasoning
+                    || struggle == crate::escalation::Struggle::WrongSum;
+                if let Some((content, meta)) = crate::escalation::offer(
+                    state,
+                    &settings,
+                    &chosen.model.name,
+                    struggle,
+                    &retry,
+                    reasoning,
+                )
+                .await
+                {
+                    let m = state.store()?.add_message_with_meta(
+                        &conversation_id,
+                        Role::Notice,
+                        &content,
+                        MessageStatus::Complete,
+                        Some(meta),
+                    )?;
+                    send(ChatEvent::Notice { message: m });
+                }
+            }
         }
         Err(e) => {
             tracing::error!(error = %e, model = %chosen.model.name, "generation failed");

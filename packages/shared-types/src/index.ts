@@ -358,6 +358,18 @@ export type MessageMeta =
       files?: { assetId: string; name: string }[];
     }
   | { type: 'fix'; fix: 'internetFull'; retry: string; skill?: string }
+  /** The model struggled: a stronger one that fits, installed or to install. */
+  | {
+      type: 'escalate';
+      modelRef: string;
+      modelId: string;
+      modelName: string;
+      installed: boolean;
+      downloadSize: number;
+      retry: string;
+      /** "Instalar sozinho" + "Autorizar tudo": done without a click. */
+      auto: boolean;
+    }
   /** A settings change the person asked for in the chat, applied on confirmation. */
   | { type: 'appAction'; patch: Partial<AppSettings>; label: string }
   /** A spoken answer (natural voice), played in the chat. */

@@ -12,6 +12,7 @@ mod commands;
 mod custom_models;
 mod dialogs;
 mod error;
+mod escalation;
 mod image;
 mod longtext;
 mod memory;

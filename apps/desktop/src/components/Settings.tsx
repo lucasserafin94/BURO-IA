@@ -106,6 +106,23 @@ function General({ settings }: { settings: AppSettings }) {
       </div>
       <div className="field">
         <div>
+          <div className="field-label">Modo sem censura</div>
+          <div className="field-help">
+            Relaxa as regras do modelo (menos “não invente”, menos formalidade) e deixa ele responder mesmo quando
+            alguma capacidade ainda não está implementada, avisando no final. Para modelos mais livres, veja o guia em{' '}
+            <code>docs/GUIA-SEM-CENSURA.md</code>.
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={settings.uncensoredMode}
+          onChange={(e) => set({ uncensoredMode: e.target.checked })}
+          aria-label="Modo sem censura"
+        />
+      </div>
+      <div className="field">
+        <div>
           <div className="field-label">Aparência</div>
         </div>
         <select value={settings.theme} onChange={(e) => set({ theme: e.target.value as Theme })} aria-label="Tema">

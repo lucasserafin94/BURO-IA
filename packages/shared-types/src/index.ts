@@ -217,6 +217,8 @@ export interface AppSettings {
   showDetails: boolean;
   contextWindow: number;
   autoInstall: boolean;
+  /** "Modo sem censura": regras de prompt relaxadas e respostas mesmo com capacidade pendente. */
+  uncensoredMode: boolean;
   imageModel: string | null;
   speechModel: string | null;
   internet: InternetAccess;

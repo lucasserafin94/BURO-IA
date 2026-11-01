@@ -13,6 +13,40 @@ const FIT_LABEL: Record<HfFile['fit'], string> = {
   too_big: 'Grande demais para este PC',
 };
 
+/** Curated uncensored repos from docs/GUIA-SEM-CENSURA.md (verified on Hugging Face, 2026-11-01). */
+const UNCENSORED_PICKS = [
+  {
+    repo: 'huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF',
+    label: 'Qwen3.8 27B abliterated (huihui)',
+    note: 'GPU de 24 GB',
+  },
+  {
+    repo: 'JonathanColetti/Qwen3.8-27B-Uncensored-GGUF',
+    label: 'Qwen3.8 27B Uncensored (JonathanColetti)',
+    note: 'GPU de 24 GB',
+  },
+  {
+    repo: 'DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF',
+    label: 'Qwen3.5 9B Defiant Fable (DavidAU)',
+    note: 'PC modesto',
+  },
+  {
+    repo: 'mradermacher/Ornith-1.5-9B-uncensored-GGUF',
+    label: 'Ornith 1.5 9B uncensored (mradermacher)',
+    note: 'PC modesto',
+  },
+  {
+    repo: 'HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive',
+    label: 'Gemma 4 E4B Uncensored (HauhauCS)',
+    note: 'bem leve (~3 GB)',
+  },
+  {
+    repo: 'mradermacher/Qwen3-VL-8B-Instruct-abliterated-GGUF',
+    label: 'Qwen3-VL 8B abliterated (mradermacher)',
+    note: 'visão + texto',
+  },
+];
+
 /** "Hugging Face" in Discover: any GGUF, like LM Studio, plus a .gguf from this PC. */
 export function HuggingFaceBrowser() {
   const qc = useQueryClient();
@@ -44,6 +78,12 @@ export function HuggingFaceBrowser() {
         Modelos daqui não são verificados pelo BURO: você escolhe e decide. O arquivo é conferido (tamanho e sha256) e o
         BURO só aceita tipos de modelo que o motor dele roda.
       </div>
+      <div className="notice-card">
+        <Icon name="info" size={15} />
+        Quer um modelo sem censura? Busque por “uncensored” ou “abliterated” aqui (por exemplo, Euryale, huihui-wizardlm
+        ou variantes uncensored de modelos conhecidos). O passo a passo completo está em{' '}
+        <code>docs/GUIA-SEM-CENSURA.md</code>.
+      </div>
       <form
         className="memory-add"
         onSubmit={(e) => {
@@ -63,6 +103,21 @@ export function HuggingFaceBrowser() {
         </button>
       </form>
       <div className="hf-actions">
+        {['uncensored', 'abliterated'].map((chip) => (
+          <button
+            key={chip}
+            type="button"
+            className="ghost-btn small"
+            title={`Buscar modelos sem censura no Hugging Face: "${chip}"`}
+            onClick={() => {
+              setQuery(chip);
+              setRepo(null);
+              setSearched(chip);
+            }}
+          >
+            {chip}
+          </button>
+        ))}
         <button
           type="button"
           className="ghost-btn small"
@@ -74,6 +129,23 @@ export function HuggingFaceBrowser() {
       </div>
       {importLocal.error && <div className="error-text">{errorMessage(importLocal.error)}</div>}
       {notice && <div className="notice-card">{notice}</div>}
+
+      <section className="hf-curated" aria-label="Modelos sem censura curados">
+        <div className="hf-curated-head">
+          <span className="model-name">Sem censura — curados</span>
+          <span className="muted small">Escolhidos do guia; clique para ver os arquivos.</span>
+        </div>
+        <div className="model-list">
+          {UNCENSORED_PICKS.map((p) => (
+            <button key={p.repo} type="button" className="hf-repo" onClick={() => setRepo(p.repo)}>
+              <span className="model-name">{p.label}</span>
+              <span className="muted small">
+                {p.note} · {p.repo}
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
 
       {repo ? (
         <RepoFiles repo={repo} onBack={() => setRepo(null)} />

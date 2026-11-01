@@ -20,6 +20,9 @@ CUDA, GGUF ou quantização.
 - Instalação de modelos pela interface, com progresso, velocidade, tempo restante e cancelamento.
 - Chat com respostas em streaming, raciocínio recolhível, Markdown e blocos de código.
 - Modo automático (o BURO escolhe o modelo) ou seleção manual.
+- **Sem censura**: modo que relaxa as regras do modelo (conversa, imagem e vídeo), deixa ele
+  responder mesmo com capacidade pendente e responde no seu idioma; mais download de modelos
+  uncensored/abliterated pelo Hugging Face com botões rápidos de busca ([guia com lista completa](docs/GUIA-SEM-CENSURA.md)).
 - Histórico local em SQLite, busca, renomear/excluir e exportação para Markdown, JSON e HTML.
 - **Imagens**: "crie uma imagem de…" instala o modelo certo para a sua GPU (ou pergunta), e
   a imagem aparece no chat com Baixar/Abrir. A memória da GPU é liberada automaticamente.

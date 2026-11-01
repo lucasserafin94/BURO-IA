@@ -1,6 +1,6 @@
 # STATUS
 
-Última atualização: 2026-10-31 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
+Última atualização: 2026-11-01 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
 
 Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ problema conhecido
 
@@ -66,6 +66,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Responder em áudio (voz natural local) | ✅ | "Me mande um áudio", "responda falando", "fale comigo": o modelo escreve para ser falado e a resposta vem também como mensagem de voz que toca sozinha. Piper 2023.11.14-2 fixado por sha256 (Windows/Linux/macOS) + 3 vozes pt-BR CC0 (Faber, Cadu, Jeff). Sem voz instalada, o cartão instala a recomendada (~85 MB) e o pedido continua sozinho. Real (RTX 5090, CPU para a voz): 5,8 s de fala em 0,54 s; resposta + áudio em 11–17 s com Qwen3 4B / Gemma 3 12B. No celular (Redmi A5, Wi-Fi): "me mande um áudio dizendo bom dia" → texto + mensagem de voz que toca sozinha |
 | O BURO conhece o próprio app | ✅ | Todo prompt traz um guia curto: onde ficam internet, permissões, anexos, voz, tarefas, skills e configurações; o estado atual (internet, modo do agente, contexto) e o que ainda não está instalado |
 | Mudar configurações pelo chat | ✅ | "Ative a internet", "aumente o contexto para 32k", "autorize edições", "pode usar a RAM", "instale automaticamente": reconhecidos por regras (funcionam com qualquer modelo), respondidos com o lugar da configuração e um botão; nada muda sem o clique. Real: "ative a internet pra mim" → cartão → internet Total. No celular o mesmo cartão aparece e pede biometria antes de ampliar o acesso (cancelar não muda nada) |
+| Modo sem censura | ✅ | Configurações → Geral (ligado por padrão): relaxa as regras do prompt (“não invente”, formalidade), deixa o modelo responder mesmo quando uma capacidade ainda não está implementada — aviso rápido no final em vez de notificação que bloqueava a resposta; preserva a intenção exata nos prompts de imagem/vídeo (sem suavizar) e o agente responde no idioma do usuário. Sem filtro de conteúdo no código: a “censura” era só regra de prompt + aviso bloqueante | Guia com lista completa de modelos uncensored/abliterated por tamanho (Hugging Face, quantização, links verificados em 01/11/2026) + botões rápidos “uncensored”/“abliterated”, seção “Sem censura — curados” com cards de um clique e selo “✦ sem censura” no topo do chat quando ativo: `docs/GUIA-SEM-CENSURA.md` |
 | Busca COMMUNITY no Hugging Face | ⏳ | |
 
 ## Internet

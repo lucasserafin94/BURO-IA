@@ -187,6 +187,11 @@ export function ChatView() {
         </div>
         <div className="chat-head-actions">
           <ModelPicker value={modelOverride} onChange={setModelOverride} />
+          {settings?.uncensoredMode && (
+            <span className="uncensored-badge" title="Modo sem censura ativo — Configurações → Geral">
+              <Icon name="sparkle" size={13} /> sem censura
+            </span>
+          )}
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
           <DownloadsMenu />
           <button

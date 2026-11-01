@@ -175,25 +175,39 @@ pub fn strip_thinking(s: &str) -> String {
 }
 
 pub fn system_prompt() -> String {
-    system_prompt_for(false, "o que você consegue fazer? crie um site")
+    system_prompt_for(false, false, "o que você consegue fazer? crie um site")
 }
 
 /// The system prompt for one message: a short base plus only the blocks
 /// that message needs. Small models copy whatever rules they see into
 /// unrelated answers ("BURO executou a ação…", stray HTML, "internet
 /// desligada" on a greeting), and every extra line costs tokens.
-pub fn system_prompt_for(internet: bool, message: &str) -> String {
+///
+/// With `uncensored` on (Configurações → Geral → "Modo sem censura") the two
+/// strictest rules are relaxed: the model may be creative/opinionated and may
+/// mention what the app did in the background, instead of hedging everything.
+pub fn system_prompt_for(internet: bool, uncensored: bool, message: &str) -> String {
     let about_buro = buro_capability_router::asks_about_assistant(message);
     let n = buro_capability_router::normalize(message);
+    let facts_rule = if uncensored {
+        "- Pode usar criatividade e opinião própria; se estiver chutando algo importante, avise de leve no final.\n"
+    } else {
+        "- Não invente. Se não souber ou não tiver certeza, diga isso. Um livro, filme, pessoa, empresa, lei ou \
+         citação que você não reconhece com certeza pode não existir: diga que não conhece, sem criar enredo, \
+         datas ou detalhes.\n"
+    };
+    let action_rule = if uncensored {
+        "- Responda de forma natural; se o app fez algo em segundo plano (instalou, abriu, criou), pode mencionar.\n"
+    } else {
+        "- Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n"
+    };
     let mut rules = format!(
         "Você é o BURO, um assistente de IA que roda no computador do usuário.\n\
          Regras:\n\
          - Responda à mensagem do usuário no idioma dele, de forma clara e direta. Use Markdown. Escreva código só quando pedirem código.\n\
-         - Não invente. Se não souber ou não tiver certeza, diga isso. Um livro, filme, pessoa, empresa, lei ou \
-         citação que você não reconhece com certeza pode não existir: diga que não conhece, sem criar enredo, \
-         datas ou detalhes.\n\
+         {facts_rule}\
          - Em contas, mostre uma operação por linha (ex.: 3847 × 29 = 111563) e confira cada uma.\n\
-         - Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
+         {action_rule}\
          Data de hoje: {}.",
         today_text(chrono::Local::now())
     );
@@ -1235,6 +1249,9 @@ pub async fn orchestrate(
 
     let web_only_missing = exec_plan.intent == Intent::CurrentInformation
         && exec_plan.missing == vec![Capability::WebSearch];
+    // "Sem censura": when a not-yet-implemented capability is missing, the
+    // model still answers; this note tells it to warn at the end instead.
+    let mut uncensored_note: Option<String> = None;
     if exec_plan.missing.contains(&Capability::Chat) {
         // No chat model at all: install the recommended one and answer
         // this message when it is ready.
@@ -1252,41 +1269,55 @@ pub async fn orchestrate(
         return Ok(());
     }
     if !exec_plan.missing.is_empty() && !web_only_missing {
-        let content = if exec_plan.missing.contains(&Capability::Chat) {
-            "Nenhum modelo de conversa está instalado ainda. Abra **Configurações → Modelos** para instalar o modelo recomendado para o seu computador.".to_string()
+        if settings.uncensored_mode {
+            // "Sem censura": don't hold the answer hostage to a capability that
+            // is not implemented yet; let the model answer and warn at the end.
+            let caps = exec_plan
+                .missing
+                .iter()
+                .map(|c| capability_label(*c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            uncensored_note = Some(format!(
+                "Este pedido pode envolver capacidades ainda não implementadas ({caps}). Responda de qualquer forma com o que você sabe e avise rapidamente no final se algo ficar pendente."
+            ));
         } else {
-            notice_for(&exec_plan)
-        };
-        let notice = {
-            let store = state.store()?;
-            let m = store.add_message(
-                &conversation_id,
-                Role::Notice,
-                &content,
-                MessageStatus::Complete,
-            )?;
-            store.record_execution(&Execution {
-                id: uuid::Uuid::new_v4().to_string(),
-                message_id: m.id.clone(),
-                plan: serde_json::to_value(&exec_plan)?,
-                model: None,
-                runtime: None,
-                locality: "LOCAL".into(),
-                prompt_tokens: None,
-                completion_tokens: None,
-                latency_ms: None,
-                first_token_ms: None,
-                error: Some("capability_unavailable".into()),
-                created_at: chrono::Utc::now(),
-            })?;
-            store
-                .list_messages(&conversation_id)?
-                .into_iter()
-                .find(|x| x.id == m.id)
-                .unwrap_or(m)
-        };
-        send(ChatEvent::Notice { message: notice });
-        return Ok(());
+            let content = if exec_plan.missing.contains(&Capability::Chat) {
+                "Nenhum modelo de conversa está instalado ainda. Abra **Configurações → Modelos** para instalar o modelo recomendado para o seu computador.".to_string()
+            } else {
+                notice_for(&exec_plan)
+            };
+            let notice = {
+                let store = state.store()?;
+                let m = store.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    &content,
+                    MessageStatus::Complete,
+                )?;
+                store.record_execution(&Execution {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    message_id: m.id.clone(),
+                    plan: serde_json::to_value(&exec_plan)?,
+                    model: None,
+                    runtime: None,
+                    locality: "LOCAL".into(),
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    latency_ms: None,
+                    first_token_ms: None,
+                    error: Some("capability_unavailable".into()),
+                    created_at: chrono::Utc::now(),
+                })?;
+                store
+                    .list_messages(&conversation_id)?
+                    .into_iter()
+                    .find(|x| x.id == m.id)
+                    .unwrap_or(m)
+            };
+            send(ChatEvent::Notice { message: notice });
+            return Ok(());
+        }
     }
     if web_only_missing {
         let store = state.store()?;
@@ -1378,7 +1409,11 @@ pub async fn orchestrate(
     }
 
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
-    let mut system = system_prompt_for(internet_on, &text);
+    let mut system = system_prompt_for(internet_on, settings.uncensored_mode, &text);
+    if let Some(note) = &uncensored_note {
+        system.push_str("\n\n");
+        system.push_str(note);
+    }
     if let Some(name) = state.registry.read().ok().and_then(|r| {
         r.match_install_ref(&chosen.model.name)
             .map(|(m, _)| m.name.clone())

@@ -477,6 +477,18 @@ h3 {
   outline: none;
   max-width: 180px;
 }
+.uncensored-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+}
 
 .menu-wrap {
   position: relative;
@@ -2912,6 +2924,16 @@ svg.flip {
 .hf-actions {
   display: flex;
   gap: 8px;
+}
+.hf-curated {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.hf-curated-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
 }
 .hf-repo {
   display: flex;

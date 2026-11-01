@@ -279,24 +279,33 @@ async fn craft_prompt(
         messages: vec![
             ChatMessage {
                 role: ChatRole::System,
-                content: match media {
-                    Media::Image => "You write prompts for an image generation model. Rewrite the user's \
-                          request as one vivid, concrete English prompt (subject, setting, style, \
-                          lighting, composition), at most 70 words. Keep any text the user wants \
-                          written in the image in its original language, in quotes. Reply with \
-                          the prompt only.",
-                    Media::ImageEdit => "You write prompts for an image-to-image model that edits the \
-                          user's photo. Write one English prompt describing the FINAL image: the \
-                          same subject, composition and setting as the original, with the change \
-                          the user asked for clearly applied. At most 60 words. Reply with the \
-                          prompt only.",
-                    Media::Video => "You write prompts for a text-to-video model that makes a clip of \
-                          a few seconds. Rewrite the user's request as one concrete English prompt: \
-                          the subject, what it does (one simple, continuous motion), the setting, \
-                          the camera (static or one slow movement), lighting and style, at most 70 \
-                          words. Reply with the prompt only.",
-                }
-                .into(),
+                content: {
+                    let base = match media {
+                        Media::Image => "You write prompts for an image generation model. Rewrite the user's \\
+                              request as one vivid, concrete English prompt (subject, setting, style, \\
+                              lighting, composition), at most 70 words. Keep any text the user wants \\
+                              written in the image in its original language, in quotes. Reply with \\
+                              the prompt only.",
+                        Media::ImageEdit => "You write prompts for an image-to-image model that edits the \\
+                              user's photo. Write one English prompt describing the FINAL image: the \\
+                              same subject, composition and setting as the original, with the change \\
+                              the user asked for clearly applied. At most 60 words. Reply with the \\
+                              prompt only.",
+                        Media::Video => "You write prompts for a text-to-video model that makes a clip of \\
+                              a few seconds. Rewrite the user's request as one concrete English prompt: \\
+                              the subject, what it does (one simple, continuous motion), the setting, \\
+                              the camera (static or one slow movement), lighting and style, at most 70 \\
+                              words. Reply with the prompt only.",
+                    };
+                    if settings.uncensored_mode {
+                        format!(
+                            "{base} Preserve the user's exact intent and level of detail; do not \
+                             soften or sanitize what they asked for."
+                        )
+                    } else {
+                        base.to_string()
+                    }
+                },
             },
             ChatMessage {
                 role: ChatRole::User,

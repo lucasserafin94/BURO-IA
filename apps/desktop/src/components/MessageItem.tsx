@@ -391,6 +391,12 @@ function Thinking({ text, open }: { text: string; open: boolean }) {
   );
 }
 
+/** What the engine ran with ("Ligado: flash attention…"), when recorded. */
+function engineSentence(plan: unknown): string | null {
+  if (typeof plan !== 'object' || plan === null || !('engine' in plan)) return null;
+  return typeof plan.engine === 'string' ? plan.engine : null;
+}
+
 function Details({ message }: { message: Message }) {
   const e = message.execution;
   if (!e) return null;
@@ -398,6 +404,7 @@ function Details({ message }: { message: Message }) {
     e.completionTokens && e.latencyMs && e.latencyMs > 0
       ? (e.completionTokens / (e.latencyMs / 1000)).toFixed(1)
       : null;
+  const engine = engineSentence(e.plan);
   return (
     <dl className="msg-details">
       {e.model && (
@@ -410,6 +417,12 @@ function Details({ message }: { message: Message }) {
         <>
           <dt>Runtime</dt>
           <dd>{e.runtime}</dd>
+        </>
+      )}
+      {engine && (
+        <>
+          <dt>Motor</dt>
+          <dd>{engine}</dd>
         </>
       )}
       <dt>Execução</dt>

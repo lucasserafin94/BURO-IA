@@ -1741,6 +1741,11 @@ pub async fn orchestrate(
             &strip_thinking(&content),
         );
     }
+    // What the engine ran with, for the answer details.
+    let engine = match state.llamacpp.active_model().await {
+        Some((m, s)) if m == chosen.model.name => Some(s.describe()),
+        _ => None,
+    };
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -1772,10 +1777,14 @@ pub async fn orchestrate(
                 }),
             )?;
         }
+        let mut plan_json = serde_json::to_value(&exec_plan)?;
+        if let Some(engine) = &engine {
+            plan_json["engine"] = serde_json::json!(engine);
+        }
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
-            plan: serde_json::to_value(&exec_plan)?,
+            plan: plan_json,
             model: Some(chosen.model.name.clone()),
             runtime: Some(chosen.runtime.to_string()),
             locality: "LOCAL".into(),

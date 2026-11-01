@@ -637,7 +637,7 @@ impl Worker {
                 conversation_id,
                 text,
                 attachments,
-                ..
+                model,
             } => {
                 let found: Result<Vec<String>, String> = {
                     let state = self.state();
@@ -670,7 +670,16 @@ impl Worker {
                 let app = self.app.clone();
                 let peer = peer.to_string();
                 tauri::async_runtime::spawn(async move {
-                    remote_turn(app, peer, client_turn_id, conversation_id, text, staged).await;
+                    remote_turn(
+                        app,
+                        peer,
+                        client_turn_id,
+                        conversation_id,
+                        text,
+                        staged,
+                        model,
+                    )
+                    .await;
                 });
             }
             Message::Call {
@@ -1100,6 +1109,8 @@ async fn remote_turn(
     conversation_id: Option<String>,
     text: String,
     attachments: Vec<String>,
+    // Chosen on the phone, like the window's model picker; None = automatic.
+    model: Option<String>,
 ) {
     let state = app.state::<AppState>();
     let rt = &state.remote;
@@ -1215,7 +1226,7 @@ async fn remote_turn(
     let app_for_emit = app.clone();
     let cid_for_emit = cid.clone();
     let send = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
-    if let Err(e) = orchestrate(&app, &state, cid.clone(), user_message, None, &send).await {
+    if let Err(e) = orchestrate(&app, &state, cid.clone(), user_message, model, &send).await {
         let ev = ChatEvent::Failed {
             code: e.code.into(),
             error: e.message,

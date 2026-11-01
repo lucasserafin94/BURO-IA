@@ -21,6 +21,7 @@ import { AssetView } from '../../components/AssetView';
 import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
 import { Composer } from '../../components/Composer';
+import { ModelPicker } from '../../components/ModelPicker';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, ContextUsage } from '@buro/shared-types';
 import {
@@ -296,6 +297,7 @@ export default function Chat() {
       />
       {conv.error ? <Text style={[styles.err, { color: t.danger }]}>{conv.error}</Text> : null}
       {notice ? <Text style={[styles.err, { color: t.textSoft }]}>{notice}</Text> : null}
+      <ModelPicker />
       <Composer
         connected={connected}
         busy={conv.busy && !!conv.turnId}

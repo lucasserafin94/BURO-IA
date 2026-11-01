@@ -1,0 +1,52 @@
+// Same words as the computer's app (apps/desktop/src/lib/format.ts).
+import type { Capability, Placement, Rating } from '@buro/shared-types';
+
+export const RATING_LABEL: Record<Rating, string> = {
+  excellent: 'Excelente',
+  good: 'Boa',
+  compatible: 'Compatível',
+  slow: 'Lenta',
+  notRecommended: 'Não recomendada',
+  incompatible: 'Incompatível',
+};
+
+export const PLACEMENT_LABEL: Record<Placement, string> = {
+  gpu: 'Roda na placa de vídeo',
+  hybrid: 'Divide entre placa de vídeo e memória',
+  cpu: 'Roda no processador',
+  none: 'Não cabe neste computador',
+};
+
+export const CAPABILITY_LABEL: Record<Capability, string> = {
+  CHAT: 'Conversa',
+  REASONING: 'Raciocínio',
+  CODING: 'Código',
+  TOOLS: 'Ferramentas',
+  VISION: 'Visão',
+  IMAGE_GENERATION: 'Imagem',
+  IMAGE_EDITING: 'Edição de imagem',
+  SPEECH_TO_TEXT: 'Transcrição',
+  TEXT_TO_SPEECH: 'Voz',
+  VIDEO_GENERATION: 'Vídeo',
+  EMBEDDINGS: 'Embeddings',
+  RERANKING: 'Reranking',
+  BROWSER_AGENT: 'Navegador',
+  COMPUTER_USE: 'Controle do PC',
+  WEB_SEARCH: 'Pesquisa web',
+};
+
+/** The computer's "Descobrir" categories, plus natural voices. */
+export const CATEGORIES: { cap: Capability; label: string }[] = [
+  { cap: 'CHAT', label: 'Conversa' },
+  { cap: 'REASONING', label: 'Raciocínio' },
+  { cap: 'CODING', label: 'Código' },
+  { cap: 'VISION', label: 'Visão' },
+  { cap: 'IMAGE_GENERATION', label: 'Imagem' },
+  { cap: 'VIDEO_GENERATION', label: 'Vídeo' },
+  { cap: 'SPEECH_TO_TEXT', label: 'Transcrição' },
+  { cap: 'TEXT_TO_SPEECH', label: 'Voz' },
+];
+
+const GB = 1024 ** 3;
+export const size = (b: number | null | undefined) =>
+  !b ? '—' : b >= GB ? `${(b / GB).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`;

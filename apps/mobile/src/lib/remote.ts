@@ -43,6 +43,9 @@ interface Store {
   lastAccepted: { clientTurnId: string; conversationId: string } | null;
   assets: Record<string, AssetData>;
   notice: string | null;
+  /** Model picked on this phone (null = automatic), sent with each request. */
+  modelChoice: string | null;
+  setModelChoice: (m: string | null) => void;
 
   init: () => Promise<void>;
   pair: (link: string) => Promise<string | null>;
@@ -295,6 +298,8 @@ export const useRemote = create<Store>((set, get) => {
     lastAccepted: null,
     assets: {},
     notice: null,
+    modelChoice: null,
+    setModelChoice: (modelChoice) => set({ modelChoice }),
 
     init: async () => {
       identity = await ensureIdentity();
@@ -384,7 +389,13 @@ export const useRemote = create<Store>((set, get) => {
       const clientTurnId = newId();
       const sent = client?.send({
         type: 'TurnRequest',
-        payload: { clientTurnId, text, attachments, ...(conversationId ? { conversationId } : {}) },
+        payload: {
+          clientTurnId,
+          text,
+          attachments,
+          ...(conversationId ? { conversationId } : {}),
+          ...(get().modelChoice ? { model: get().modelChoice! } : {}),
+        },
       });
       if (!sent) return null;
       if (conversationId) {

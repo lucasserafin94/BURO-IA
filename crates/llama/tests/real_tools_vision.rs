@@ -219,11 +219,33 @@ async fn real_vision_sees_the_colour() {
         "{}",
         out.content
     );
-    // An image costs hundreds of prompt tokens; text alone would be ~20.
+    // The image really reached the model: the same prompt without it costs
+    // fewer tokens (how many an image takes depends on the model: Gemma 3
+    // uses ~256, Qwen3-VL a few dozen for this small picture).
+    let text_only = engine
+        .chat_stream(
+            ChatRequest {
+                model: model.clone(),
+                messages: vec![ChatMessage {
+                    role: ChatRole::User,
+                    content: "Qual é a cor desta imagem? Responda com uma palavra.".into(),
+                }],
+                temperature: Some(0.0),
+                num_ctx: Some(4096),
+                think: None,
+                images: vec![],
+                num_gpu: None,
+            },
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("text chat: {e}"));
     assert!(
-        out.prompt_tokens.unwrap_or(0) > 100,
-        "{:?}",
-        out.prompt_tokens
+        out.prompt_tokens.unwrap_or(0) > text_only.prompt_tokens.unwrap_or(0) + 8,
+        "with image {:?}, without {:?}",
+        out.prompt_tokens,
+        text_only.prompt_tokens
     );
     engine.stop_server().await;
 }

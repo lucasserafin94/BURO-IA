@@ -25,16 +25,16 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'advanced', label: 'Avançado' },
 ];
 
-/** Discover categories. Only text categories run in this build. */
+/** Discover categories: only what BURO runs (embeddings have no use yet, so no chip). */
 const CATEGORIES: { cap: Capability; label: string; runnable: boolean }[] = [
   { cap: 'CHAT', label: 'Conversa', runnable: true },
   { cap: 'REASONING', label: 'Raciocínio', runnable: true },
   { cap: 'CODING', label: 'Código', runnable: true },
   { cap: 'VISION', label: 'Visão', runnable: true },
   { cap: 'IMAGE_GENERATION', label: 'Imagem', runnable: true },
-  { cap: 'SPEECH_TO_TEXT', label: 'Áudio', runnable: true },
+  { cap: 'SPEECH_TO_TEXT', label: 'Transcrição', runnable: true },
+  { cap: 'TEXT_TO_SPEECH', label: 'Voz', runnable: true },
   { cap: 'VIDEO_GENERATION', label: 'Vídeo', runnable: true },
-  { cap: 'EMBEDDINGS', label: 'Embeddings', runnable: false },
 ];
 
 function useSettingsMutation() {

@@ -21,7 +21,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Item | Estado | Notas |
 |---|---|---|
 | HardwareProfiler | ✅ | Validado em máquina real (RTX 5090 Laptop 24 GB, CUDA CC 12.0, Vulkan) |
-| Catálogo CURATED | ✅ | 34 modelos: chat, visão, código, imagem, voz. 22 variantes de chat com GGUF fixado (tamanho + sha256, e `mmproj` para visão). Modelos ainda sem GGUF no catálogo (Gemma 4, Qwen 3.6/3.8, Granite 4.2) não são oferecidos |
+| Catálogo CURATED | ✅ | 52 modelos. Todo modelo de conversa tem GGUF fixado (tamanho + sha256, e `mmproj` para visão), de publicadores oficiais ou confiáveis (Qwen, Google, IBM, ggml-org, unsloth, bartowski, openbmb), e arquitetura conferida contra o `llama-server` fixado antes de entrar. Novos em 1/11: Gemma 4 (E2B, E4B, 12B, 26B MoE, 31B), Qwen 3.6 35B MoE, Qwen 3.8 27B, Granite 4.2 (3B, 8B); **raciocínio** Qwen3 4B Thinking 2507, Phi-4 mini reasoning, Phi-4 reasoning plus, Magistral Small 2509; **código** Qwen3 Coder 30B A3B, Devstral Small 2; **visão** Qwen3-VL 2B/4B/8B, Qwen2.5-VL 3B/7B, SmolVLM2 2.2B, MiniCPM-V 4.7 1B; Qwen3 4B Instruct 2507. Descobrir: Conversa, Raciocínio, Código, Visão, Imagem, Transcrição, Voz, Vídeo (embeddings saiu: nada no BURO usa) |
 | Recomendação por hardware | ✅ | Ciente de Vulkan (imagem e chat no llama.cpp: AMD e Intel Arc contam como GPU); MoE por parâmetros ativos; só variantes que o motor embutido roda |
 | Motor de IA embutido (llama.cpp, `crates/llama`) | ✅ | **Único motor de conversa; sem dependências externas.** `llama-server` b12007 fixado (CUDA 13/12, Vulkan, Metal, CPU, escolhido pelo hardware) + GGUF do Hugging Face, tudo com sha256 e retomada. Processo filho sem janela, só em 127.0.0.1, chave por processo, Job Object no Windows (morre junto com o BURO, validado com `taskkill /F`); troca de modelo, descarregar, reinício se cair. Streaming, raciocínio, ferramentas (agente) e visão; divisão GPU/RAM com `-ngl`; camadas e KV do cabeçalho GGUF. Validado em máquina real (Windows, RTX 5090, CUDA 13) |
 | Primeira mensagem sem nenhum modelo | ✅ | "olá" instala o motor e o modelo recomendado (sem perguntar, mesmo com instalação automática desligada) e responde quando termina |
@@ -223,7 +223,6 @@ uma resposta (visto nos testes); o celular mostra a falha.
 - O árbitro de intenção depende do modelo de chat instalado; sem ele, valem só as regras.
 - Recuperação: gerações e cartões interrompidos por travamento são fechados ao abrir; panics vão para o log; o motor de IA é reiniciado se cair (na mensagem seguinte; uma nova tentativa automática se cair antes de responder).
 - ⚠️ Motor embutido: no Linux/macOS não há Job Object; se o BURO travar, o `llama-server` pode continuar rodando até ser fechado (no encerramento normal ele é parado). Builds de Linux/macOS e Vulkan em placas AMD/Intel ainda não foram testados em máquina real (só a seleção, por testes).
-- ⚠️ Modelos sem GGUF fixado no catálogo (Gemma 4, Qwen 3.6/3.8, Granite 4.2) não são oferecidos até alguém fixar os arquivos.
 - O motor embutido usa a primeira GPU dedicada; várias GPUs dedicadas não são somadas.
 - Downloads longos do Hugging Face às vezes ficam lentos na mesma conexão (de ~40 MB/s para < 1 MB/s); reabrir retoma numa conexão nova e rápida. Ainda não há troca automática de conexão.
 - Instaladores sem assinatura (SmartScreen avisa).

@@ -1,6 +1,6 @@
 # STATUS
 
-Última atualização: 2026-10-31 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
+Última atualização: 2026-11-01 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
 
 Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ problema conhecido
 
@@ -10,7 +10,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 |---|---|---|
 | Monorepo (Cargo workspace + npm workspaces) | ✅ | 12 crates + app |
 | Tauri 2 + React 19 + TS strict + Vite 7 | ✅ | |
-| SQLite com migrations | ✅ | 6 migrations (inclui tarefas e o event log do celular) |
+| SQLite com migrations | ✅ | 7 migrations (inclui tarefas, o event log do celular e o gasto com modelos de nuvem) |
 | Logging estruturado (`tracing`, JSON) | ✅ | |
 | IPC tipado | ✅ | `shared-types` espelhado à mão |
 | CI e release workflows | 🟡 | Escritos, **nunca executados** (push ao GitHub pendente) |
@@ -76,6 +76,23 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Fontes numeradas na resposta | ✅ | |
 | Proteção contra prompt injection | 🟡 | Resultados delimitados como dados não confiáveis; não há filtro de conteúdo |
 | Brave / Mojeek (chave do usuário no keychain) | ⏳ | DuckDuckGo HTML não é usado: os termos proíbem |
+
+## Modelos na nuvem com a chave do usuário (F12)
+
+Branch `claude/nuvem-9be3fc`. Opcional e **desligado por padrão**; o usuário paga direto ao provedor.
+
+| Item | Estado | Notas |
+|---|---|---|
+| `CloudAdapter` (`crates/runtime`) | ✅ testado com servidor falso | Formato de chat da OpenAI: streaming, ferramentas, imagens e raciocínio (`<think>`). Erros tipados (sem chave, chave recusada, sem crédito, modelo sumiu, limite de pedidos). 15 testes com wiremock |
+| Provedores: OpenRouter, Ollama Cloud, "Outro provedor compatível" | ✅ código / ⏳ real | Chaves no cofre de senhas do sistema (como a do Brave). O compatível pede endereço (HTTPS ou localhost) e chave opcional. **Ainda não testado com provedor de verdade: precisa da chave do usuário** |
+| Ficha automática de cada modelo | ✅ | Da API `/models` (OpenRouter e compatíveis) ou `/api/tags` + `/api/show` (Ollama): contexto, preço de entrada e saída, ferramentas, imagens, áudio, raciocínio, tamanho. Lista em cache em `<dados>/cloud/<provedor>.json`, atualizada pelo botão |
+| Ficha curada do BURO | ✅ | 16 famílias com IDs conferidos nas APIs em 1/11 (DeepSeek V4 Pro e V4.1 Flash, Kimi K3/K2.6/K2.7 Code, GLM-5.3/5.3 Flash/5.1, Qwen3.8 Max e 2.4T, Qwen3.5 397B, gpt-oss 120b/20b, MiniMax M3, Nemotron 3 Ultra, Mistral Large 3): pontos fortes, para que usar, cuidados, papéis (coordenador, código, agente, visão…) e um resumo de uma linha para o coordenador da F13 |
+| Seletor "☁ Nuvem" (desktop e celular) | ✅ | Grupo separado com preço aproximado; os curados aparecem sempre e outros entram com "No seletor". Celular: `listCloudModels` (só leitura); o celular não muda as configurações de nuvem |
+| Automático e nuvem | ✅ | Nunca escolhe nuvem sem "O Automático pode usar a nuvem" ligado; ligado, só quando nenhum modelo local tem o que o pedido precisa |
+| Proteções | ✅ | Só com internet ligada; aviso de que a conversa sai do computador antes de ligar; custo de cada resposta nos detalhes (☁ NUVEM, ≈ US$); limite por dia (padrão US$ 1) e por conversa (US$ 0,50), que corta `max_tokens`, para o streaming e mostra "Parei aqui: o limite…"; o gasto fica num registro que sobrevive a apagar conversas. Logs só com tokens e custo, nunca conteúdo nem chave. No Ollama Cloud (pago por plano) o BURO não sabe o preço por token, então o limite não se aplica |
+| Agente com modelo de nuvem | ✅ código | Ferramentas pelo PermissionsEngine no PC; o orçamento vale para todos os passos |
+| Tarefas auxiliares na nuvem | — | De propósito, não: árbitro, leitura de textos longos e prompts de imagem nunca chamam a nuvem |
+| Bateria real (3 modelos de nuvem, agente, imagem, limite) | ⏳ | Aguardando a chave do usuário |
 
 ## Fases 3–5
 

@@ -147,6 +147,14 @@ const FULL = [
       });
     await app.evaluate('location.reload()').catch(() => {});
     await sleep(3000);
+    // A run once started with "Autorizar tudo" and internet "Total" left by
+    // the phone: the save above had not stuck, and a denied file got created.
+    const now = await app.invoke('get_settings');
+    if (now.agentPermissions !== 'ask' || now.internet !== internet) {
+      throw new Error(
+        `Ajustes não aplicados (agente ${now.agentPermissions}, internet ${now.internet}); a bateria não roda assim.`,
+      );
+    }
     const list = (mode === 'hard' ? HARD : internet === 'off' ? OFF : FULL).filter(
       ([id]) => !filter || filter.test(id),
     );

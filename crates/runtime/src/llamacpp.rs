@@ -98,6 +98,18 @@ impl LlamaCppAdapter {
     }
 }
 
+/// End-of-turn markers of the common chat formats. A GGUF whose template
+/// and end token disagree (WizardLM-2 printed "<|im_end|>") stops at them
+/// instead of writing them into the answer.
+const STOP_MARKERS: [&str; 6] = [
+    "<|im_end|>",
+    "<|eot_id|>",
+    "<|end|>",
+    "<end_of_turn>",
+    "<|endoftext|>",
+    "<|im_start|>",
+];
+
 fn connect_error(e: reqwest::Error) -> RuntimeError {
     if e.is_connect() {
         RuntimeError::NotRunning
@@ -333,6 +345,7 @@ impl LlamaCppAdapter {
             "messages": messages,
             "stream": true,
             "stream_options": { "include_usage": true },
+            "stop": STOP_MARKERS,
         });
         if let Some(t) = request.temperature {
             body["temperature"] = json!(t);
@@ -406,6 +419,7 @@ impl LlamaCppAdapter {
             "tools": tools,
             "stream": true,
             "stream_options": { "include_usage": true },
+            "stop": STOP_MARKERS,
             "chat_template_kwargs": { "enable_thinking": false },
         });
         let mut out = ToolChatOutcome::default();

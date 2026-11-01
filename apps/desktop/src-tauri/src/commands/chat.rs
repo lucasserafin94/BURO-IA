@@ -1636,6 +1636,12 @@ pub async fn orchestrate(
             None,
         ),
     };
+    // "Canberra.[1]" with no search behind it: a source that does not exist.
+    let content = if research.as_ref().is_some_and(|r| !r.sources.is_empty()) {
+        content
+    } else {
+        strip_fake_citations(&content)
+    };
 
     // Code in a finished answer also goes to "Saídas", ready to save.
     if status == MessageStatus::Complete {
@@ -1831,6 +1837,49 @@ pub async fn orchestrate(
         }
     }
     Ok(())
+}
+
+/// Removes citation marks ("[1]", "[12]") from an answer that had no
+/// sources. Code is left alone: inside ``` blocks and after a letter or
+/// digit ("lista[1]") the brackets are indexing, not a citation.
+pub fn strip_fake_citations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_code = false;
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        }
+        if in_code || line.trim_start().starts_with("```") || line.contains('`') {
+            out.push_str(line);
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '[' {
+                let digits = chars[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_digit())
+                    .count();
+                let after = i + 1 + digits;
+                let prev_ok = i == 0 || !chars[i - 1].is_alphanumeric();
+                if digits > 0 && digits <= 3 && chars.get(after) == Some(&']') && prev_ok {
+                    // "texto [1]." → "texto."
+                    while out.ends_with(' ') {
+                        out.pop();
+                    }
+                    i = after + 1;
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// A step of an answer whose arithmetic does not hold.
@@ -2082,6 +2131,29 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn citations_without_sources_are_removed() {
+        assert_eq!(
+            strip_fake_citations("The capital of Australia is Canberra.[1]"),
+            "The capital of Australia is Canberra."
+        );
+        assert_eq!(
+            strip_fake_citations("SIM [2], é primo [3]."),
+            "SIM, é primo."
+        );
+        // Code keeps its indexes.
+        assert_eq!(
+            strip_fake_citations("use lista[1] aqui"),
+            "use lista[1] aqui"
+        );
+        assert_eq!(
+            strip_fake_citations("```py\nx = a[1]\n```"),
+            "```py\nx = a[1]\n```"
+        );
+        assert_eq!(strip_fake_citations("veja `v[2]`"), "veja `v[2]`");
+        assert_eq!(strip_fake_citations("[x] tarefa"), "[x] tarefa");
+    }
 
     #[test]
     fn wrong_arithmetic_in_an_answer_is_found() {

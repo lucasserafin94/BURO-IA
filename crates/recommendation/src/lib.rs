@@ -574,8 +574,16 @@ mod tests {
             "{:?}",
             top.install_ref
         );
-        // Ollama-only models cannot be installed without Ollama.
-        let ollama_only = recs.iter().find(|r| r.model_id == "gemma4-12b").unwrap();
+        // Every chat model in the catalog has a GGUF for BURO's engine.
+        assert!(recs
+            .iter()
+            .all(|r| !r.reasons.contains(&ReasonCode::RuntimeUnavailable)));
+        // A model with no file for it (only an Ollama tag) cannot be installed.
+        let emb = run_llamacpp(&h, Capability::Embeddings);
+        let ollama_only = emb
+            .iter()
+            .find(|r| r.model_id == "nomic-embed-text")
+            .unwrap();
         assert_eq!(ollama_only.rating, Rating::Incompatible);
         assert!(ollama_only
             .reasons

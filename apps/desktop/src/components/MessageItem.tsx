@@ -109,7 +109,14 @@ function useVoice(conversationId: string, messageId: string, text: string) {
     a.onended = () => setState('idle');
     setAudio(a);
     setState('playing');
-    await a.play();
+    try {
+      await a.play();
+    } catch {
+      // The browser's own reason is in English ("Failed to load because…").
+      throw new Error(
+        'Não consegui tocar o áudio. Tente de novo; se continuar, escolha a voz do sistema em Configurações → Áudio.',
+      );
+    }
   };
   const run = async (mode: 'system' | 'neural') => {
     setError(null);

@@ -13,6 +13,7 @@ import type {
 } from '@buro/shared-types';
 import { useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
+import { Progress } from '../components/DownloadProgress';
 import { CAPABILITY_LABEL, CATEGORIES, PLACEMENT_LABEL, RATING_LABEL, size } from '../lib/labels';
 import { Btn, Label, Row, Section, Segmented, Status, useAction, useCallData } from '../components/ui';
 
@@ -38,23 +39,6 @@ function useDownloads() {
     };
   }, [call, tick, active]);
   return { list, refresh: () => setTick((n) => n + 1) };
-}
-
-function Progress({ d }: { d: DownloadState }) {
-  const t = useTheme();
-  const pct = d.totalBytes ? Math.round((100 * d.completedBytes) / d.totalBytes) : 0;
-  return (
-    <View style={{ gap: 4, flex: 1 }}>
-      <Text style={{ color: t.textSoft, fontSize: 12 }}>
-        {d.status === 'verifying' ? 'Verificando…' : `${pct}% de ${size(d.totalBytes)}`}
-        {d.bytesPerSecond > 0 ? ` · ${size(d.bytesPerSecond)}/s` : ''}
-        {d.etaSeconds ? ` · faltam ${Math.ceil(d.etaSeconds / 60)} min` : ''}
-      </Text>
-      <View style={[styles.bar, { backgroundColor: t.bgSunken }]}>
-        <View style={{ height: 6, width: `${Math.max(2, pct)}%`, backgroundColor: t.accent, borderRadius: 3 }} />
-      </View>
-    </View>
-  );
 }
 
 function ModelCard({

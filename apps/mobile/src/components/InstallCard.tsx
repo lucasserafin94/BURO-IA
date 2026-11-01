@@ -8,6 +8,8 @@ import type { CatalogEntry, DownloadState, RecommendationsView } from '@buro/sha
 import { useRemote } from '../lib/remote';
 import { useTheme } from '../lib/theme';
 import { Btn, useAction, useCallData } from './ui';
+import { Progress } from './DownloadProgress';
+import { RATING_LABEL } from '../lib/labels';
 
 const USABLE = new Set(['excellent', 'good', 'compatible', 'slow']);
 const GB = 1024 ** 3;
@@ -29,9 +31,14 @@ export function InstallCard({ meta }: { meta: InstallMeta }) {
   const recs = useCallData<RecommendationsView>('getRecommendations', { capability: meta.capability });
   const action = useAction();
   const [download, setDownload] = useState<DownloadState | null>(null);
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState(false);
   const entries: CatalogEntry[] = recs.data ? [...(recs.data.top ? [recs.data.top] : []), ...recs.data.others] : [];
-  const chosen = entries.find((e) => USABLE.has(e.recommendation.rating) && e.recommendation.installRef);
-  const ref = meta.installRef ?? chosen?.recommendation.installRef ?? null;
+  const usable = entries.filter((e) => USABLE.has(e.recommendation.rating) && e.recommendation.installRef);
+  // The computer's pick, or another one the user chose here.
+  const chosen = usable.find((e) => e.descriptor.id === pickedId) ?? usable[0];
+  const ref =
+    (pickedId ? chosen?.recommendation.installRef : meta.installRef) ?? chosen?.recommendation.installRef ?? null;
   const active = download && ['queued', 'downloading', 'verifying'].includes(download.status);
   const done = meta.status === 'resumed' || download?.status === 'completed';
 
@@ -79,30 +86,48 @@ export function InstallCard({ meta }: { meta: InstallMeta }) {
         <Text style={{ color: t.ok }}>Instalado. O computador está fazendo o seu pedido agora.</Text>
       ) : active && download ? (
         <View style={{ gap: 6 }}>
-          <Text style={{ color: t.text }}>
-            Instalando no computador…{' '}
-            {download.totalBytes ? Math.round((100 * download.completedBytes) / download.totalBytes) : 0}%
-          </Text>
-          <View style={[styles.bar, { backgroundColor: t.bgSunken }]}>
-            <View
-              style={[
-                styles.fill,
-                {
-                  backgroundColor: t.accent,
-                  width: `${download.totalBytes ? Math.round((100 * download.completedBytes) / download.totalBytes) : 2}%`,
-                },
-              ]}
-            />
-          </View>
+          <Text style={{ color: t.text }}>Instalando no computador…</Text>
+          <Progress d={download} />
           <Text style={{ color: t.textFaint, fontSize: 12 }}>
             O pedido continua sozinho quando terminar. Pode fechar o app.
           </Text>
+          <Btn
+            title="Cancelar instalação"
+            kind="ghost"
+            onPress={() =>
+              void action.run('cancelDownload', { id: download.id }, '').then((ok) => {
+                if (ok) setDownload({ ...download, status: 'cancelled' });
+              })
+            }
+          />
         </View>
       ) : r ? (
         <View style={{ gap: 8 }}>
           <Text style={{ color: t.text }}>
-            {r.modelName} · {(r.downloadSize / GB).toFixed(1)} GB
+            {r.modelName} · {(r.downloadSize / GB).toFixed(1)} GB · {RATING_LABEL[r.rating]}
           </Text>
+          {usable.length > 1 ? (
+            <Btn
+              title={choosing ? 'Fechar opções' : `Outras opções (${usable.length - 1})`}
+              kind="ghost"
+              onPress={() => setChoosing((v) => !v)}
+            />
+          ) : null}
+          {choosing
+            ? usable.map((e) => (
+                <Btn
+                  key={e.descriptor.id}
+                  title={`${e.descriptor.id === chosen?.descriptor.id ? '● ' : '○ '}${e.recommendation.modelName} · ${(
+                    e.recommendation.downloadSize / GB
+                  ).toFixed(1)} GB · ${RATING_LABEL[e.recommendation.rating]}`}
+                  kind="ghost"
+                  onPress={() => {
+                    setPickedId(e.descriptor.id);
+                    setChoosing(false);
+                  }}
+                />
+              ))
+            : null}
           <Btn title="Instalar no computador e continuar" onPress={() => void install(false)} disabled={action.busy} />
           <Btn title="Sempre instalar sozinho" kind="ghost" onPress={() => void install(true)} disabled={action.busy} />
           {download?.status === 'failed' ? (
@@ -121,6 +146,4 @@ export function InstallCard({ meta }: { meta: InstallMeta }) {
 
 const styles = StyleSheet.create({
   card: { borderWidth: 1.5, borderRadius: 12, padding: 12, marginTop: 8, gap: 8 },
-  bar: { height: 6, borderRadius: 3, overflow: 'hidden' },
-  fill: { height: 6 },
 });

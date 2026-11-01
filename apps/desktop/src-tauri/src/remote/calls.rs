@@ -155,7 +155,23 @@ pub async fn call(
             Ok(json!({ "enabled": token.is_some() }))
         }
         M::GetAppInfo => to_value(system::get_app_info(s())),
-        M::GetHardwareProfile => to_value(system::get_hardware_profile(s(), false).await),
+        M::GetHardwareProfile => to_value(
+            system::get_hardware_profile(
+                s(),
+                arg::<Option<bool>>(args, "refresh")?.unwrap_or(false),
+            )
+            .await,
+        ),
+        M::OpenOutput => to_value(crate::commands::outputs::open_output(
+            app.clone(),
+            s(),
+            arg(args, "id")?,
+        )),
+        M::RevealOutput => to_value(crate::commands::outputs::reveal_output(
+            app.clone(),
+            s(),
+            arg(args, "id")?,
+        )),
         M::GetRuntimeStatus => to_value(system::get_runtime_status(s()).await),
         M::TranscribeUpload => {
             let upload_id: String = arg(args, "uploadId")?;

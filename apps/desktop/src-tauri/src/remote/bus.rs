@@ -200,6 +200,7 @@ impl TurnMapper {
                         target: a.target.clone(),
                         risk: risk(a.risk),
                         summary: a.summary.clone(),
+                        can_allow_conversation: a.can_allow_conversation,
                         expires_at: issued.expires_at,
                     }]
                 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { requiresBiometrics } from '@buro/protocol';
 import type { Approval } from '../lib/chat';
@@ -18,14 +18,21 @@ export function ApprovalCard({
   onAnswer,
 }: {
   approval: Approval;
-  onAnswer: (allow: boolean, userVerified: boolean) => boolean;
+  onAnswer: (answer: 'allow' | 'conversation' | 'deny', userVerified: boolean) => boolean;
 }) {
   const t = useTheme();
   const [err, setErr] = useState<string | null>(null);
+  // Like the computer: buttons work 1 s after the card appears (no accidental tap).
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    const id = setTimeout(() => setArmed(true), 1000);
+    return () => clearTimeout(id);
+  }, []);
   const risky = requiresBiometrics(approval.risk);
   const open = approval.status === 'pending';
 
-  const allow = async () => {
+  const allow = async (answer: 'allow' | 'conversation' = 'allow') => {
+    if (!armed) return;
     setErr(null);
     let verified = false;
     if (risky) {
@@ -36,7 +43,7 @@ export function ApprovalCard({
       }
       verified = true;
     }
-    if (!onAnswer(true, verified)) setErr('Sem conexão com o computador.');
+    if (!onAnswer(answer, verified)) setErr('Sem conexão com o computador.');
   };
 
   return (
@@ -52,15 +59,28 @@ export function ApprovalCard({
       </Text>
       {open ? (
         <View style={styles.row}>
-          <Pressable accessibilityRole="button" style={[styles.btn, { backgroundColor: t.accent }]} onPress={allow}>
+          <Pressable
+            accessibilityRole="button"
+            style={[styles.btn, { backgroundColor: t.accent, opacity: armed ? 1 : 0.5 }]}
+            onPress={() => void allow('allow')}
+          >
             <Text style={{ color: t.accentText, fontWeight: '600' }}>Autorizar</Text>
           </Pressable>
+          {approval.canAllowConversation ? (
+            <Pressable
+              accessibilityRole="button"
+              style={[styles.btn, { borderColor: t.accent, borderWidth: 1, opacity: armed ? 1 : 0.5 }]}
+              onPress={() => void allow('conversation')}
+            >
+              <Text style={{ color: t.text }}>Nesta conversa</Text>
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             style={[styles.btn, { borderColor: t.border, borderWidth: 1 }]}
             onPress={() => {
               setErr(null);
-              if (!onAnswer(false, false)) setErr('Sem conexão com o computador.');
+              if (!onAnswer('deny', false)) setErr('Sem conexão com o computador.');
             }}
           >
             <Text style={{ color: t.text }}>Negar</Text>
@@ -84,6 +104,6 @@ const styles = StyleSheet.create({
     padding: 8,
     borderRadius: 6,
   },
-  row: { flexDirection: 'row', gap: 10 },
+  row: { flexDirection: 'row', gap: 10, flexWrap: 'wrap' },
   btn: { paddingVertical: 10, paddingHorizontal: 18, borderRadius: 10 },
 });

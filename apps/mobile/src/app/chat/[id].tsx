@@ -232,7 +232,7 @@ export default function Chat() {
         return (
           <ApprovalCard
             approval={item.approval}
-            onAnswer={(allow, verified) => answerApproval(id, item.approval.approvalId, allow, verified)}
+            onAnswer={(answer, verified) => answerApproval(id, item.approval.approvalId, answer, verified)}
           />
         );
     }

@@ -1060,7 +1060,7 @@ fn answer_approval(
         });
         return err("approval_invalid", "Assinatura inválida.");
     }
-    if decision == rp::ApprovalDecision::Allow && risk.requires_biometrics() && !user_verified {
+    if decision.allows() && risk.requires_biometrics() && !user_verified {
         return err(
             "verification_required",
             "Esta ação exige confirmação com Face ID / biometria no celular.",
@@ -1070,6 +1070,8 @@ fn answer_approval(
     lock(&rt.approvals).remove(approval_id);
     let answer = match decision {
         rp::ApprovalDecision::Allow => buro_agent::ApprovalAnswer::AllowOnce,
+        // The agent itself refuses this for destructive actions.
+        rp::ApprovalDecision::Conversation => buro_agent::ApprovalAnswer::AllowConversation,
         rp::ApprovalDecision::Deny => buro_agent::ApprovalAnswer::Deny,
     };
     let tx = state
@@ -1083,7 +1085,7 @@ fn answer_approval(
             "remote",
             "approval",
             Some(&format!("{approval_id} via {}", device.name)),
-            if decision == rp::ApprovalDecision::Allow {
+            if decision.allows() {
                 "allowed"
             } else {
                 "denied"

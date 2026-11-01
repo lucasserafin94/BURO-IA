@@ -94,6 +94,10 @@ pub enum RemoteMethod {
     DeleteConversation,
     /// Markdown or JSON text of a conversation, to share from the phone.
     ExportConversation,
+    /// Opens a generated file with the computer's default app.
+    OpenOutput,
+    /// Shows a generated file in the computer's file manager.
+    RevealOutput,
     // tasks
     ListTasks,
     CreateTask,
@@ -131,9 +135,8 @@ impl RemoteMethod {
             | GetMemoryStatus | SetModelGpuSplit | ResolveMemorySplit | DeclineMemorySplit => {
                 RemoteScope::Models
             }
-            RenameConversation | DeleteConversation | ExportConversation => {
-                RemoteScope::Conversations
-            }
+            RenameConversation | DeleteConversation | ExportConversation | OpenOutput
+            | RevealOutput => RemoteScope::Conversations,
             ListTasks | CreateTask | SetTaskEnabled | DeleteTask | RunTaskNow => RemoteScope::Tasks,
             ListSkills | SetSkillEnabled | SaveCustomSkill | DeleteCustomSkill => {
                 RemoteScope::Skills

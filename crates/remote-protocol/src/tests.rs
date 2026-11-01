@@ -123,6 +123,7 @@ fn fixtures() -> Vec<(&'static str, Envelope)> {
                 target: "C:\\Users\\Lucas\\arquivo.zip".into(),
                 risk: RiskLevel::Destructive,
                 summary: "Apagar o arquivo arquivo.zip".into(),
+                can_allow_conversation: false,
                 expires_at: ts(),
             })
             .in_conversation("c-1", Some("t-3"))

@@ -122,9 +122,14 @@ export class RemoteClient {
     return this.sendEnvelope(command, conversationId);
   }
 
-  /** Signs and sends the answer to an approval card. */
-  answerApproval(approvalId: string, nonce: string, allow: boolean, userVerified: boolean): string | null {
-    const decision = allow ? 'allow' : 'deny';
+  /** Signs and sends the answer to an approval card (true = allow once). */
+  answerApproval(
+    approvalId: string,
+    nonce: string,
+    answer: boolean | 'allow' | 'conversation' | 'deny',
+    userVerified: boolean,
+  ): string | null {
+    const decision = answer === true ? 'allow' : answer === false ? 'deny' : answer;
     const signature = this.opts.identity.sign(approvalSigningPayload(approvalId, nonce, decision));
     return this.send({
       type: 'ApprovalResponse',

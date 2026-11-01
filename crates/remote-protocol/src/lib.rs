@@ -219,7 +219,15 @@ pub enum PairingState {
 #[serde(rename_all = "lowercase")]
 pub enum ApprovalDecision {
     Allow,
+    /// Allow this kind of action for the rest of the conversation.
+    Conversation,
     Deny,
+}
+
+impl ApprovalDecision {
+    pub fn allows(self) -> bool {
+        self != ApprovalDecision::Deny
+    }
 }
 
 /// What a paired device sees about the host. No technical internals.
@@ -460,6 +468,10 @@ pub enum Message {
         /// What the agent wants to do, in plain words.
         #[serde(default)]
         summary: String,
+        /// "Allow for this conversation" may be offered (never for
+        /// destructive or privileged actions).
+        #[serde(default)]
+        can_allow_conversation: bool,
         expires_at: DateTime<Utc>,
     },
     AssetCreated {
@@ -587,6 +599,7 @@ pub fn approval_signing_payload(
 ) -> Vec<u8> {
     let d = match decision {
         ApprovalDecision::Allow => "allow",
+        ApprovalDecision::Conversation => "conversation",
         ApprovalDecision::Deny => "deny",
     };
     format!("buro-approval-v1\n{approval_id}\n{nonce}\n{d}").into_bytes()

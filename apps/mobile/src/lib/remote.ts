@@ -61,7 +61,12 @@ interface Store {
   /** Sends a file to the computer; resolves when the last chunk is out. */
   upload: (bytes: Uint8Array, name: string, kind: AttachmentRef['kind']) => Promise<AttachmentRef>;
   cancel: (turnId: string) => void;
-  answerApproval: (conversationId: string, approvalId: string, allow: boolean, userVerified: boolean) => boolean;
+  answerApproval: (
+    conversationId: string,
+    approvalId: string,
+    answer: 'allow' | 'conversation' | 'deny',
+    userVerified: boolean,
+  ) => boolean;
   loadAsset: (assetId: string, kind: string, name: string) => void;
 }
 
@@ -421,11 +426,11 @@ export const useRemote = create<Store>((set, get) => {
       client?.send({ type: 'CancelTurn', payload: { turnId } });
     },
 
-    answerApproval: (conversationId, approvalId, allow, userVerified) => {
+    answerApproval: (conversationId, approvalId, answer, userVerified) => {
       const c = get().chats[conversationId];
       const a = c?.approvals.find((x) => x.approvalId === approvalId);
       if (!c || !a || !client) return false;
-      const sent = client.answerApproval(approvalId, a.nonce, allow, userVerified);
+      const sent = client.answerApproval(approvalId, a.nonce, answer, userVerified);
       if (!sent) return false;
       set((s) => ({
         chats: {

@@ -16,7 +16,7 @@ export const Role = z.enum(['user', 'assistant', 'notice']);
 export const MessageStatus = z.enum(['complete', 'streaming', 'error', 'cancelled']);
 export const AttachmentKind = z.enum(['text', 'code', 'pdf', 'image', 'audio', 'video', 'other']);
 export const RiskLevel = z.enum(['READ_ONLY', 'SAFE_ACTION', 'WRITE', 'DESTRUCTIVE', 'PRIVILEGED']);
-export const ApprovalDecision = z.enum(['allow', 'deny']);
+export const ApprovalDecision = z.enum(['allow', 'conversation', 'deny']);
 export const PairingState = z.enum(['waiting', 'accepted', 'rejected', 'unauthorized']);
 export const RemoteScope = z.enum(['conversations', 'settings', 'models', 'tasks', 'memory', 'skills', 'browser']);
 /** Mirrors Rust `RemoteMethod`: the closed list of app functions a phone may call. */
@@ -52,6 +52,8 @@ export const RemoteMethod = z.enum([
   'renameConversation',
   'deleteConversation',
   'exportConversation',
+  'openOutput',
+  'revealOutput',
   'listTasks',
   'createTask',
   'setTaskEnabled',
@@ -197,6 +199,7 @@ const bodies = {
     target: z.string(),
     risk: RiskLevel,
     summary: z.string().default(''),
+    canAllowConversation: z.boolean().default(false),
     expiresAt: ts,
   }),
   AssetCreated: z.object({
@@ -325,7 +328,11 @@ export function negotiate(clientVersions: readonly number[]): number | null {
 }
 
 /** Same canonical bytes the host verifies (see Rust `approval_signing_payload`). */
-export function approvalSigningPayload(approvalId: string, nonce: string, decision: 'allow' | 'deny'): Uint8Array {
+export function approvalSigningPayload(
+  approvalId: string,
+  nonce: string,
+  decision: 'allow' | 'conversation' | 'deny',
+): Uint8Array {
   return new TextEncoder().encode(`buro-approval-v1\n${approvalId}\n${nonce}\n${decision}`);
 }
 

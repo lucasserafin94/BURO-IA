@@ -17,6 +17,8 @@ export interface Approval {
   target: string;
   summary: string;
   risk: RiskLevel;
+  /** "Nesta conversa" may be offered (never for risky actions). */
+  canAllowConversation?: boolean;
   expiresAt: string;
   status: 'pending' | 'sending' | 'allowed' | 'denied';
 }

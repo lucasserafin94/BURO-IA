@@ -15,6 +15,7 @@
     "target": "C:\\Users\\Lucas\\arquivo.zip",
     "risk": "DESTRUCTIVE",
     "summary": "Apagar o arquivo arquivo.zip",
+    "canAllowConversation": false,
     "expiresAt": "2026-10-29T12:00:00Z"
   }
 }

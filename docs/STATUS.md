@@ -127,13 +127,13 @@ não fazem inferência nem executam nada. Desenho em `docs/remote/PROPOSAL.md`.
 
 | No computador | No celular | Testado contra o PC real |
 |---|---|---|
-| Conversas: nova, buscar, renomear, apagar, exportar | Tela inicial (busca, segurar para renomear/apagar) e menu ⋯ da conversa (renomear, exportar e compartilhar, contexto, apagar com biometria) | ✅ busca, renomear, exportar; apagar pede biometria |
-| Chat: streaming, parar, anexos, microfone | Igual; microfone = mensagem de voz transcrita no PC | ✅ |
-| Cartões: aprovação, instalar e continuar, dividir GPU/RAM, ligar internet e continuar | Todos | ✅ aprovação; os outros por tipos e tela |
-| Resposta: passos do agente, fontes, arquivos, copiar, ouvir, detalhes | Todos (ouvir usa a voz do próprio celular) | ✅ tela |
-| Painel: Ambiente, Contexto, Saídas | Telas Ambiente e Saídas; Contexto no menu da conversa | ✅ hardware, motores, GPU/RAM, contexto, galeria com as imagens |
-| Navegador do BURO (ver, tocar, digitar, voltar) | Tela Navegador (ao vivo), com escopo próprio | ✅ quadro e bloqueio por escopo |
-| Configurações: Geral, Modelos, Tarefas, Skills, Memória, Agente, Áudio, Privacidade, Avançado | As mesmas seções, na mesma ordem | ✅ métodos e telas |
+| Conversas: nova, buscar, renomear, apagar, exportar | Tela inicial (busca, segurar para renomear/apagar) e menu ⋯ da conversa (renomear, exportar em Markdown/HTML/JSON, uso do contexto detalhado, arquivos desta conversa, apagar com biometria) | ✅ busca, renomear, exportar; apagar pede biometria |
+| Chat: streaming, parar, anexos, microfone | Igual; microfone transcreve no PC e põe o texto na caixa. Acima da caixa: **modelo** (Automático ou um instalado; muda também no PC), **internet** e **modo do agente** (ampliar pede biometria). Raciocínio dobrável, passos com "passo N de total" e tempo, sugestões na conversa vazia, aviso de erro com "Ver modelos" | ✅ |
+| Cartões: aprovação (com "Nesta conversa"), instalar e continuar (com outras opções e cancelar), dividir GPU/RAM, ligar internet e continuar | Todos | ✅ aprovação; os outros por tipos e tela |
+| Resposta: passos do agente, fontes, arquivos, copiar, ouvir, detalhes | Todos; ouvir usa a voz natural do PC (sem ela, a do celular); detalhes com modelo, motor, tok/s e erro; imagens e vídeos: salvar/compartilhar e abrir no PC | ✅ tela |
+| Painel: Ambiente, Contexto, Saídas | Ambiente (modelo e internet atuais, VRAM ao vivo por placa, discos, driver, "Detectar novamente"), Saídas (por conversa, "Mostrar na pasta" no PC, arquivo apagado indicado); Contexto no menu da conversa | ✅ hardware, motores, GPU/RAM, contexto, galeria com as imagens |
+| Navegador do BURO (ver, tocar, digitar, voltar) | Tela Navegador (ao vivo) com Enter, Apagar, Tab, Esc e setas, com escopo próprio | ✅ quadro e bloqueio por escopo |
+| Configurações: Geral, Modelos, Tarefas, Skills, Memória, Agente, Áudio, Privacidade, Avançado | As mesmas seções, na mesma ordem. Modelos: instalados (usar, apagar) e **catálogo completo** por categoria com busca, nota para este PC, instalar com velocidade/tempo e cancelar. Contexto até 128k. Tarefas com execuções, falhas e atualização a cada 15 s. Skills por categoria. Registro do agente com as mesmas palavras do PC | ✅ métodos e telas |
 | Conexões (Telegram, celulares) | Só no computador, de propósito: o celular não gerencia acessos | — |
 
 **Testado de verdade (Windows 11, RTX 5090 Laptop, 2026-10-31):**

@@ -71,8 +71,38 @@ impl Llm for RuntimeLlm {
                 return self.adapter.chat_tools(request, on_delta, cancel).await;
             }
         }
+        // The engine could not parse the model's tool call (small models
+        // sometimes write it half in prose). Try the step again; if it
+        // fails the same way, let the model answer in text, without tools.
+        if first
+            .as_ref()
+            .is_err_and(|e| malformed_tool_call(&e.to_string()))
+        {
+            tracing::warn!("malformed tool call from the model; retrying the step");
+            let again = self
+                .adapter
+                .chat_tools(request.clone(), on_delta, cancel.clone())
+                .await;
+            if again
+                .as_ref()
+                .is_err_and(|e| malformed_tool_call(&e.to_string()))
+            {
+                let text_only = ToolChatRequest {
+                    tools: Vec::new(),
+                    ..request
+                };
+                return self.adapter.chat_tools(text_only, on_delta, cancel).await;
+            }
+            return again;
+        }
         first
     }
+}
+
+/// llama-server's error when it cannot read the tool call the model wrote.
+fn malformed_tool_call(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("does not match the expected") || e.contains("failed to parse tool call")
 }
 
 /// Waits for the user's answer on the approval card.

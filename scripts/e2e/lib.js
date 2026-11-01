@@ -125,13 +125,15 @@ async function waitAnswer(app, { timeout = 240000, settle = 4000, untilCard = fa
       const busy = [...document.querySelectorAll('.thinking-toggle')].some(b => /Pensando/.test(b.innerText)) || !!document.querySelector('.streaming, [data-generating="true"], .stop-button, button[aria-label="Parar"]');
       return JSON.stringify({ after, busy, card });
     })()`);
+    // A card waiting for an answer ends the wait at once (the step's timer
+    // keeps the screen changing every second while it waits).
+    if (untilCard && JSON.parse(snap).card) return { ...JSON.parse(snap), ms: Date.now() - started };
     if (snap !== last) {
       last = snap;
       stableSince = Date.now();
       continue;
     }
     const s = JSON.parse(snap);
-    if (untilCard && s.card && Date.now() - stableSince > 1500) return { ...s, ms: Date.now() - started };
     if (!s.busy && s.after.length && Date.now() - stableSince > settle)
       return { ...s, ms: Date.now() - started - settle };
   }

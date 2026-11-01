@@ -308,7 +308,9 @@ fn to_output(server: &str, tool: &str, res: &CallToolResult, ctx: &ToolContext) 
         content = content.chars().take(MAX_OUTPUT).collect();
         content.push_str("\n[… resultado truncado]");
     }
-    let failed = res.is_error == Some(true);
+    // Some servers report errors as plain text ("Database error: …")
+    // without `isError`; the step must not look like a success.
+    let failed = res.is_error == Some(true) || reads_as_error(&content);
     ToolOutput {
         ok: !failed,
         summary: if failed {
@@ -325,9 +327,38 @@ fn to_output(server: &str, tool: &str, res: &CallToolResult, ctx: &ToolContext) 
     }
 }
 
+/// Whether a result's first line is an error report.
+fn reads_as_error(text: &str) -> bool {
+    let first = text
+        .trim_start()
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    [
+        "error",
+        "erro:",
+        "database error",
+        "exception",
+        "traceback",
+        "failed to",
+        "falha:",
+    ]
+    .iter()
+    .any(|p| first.starts_with(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_errors_are_failures() {
+        assert!(reads_as_error("Database error: near \"(\": syntax error"));
+        assert!(reads_as_error("  Error: no such table: customers"));
+        assert!(!reads_as_error("[{'nome': 'Ana', 'cidade': 'São Paulo'}]"));
+        assert!(!reads_as_error("The error rate is 2%"));
+    }
 
     #[test]
     fn exposed_names_are_valid() {

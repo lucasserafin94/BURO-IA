@@ -5,18 +5,19 @@ export type SettingsSection =
   'general' | 'models' | 'memory' | 'skills' | 'tasks' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
 
 const PANEL_KEY = 'buro.panelOpen';
+const SIDEBAR_KEY = 'buro.sidebarOpen';
 
-function readPanelPref(): boolean {
+function readOpenPref(key: string): boolean {
   try {
-    return localStorage.getItem(PANEL_KEY) !== '0';
+    return localStorage.getItem(key) !== '0';
   } catch {
     return true;
   }
 }
 
-function writePanelPref(open: boolean) {
+function writeOpenPref(key: string, open: boolean) {
   try {
-    localStorage.setItem(PANEL_KEY, open ? '1' : '0');
+    localStorage.setItem(key, open ? '1' : '0');
   } catch {
     // Storage may be unavailable; the panel still toggles for this session.
   }
@@ -27,11 +28,14 @@ interface UiState {
   /** Model chosen in the chat header for the active conversation (null = auto). */
   modelOverride: string | null;
   panelOpen: boolean;
+  /** The conversation list on the left. */
+  sidebarOpen: boolean;
   /** The live browser panel replaces the info panel while open. */
   browserOpen: boolean;
   setBrowserOpen: (open: boolean) => void;
   setModelOverride: (model: string | null) => void;
   togglePanel: () => void;
+  toggleSidebar: () => void;
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   setActiveConversation: (id: string | null) => void;
@@ -42,14 +46,20 @@ interface UiState {
 export const useUi = create<UiState>((set) => ({
   activeConversationId: null,
   modelOverride: null,
-  panelOpen: readPanelPref(),
+  panelOpen: readOpenPref(PANEL_KEY),
+  sidebarOpen: readOpenPref(SIDEBAR_KEY),
   browserOpen: false,
   setBrowserOpen: (open) => set({ browserOpen: open }),
   setModelOverride: (model) => set({ modelOverride: model }),
   togglePanel: () =>
     set((s) => {
-      writePanelPref(!s.panelOpen);
+      writeOpenPref(PANEL_KEY, !s.panelOpen);
       return { panelOpen: !s.panelOpen };
+    }),
+  toggleSidebar: () =>
+    set((s) => {
+      writeOpenPref(SIDEBAR_KEY, !s.sidebarOpen);
+      return { sidebarOpen: !s.sidebarOpen };
     }),
   settingsOpen: false,
   settingsSection: 'general',

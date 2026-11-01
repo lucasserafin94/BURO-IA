@@ -87,6 +87,8 @@ export function ChatView() {
   const browserOpen = useUi((s) => s.browserOpen);
   const setBrowserOpen = useUi((s) => s.setBrowserOpen);
   const togglePanel = useUi((s) => s.togglePanel);
+  const sidebarOpen = useUi((s) => s.sidebarOpen);
+  const toggleSidebar = useUi((s) => s.toggleSidebar);
   const scroller = useRef<HTMLDivElement>(null);
 
   const { data: settings } = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
@@ -170,7 +172,19 @@ export function ChatView() {
   return (
     <main className={`chat${dragging ? ' dragging' : ''}`}>
       <header className="chat-head">
-        <div className="chat-title">{conversation?.title ?? 'Nova conversa'}</div>
+        <div className="chat-head-start">
+          <button
+            type="button"
+            className={`icon-btn${sidebarOpen ? ' active' : ''}`}
+            onClick={toggleSidebar}
+            aria-label={sidebarOpen ? 'Ocultar conversas' : 'Mostrar conversas'}
+            aria-pressed={sidebarOpen}
+            title={sidebarOpen ? 'Ocultar conversas' : 'Mostrar conversas'}
+          >
+            <Icon name="sidebar" />
+          </button>
+          <div className="chat-title">{conversation?.title ?? 'Nova conversa'}</div>
+        </div>
         <div className="chat-head-actions">
           <ModelPicker value={modelOverride} onChange={setModelOverride} />
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}

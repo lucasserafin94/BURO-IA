@@ -70,6 +70,7 @@ export function App() {
   const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const settingsOpen = useUi((s) => s.settingsOpen);
   const panelOpen = useUi((s) => s.panelOpen);
+  const sidebarOpen = useUi((s) => s.sidebarOpen);
   const browserOpen = useUi((s) => s.browserOpen);
   useTheme(settings.data?.theme);
   useDownloadEvents();
@@ -93,8 +94,10 @@ export function App() {
     return <Onboarding settings={settings.data} />;
   }
   return (
-    <div className={`shell${browserOpen ? ' with-browser' : panelOpen ? ' with-panel' : ''}`}>
-      <Sidebar />
+    <div
+      className={`shell${browserOpen ? ' with-browser' : panelOpen ? ' with-panel' : ''}${sidebarOpen ? '' : ' no-sidebar'}`}
+    >
+      {sidebarOpen && <Sidebar />}
       <ChatView />
       {browserOpen ? <BrowserPanel /> : panelOpen && <InfoPanel />}
       {settingsOpen && <SettingsDialog settings={settings.data} />}

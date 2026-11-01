@@ -12,12 +12,12 @@ import {
   View,
 } from 'react-native';
 import { Stack, router, useLocalSearchParams } from 'expo-router';
-import type { AttachmentRef, ChatMessage } from '@buro/protocol';
+import { toBase64, type AttachmentRef, type ChatMessage } from '@buro/protocol';
 import { emptyConversation, thinkingText, visibleText, type Approval, type ToolStep } from '../../lib/chat';
 import { useRemote } from '../../lib/remote';
 import { useTheme } from '../../lib/theme';
 import { ApprovalCard } from '../../components/ApprovalCard';
-import { AssetView } from '../../components/AssetView';
+import { AssetView, share } from '../../components/AssetView';
 import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
 import { Composer } from '../../components/Composer';
@@ -71,18 +71,49 @@ export default function Chat() {
     try {
       const u = await call<ContextUsage>('getContextUsage', { conversationId: id });
       const used = u.systemTokens + u.messageTokens;
+      const n = (v: number) => v.toLocaleString('pt-BR');
+      const pct = (v: number) => `${Math.round((100 * v) / Math.max(1, u.contextWindow))}%`;
       Alert.alert(
-        'Contexto',
-        `${u.modelName ?? u.model ?? 'Modelo'}: ${used.toLocaleString('pt-BR')} de ${u.contextWindow.toLocaleString('pt-BR')} tokens usados (${Math.round((100 * used) / Math.max(1, u.contextWindow))}%). ${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na memória do modelo.`,
+        'Uso do contexto',
+        [
+          `${u.modelName ?? u.model ?? 'Modelo'}${u.runtime ? ` · ${u.runtime}` : ''}`,
+          `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}`,
+          '',
+          `Instruções e memória: ${n(u.systemTokens)} (${pct(u.systemTokens)})`,
+          `Mensagens: ${n(u.messageTokens)} (${pct(u.messageTokens)})`,
+          `Reservado para a resposta: ${n(u.reservedTokens)}`,
+          `Livre: ${n(u.freeTokens)}`,
+          '',
+          `${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na memória do modelo.`,
+          u.modelMaxContext && u.modelMaxContext > u.contextWindow
+            ? `O modelo aceita até ${n(u.modelMaxContext)} tokens: aumente em Ajustes.`
+            : null,
+        ]
+          .filter((l) => l !== null)
+          .join('\n'),
       );
     } catch (e) {
       Alert.alert('Contexto', e instanceof Error ? e.message : String(e));
     }
   };
-  const exportChat = async () => {
-    const r = await action.run<{ title: string; text: string }>('exportConversation', { id, format: 'markdown' }, '');
-    if (r) await Share.share({ title: r.title, message: r.text });
+  const exportChat = async (format: 'markdown' | 'html' | 'json') => {
+    const r = await action.run<{ title: string; text: string }>('exportConversation', { id, format }, '');
+    if (!r) return;
+    if (format === 'markdown' || Platform.OS === 'web') {
+      await Share.share({ title: r.title, message: r.text });
+      return;
+    }
+    // HTML and JSON go as a file (opens in the browser or other apps).
+    const mime = format === 'html' ? 'text/html' : 'application/json';
+    const name = `${(r.title || 'conversa').slice(0, 60)}.${format}`;
+    await share(`data:${mime};base64,${toBase64(new TextEncoder().encode(r.text))}`, name);
   };
+  const exportMenu = () =>
+    Alert.alert('Exportar conversa', 'Escolha o formato.', [
+      { text: 'Texto (Markdown)', onPress: () => void exportChat('markdown') },
+      { text: 'Página (HTML)', onPress: () => void exportChat('html') },
+      { text: 'Dados (JSON)', onPress: () => void exportChat('json') },
+    ]);
   const remove = async () => {
     const ok = await action.run('deleteConversation', { id }, 'Confirme para apagar a conversa no computador');
     if (ok !== null) {
@@ -93,8 +124,15 @@ export default function Chat() {
   const menu = () => {
     const items = [
       { text: 'Renomear', onPress: () => setRenaming(title ?? '') },
-      { text: 'Exportar e compartilhar', onPress: () => void exportChat() },
+      {
+        text: 'Exportar e compartilhar',
+        onPress: () => (Platform.OS === 'web' ? void exportChat('markdown') : exportMenu()),
+      },
       { text: 'Uso do contexto', onPress: () => void showContext() },
+      {
+        text: 'Arquivos desta conversa',
+        onPress: () => router.push({ pathname: '/outputs', params: { conversationId: id } }),
+      },
       { text: 'Apagar conversa', style: 'destructive' as const, onPress: () => void remove() },
     ];
     if (Platform.OS === 'web') {

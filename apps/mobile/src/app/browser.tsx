@@ -122,6 +122,11 @@ export default function Browser() {
             />
             <Btn title="Enter" kind="ghost" onPress={() => void run('browserInput', { text: null, key: 'Enter' })} />
           </View>
+          <View style={styles.row}>
+            {KEYS.map(([key, label]) => (
+              <Btn key={key} title={label} kind="ghost" onPress={() => void run('browserInput', { text: null, key })} />
+            ))}
+          </View>
         </>
       ) : loaded ? (
         <Text style={{ color: t.textSoft }}>
@@ -131,6 +136,15 @@ export default function Browser() {
     </ScrollView>
   );
 }
+
+// Keys the computer's browser accepts (crates/browser press()).
+const KEYS: [string, string][] = [
+  ['Backspace', '⌫ Apagar'],
+  ['Tab', 'Tab'],
+  ['Escape', 'Esc'],
+  ['ArrowUp', '↑'],
+  ['ArrowDown', '↓'],
+];
 
 const styles = StyleSheet.create({
   body: { padding: 12, gap: 10, paddingBottom: 40 },

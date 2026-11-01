@@ -10,7 +10,7 @@ const MB = 1024 * 1024;
 const AUTO_LOAD = 4 * MB;
 
 /** Saves or shares the file from this phone (gallery, WhatsApp, Drive…). */
-async function share(uri: string, name: string) {
+export async function share(uri: string, name: string) {
   if (Platform.OS === 'web') {
     const a = document.createElement('a');
     a.href = uri;
@@ -23,7 +23,7 @@ async function share(uri: string, name: string) {
     // Images arrive as data: URIs; sharing needs a file.
     const { File, Paths } = await import('expo-file-system');
     const { fromBase64 } = await import('@buro/protocol');
-    const f = new File(Paths.cache, `${Date.now()}-${name.replace(/[^w.-]/g, '_') || 'imagem.png'}`);
+    const f = new File(Paths.cache, `${Date.now()}-${name.replace(/[^\w.-]/g, '_') || 'imagem.png'}`);
     f.create();
     f.write(fromBase64(uri.slice(uri.indexOf(',') + 1)));
     fileUri = f.uri;

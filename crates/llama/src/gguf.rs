@@ -66,6 +66,47 @@ pub fn info_from(meta: &serde_json::Map<String, serde_json::Value>) -> GgufInfo 
     }
 }
 
+/// Metadata from the first bytes of a GGUF (a ranged download of a remote
+/// file): the keys read before the bytes ran out. The architecture and
+/// sizes come first in every GGUF; the tokenizer, last, is cut.
+pub fn metadata_from_prefix(
+    bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, GgufError> {
+    let mut r = std::io::Cursor::new(bytes);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(GgufError::Invalid("não é um arquivo GGUF".into()));
+    }
+    let _version = u32_le(&mut r)?;
+    let _tensors = u64_le(&mut r)?;
+    let keys = u64_le(&mut r)?.min(MAX_KEYS);
+    let mut out = serde_json::Map::new();
+    for _ in 0..keys {
+        let entry = (|| -> Result<(String, Option<serde_json::Value>), GgufError> {
+            let key = read_string(&mut r)?;
+            let ty = u32_le(&mut r)?;
+            Ok((key, read_value(&mut r, ty)?))
+        })();
+        match entry {
+            Ok((key, Some(v))) => {
+                out.insert(key, v);
+            }
+            Ok((_, None)) => {}
+            Err(GgufError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
+        // A skipped array can seek past the end of the prefix.
+        if r.position() > bytes.len() as u64 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return Err(GgufError::Invalid("cabeçalho vazio".into()));
+    }
+    Ok(out)
+}
+
 fn read_metadata_from<R: BufRead + Seek>(
     r: &mut R,
 ) -> Result<serde_json::Map<String, serde_json::Value>, GgufError> {
@@ -243,6 +284,17 @@ pub(crate) mod tests {
             ("qwen3.attention.key_length", 128.into()),
             ("qwen3.attention.value_length", 128.into()),
         ])
+    }
+
+    #[test]
+    fn a_cut_header_still_gives_the_architecture() {
+        let full = qwen3_8b();
+        // Cut inside the tokenizer list (the last key).
+        let cut = &full[..full.len() - 6];
+        let meta = metadata_from_prefix(cut).unwrap();
+        assert_eq!(info_from(&meta).architecture, "qwen3");
+        assert_eq!(info_from(&meta).context_length, Some(40960));
+        assert!(metadata_from_prefix(b"PK\x03\x04 not a gguf").is_err());
     }
 
     #[test]

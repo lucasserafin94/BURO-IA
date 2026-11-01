@@ -2798,3 +2798,42 @@ svg.flip {
   width: 100%;
   font-weight: 600;
 }
+
+/* ------------------------------------------------------------ Hugging Face (Discover) */
+
+.hf {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hf-actions {
+  display: flex;
+  gap: 8px;
+}
+.hf-repo {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-elev, var(--bg-sunken));
+  color: var(--text);
+  cursor: pointer;
+}
+.hf-repo:hover {
+  border-color: var(--accent);
+}
+.hf-files {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.hf-file.fit-too_big {
+  opacity: 0.6;
+}
+.hf-file .model-name {
+  word-break: break-all;
+}

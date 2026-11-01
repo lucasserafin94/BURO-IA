@@ -488,6 +488,32 @@ export interface ChatEventEnvelope {
 
 export type FileKind = 'text' | 'code' | 'pdf' | 'image' | 'audio' | 'other';
 
+/** A Hugging Face repository with GGUF files (search result). */
+export interface HfRepo {
+  id: string;
+  downloads: number;
+  likes: number;
+}
+
+/** A GGUF file of a Hugging Face repository. */
+export interface HfFile {
+  path: string;
+  size: number;
+  sha256: string;
+  quantization: string;
+  /** Vision projector, installed together with a model file. */
+  mmproj: boolean;
+  fit: 'gpu' | 'ram' | 'too_big';
+}
+
+/** A model the person added to the personal catalog. */
+export interface CustomModelAdded {
+  modelId: string;
+  installRef: string;
+  name: string;
+  architecture: string;
+}
+
 export interface StagedAttachment {
   id: string;
   name: string;

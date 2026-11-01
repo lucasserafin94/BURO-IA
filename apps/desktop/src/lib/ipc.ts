@@ -5,6 +5,9 @@ import { Channel, invoke as tauriInvoke, type InvokeArgs } from '@tauri-apps/api
 import { listen } from '@tauri-apps/api/event';
 import type {
   AppInfo,
+  CustomModelAdded,
+  HfFile,
+  HfRepo,
   AppSettings,
   Capability,
   ChatEvent,
@@ -80,6 +83,14 @@ export const api = {
     invoke<DownloadState>('start_model_download', { modelRef, modelId }),
   cancelDownload: (id: string) => invoke<null>('cancel_download', { id }),
   listDownloads: () => invoke<DownloadState[]>('list_downloads'),
+  // the person's own models (Hugging Face / a .gguf on this computer)
+  hfSearch: (query: string) => invoke<HfRepo[]>('hf_search', { query }),
+  hfRepoFiles: (repo: string) => invoke<HfFile[]>('hf_repo_files', { repo }),
+  addHfModel: (repo: string, file: string, mmproj: string | null) =>
+    invoke<CustomModelAdded>('add_hf_model', { repo, file, mmproj }),
+  /** Opens the native file picker in the backend; null = cancelled. */
+  importLocalGguf: () => invoke<CustomModelAdded | null>('import_local_gguf'),
+  removeCustomModel: (modelId: string) => invoke<null>('remove_custom_model', { modelId }),
   clearFinishedDownloads: () => invoke<null>('clear_finished_downloads'),
   deleteModel: (runtime: RuntimeKind, name: string) => invoke<null>('delete_model', { runtime, name }),
   getLoadedModels: () => invoke<LoadedModel[]>('get_loaded_models'),

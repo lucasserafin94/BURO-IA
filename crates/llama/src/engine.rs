@@ -190,6 +190,68 @@ impl LlamaEngine {
         self.binary().is_some()
     }
 
+    /// Whether the installed build knows a GGUF architecture (`qwen3`,
+    /// `gemma4`, …): its name is in the llama library. `None` until the
+    /// engine is installed.
+    pub fn knows_architecture(&self, arch: &str) -> Option<bool> {
+        if arch.is_empty()
+            || !arch
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Some(false);
+        }
+        let bin = self.binary()?;
+        let dir = bin.parent()?;
+        let needle = format!("\0{arch}\0");
+        let libs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains("llama") && !n.ends_with(".gguf"))
+            })
+            .collect();
+        Some(libs.iter().any(|p| {
+            std::fs::read(p).is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        }))
+    }
+
+    /// Makes a GGUF already on disk an installed model: copied into the
+    /// model folder (the original is left alone) with its manifest.
+    pub fn adopt_local(&self, reference: &str, src: &Path) -> RuntimeResult<u64> {
+        let dir = self.model_dir(reference)?;
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        let _ = std::fs::remove_file(dir.join(MANIFEST));
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+            .ok_or_else(|| err("o arquivo não é .gguf"))?;
+        let dest = dir.join(name);
+        let size = std::fs::copy(src, &dest).map_err(err)?;
+        let manifest = Manifest {
+            reference: reference.to_string(),
+            file: name.to_string(),
+            mmproj: None,
+            size,
+            quantization: None,
+            family: None,
+        };
+        std::fs::write(
+            dir.join(MANIFEST),
+            serde_json::to_vec_pretty(&manifest).map_err(err)?,
+        )
+        .map_err(err)?;
+        if let Ok(mut c) = self.info.lock() {
+            c.remove(reference);
+        }
+        tracing::info!(%reference, size, "adopted a local GGUF");
+        Ok(size)
+    }
+
     /// The build installed (`win-cuda13`, `linux-vulkan`, …).
     pub fn installed_package(&self) -> Option<&'static Package> {
         let id = std::fs::read_to_string(self.runtime_dir().join(".package")).ok()?;
@@ -1056,6 +1118,27 @@ impl RuntimeAdapter for LlamaEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_local_gguf_is_adopted_as_an_installed_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Meu-Modelo-Q4_K_M.gguf");
+        std::fs::write(&src, crate::gguf::tests::qwen3_8b()).unwrap();
+        let reg = Arc::new(RwLock::new(ModelRegistry::from_document(
+            buro_model_registry::RegistryDocument::parse(buro_model_registry::BUNDLED_REGISTRY)
+                .unwrap(),
+        )));
+        let engine = LlamaEngine::new(dir.path().join("llama"), reg);
+        let r = "llamacpp:local-meu-modelo-q4-k-m/gguf";
+        let size = engine.adopt_local(r, &src).unwrap();
+        assert_eq!(size, std::fs::metadata(&src).unwrap().len());
+        assert!(engine.model_installed(r));
+        assert!(src.exists(), "the original stays where it was");
+        assert!(engine.adopt_local(r, &dir.path().join("x.bin")).is_err());
+        // Without the engine installed, the architecture can't be judged yet.
+        assert_eq!(engine.knows_architecture("qwen3"), None);
+        assert_eq!(engine.knows_architecture("../x"), Some(false));
+    }
 
     #[test]
     fn tool_templates() {

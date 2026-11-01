@@ -9,6 +9,7 @@ mod attachments;
 mod browser_panel;
 mod code_outputs;
 mod commands;
+mod custom_models;
 mod dialogs;
 mod error;
 mod image;
@@ -94,7 +95,8 @@ pub fn run() {
             if recovered > 0 {
                 tracing::warn!(recovered, "marked interrupted generations as cancelled");
             }
-            let registry = ModelRegistry::load(Some(paths.registry_cache.clone()))?;
+            let mut registry = ModelRegistry::load(Some(paths.registry_cache.clone()))?;
+            registry.set_custom(custom_models::load(&paths.data_dir));
             let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
             app.manage(AppState::new(paths, store, registry, installed_tx));
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
@@ -138,6 +140,11 @@ pub fn run() {
             attachments::remove_attachment,
             attachments::save_text_file,
             attachments::attach_pasted_text,
+            custom_models::hf_search,
+            custom_models::hf_repo_files,
+            custom_models::add_hf_model,
+            custom_models::import_local_gguf,
+            custom_models::remove_custom_model,
             memory::get_memory_status,
             memory::set_model_gpu_split,
             memory::resolve_memory_split,

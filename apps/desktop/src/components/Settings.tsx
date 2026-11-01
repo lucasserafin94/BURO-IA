@@ -11,6 +11,7 @@ import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
 import { SkillsSettings } from './SkillsSettings';
 import { TasksSettings } from './TasksSettings';
+import { HuggingFaceBrowser } from './HuggingFace';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
@@ -26,15 +27,15 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
 ];
 
 /** Discover categories: only what BURO runs (embeddings have no use yet, so no chip). */
-const CATEGORIES: { cap: Capability; label: string; runnable: boolean }[] = [
-  { cap: 'CHAT', label: 'Conversa', runnable: true },
-  { cap: 'REASONING', label: 'Raciocínio', runnable: true },
-  { cap: 'CODING', label: 'Código', runnable: true },
-  { cap: 'VISION', label: 'Visão', runnable: true },
-  { cap: 'IMAGE_GENERATION', label: 'Imagem', runnable: true },
-  { cap: 'SPEECH_TO_TEXT', label: 'Transcrição', runnable: true },
-  { cap: 'TEXT_TO_SPEECH', label: 'Voz', runnable: true },
-  { cap: 'VIDEO_GENERATION', label: 'Vídeo', runnable: true },
+const CATEGORIES: { cap: Capability; label: string }[] = [
+  { cap: 'CHAT', label: 'Conversa' },
+  { cap: 'REASONING', label: 'Raciocínio' },
+  { cap: 'CODING', label: 'Código' },
+  { cap: 'VISION', label: 'Visão' },
+  { cap: 'IMAGE_GENERATION', label: 'Imagem' },
+  { cap: 'SPEECH_TO_TEXT', label: 'Transcrição' },
+  { cap: 'TEXT_TO_SPEECH', label: 'Voz' },
+  { cap: 'VIDEO_GENERATION', label: 'Vídeo' },
 ];
 
 function useSettingsMutation() {
@@ -190,41 +191,60 @@ function InstalledList() {
 
 function Discover() {
   const [cap, setCap] = useState<Capability>('CHAT');
+  // "Hugging Face": any GGUF, outside BURO's catalog.
+  const [hf, setHf] = useState(false);
   const [advanced, setAdvanced] = useState(false);
-  const category = CATEGORIES.find((c) => c.cap === cap);
   const { data, isLoading, error } = useQuery({
     queryKey: qk.recommendations(cap),
     queryFn: () => api.getRecommendations(cap),
+    enabled: !hf,
   });
   const entries = data ? [...(data.top ? [data.top] : []), ...data.others] : [];
-  return (
-    <div>
-      <div className="chips" role="tablist">
-        {CATEGORIES.map((c) => (
-          <button
-            key={c.cap}
-            type="button"
-            role="tab"
-            aria-selected={c.cap === cap}
-            className={`chip${c.cap === cap ? ' active' : ''}`}
-            onClick={() => setCap(c.cap)}
-          >
-            {c.label}
-          </button>
-        ))}
+  const chips = (
+    <div className="chips" role="tablist">
+      {CATEGORIES.map((c) => (
+        <button
+          key={c.cap}
+          type="button"
+          role="tab"
+          aria-selected={!hf && c.cap === cap}
+          className={`chip${!hf && c.cap === cap ? ' active' : ''}`}
+          onClick={() => {
+            setHf(false);
+            setCap(c.cap);
+          }}
+        >
+          {c.label}
+        </button>
+      ))}
+      <button
+        type="button"
+        role="tab"
+        aria-selected={hf}
+        className={`chip${hf ? ' active' : ''}`}
+        onClick={() => setHf(true)}
+      >
+        Hugging Face
+      </button>
+      {!hf && (
         <label className="toggle-inline right">
           <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} />
           Detalhes técnicos
         </label>
-      </div>
-      {category && !category.runnable && (
-        <div className="notice-card">
-          <Icon name="info" size={15} />
-          {cap === 'VISION'
-            ? 'Modelos com visão podem ser instalados e usados para conversa, mas o envio de imagens ainda não está implementado.'
-            : `O BURO ainda não executa ${category.label.toLowerCase()} nesta versão. O catálogo mostra o que for compatível quando existir.`}
-        </div>
       )}
+    </div>
+  );
+  if (hf) {
+    return (
+      <div>
+        {chips}
+        <HuggingFaceBrowser />
+      </div>
+    );
+  }
+  return (
+    <div>
+      {chips}
       {data?.freeDisk !== null && data?.freeDisk !== undefined && (
         <div className="muted small">Espaço livre para modelos: {formatBytes(data.freeDisk, 0)}</div>
       )}

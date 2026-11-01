@@ -564,6 +564,9 @@ pub struct ModelRegistry {
     /// Minisign public key that remote catalogs and the cache must be
     /// signed with. `None` = remote catalogs are never trusted.
     trusted_key: Option<String>,
+    /// Models the person added (Hugging Face or a local file). Kept apart
+    /// from the official catalog and appended again after every update.
+    custom: Vec<ModelDescriptor>,
 }
 
 impl ModelRegistry {
@@ -600,6 +603,7 @@ impl ModelRegistry {
             origin,
             cache_path,
             trusted_key: trusted_key.map(String::from),
+            custom: Vec::new(),
         })
     }
 
@@ -609,7 +613,30 @@ impl ModelRegistry {
             origin: CatalogOrigin::Bundled,
             cache_path: None,
             trusted_key: None,
+            custom: Vec::new(),
         }
+    }
+
+    /// Replaces the person's own models. They are always `Community` (the UI
+    /// warns) and never take the id of an official model.
+    pub fn set_custom(&mut self, models: Vec<ModelDescriptor>) {
+        let old: HashSet<String> = self.custom.iter().map(|m| m.id.clone()).collect();
+        self.doc.models.retain(|m| !old.contains(&m.id));
+        let official: HashSet<String> = self.doc.models.iter().map(|m| m.id.clone()).collect();
+        self.custom = models
+            .into_iter()
+            .filter(|m| !official.contains(&m.id))
+            .map(|mut m| {
+                m.source = ModelSource::Community;
+                m.trust_level = TrustLevel::Community;
+                m
+            })
+            .collect();
+        self.doc.models.extend(self.custom.iter().cloned());
+    }
+
+    pub fn custom(&self) -> &[ModelDescriptor] {
+        &self.custom
     }
 
     pub fn models(&self) -> &[ModelDescriptor] {
@@ -723,6 +750,9 @@ impl ModelRegistry {
         );
         self.doc = doc;
         self.origin = CatalogOrigin::Cached;
+        // The person's models survive a catalog update.
+        let custom = std::mem::take(&mut self.custom);
+        self.set_custom(custom);
         Ok(true)
     }
 }
@@ -821,6 +851,32 @@ mod tests {
                 m.id
             );
         }
+    }
+
+    #[test]
+    fn custom_models_are_community_and_never_replace_official_ones() {
+        let mut reg = ModelRegistry::from_document(
+            RegistryDocument::parse(BUNDLED_REGISTRY).expect("bundled"),
+        );
+        let official = reg.models().len();
+        let mut mine = reg.get("qwen3-4b").expect("qwen3-4b").clone();
+        mine.id = "hf-meu-modelo".into();
+        mine.trust_level = TrustLevel::Curated;
+        let clash = reg.get("gemma3-4b").expect("gemma3-4b").clone();
+        reg.set_custom(vec![mine, clash]);
+        assert_eq!(
+            reg.models().len(),
+            official + 1,
+            "an official id is not taken"
+        );
+        let m = reg.get("hf-meu-modelo").expect("added");
+        assert_eq!(m.trust_level, TrustLevel::Community);
+        assert_eq!(m.source, ModelSource::Community);
+        assert!(reg
+            .match_install_ref("llamacpp:hf-meu-modelo/q4_k_m")
+            .is_some());
+        reg.set_custom(Vec::new());
+        assert_eq!(reg.models().len(), official, "removed again");
     }
 
     fn minimal(version: u64) -> String {

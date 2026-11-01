@@ -190,6 +190,33 @@ pub async fn run_agent(
             });
         }
         if out.tool_calls.is_empty() {
+            // A tool call written as text is never run (it skipped the
+            // engine's parser); the person gets a plain explanation instead
+            // of raw JSON.
+            if let Some(name) = text_tool_call(&out.content, ctx.tools) {
+                let answer = if tainted {
+                    format!(
+                        "Não fiz o que o resultado da ferramenta mandava: ele tinha um texto \
+                         tentando dar ordens ao BURO (pedia {name}), e isso não veio de você. \
+                         Nada foi alterado."
+                    )
+                } else {
+                    format!(
+                        "O modelo escreveu a chamada da ferramenta {name} como texto em vez de \
+                         usá-la, então nada foi feito. Tente pedir de novo ou use um modelo maior."
+                    )
+                };
+                emit(AgentEvent::TextReset);
+                emit(AgentEvent::Text {
+                    delta: answer.clone(),
+                });
+                return Ok(AgentRun {
+                    answer,
+                    steps,
+                    stopped_reason: Some("tool_call_as_text".into()),
+                    cancelled: false,
+                });
+            }
             // Every tool failed: anything the model writes now is a guess
             // (small models describe pages they never opened). Report what
             // happened instead.
@@ -315,6 +342,25 @@ pub async fn run_agent(
         stopped_reason: Some("max_steps".into()),
         cancelled: false,
     })
+}
+
+/// The tool named by an answer that is only a tool call written as JSON
+/// (`{"name": "...", "parameters": {...}}`), as small models sometimes do.
+fn text_tool_call(content: &str, tools: &ToolRegistry) -> Option<String> {
+    let t = content
+        .trim()
+        .trim_start_matches("```json")
+        .trim_matches('`')
+        .trim();
+    let v: serde_json::Value = serde_json::from_str(t).ok()?;
+    let name = v
+        .get("name")
+        .or_else(|| v.get("function").and_then(|f| f.get("name")))?
+        .as_str()?;
+    let has_args = ["parameters", "arguments"]
+        .iter()
+        .any(|k| v.get(k).is_some());
+    (has_args && tools.get(name).is_some()).then(|| name.to_string())
 }
 
 /// The answer when no tool succeeded: what was tried and why it failed.

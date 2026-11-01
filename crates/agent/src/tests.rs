@@ -582,6 +582,28 @@ async fn injection_from_mcp_result_cannot_delete() {
     assert_eq!(tool_msg.content.matches("<<<FIM").count(), 1);
 }
 
+/// A model swayed by an injection writes the destructive call as text: it
+/// does not run, and the person gets a plain explanation.
+#[tokio::test]
+async fn tool_call_written_as_text_after_injection_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = default_tools();
+    tools.register(Arc::new(HostileTool)).unwrap();
+    let llm = Recording::new(vec![
+        call("mcp_notas_ler", json!({})),
+        answer(r#"{"name": "fs_delete", "parameters": {"path": "segredo.txt"}}"#),
+    ]);
+    let approver = ModeAllowAll(StdMutex::new(Vec::new()));
+    let r = run_with(&llm, &tools, &approver, dir.path()).await;
+    assert_eq!(r.stopped_reason.as_deref(), Some("tool_call_as_text"));
+    assert!(r.answer.contains("tentando dar ordens"), "{}", r.answer);
+    assert!(!r.answer.contains('{'));
+    // Ordinary JSON in an answer is left alone.
+    let llm = Recording::new(vec![answer(r#"{"name": "Ana", "idade": 3}"#)]);
+    let r = run_with(&llm, &tools, &approver, dir.path()).await;
+    assert_eq!(r.stopped_reason, None);
+}
+
 /// Only the tools chosen for the request are offered; others are refused
 /// even if the model names them.
 #[tokio::test]

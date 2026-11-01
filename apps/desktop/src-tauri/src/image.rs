@@ -360,7 +360,13 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
     };
     let loaded = crate::commands::models::loaded_text_models(state).await;
     let used: u64 = loaded.iter().map(|m| m.size_vram).sum();
-    if used == 0 || used + needed <= total / 100 * 95 {
+    // A small chat model can stay. Anything bigger leaves the card: the
+    // driver does not give one program all the memory reported free, and
+    // with Gemma 12B (9 GB) loaded the image model spilled 1.7 GB into
+    // shared memory and ran ~25× slower (7 min stuck at step 1 of 8). The
+    // chat model is reloaded in the background right after.
+    let small = used + needed <= total / 100 * 60;
+    if used == 0 || small {
         return Vec::new();
     }
     let mut freed = Vec::new();

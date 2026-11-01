@@ -302,6 +302,28 @@ const REASONING: &[&str] = &[
     "equacao",
     "equation",
     "logica",
+    // Puzzles and word problems: a model that reasons step by step gets
+    // them right far more often ("quem é o segundo mais novo?" got "Carla").
+    "mais velho",
+    "mais velha",
+    "mais novo",
+    "mais nova",
+    "mais alto",
+    "mais baixo",
+    "a que horas",
+    "quanto tempo leva",
+    "km/h",
+    "receita liquida",
+    "lucro",
+    "prejuizo",
+    "juros",
+    "porcentagem",
+    "charada",
+    "enigma",
+    "problema de",
+    "quantos dias faltam",
+    "riddle",
+    "puzzle",
 ];
 
 /// Classifies the primary intent of a message.
@@ -704,6 +726,67 @@ pub fn arithmetic(message: &str) -> Option<(String, f64)> {
     Some((shown.trim().to_string(), v))
 }
 
+/// Value of an arithmetic expression as written in an answer: "(3847 × 29)
+/// − 617", "111.463 − 617" (Brazilian thousands), "1.234,56 + 1". `None`
+/// when it is not plain arithmetic.
+pub fn evaluate(expr: &str) -> Option<f64> {
+    let mut s = String::new();
+    for ch in expr.chars() {
+        match ch {
+            '×' => s.push('*'),
+            '÷' => s.push('/'),
+            '−' | '–' => s.push('-'),
+            c if c.is_whitespace() => {}
+            c => s.push(c),
+        }
+    }
+    // "3 x 4" (x between numbers) is a multiplication.
+    let s = s.replace(['x', 'X'], "*");
+    // Each number in Brazilian or plain notation, to plain.
+    let mut plain = String::new();
+    let mut num = String::new();
+    let flush = |num: &mut String, out: &mut String| {
+        if num.is_empty() {
+            return;
+        }
+        let n = if num.contains(',') {
+            num.replace('.', "").replace(',', ".")
+        } else if num.matches('.').count() > 1
+            || (num.len() > 4
+                && num.rsplit('.').next().is_some_and(|d| d.len() == 3)
+                && num.contains('.'))
+        {
+            num.replace('.', "")
+        } else {
+            num.clone()
+        };
+        out.push_str(&n);
+        num.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_digit() || c == '.' || c == ',' {
+            num.push(c);
+        } else {
+            flush(&mut num, &mut plain);
+            plain.push(c);
+        }
+    }
+    flush(&mut num, &mut plain);
+    if plain.is_empty()
+        || !plain.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | '.')
+        })
+    {
+        return None;
+    }
+    let mut p = Calc {
+        s: plain.as_bytes(),
+        i: 0,
+    };
+    let v = p.expr()?;
+    (p.i == p.s.len() && v.is_finite()).then_some(v)
+}
+
 /// Recursive-descent calculator: + - * / ^ and parentheses. Numbers use
 /// "," or "." as the decimal separator (one of them, not grouping).
 struct Calc<'a> {
@@ -816,6 +899,28 @@ mod tests {
 
     fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
         caps.iter().copied().collect()
+    }
+
+    #[test]
+    fn puzzles_and_word_problems_go_to_a_reasoning_model() {
+        for m in [
+            "Ana é mais velha que Bruno. Quem é o segundo mais novo?",
+            "Um trem sai às 14h40 a 72 km/h. A que horas chega?",
+            "Qual foi a receita líquida da loja?",
+        ] {
+            assert_eq!(classify(m, &[]), Intent::Reasoning, "{m}");
+        }
+    }
+
+    #[test]
+    fn answers_are_evaluated_as_written() {
+        assert_eq!(evaluate("(3847 × 29) − 617"), Some(110_946.0));
+        assert_eq!(evaluate("111.463 - 617"), Some(110_846.0));
+        assert_eq!(evaluate("1.234,5 + 0,5"), Some(1235.0));
+        assert_eq!(evaluate("3 x 4"), Some(12.0));
+        assert_eq!(evaluate("3,5"), Some(3.5));
+        assert_eq!(evaluate("252 km"), None);
+        assert_eq!(evaluate(""), None);
     }
 
     #[test]

@@ -34,6 +34,160 @@ pub fn split_parts(text: &str, max_chars: usize) -> Vec<String> {
     parts
 }
 
+/// Whether a request is about a whole document ("resuma", "principais
+/// pontos") rather than one fact in it.
+pub fn wants_whole(request: &str) -> bool {
+    let t = buro_capability_router::normalize(request);
+    [
+        "resum",
+        "sintetiz",
+        "principais",
+        "pontos importantes",
+        "do que se trata",
+        "sobre o que",
+        "analise o",
+        "analise esse",
+        "analise este",
+        "visao geral",
+        "topicos",
+        "explique o documento",
+        "o que diz o documento",
+        "revise",
+        "traduza",
+        "corrija",
+        "summar",
+        "overview",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// Words that say little about what is being looked for.
+const STOP: &[&str] = &[
+    "qual",
+    "quais",
+    "quem",
+    "como",
+    "onde",
+    "quando",
+    "quanto",
+    "quantos",
+    "porque",
+    "para",
+    "pelo",
+    "pela",
+    "com",
+    "sem",
+    "uma",
+    "umas",
+    "uns",
+    "das",
+    "dos",
+    "nas",
+    "nos",
+    "que",
+    "esse",
+    "essa",
+    "este",
+    "esta",
+    "isso",
+    "isto",
+    "documento",
+    "arquivo",
+    "anexado",
+    "anexo",
+    "texto",
+    "sobre",
+    "foi",
+    "era",
+    "ser",
+    "sao",
+    "tem",
+    "ter",
+    "mais",
+    "muito",
+    "the",
+    "and",
+    "what",
+    "which",
+    "who",
+    "does",
+    "from",
+    "with",
+];
+
+/// Passages of a long `text` most related to `question`, in document order,
+/// within `max_chars`. Rare question words weigh more (a name, a code)
+/// than common ones; the opening passage is kept for context.
+pub fn relevant_excerpts(text: &str, question: &str, max_chars: usize) -> String {
+    let parts = split_parts(text, 900);
+    if parts.len() <= 1 || text.len() <= max_chars {
+        return text.chars().take(max_chars).collect();
+    }
+    let norm = |s: &str| buro_capability_router::normalize(s);
+    let words: Vec<String> = norm(question)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3 && !STOP.contains(w))
+        .map(String::from)
+        .collect();
+    let lowered: Vec<String> = parts.iter().map(|p| norm(p)).collect();
+    // A word found in few parts tells more than one found everywhere.
+    let weight: Vec<f64> = words
+        .iter()
+        .map(|w| {
+            let df = lowered.iter().filter(|p| p.contains(w.as_str())).count();
+            if df == 0 {
+                0.0
+            } else {
+                (parts.len() as f64 / df as f64).ln() + 0.1
+            }
+        })
+        .collect();
+    let mut scored: Vec<(usize, f64)> = lowered
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let s: f64 = words
+                .iter()
+                .zip(&weight)
+                .filter(|(w, _)| p.contains(w.as_str()))
+                .map(|(_, wt)| *wt)
+                .sum();
+            (i, s)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut keep = vec![0usize];
+    let mut used = parts[0].len();
+    for (i, s) in scored {
+        if s <= 0.0 || keep.contains(&i) {
+            continue;
+        }
+        // The passage and its neighbours: a fact can cross a boundary.
+        for j in [i.saturating_sub(1), i, i + 1] {
+            if j < parts.len() && !keep.contains(&j) && used + parts[j].len() + 20 <= max_chars {
+                keep.push(j);
+                used += parts[j].len() + 20;
+            }
+        }
+        if used + 900 > max_chars {
+            break;
+        }
+    }
+    keep.sort_unstable();
+    let mut out = String::new();
+    let mut last: Option<usize> = None;
+    for i in keep {
+        if last.is_some_and(|l| l + 1 != i) {
+            out.push_str("\n[…]\n");
+        }
+        out.push_str(&parts[i]);
+        out.push(' ');
+        last = Some(i);
+    }
+    out
+}
+
 /// Returns `text` if it fits in `max_tokens`; otherwise notes made from it
 /// that fit. `goal` is the user's request, so the notes keep what matters.
 #[allow(clippy::too_many_arguments)]
@@ -145,6 +299,37 @@ async fn condense_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fact_deep_in_a_long_document_is_found() {
+        let mut doc = String::new();
+        for i in 1..=1400 {
+            doc.push_str(&format!(
+                "Parágrafo {i}: operações rotineiras do armazém, estoques e entregas do mês. "
+            ));
+            if i == 911 {
+                doc.push_str("O fornecedor vencedor da licitação foi a empresa Pinheiro & Rocha Ltda, com R$ 482.350,00. ");
+            }
+        }
+        let got = relevant_excerpts(
+            &doc,
+            "Qual empresa venceu a licitação e por qual valor?",
+            12_000,
+        );
+        assert!(got.len() <= 12_500, "{}", got.len());
+        assert!(got.contains("Pinheiro & Rocha"));
+        assert!(got.starts_with("Parágrafo 1:"), "the opening stays");
+        assert!(got.contains("[…]"));
+        // A short text is returned whole.
+        assert_eq!(relevant_excerpts("curto", "x", 100), "curto");
+    }
+
+    #[test]
+    fn whole_document_requests() {
+        assert!(wants_whole("Resuma este documento em 5 tópicos"));
+        assert!(wants_whole("quais os principais pontos?"));
+        assert!(!wants_whole("Qual empresa venceu a licitação?"));
+    }
 
     #[test]
     fn parts_respect_size_and_keep_every_word() {

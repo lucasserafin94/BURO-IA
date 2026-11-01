@@ -19,6 +19,8 @@ use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 const MAX_INPUT_CHARS: usize = 100_000;
+/// Most text read from one attached document (then searched or condensed).
+const MAX_DOCUMENT_CHARS: usize = 20_000_000;
 /// A stuck model ("banana banana banana…") is stopped once this much of the
 /// end of its answer is one snippet repeated.
 const LOOP_TAIL_CHARS: usize = 1500;
@@ -187,7 +189,10 @@ pub fn system_prompt_for(internet: bool, message: &str) -> String {
         "Você é o BURO, um assistente de IA que roda no computador do usuário.\n\
          Regras:\n\
          - Responda à mensagem do usuário no idioma dele, de forma clara e direta. Use Markdown. Escreva código só quando pedirem código.\n\
-         - Não invente. Se não souber ou não tiver certeza, diga isso.\n\
+         - Não invente. Se não souber ou não tiver certeza, diga isso. Um livro, filme, pessoa, empresa, lei ou \
+         citação que você não reconhece com certeza pode não existir: diga que não conhece, sem criar enredo, \
+         datas ou detalhes.\n\
+         - Em contas, mostre uma operação por linha (ex.: 3847 × 29 = 111563) e confira cada uma.\n\
          - Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
          Data de hoje: {}.",
         today_text(chrono::Local::now())
@@ -1407,10 +1412,37 @@ pub async fn orchestrate(
                 K::Text | K::Code | K::Pdf => {
                     status(format!("Lendo {}", f.name));
                     let lang = crate::attachments::classify(&f.path).1.unwrap_or("");
-                    match crate::attachments::extract_text(f, per_doc_chars).await {
+                    // The whole text: a document longer than the window used to
+                    // be cut, and a fact past the cut was "not in the file".
+                    match crate::attachments::extract_text(f, MAX_DOCUMENT_CHARS).await {
+                        Ok(t) if t.chars().count() <= per_doc_chars => file_context.push_str(
+                            &format!("\n\n[Arquivo anexado: {}]\n```{lang}\n{t}\n```", f.name),
+                        ),
+                        Ok(t) if crate::longtext::wants_whole(&text) => {
+                            status(format!("Lendo {} inteiro, em partes", f.name));
+                            let notes = crate::longtext::fit(
+                                state,
+                                &settings,
+                                &chosen,
+                                &t,
+                                (per_doc_chars as f64 / 3.5) as u32,
+                                &text.chars().take(400).collect::<String>(),
+                                &status,
+                                &token,
+                            )
+                            .await;
+                            file_context.push_str(&format!(
+                                "\n\n[Arquivo anexado: {} — longo demais para ler de uma vez; abaixo, notas \
+                                 fiéis feitas dele parte por parte]\n{notes}",
+                                f.name
+                            ));
+                        }
                         Ok(t) => file_context.push_str(&format!(
-                            "\n\n[Arquivo anexado: {}]\n```{lang}\n{t}\n```",
-                            f.name
+                            "\n\n[Arquivo anexado: {} — longo; abaixo, os trechos mais ligados ao pedido, na \
+                             ordem do documento ([…] marca o que foi pulado). Responda com base neles e diga \
+                             se a informação não estiver aqui.]\n```{lang}\n{}\n```",
+                            f.name,
+                            crate::longtext::relevant_excerpts(&t, &text, per_doc_chars)
                         )),
                         Err(e) => file_context.push_str(&format!("\n\n[Arquivo {}: {e}]", f.name)),
                     }
@@ -1712,6 +1744,32 @@ pub async fn orchestrate(
                 )?;
                 send(ChatEvent::Notice { message: m });
             }
+            // Small models get long multiplications wrong ("(3847 × 29) − 617
+            // = 111.463 − 617"); the computer checks every step "a = b".
+            let wrong = wrong_sums(&strip_thinking(&out.content));
+            if !out.cancelled && !wrong.is_empty() {
+                let lines: Vec<String> = wrong
+                    .iter()
+                    .map(|w| {
+                        format!(
+                            "- {} = **{}** (a resposta diz {})",
+                            w.expr, w.right, w.claimed
+                        )
+                    })
+                    .collect();
+                let m = state.store()?.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    &format!(
+                        "Conferi as contas desta resposta e {} errada:\n{}\nO que depende dela também pode \
+                         estar errado.",
+                        if wrong.len() == 1 { "uma está" } else { "algumas estão" },
+                        lines.join("\n")
+                    ),
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+            }
         }
         Err(e) => {
             tracing::error!(error = %e, model = %chosen.model.name, "generation failed");
@@ -1735,6 +1793,96 @@ pub async fn orchestrate(
         }
     }
     Ok(())
+}
+
+/// A step of an answer whose arithmetic does not hold.
+#[derive(Debug, PartialEq)]
+pub struct WrongSum {
+    pub expr: String,
+    pub claimed: String,
+    pub right: String,
+}
+
+/// 111563 → "111.563", 3.5 → "3,50" (thousands grouped, for notices).
+fn format_grouped(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        let n = v.round() as i64;
+        let digits = n.unsigned_abs().to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                out.push('.');
+            }
+            out.push(c);
+        }
+        if n < 0 {
+            format!("-{out}")
+        } else {
+            out
+        }
+    } else {
+        format!("{v:.2}").replace('.', ",")
+    }
+}
+
+/// Characters an arithmetic expression in an answer is made of.
+fn is_expr_char(c: char) -> bool {
+    c.is_ascii_digit()
+        || matches!(
+            c,
+            ' ' | '.' | ',' | '+' | '-' | '*' | '/' | '(' | ')' | '×' | '÷' | '−' | 'x'
+        )
+}
+
+/// Every step "left = right" of an answer where both sides are arithmetic
+/// and do not agree ("(3847 × 29) − 617 = 111.463 − 617").
+pub fn wrong_sums(text: &str) -> Vec<WrongSum> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('=').collect();
+        for pair in parts.windows(2) {
+            // The expression right before "=" and right after it.
+            let left: String = pair[0]
+                .chars()
+                .rev()
+                .take_while(|c| is_expr_char(*c))
+                .collect();
+            let left: String = left.chars().rev().collect();
+            let right: String = pair[1].chars().take_while(|c| is_expr_char(*c)).collect();
+            let (left, right) = (left.trim().trim_start_matches(')'), right.trim());
+            if !left
+                .chars()
+                .any(|c| matches!(c, '+' | '-' | '*' | '/' | '×' | '÷' | '−' | 'x'))
+            {
+                continue;
+            }
+            // "x" inside words ("max 3") is not a multiplication.
+            if left.starts_with('x') || right.is_empty() {
+                continue;
+            }
+            let (Some(want), Some(got)) = (
+                buro_capability_router::evaluate(left),
+                buro_capability_router::evaluate(right),
+            ) else {
+                continue;
+            };
+            // A whole result must match exactly; a fraction may be rounded
+            // ("10 ÷ 3 = 3,33").
+            let tolerance = if want.fract().abs() < 1e-9 {
+                0.01
+            } else {
+                (want.abs() * 0.005).max(0.01)
+            };
+            if (want - got).abs() > tolerance {
+                out.push(WrongSum {
+                    expr: left.to_string(),
+                    claimed: right.to_string(),
+                    right: format_grouped(want),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// First-person claims of having acted on the computer ("instalei",
@@ -1896,6 +2044,21 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn wrong_arithmetic_in_an_answer_is_found() {
+        // The real answer of the test: 3847 × 29 is 111563, not 111463.
+        let w = wrong_sums("(3847 * 29) - 617 = 111463 - 617 = 110846");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].right, "110.946");
+        assert_eq!(wrong_sums("3847 × 29 = 111.463")[0].right, "111.563");
+        // Right steps, rounding, prose and dates are left alone.
+        assert!(wrong_sums("3847 × 29 = 111.563 e 111.563 − 617 = 110.946").is_empty());
+        assert!(wrong_sums("10 ÷ 3 = 3,33").is_empty());
+        assert!(wrong_sums("Tempo = 252 km / 72 km/h = 3,5 horas").is_empty());
+        assert!(wrong_sums("x = 5 e max = 3").is_empty());
+        assert!(wrong_sums("em 2024-10-01 = dia útil").is_empty());
+    }
 
     #[test]
     fn stops_an_answer_stuck_in_a_loop_only() {

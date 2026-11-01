@@ -377,6 +377,22 @@ export type MessageMeta =
   | { type: 'browser'; url: string }
   | { type: 'task'; taskId: string }
   | { type: 'attachments'; items: StagedAttachment[] }
+  /** The "Contexto compactado" line; `summary` is shown by "Ver resumo". */
+  | {
+      type: 'compaction';
+      status: 'running' | 'active' | 'superseded' | 'undone' | 'failed';
+      progress?: string;
+      compactionId?: string;
+      member?: string;
+      model?: string | null;
+      messageCount?: number;
+      tokensBefore?: number;
+      tokensAfter?: number;
+      automatic?: boolean;
+      summary?: string;
+    }
+  /** A chat command ("compacte a conversa"); not part of what the model reads. */
+  | { type: 'contextCommand' }
   | {
       type: 'memorySplit';
       pendingId: string;
@@ -423,6 +439,55 @@ export interface ContextUsage {
   messagesTotal: number;
   lastMeasuredPromptTokens: number | null;
   estimated: boolean;
+  /** Which model of the conversation (`main` today; one per model of a team later). */
+  member: string;
+  /** Tokens of the summary that stands in for the compacted messages. */
+  summaryTokens: number;
+  compaction: Compaction | null;
+  /** The prompt without compaction (instructions + every message). */
+  uncompactedTokens: number;
+  /** Automatic compaction starts above this many prompt tokens. */
+  autoCompactAt: number;
+  /** A compaction was undone: automatic waits for a manual one. */
+  autoPaused: boolean;
+  /** There are old messages "Compactar agora" can summarize. */
+  canCompact: boolean;
+}
+
+/** Old messages of a conversation summarized for one model's prompt. The messages stay. */
+export interface Compaction {
+  id: string;
+  conversationId: string;
+  member: string;
+  model: string | null;
+  throughMessageId: string;
+  messageCount: number;
+  summary: string;
+  tokensBefore: number;
+  tokensAfter: number;
+  automatic: boolean;
+  noticeMessageId: string | null;
+  createdAt: string;
+  undoneAt: string | null;
+}
+
+/** Context of every model of a conversation (one today). */
+export interface ConversationContext {
+  members: ContextUsage[];
+}
+
+/** "Compactar agora" from the phone: runs in the background on the computer. */
+export interface CompactStart {
+  started: boolean;
+  /** Why it did not start. */
+  message: string | null;
+}
+
+export interface CompactResult {
+  compacted: boolean;
+  /** Why nothing was compacted. */
+  message: string | null;
+  compaction: Compaction | null;
 }
 
 export interface OutputView {

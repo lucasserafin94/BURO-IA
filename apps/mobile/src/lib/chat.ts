@@ -217,9 +217,21 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
       const progress = { ...s.progress };
       delete progress[m.id];
       // A notice (reminder created, missing model…) also answers the
-      // phone's pending text, if any.
-      const outgoing = m.role === 'notice' ? s.outgoing.slice(1) : s.outgoing;
-      return { state: { ...s, busy: false, progress, outgoing, messages: upsert(s.messages, m) }, gap };
+      // phone's pending text, if any. A compaction line does only when it
+      // finishes a "compacte a conversa": while it runs, when it was
+      // automatic (the answer comes after it) or when an older line is
+      // updated (undone, replaced), the turn goes on.
+      const prev = s.messages.find((x) => x.id === m.id);
+      const compaction = compactionMeta(m.meta);
+      const answers =
+        m.role === 'notice' &&
+        (!compaction ||
+          (compaction.status !== 'running' &&
+            !compaction.automatic &&
+            (!prev || compactionMeta(prev.meta)?.status === 'running')));
+      const outgoing = answers ? s.outgoing.slice(1) : s.outgoing;
+      const busy = m.role === 'notice' && !answers ? s.busy : false;
+      return { state: { ...s, busy, progress, outgoing, messages: upsert(s.messages, m) }, gap };
     }
     case 'TurnFailed': {
       const messages = env.payload.message ? upsert(s.messages, env.payload.message) : s.messages;
@@ -228,6 +240,11 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
     default:
       return { state: s, gap: false };
   }
+}
+
+function compactionMeta(meta: unknown): { status?: string; automatic?: boolean } | null {
+  const m = meta as { type?: string; status?: string; automatic?: boolean } | null | undefined;
+  return m?.type === 'compaction' ? m : null;
 }
 
 /** The model's reasoning (`<think>…</think>`), shown folded like on the computer. */

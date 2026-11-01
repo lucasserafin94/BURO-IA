@@ -9,6 +9,7 @@ mod attachments;
 mod browser_panel;
 mod code_outputs;
 mod commands;
+mod compaction;
 mod custom_models;
 mod dialogs;
 mod error;
@@ -131,6 +132,9 @@ pub fn run() {
             commands::chat::send_message,
             commands::chat::stop_generation,
             commands::chat::get_context_usage,
+            compaction::get_conversation_context,
+            compaction::compact_context,
+            compaction::undo_compaction,
             commands::outputs::list_outputs,
             commands::outputs::open_output,
             commands::outputs::reveal_output,

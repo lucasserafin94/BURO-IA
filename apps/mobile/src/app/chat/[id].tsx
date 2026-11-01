@@ -24,12 +24,14 @@ import { Composer } from '../../components/Composer';
 import { ModelPicker } from '../../components/ModelPicker';
 import { ErrorBanner, QuickSettings, Suggestions, Thinking, Working } from '../../components/ChatExtras';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
-import type { AppSettings, ContextUsage } from '@buro/shared-types';
+import type { AppSettings, CompactStart, ContextUsage } from '@buro/shared-types';
+import { contextReport } from '../../lib/labels';
 import {
   AnswerActions,
   AppActionCard,
   AudioAnswer,
   AnswerFiles,
+  CompactionLine,
   Details,
   FixAction,
   MemorySplitCard,
@@ -70,31 +72,22 @@ export default function Chat() {
   const showContext = async () => {
     try {
       const u = await call<ContextUsage>('getContextUsage', { conversationId: id });
-      const used = u.systemTokens + u.messageTokens;
-      const n = (v: number) => v.toLocaleString('pt-BR');
-      const pct = (v: number) => `${Math.round((100 * v) / Math.max(1, u.contextWindow))}%`;
-      Alert.alert(
-        'Uso do contexto',
-        [
-          `${u.modelName ?? u.model ?? 'Modelo'}${u.runtime ? ` · ${u.runtime}` : ''}`,
-          `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}`,
-          '',
-          `Instruções e memória: ${n(u.systemTokens)} (${pct(u.systemTokens)})`,
-          `Mensagens: ${n(u.messageTokens)} (${pct(u.messageTokens)})`,
-          `Reservado para a resposta: ${n(u.reservedTokens)}`,
-          `Livre: ${n(u.freeTokens)}`,
-          '',
-          `${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na memória do modelo.`,
-          u.modelMaxContext && u.modelMaxContext > u.contextWindow
-            ? `O modelo aceita até ${n(u.modelMaxContext)} tokens: aumente em Ajustes.`
-            : null,
-        ]
-          .filter((l) => l !== null)
-          .join('\n'),
-      );
+      if (Platform.OS === 'web') {
+        globalThis.alert?.(contextReport(u));
+        if (u.canCompact && globalThis.confirm?.('Compactar agora?')) void compactNow();
+        return;
+      }
+      Alert.alert('Uso do contexto', contextReport(u), [
+        ...(u.canCompact ? [{ text: 'Compactar agora', onPress: () => void compactNow() }] : []),
+        { text: 'Fechar', style: 'cancel' as const },
+      ]);
     } catch (e) {
       Alert.alert('Contexto', e instanceof Error ? e.message : String(e));
     }
+  };
+  const compactNow = async () => {
+    const r = await action.run<CompactStart>('compactContext', { conversationId: id }, '');
+    if (r && !r.started && r.message) Alert.alert('Compactar contexto', r.message);
   };
   const exportChat = async (format: 'markdown' | 'html' | 'json') => {
     const r = await action.run<{ title: string; text: string }>('exportConversation', { id, format }, '');
@@ -252,6 +245,7 @@ export default function Chat() {
             {meta ? <MemorySplitCard meta={meta} /> : null}
             {meta ? <FixAction meta={meta} conversationId={id} /> : null}
             {meta && m.role === 'notice' ? <NoticeLinks meta={meta} /> : null}
+            {meta && m.role === 'notice' ? <CompactionLine meta={meta} conversationId={id} /> : null}
             {meta ? <AppActionCard meta={meta} /> : null}
             {meta ? <AudioAnswer meta={meta} createdAt={m.createdAt} /> : null}
             {meta ? <Sources meta={meta} /> : null}

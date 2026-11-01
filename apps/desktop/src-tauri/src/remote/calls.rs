@@ -316,6 +316,20 @@ pub async fn call(
         }
         M::GetLoadedModels => to_value(models::get_loaded_models(s()).await),
         M::UnloadModel => to_value(models::unload_model(s(), arg(args, "name")?).await),
+        M::CompactContext => to_value(
+            crate::compaction::start_in_background(
+                app.clone(),
+                arg(args, "conversationId")?,
+                arg(args, "model")?,
+            )
+            .await,
+        ),
+        M::UndoCompaction => to_value(crate::compaction::undo(
+            app,
+            &s(),
+            &arg::<String>(args, "conversationId")?,
+            &arg::<String>(args, "compactionId")?,
+        )),
         M::RenameConversation => to_value(conv::rename_conversation(
             s(),
             arg(args, "id")?,

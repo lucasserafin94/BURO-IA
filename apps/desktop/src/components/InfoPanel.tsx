@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ContextUsage, LoadedSplit, MemoryMode, MemoryStatus } from '@buro/shared-types';
+import type { CompactResult, ContextUsage, LoadedSplit, MemoryMode, MemoryStatus } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { formatBytes, formatMemory } from '../lib/format';
@@ -59,6 +59,7 @@ export function contextSegments(u: ContextUsage) {
   });
   return [
     seg('messages', 'Mensagens', u.messageTokens),
+    ...(u.summaryTokens > 0 ? [seg('summary', 'Resumo das mensagens antigas', u.summaryTokens)] : []),
     seg('system', 'Instruções do sistema', u.systemTokens),
     seg('reserved', 'Reservado para a resposta', u.reservedTokens),
     seg('free', 'Espaço livre', u.freeTokens),
@@ -125,40 +126,69 @@ function Environment() {
   );
 }
 
-function Context() {
-  const activeId = useUi((s) => s.activeConversationId);
-  const modelOverride = useUi((s) => s.modelOverride);
-  const openSettings = useUi((s) => s.openSettings);
-  const streaming = useChat((s) => (activeId ? !!s.streams[activeId]?.assistantId : false));
-  const { data: u, error } = useQuery({
-    queryKey: qk.context(activeId ?? '', modelOverride),
-    queryFn: () => api.getContextUsage(activeId, modelOverride),
-    refetchInterval: streaming ? 3000 : false,
+/** Share of the window, as "42%". */
+const pctOf = (tokens: number, total: number) => `${Math.round((tokens / Math.max(total, 1)) * 100)}%`;
+
+/** What is compacted, before and after, and the summary/undo controls. */
+function Compacted({ u, conversationId }: { u: ContextUsage; conversationId: string }) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const c = u.compaction;
+  const undo = useMutation({
+    mutationFn: (id: string) => api.undoCompaction(conversationId, id),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ['context'] });
+      void qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+    },
   });
-  if (error)
-    return (
-      <Section title="Contexto">
-        <div className="error-text">{errorMessage(error)}</div>
-      </Section>
-    );
-  if (!u)
-    return (
-      <Section title="Contexto">
-        <div className="muted small">Calculando…</div>
-      </Section>
-    );
-  const used = u.systemTokens + u.messageTokens;
+  if (!c) return null;
+  const now = u.systemTokens + u.summaryTokens + u.messageTokens;
+  return (
+    <div className="ip-compact">
+      <div>
+        <strong>{c.messageCount} mensagens antigas compactadas</strong>
+        {c.automatic ? ' (automático)' : ''}: ≈{fmtTokens(c.tokensBefore)} → ≈{fmtTokens(c.tokensAfter)} tokens.
+      </div>
+      <div>
+        Uso sem compactar: {fmtTokens(u.uncompactedTokens)} ({pctOf(u.uncompactedTokens, u.contextWindow)}) · agora:{' '}
+        {fmtTokens(now)} ({pctOf(now, u.contextWindow)}).
+      </div>
+      <div className="ip-compact-actions">
+        <button type="button" className="ip-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+          {open ? 'Esconder resumo' : 'Ver resumo'}
+        </button>
+        <button type="button" className="ip-link" disabled={undo.isPending} onClick={() => undo.mutate(c.id)}>
+          {undo.isPending ? 'Desfazendo…' : 'Desfazer'}
+        </button>
+      </div>
+      {undo.error && <div className="error-text">{errorMessage(undo.error)}</div>}
+      {open && <pre className="ip-summary">{c.summary}</pre>}
+    </div>
+  );
+}
+
+/** One model of the conversation: usage bar, compaction and "Compactar agora". */
+function ContextMember({
+  u,
+  conversationId,
+  titled,
+  busy,
+  result,
+  onCompact,
+}: {
+  u: ContextUsage;
+  conversationId: string | null;
+  titled: boolean;
+  busy: boolean;
+  result: CompactResult | undefined;
+  onCompact: () => void;
+}) {
+  const used = u.systemTokens + u.summaryTokens + u.messageTokens;
   const pct = Math.min(100, Math.round((used / Math.max(u.contextWindow, 1)) * 100));
   const segs = contextSegments(u);
   return (
-    <Section
-      title="Contexto"
-      right={
-        <button type="button" className="ip-link" onClick={() => openSettings('advanced')}>
-          Ajustar
-        </button>
-      }
-    >
+    <div className="ip-member">
+      {titled && <div className="ip-member-name">{u.modelName ?? u.model ?? 'Modelo'}</div>}
       <div className="ip-ctx-top">
         <strong>{pct}% usado</strong>
         <span>
@@ -180,19 +210,120 @@ function Context() {
           </li>
         ))}
       </ul>
+      {conversationId && <Compacted u={u} conversationId={conversationId} />}
+      {conversationId && (
+        <div className="ip-compact-row">
+          <button
+            type="button"
+            className="ghost-btn small"
+            disabled={busy || !u.canCompact}
+            title={
+              u.canCompact
+                ? 'Resume as mensagens antigas com o modelo da conversa; as recentes ficam inteiras'
+                : 'Ainda não há mensagens antigas: as recentes ficam sempre inteiras'
+            }
+            onClick={onCompact}
+          >
+            <Icon name="bolt" size={13} /> {busy ? 'Compactando…' : 'Compactar agora'}
+          </button>
+        </div>
+      )}
+      {result && !result.compacted && result.message && <div className="ip-notes">{result.message}</div>}
       <div className="ip-notes">
         {u.messagesTotal > 0 && (
           <div>
-            {u.messagesIncluded} de {u.messagesTotal} mensagens cabem na janela
-            {u.messagesIncluded < u.messagesTotal ? ' — as mais antigas ficam de fora' : ''}.
+            {u.compaction
+              ? `${u.messagesIncluded} mensagens recentes inteiras + o resumo de ${u.compaction.messageCount} antigas.`
+              : `${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na janela${
+                  u.messagesIncluded < u.messagesTotal ? ' — as mais antigas ficam de fora' : ''
+                }.`}
           </div>
         )}
+        <div>
+          {u.autoPaused
+            ? 'Compactação automática pausada nesta conversa: você desfez a última. "Compactar agora" volta a ligá-la.'
+            : `Compacta sozinho quando passar de ${fmtTokens(u.autoCompactAt)} (80% da janela).`}
+        </div>
         {u.lastMeasuredPromptTokens !== null && (
           <div>Última resposta: {fmtTokens(u.lastMeasuredPromptTokens)} tokens medidos pelo motor.</div>
         )}
         {u.modelMaxContext !== null && <div>O modelo suporta até {fmtTokens(u.modelMaxContext)} tokens.</div>}
         {u.estimated && <div className="muted">Valores estimados (≈3,5 caracteres por token).</div>}
       </div>
+    </div>
+  );
+}
+
+function Context() {
+  const qc = useQueryClient();
+  const activeId = useUi((s) => s.activeConversationId);
+  const modelOverride = useUi((s) => s.modelOverride);
+  const openSettings = useUi((s) => s.openSettings);
+  const streaming = useChat((s) => (activeId ? !!s.streams[activeId]?.assistantId : false));
+  const [results, setResults] = useState<Record<string, CompactResult>>({});
+  useEffect(() => setResults({}), [activeId]);
+  const { data, error } = useQuery({
+    queryKey: qk.contextMembers(activeId ?? '', modelOverride),
+    queryFn: () => api.getConversationContext(activeId, modelOverride),
+    refetchInterval: streaming ? 3000 : false,
+  });
+  const compact = useMutation({
+    mutationFn: (member: string | null) => api.compactContext(activeId ?? '', modelOverride, member),
+    onSuccess: (rs, member) =>
+      setResults((old) => {
+        const next = { ...old };
+        rs.forEach((r, i) => {
+          const key = r.compaction?.member ?? member ?? data?.members[i]?.member ?? 'main';
+          next[key] = r;
+        });
+        return next;
+      }),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ['context'] });
+      if (activeId) void qc.invalidateQueries({ queryKey: qk.messages(activeId) });
+    },
+  });
+  if (error)
+    return (
+      <Section title="Contexto">
+        <div className="error-text">{errorMessage(error)}</div>
+      </Section>
+    );
+  if (!data)
+    return (
+      <Section title="Contexto">
+        <div className="muted small">Calculando…</div>
+      </Section>
+    );
+  const many = data.members.length > 1;
+  return (
+    <Section
+      title="Contexto"
+      right={
+        <span className="ip-head-actions">
+          {many && activeId && (
+            <button type="button" className="ip-link" disabled={compact.isPending} onClick={() => compact.mutate(null)}>
+              Compactar todos
+            </button>
+          )}
+          <button type="button" className="ip-link" onClick={() => openSettings('advanced')}>
+            Ajustar
+          </button>
+        </span>
+      }
+    >
+      {data.members.map((u) => (
+        <ContextMember
+          key={u.member}
+          u={u}
+          conversationId={activeId}
+          titled={many}
+          busy={compact.isPending && (compact.variables === null || compact.variables === u.member)}
+          result={results[u.member]}
+          onCompact={() => compact.mutate(u.member)}
+        />
+      ))}
+      {compact.error && <div className="error-text">{errorMessage(compact.error)}</div>}
     </Section>
   );
 }

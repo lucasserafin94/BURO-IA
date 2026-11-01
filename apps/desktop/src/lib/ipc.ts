@@ -12,7 +12,10 @@ import type {
   Capability,
   ChatEvent,
   CommandError,
+  CompactResult,
+  Compaction,
   ContextUsage,
+  ConversationContext,
   Conversation,
   DownloadState,
   ExportFormat,
@@ -194,6 +197,13 @@ export const api = {
   stopGeneration: (conversationId: string) => invoke<boolean>('stop_generation', { conversationId }),
   getContextUsage: (conversationId: string | null, model: string | null) =>
     invoke<ContextUsage>('get_context_usage', { conversationId, model }),
+  getConversationContext: (conversationId: string | null, model: string | null) =>
+    invoke<ConversationContext>('get_conversation_context', { conversationId, model }),
+  /** `member` null compacts every model of the conversation ("Compactar todos"). */
+  compactContext: (conversationId: string, model: string | null, member: string | null) =>
+    invoke<CompactResult[]>('compact_context', { conversationId, model, member }),
+  undoCompaction: (conversationId: string, compactionId: string) =>
+    invoke<Compaction>('undo_compaction', { conversationId, compactionId }),
 
   // outputs
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),

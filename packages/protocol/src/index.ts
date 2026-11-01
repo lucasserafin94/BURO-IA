@@ -52,6 +52,8 @@ export const RemoteMethod = z.enum([
   'renameConversation',
   'deleteConversation',
   'exportConversation',
+  'compactContext',
+  'undoCompaction',
   'openOutput',
   'revealOutput',
   'listTasks',

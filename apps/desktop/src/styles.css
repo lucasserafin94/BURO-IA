@@ -1519,6 +1519,71 @@ h3 {
 .seg-system {
   background: var(--ok);
 }
+.seg-summary {
+  background: var(--accent-strong);
+  opacity: 0.55;
+}
+.ip-member {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ip-member + .ip-member {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 4px;
+}
+.ip-member-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.ip-head-actions {
+  display: flex;
+  gap: 10px;
+}
+.ip-compact {
+  font-size: 12px;
+  color: var(--text-soft);
+  background: var(--bg-sunken);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ip-compact strong {
+  color: var(--text);
+}
+.ip-compact-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 2px;
+}
+.ip-compact-row {
+  display: flex;
+}
+.ip-summary,
+.compaction-summary {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 12px;
+  max-height: 320px;
+  overflow: auto;
+  margin: 4px 0 0;
+  color: var(--text);
+}
+.compaction-line {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+.compaction-actions {
+  display: flex;
+  gap: 14px;
+  font-size: 12.5px;
+}
 .seg-reserved {
   background: var(--border-strong);
 }

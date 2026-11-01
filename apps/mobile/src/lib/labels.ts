@@ -1,5 +1,5 @@
 // Same words as the computer's app (apps/desktop/src/lib/format.ts).
-import type { Capability, Placement, Rating } from '@buro/shared-types';
+import type { Capability, ContextUsage, Placement, Rating } from '@buro/shared-types';
 
 export const RATING_LABEL: Record<Rating, string> = {
   excellent: 'Excelente',
@@ -57,4 +57,32 @@ export function elapsed(secs: number): string {
   const m = Math.floor(secs / 60);
   if (m < 60) return secs % 60 ? `${m} min ${secs % 60} s` : `${m} min`;
   return `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+/** The conversation's context, as on the computer's panel (also what is compacted). */
+export function contextReport(u: ContextUsage): string {
+  const n = (v: number) => v.toLocaleString('pt-BR');
+  const pct = (v: number) => `${Math.round((100 * v) / Math.max(1, u.contextWindow))}%`;
+  const used = u.systemTokens + u.summaryTokens + u.messageTokens;
+  const c = u.compaction;
+  return [
+    `${u.modelName ?? u.model ?? 'Modelo'}${u.runtime ? ` · ${u.runtime}` : ''}`,
+    `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}`,
+    '',
+    `Instruções e memória: ${n(u.systemTokens)} (${pct(u.systemTokens)})`,
+    `Mensagens: ${n(u.messageTokens)} (${pct(u.messageTokens)})`,
+    ...(u.summaryTokens > 0 ? [`Resumo das mensagens antigas: ${n(u.summaryTokens)} (${pct(u.summaryTokens)})`] : []),
+    `Reservado para a resposta: ${n(u.reservedTokens)}`,
+    `Livre: ${n(u.freeTokens)}`,
+    '',
+    c
+      ? `${c.messageCount} mensagens antigas compactadas${c.automatic ? ' (automático)' : ''}: ≈${n(c.tokensBefore)} → ≈${n(c.tokensAfter)} tokens. Sem compactar: ${n(u.uncompactedTokens)} (${pct(u.uncompactedTokens)}); agora: ${n(used)} (${pct(used)}).`
+      : `${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na memória do modelo.`,
+    u.autoPaused
+      ? 'Compactação automática pausada: você desfez a última. "Compactar agora" volta a ligá-la.'
+      : `Compacta sozinho acima de ${n(u.autoCompactAt)} tokens (80% da janela).`,
+    ...(u.modelMaxContext && u.modelMaxContext > u.contextWindow
+      ? [`O modelo aceita até ${n(u.modelMaxContext)} tokens: aumente em Ajustes.`]
+      : []),
+  ].join('\n');
 }

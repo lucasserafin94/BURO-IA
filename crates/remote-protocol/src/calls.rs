@@ -94,6 +94,11 @@ pub enum RemoteMethod {
     DeleteConversation,
     /// Markdown or JSON text of a conversation, to share from the phone.
     ExportConversation,
+    /// Starts "Compactar agora" on the computer (progress comes as the
+    /// conversation's "Contexto compactado" line).
+    CompactContext,
+    /// Undoes a compaction: the old messages go back whole.
+    UndoCompaction,
     /// Opens a generated file with the computer's default app.
     OpenOutput,
     /// Shows a generated file in the computer's file manager.
@@ -135,8 +140,8 @@ impl RemoteMethod {
             | GetMemoryStatus | SetModelGpuSplit | ResolveMemorySplit | DeclineMemorySplit => {
                 RemoteScope::Models
             }
-            RenameConversation | DeleteConversation | ExportConversation | OpenOutput
-            | RevealOutput => RemoteScope::Conversations,
+            RenameConversation | DeleteConversation | ExportConversation | CompactContext
+            | UndoCompaction | OpenOutput | RevealOutput => RemoteScope::Conversations,
             ListTasks | CreateTask | SetTaskEnabled | DeleteTask | RunTaskNow => RemoteScope::Tasks,
             ListSkills | SetSkillEnabled | SaveCustomSkill | DeleteCustomSkill => {
                 RemoteScope::Skills
@@ -162,5 +167,13 @@ mod tests {
         assert!(serde_json::from_str::<RemoteMethod>(r#""runShell""#).is_err());
         assert_eq!(RemoteMethod::GetAppInfo.scope(), None);
         assert_eq!(RemoteMethod::DeleteModel.scope(), Some(RemoteScope::Models));
+        assert_eq!(
+            serde_json::to_string(&RemoteMethod::CompactContext).unwrap(),
+            r#""compactContext""#
+        );
+        assert_eq!(
+            RemoteMethod::UndoCompaction.scope(),
+            Some(RemoteScope::Conversations)
+        );
     }
 }

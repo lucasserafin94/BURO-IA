@@ -25,6 +25,7 @@ mod telegram;
 mod tts;
 mod user_memory;
 mod web;
+mod whatsapp;
 
 use buro_conversations::Store;
 use buro_model_registry::ModelRegistry;
@@ -42,6 +43,9 @@ fn init_logging(log_dir: &std::path::Path) -> Option<tracing_appender::non_block
         .with(fmt::layer().with_target(false))
         .with(fmt::layer().json().with_writer(writer))
         .try_init();
+    // Crates that use `log` (the WhatsApp library among them, with dozens
+    // of custom targets that can carry phone numbers) only log warnings.
+    log::set_max_level(log::LevelFilter::Warn);
     res.ok().map(|_| guard)
 }
 
@@ -98,6 +102,7 @@ pub fn run() {
             app.manage(AppState::new(paths, store, registry, installed_tx));
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
             telegram::start_if_configured(app.handle());
+            whatsapp::start_if_configured(app.handle());
             remote::start(app.handle());
             tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
             Ok(())
@@ -153,6 +158,12 @@ pub fn run() {
             telegram::telegram_disconnect,
             telegram::telegram_start_pairing,
             telegram::telegram_remove_chat,
+            whatsapp::whatsapp_status,
+            whatsapp::whatsapp_set_enabled,
+            whatsapp::whatsapp_forget,
+            whatsapp::whatsapp_set_scope,
+            whatsapp::whatsapp_add_contact,
+            whatsapp::whatsapp_remove_contact,
             remote::remote_status,
             remote::remote_configure,
             remote::remote_enable_home,

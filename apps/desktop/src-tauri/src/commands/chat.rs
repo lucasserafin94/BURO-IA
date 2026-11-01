@@ -172,6 +172,11 @@ pub fn strip_thinking(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// For WhatsApp contacts other than the owner (see `crate::whatsapp`).
+const GUEST_PROMPT: &str = "
+
+Você está respondendo pelo WhatsApp a um contato do dono deste computador, não ao      dono. Seja cordial, breve e útil. Não revele nada pessoal sobre o dono, nem arquivos, configurações ou detalhes      deste computador. Você não pode executar ações no computador, criar lembretes nem guardar memórias para esta      pessoa; se ela pedir, diga que só o dono pode fazer isso.";
+
 pub fn system_prompt() -> String {
     system_prompt_for(false, "o que você consegue fazer? crie um site")
 }
@@ -807,6 +812,9 @@ pub async fn orchestrate(
     };
     let send: &(dyn Fn(ChatEvent) + Send + Sync) = &send;
     let text = user_message.content.clone();
+    // A WhatsApp contact other than the owner: plain conversation only (no
+    // agent, skills, tasks, memory, settings, internet or the owner's data).
+    let guest = crate::whatsapp::is_guest(state, &conversation_id);
     let history = state.store()?.list_messages(&conversation_id)?;
     let files = crate::attachments::load_for_message(state, &user_message.id)?;
     let kinds: Vec<AttachmentKind> = files.iter().filter_map(|f| f.kind.router_kind()).collect();
@@ -816,14 +824,14 @@ pub async fn orchestrate(
     let installed = state.installed_models().await;
     let mut available = state.available_capabilities(&installed);
     let internet_on = settings.internet != crate::settings::InternetAccess::Off;
-    if internet_on {
+    if internet_on && !guest {
         available.insert(Capability::WebSearch);
     }
     // Explicit memory requests ("lembre que…") are stored, then answered
     // as a normal conversation turn.
     // Tasks and reminders ("me lembre amanhã às 9h…") are created by
     // rules, with no model involved.
-    if files.is_empty() {
+    if files.is_empty() && !guest {
         if let Some(notice) = crate::tasks::handle_chat(state, &conversation_id, &text)? {
             send(ChatEvent::Notice { message: notice });
             return Ok(());
@@ -854,7 +862,11 @@ pub async fn orchestrate(
             return Ok(());
         }
     }
-    let memory_cmd = crate::user_memory::parse(&text);
+    let memory_cmd = if guest {
+        None
+    } else {
+        crate::user_memory::parse(&text)
+    };
     if let Some(cmd) = &memory_cmd {
         let store = state.store()?;
         let content = match cmd {
@@ -923,9 +935,9 @@ pub async fn orchestrate(
     // "Abra o app NVIDIA": installed programs open from the Start menu by
     // rules. Known sites ("abra o youtube") stay with the browser unless the
     // user said "app"; unknown names fall through to the agent.
-    if let Some(q) = buro_skills::app_query(&text)
-        .filter(|q| files.is_empty() && (q.explicit || buro_skills::site_url(&text).is_none()))
-    {
+    if let Some(q) = buro_skills::app_query(&text).filter(|q| {
+        !guest && files.is_empty() && (q.explicit || buro_skills::site_url(&text).is_none())
+    }) {
         let content = match crate::apps::open(&q).await {
             crate::apps::OpenOutcome::Opened { name, others } => {
                 let mut s = format!("Abri o **{name}**.");
@@ -968,12 +980,12 @@ pub async fn orchestrate(
     });
     // Skills are chosen by rules before anything else: they are the
     // reliable path, whatever model is installed.
-    let skill = if memory_cmd.is_some() {
+    let skill = if memory_cmd.is_some() || guest {
         None
     } else {
         buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
     };
-    if memory_cmd.is_some() || skill.is_some() {
+    if memory_cmd.is_some() || skill.is_some() || guest {
         exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
     } else if buro_capability_router::needs_arbitration(&text, &kinds) {
         // The rules said "conversation" but the wording suggests an action:
@@ -1289,7 +1301,11 @@ pub async fn orchestrate(
             "\nVocê está rodando com o modelo {name}, no motor de IA do BURO, neste computador."
         ));
     }
-    system.push_str(&app_guide(&settings, &available));
+    if guest {
+        system.push_str(GUEST_PROMPT);
+    } else {
+        system.push_str(&app_guide(&settings, &available));
+    }
     let spoken_answer = exec_plan.intent == Intent::SpeechSynthesis;
     if spoken_answer {
         system.push_str(
@@ -1299,11 +1315,13 @@ pub async fn orchestrate(
              resposta \"Bom dia! Que seu dia seja ótimo.\"",
         );
     }
-    system.push_str(&crate::user_memory::prompt_section(state));
+    if !guest {
+        system.push_str(&crate::user_memory::prompt_section(state));
+    }
     // Tell the model what is happening in the background (installs and
     // requests waiting for them) so it can answer naturally about it.
     let activity = state.background_activity();
-    if !activity.is_empty() {
+    if !activity.is_empty() && !guest {
         system.push_str("\n\nAgora, em segundo plano: ");
         system.push_str(&activity);
     }

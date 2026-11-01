@@ -666,6 +666,7 @@ dependencies = [
  "futures-util",
  "imagesize",
  "keyring",
+ "log",
  "pdf-extract",
  "qrcode",
  "reqwest 0.12.28",

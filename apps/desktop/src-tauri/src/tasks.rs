@@ -1,7 +1,7 @@
 //! Tasks in the app: created from the chat ("me lembre amanhã às 9h de…")
 //! or from the Tasks screen, run by a scheduler on time, delivered in the
 //! conversation, as a desktop notification and on Telegram when the task
-//! came from a Telegram chat.
+//! came from a Telegram or WhatsApp chat.
 
 use crate::commands::chat::{orchestrate, ChatEvent};
 use crate::error::{CmdResult, CommandError};
@@ -213,12 +213,9 @@ async fn run(app: AppHandle, task: Task) {
             crate::image::emit_everywhere(&app, &conversation_id, ChatEvent::Notice { message: m });
         }
         notify(&app, "Lembrete do BURO", &task.body);
-        crate::telegram::send_to_conversation(
-            &app,
-            &conversation_id,
-            &format!("⏰ Lembrete: {}", task.body),
-        )
-        .await;
+        let reminder = format!("⏰ Lembrete: {}", task.body);
+        crate::telegram::send_to_conversation(&app, &conversation_id, &reminder).await;
+        crate::whatsapp::send_to_conversation(&app, &conversation_id, &reminder).await;
         "ok"
     } else {
         let user = match state.store().and_then(|s| {
@@ -265,6 +262,7 @@ async fn run(app: AppHandle, task: Task) {
                 );
                 if !text.is_empty() {
                     crate::telegram::send_to_conversation(&app, &conversation_id, &text).await;
+                    crate::whatsapp::send_to_conversation(&app, &conversation_id, &text).await;
                 }
                 "ok"
             }

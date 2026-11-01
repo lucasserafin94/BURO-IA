@@ -545,6 +545,41 @@ export interface TelegramStatus {
   lastError: string | null;
 }
 
+/** Who BURO answers on WhatsApp. */
+export type WhatsAppScope = 'selfOnly' | 'allowlist' | 'allContacts';
+
+export type WhatsAppPhase = 'off' | 'starting' | 'qr' | 'connected' | 'reconnecting';
+
+export interface WhatsAppContact {
+  /** Digits only, with country code. */
+  number: string;
+  name: string;
+}
+
+export interface WhatsAppChat {
+  /** `self` or the contact's number. */
+  key: string;
+  name: string;
+  jid: string;
+  conversationId: string;
+  /** A contact other than the owner: plain chat only. */
+  guest: boolean;
+}
+
+export interface WhatsAppStatus {
+  enabled: boolean;
+  phase: WhatsAppPhase;
+  hasSession: boolean;
+  account: string | null;
+  /** QR code rows of '0'/'1'; empty when there is none. */
+  qr: string[];
+  qrSecondsLeft: number | null;
+  scope: WhatsAppScope;
+  allowed: WhatsAppContact[];
+  chats: WhatsAppChat[];
+  lastError: string | null;
+}
+
 export type RemoteScope = 'conversations' | 'settings' | 'models' | 'tasks' | 'memory' | 'skills' | 'browser';
 
 export interface RemoteDevice {

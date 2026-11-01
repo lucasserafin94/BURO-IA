@@ -164,7 +164,7 @@ instalar sempre pergunta. Agora:
 | "instale o VLC" (Perguntar sempre) | ✅ procurou no catálogo do Windows, escolheu `VideoLAN.VLC` e mostrou "Confirme esta ação"; negado, nada instalado (conferido com o winget) |
 | `winget install` pelo terminal com "Autorizar tudo" | 🔧 rodava sem perguntar; agora pede confirmação (testado com um ID que não existe, para não instalar nada) |
 | ID inválido (`vlc`, `a..b`, com `;` ou `&`) | ✅ recusado antes de rodar |
-| Instalação completa até o fim | ⏳ não feita, para não instalar programas no PC sem você pedir |
+| "instale o 7-Zip", autorizado | ✅ achou `7zip.7zip`, instalou, conferiu e respondeu "instalação confirmada"; o Windows mostra 7-Zip 26.05 instalado |
 
 ### Ainda a melhorar
 

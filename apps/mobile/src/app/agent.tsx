@@ -2,15 +2,26 @@
 import { ScrollView, StyleSheet, Text } from 'react-native';
 import type { AgentPermissions, AppSettings, AuditEntry } from '@buro/shared-types';
 import { useTheme } from '../lib/theme';
-import { Label, Row, Section, Segmented, Status, useAction, useCallData } from '../components/ui';
+import { Label, Row, Section, Segmented, Status, Toggle, useAction, useCallData } from '../components/ui';
+import { useState } from 'react';
 
+// Same words as the computer's Agente screen.
 const DECISION: Record<string, string> = {
-  allowed: 'permitido',
-  approved: 'autorizado',
+  allowed: 'automático',
+  approved_by_user: 'você autorizou',
   approved_by_mode: 'autorizado pelo modo',
+  denied_by_user: 'você negou',
+  denied_by_policy: 'bloqueado',
   denied: 'negado',
   failed: 'falhou',
-  blocked: 'bloqueado',
+};
+const ACTION: Record<string, string> = {
+  FilesystemRead: 'Ler arquivos',
+  FilesystemWrite: 'Criar/alterar arquivo',
+  FilesystemDelete: 'Apagar (Lixeira)',
+  ShellExecute: 'Comando no terminal',
+  NetworkInternet: 'Pesquisa na web',
+  BrowserNavigate: 'Abrir página',
 };
 
 export default function Agent() {
@@ -19,6 +30,9 @@ export default function Agent() {
   const audit = useCallData<AuditEntry[]>('listAuditLog', { limit: 100 });
   const action = useAction();
   const s = settings.data;
+  // Like the computer: the agent's actions by default; all entries on demand.
+  const [everything, setEverything] = useState(false);
+  const entries = (audit.data ?? []).filter((e) => everything || e.actor === 'agent');
 
   const setMode = async (v: AgentPermissions) => {
     const r = await action.run<AppSettings>(
@@ -60,11 +74,20 @@ export default function Agent() {
         </Section>
       ) : null}
       <Section title="Registro de ações">
+        <Row>
+          <Label title="Mostrar tudo" detail="Também conexões, celulares e mudanças de configuração." />
+          <Toggle label="Mostrar tudo" value={everything} onChange={setEverything} />
+        </Row>
         <Status error={audit.error} />
-        {(audit.data ?? []).map((e, i, all) => (
+        {entries.length === 0 && audit.data ? (
+          <Row last>
+            <Label title="Nada registrado ainda." />
+          </Row>
+        ) : null}
+        {entries.map((e, i, all) => (
           <Row key={e.id} last={i === all.length - 1}>
             <Label
-              title={`${e.action}${e.target ? ` · ${e.target}` : ''}`}
+              title={`${ACTION[e.action] ?? e.action}${e.target ? ` · ${e.target}` : ''}`}
               detail={`${new Date(e.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })} · ${e.actor} · ${DECISION[e.decision] ?? e.decision}`}
             />
           </Row>

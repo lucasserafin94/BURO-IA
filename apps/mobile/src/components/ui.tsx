@@ -40,9 +40,11 @@ export function useAction() {
     async <T,>(method: RemoteMethod, args: Record<string, unknown>, prompt: string): Promise<T | null> => {
       setBusy(true);
       setError(null);
+      // Functions with no result (delete, cancel…) answer null: still a success.
+      const ok = (v: T) => (v ?? (true as T)) as T;
       try {
         try {
-          return await call<T>(method, args);
+          return ok(await call<T>(method, args));
         } catch (e) {
           if (!(e instanceof CallError) || e.code !== 'verification_required') throw e;
           const problem = await verifyUser(prompt);
@@ -50,7 +52,7 @@ export function useAction() {
             setError(problem);
             return null;
           }
-          return await call<T>(method, args, true);
+          return ok(await call<T>(method, args, true));
         }
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));

@@ -134,8 +134,9 @@ export function MemorySplitCard({ meta }: { meta: Meta }) {
         GB livres) deixa mais lento, mas funciona.
       </Text>
       <View style={styles.row}>
-        {[40, 60, suggested, 80, 90]
-          .filter((v, i, a) => a.indexOf(v) === i)
+        {[20, 40, 60, 80, suggested]
+          // Never above the suggestion: that is the most that fits.
+          .filter((v, i, a) => v <= suggested && a.indexOf(v) === i)
           .sort((a, b) => a - b)
           .map((v) => (
             <Pressable
@@ -284,9 +285,17 @@ export function Details({ details }: { details: unknown }) {
   const t = useTheme();
   const e = details as Partial<Execution> | undefined;
   if (!e || typeof e !== 'object') return null;
+  const tokPerSec =
+    e.completionTokens && e.latencyMs && e.latencyMs > (e.firstTokenMs ?? 0)
+      ? e.completionTokens / ((e.latencyMs - (e.firstTokenMs ?? 0)) / 1000)
+      : null;
   const parts = [
     e.model,
+    e.runtime,
+    e.locality === 'CLOUD' ? 'nuvem' : 'local',
     e.promptTokens != null ? `${e.promptTokens}→${e.completionTokens ?? '?'} tokens` : null,
+    tokPerSec ? `${tokPerSec.toFixed(1)} tok/s` : null,
+    e.error ? `erro: ${e.error}` : null,
     e.firstTokenMs != null ? `1º token ${(e.firstTokenMs / 1000).toFixed(1)} s` : null,
     e.latencyMs != null ? `total ${(e.latencyMs / 1000).toFixed(1)} s` : null,
   ].filter(Boolean);

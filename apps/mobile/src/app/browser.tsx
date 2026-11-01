@@ -43,7 +43,7 @@ export default function Browser() {
 
   const run = async (method: Parameters<typeof action.run>[0], args: Record<string, unknown>) => {
     const f = await action.run<BrowserFrame | null>(method, args, '');
-    if (f) setFrame(f);
+    if (f && typeof f === 'object') setFrame(f);
   };
 
   const height = frame && width ? (width * frame.height) / frame.width : 0;

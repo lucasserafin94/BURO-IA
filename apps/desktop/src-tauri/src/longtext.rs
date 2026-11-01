@@ -44,6 +44,8 @@ pub fn wants_whole(request: &str) -> bool {
         "principais",
         "pontos importantes",
         "do que se trata",
+        "do que trata",
+        "de que trata",
         "sobre o que",
         "analise o",
         "analise esse",
@@ -328,6 +330,7 @@ mod tests {
     fn whole_document_requests() {
         assert!(wants_whole("Resuma este documento em 5 tópicos"));
         assert!(wants_whole("quais os principais pontos?"));
+        assert!(wants_whole("Do que trata este documento?"));
         assert!(!wants_whole("Qual empresa venceu a licitação?"));
     }
 

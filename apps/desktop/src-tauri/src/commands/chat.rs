@@ -197,6 +197,12 @@ pub fn system_prompt_for(internet: bool, message: &str) -> String {
          Data de hoje: {}.",
         today_text(chrono::Local::now())
     );
+    if let Some(fact) = date_fact(message, chrono::Local::now().date_naive()) {
+        rules.push_str(&format!(
+            "
+{fact} (calculado pelo computador; use esta data)."
+        ));
+    }
     if ["site", "pagina", "html", "landing", "website"]
         .iter()
         .any(|w| n.contains(w))
@@ -310,6 +316,85 @@ where
         .trim_end_matches('.')
         .to_string();
     format!("{text} ({})", now.format("%Y-%m-%d"))
+}
+
+/// "Daqui a 100 dias", "há 3 semanas", "em 2 meses": the date, computed. Small
+/// models got "daqui a 100 dias" wrong by days and even by a year.
+pub fn date_fact(message: &str, today: chrono::NaiveDate) -> Option<String> {
+    use chrono::Months;
+    let t = buro_capability_router::normalize(message);
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let (i, n) = words.iter().enumerate().find_map(|(i, w)| {
+        w.parse::<u32>()
+            .ok()
+            .filter(|n| (1..=3650).contains(n))
+            .map(|n| (i, n))
+    })?;
+    let unit = words.get(i + 1)?;
+    // The words right before the number ("daqui a exatamente 100 dias").
+    let near = format!(" {} ", words[i.saturating_sub(4)..i].join(" "));
+    let past = near.ends_with(" ha ")
+        || near.contains(" ha exatamente ")
+        || words.get(i + 2) == Some(&"atras");
+    let ahead = near.contains(" daqui a ")
+        || near.contains(" dentro de ")
+        || near.ends_with(" em ")
+        || near.ends_with(" daqui ");
+    if !past && !ahead {
+        return None;
+    }
+    let date = match (unit.trim_end_matches('s'), past) {
+        ("dia", false) => today.checked_add_days(chrono::Days::new(u64::from(n)))?,
+        ("dia", true) => today.checked_sub_days(chrono::Days::new(u64::from(n)))?,
+        ("semana", false) => today.checked_add_days(chrono::Days::new(u64::from(n) * 7))?,
+        ("semana", true) => today.checked_sub_days(chrono::Days::new(u64::from(n) * 7))?,
+        ("mese" | "me", false) => today.checked_add_months(Months::new(n))?,
+        ("mese" | "me", true) => today.checked_sub_months(Months::new(n))?,
+        ("ano", false) => today.checked_add_months(Months::new(n * 12))?,
+        ("ano", true) => today.checked_sub_months(Months::new(n * 12))?,
+        _ => return None,
+    };
+    let at = date.and_hms_opt(12, 0, 0)?.and_utc();
+    let text = clock_answer(buro_capability_router::ClockQuestion::Date, at);
+    let text = text.trim_start_matches("Hoje é ").trim_end_matches('.');
+    let unit_name = match unit.trim_end_matches('s') {
+        "dia" => {
+            if n == 1 {
+                "dia"
+            } else {
+                "dias"
+            }
+        }
+        "semana" => {
+            if n == 1 {
+                "semana"
+            } else {
+                "semanas"
+            }
+        }
+        "ano" => {
+            if n == 1 {
+                "ano"
+            } else {
+                "anos"
+            }
+        }
+        _ => {
+            if n == 1 {
+                "mês"
+            } else {
+                "meses"
+            }
+        }
+    };
+    Some(if past {
+        format!("Há {n} {unit_name} foi {text}")
+    } else {
+        format!("Daqui a {n} {unit_name} será {text}")
+    })
 }
 
 /// "Hoje é quarta-feira, 29 de outubro de 2026." / "Agora são 19:42."
@@ -1252,10 +1337,13 @@ pub async fn orchestrate(
     });
 
     // Web research (only when the plan asks for it and access is on).
+    // A question about a specific book, film or person is checked on the web
+    // first: small models invent a plot for a book that does not exist.
     let mut research = if internet_on
-        && exec_plan
+        && (exec_plan
             .required_capabilities
             .contains(&Capability::WebSearch)
+            || crate::web::asks_about_specific_work(&text))
     {
         let status = |label: &str| {
             send(ChatEvent::Progress {
@@ -2131,6 +2219,24 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn dates_ahead_and_ago_are_computed() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        assert_eq!(
+            date_fact("Que dia da semana será daqui a exatamente 100 dias?", today).as_deref(),
+            Some("Daqui a 100 dias será terça-feira, 9 de fevereiro de 2027")
+        );
+        assert_eq!(
+            date_fact("o que aconteceu há 2 semanas", today).as_deref(),
+            Some("Há 2 semanas foi domingo, 18 de outubro de 2026")
+        );
+        assert!(date_fact("em 3 meses vou viajar", today)
+            .unwrap()
+            .contains("1 de fevereiro de 2027"));
+        assert_eq!(date_fact("tenho 100 dias de férias", today), None);
+        assert_eq!(date_fact("compre 3 maçãs", today), None);
+    }
 
     #[test]
     fn citations_without_sources_are_removed() {

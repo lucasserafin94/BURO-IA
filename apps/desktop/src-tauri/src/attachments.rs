@@ -327,6 +327,43 @@ pub fn stage_received(state: &AppState, src: &Path, name: &str) -> CmdResult<Sta
     Ok(staged)
 }
 
+/// A long text pasted in the message box becomes a text file attachment
+/// ("texto-colado.txt"), read like any other document, instead of a
+/// message too long to send.
+#[tauri::command]
+pub fn attach_pasted_text(state: State<'_, AppState>, text: String) -> CmdResult<StagedAttachment> {
+    if text.trim().is_empty() {
+        return Err(CommandError::invalid("O texto colado está vazio."));
+    }
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(CommandError::invalid(
+            "O texto colado é grande demais (máximo 50 MB).",
+        ));
+    }
+    let root = state.paths.data_dir.join("attachments");
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = root.join(&id);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("texto-colado.txt");
+    if let Err(e) = std::fs::write(&path, text.as_bytes()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e.into());
+    }
+    let (kind, _, mime) = classify(&path);
+    let staged = StagedAttachment {
+        id,
+        name: "texto-colado.txt".into(),
+        kind,
+        size: text.len() as u64,
+        path,
+        mime: mime.map(String::from),
+    };
+    if let Ok(mut s) = state.staged.lock() {
+        s.insert(staged.id.clone(), staged.clone());
+    }
+    Ok(staged)
+}
+
 #[tauri::command]
 pub fn remove_attachment(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     if let Some(a) = state.staged.lock().ok().and_then(|mut s| s.remove(&id)) {

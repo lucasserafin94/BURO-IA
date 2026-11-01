@@ -1910,6 +1910,29 @@ h3 {
 .file-error {
   margin-bottom: 6px;
 }
+.queued-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 4px 4px 4px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  background: var(--bg-sunken);
+  font-size: 12.5px;
+  min-width: 0;
+}
+.queued-label {
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+.queued-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .chat {
   position: relative;
 }

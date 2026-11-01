@@ -136,6 +136,7 @@ pub fn run() {
             attachments::attach_dropped_files,
             attachments::remove_attachment,
             attachments::save_text_file,
+            attachments::attach_pasted_text,
             memory::get_memory_status,
             memory::set_model_gpu_split,
             memory::resolve_memory_split,

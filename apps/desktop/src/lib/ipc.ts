@@ -1,7 +1,7 @@
 // Typed wrappers over Tauri commands. The UI never calls `invoke` directly,
 // so every backend call has a single, typed definition.
 
-import { Channel, invoke } from '@tauri-apps/api/core';
+import { Channel, invoke as tauriInvoke, type InvokeArgs } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
   AppInfo,
@@ -35,6 +35,23 @@ import type {
   SkillView,
   TaskView,
 } from '@buro/shared-types';
+
+/** Half of an emoji (a lone UTF-16 surrogate, e.g. from a broken paste)
+ * makes the JSON sent to Rust invalid and the whole message was lost. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+function wellFormed(v: unknown): unknown {
+  if (typeof v === 'string') return v.replace(LONE_SURROGATE, '\uFFFD');
+  if (Array.isArray(v)) return v.map(wellFormed);
+  // Plain objects only: a Channel must reach Tauri as it is.
+  if (v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype) {
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, wellFormed(x)]));
+  }
+  return v;
+}
+
+function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  return args === undefined ? tauriInvoke<T>(cmd) : tauriInvoke<T>(cmd, wellFormed(args) as InvokeArgs);
+}
 
 export function isCommandError(e: unknown): e is CommandError {
   return typeof e === 'object' && e !== null && 'code' in e && 'message' in e;
@@ -98,6 +115,8 @@ export const api = {
   /** Fires after the backend recorded a native file drop. */
   onFilesDropped: (cb: () => void) => listen<number>('buro://files-dropped', () => cb()),
   removeAttachment: (id: string) => invoke<null>('remove_attachment', { id }),
+  /** A long pasted text, staged as "texto-colado.txt". */
+  attachPastedText: (text: string) => invoke<StagedAttachment>('attach_pasted_text', { text }),
   /** Opens the native save dialog in the backend. `false` = cancelled. */
   saveTextFile: (suggestedName: string, content: string) =>
     invoke<boolean>('save_text_file', { suggestedName, content }),

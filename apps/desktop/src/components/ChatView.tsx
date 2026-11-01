@@ -280,6 +280,7 @@ export function ChatView() {
           busy={busy}
           onSend={(t, files) => void send(t, files)}
           onStop={stop}
+          conversationKey={activeId}
           internet={settings?.internet ?? 'off'}
           onInternetChange={(internet) => {
             if (settings)

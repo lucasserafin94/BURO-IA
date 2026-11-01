@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import type { AgentPermissions, InternetAccess } from '@buro/shared-types';
 import { Icon } from './Icon';
 import { MicButton, Waveform, useVoice } from './MicButton';
@@ -138,6 +138,18 @@ interface Props {
   placeholder?: string;
   onSend: (text: string, attachments: string[]) => void;
   onStop: () => void;
+  /** The conversation on screen: a queued message never goes to another one. */
+  conversationKey?: string | null;
+}
+
+/** Pasted text longer than this becomes a "texto-colado.txt" attachment. */
+const PASTE_AS_FILE_CHARS = 20_000;
+/** The computer refuses messages longer than this (MAX_INPUT_CHARS in Rust). */
+const MAX_MESSAGE_CHARS = 100_000;
+
+interface Queued {
+  text: string;
+  files: string[];
 }
 
 export function Composer({
@@ -150,8 +162,12 @@ export function Composer({
   onInternetChange,
   permissions,
   onPermissionsChange,
+  conversationKey,
 }: Props) {
   const [text, setText] = useState('');
+  // Sent while an answer is still coming: it waits here and goes out by itself
+  // when the answer ends (Enter used to do nothing, and the text just sat there).
+  const [queued, setQueued] = useState<Queued | null>(null);
   const files = useComposerFiles((st) => st.files);
   const addFiles = useComposerFiles((st) => st.add);
   const removeFile = useComposerFiles((st) => st.remove);
@@ -186,8 +202,51 @@ export function Composer({
     if (!busy) ref.current?.focus();
   }, [busy]);
 
+  useEffect(() => {
+    if (busy || !queued) return;
+    setQueued(null);
+    onSend(queued.text, queued.files);
+  }, [busy, queued, onSend]);
+
+  useEffect(() => {
+    setQueued(null);
+  }, [conversationKey]);
+
+  /** Stages a long text as a file; null (and the reason shown) if it failed. */
+  const asFile = async (long: string): Promise<string | null> => {
+    try {
+      const staged = await api.attachPastedText(long);
+      addFiles([staged]);
+      return staged.id;
+    } catch (e) {
+      setFileError(errorMessage(e));
+      return null;
+    }
+  };
+
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const pasted = e.clipboardData.getData('text');
+    if (pasted.length <= PASTE_AS_FILE_CHARS) return;
+    e.preventDefault();
+    setFileError(null);
+    void asFile(pasted);
+  };
+
   const submit = async () => {
-    if (busy || disabled || transcribing) return;
+    if (disabled || transcribing) return;
+    // Typed (or dictated) past the limit: send it as a file, not an error.
+    if (text.trim().length > MAX_MESSAGE_CHARS) {
+      if (await asFile(text.trim())) setText('');
+      return;
+    }
+    if (busy) {
+      const t = text.trim();
+      if ((!t && files.length === 0) || recording || queued) return;
+      setQueued({ text: t, files: files.map((f) => f.id) });
+      setText('');
+      clearFiles();
+      return;
+    }
     let t = text.trim();
     // Sending while recording: stop, transcribe and send it all at once.
     if (recording) {
@@ -238,6 +297,24 @@ export function Composer({
         </div>
       )}
       {fileError && <div className="error-text file-error">{fileError}</div>}
+      {queued && (
+        <div className="queued-chip" role="status">
+          <span className="queued-label">Na fila, vai quando a resposta terminar:</span>
+          <span className="queued-text">{queued.text || 'arquivos anexados'}</span>
+          <button
+            type="button"
+            className="icon-btn tiny"
+            aria-label="Tirar da fila"
+            title="Tirar da fila (o texto volta para a caixa)"
+            onClick={() => {
+              setText(queued.text);
+              setQueued(null);
+            }}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
       {recording ? (
         <Waveform recorder={voice.recorder} seconds={voice.seconds} />
       ) : transcribing ? (
@@ -252,6 +329,7 @@ export function Composer({
           placeholder={placeholder ?? 'Diga o que você quer fazer…'}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={onPaste}
           disabled={disabled}
           aria-label="Mensagem"
         />

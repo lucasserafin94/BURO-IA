@@ -43,3 +43,15 @@ describe('file commands send no paths', () => {
     expect(mocked).toHaveBeenNthCalledWith(2, 'attach_dropped_files');
   });
 });
+
+describe('text sent to the computer', () => {
+  beforeEach(() => {
+    mocked.mockReset();
+    mocked.mockResolvedValue(null);
+  });
+
+  it('replaces half an emoji instead of breaking the JSON', async () => {
+    await api.renameConversation('c1', 'a\ud800b 😀 \udc00');
+    expect(mocked).toHaveBeenCalledWith('rename_conversation', { id: 'c1', title: 'a�b 😀 �' });
+  });
+});

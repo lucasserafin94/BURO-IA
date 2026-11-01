@@ -249,8 +249,11 @@ usuário direto ao provedor. O BURO não cobra nem intermedeia pagamento.
 
 1. **Conector de nuvem** em `crates/runtime` (`CloudAdapter`), no formato de chat da OpenAI,
    que já é o do `llama-server`: streaming, ferramentas (tools), imagens e raciocínio.
-2. **Provedores**: OpenRouter (uma chave, centenas de modelos) e Ollama Cloud, mais
-   "Outro provedor compatível" (endereço + chave). Chaves no cofre do sistema.
+2. **Provedores**: OpenRouter (uma chave, centenas de modelos), Ollama Cloud, Anthropic
+   (Claude), OpenAI (ChatGPT) e Google (Gemini), mais "Outro provedor compatível"
+   (endereço + chave). Chaves de API no cofre do sistema. Login com a assinatura do Claude
+   ou do Gemini fica de fora (os termos proíbem em apps de terceiros); "Entrar com ChatGPT"
+   só se a OpenAI aprovar o BURO.
 3. **Ficha de cada modelo, automática**: a lista vem da API do provedor (`/models`):
    contexto máximo, preço de entrada e saída, se aceita ferramentas, imagens, áudio e
    raciocínio, e o tamanho quando informado. Por cima, uma **ficha curada do BURO** para os

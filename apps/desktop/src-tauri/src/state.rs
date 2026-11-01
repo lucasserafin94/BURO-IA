@@ -173,6 +173,13 @@ impl AppState {
     pub fn adapter(&self, kind: RuntimeKind) -> CmdResult<Arc<dyn RuntimeAdapter>> {
         match kind {
             RuntimeKind::LlamaCpp => Ok(self.llamacpp.clone()),
+            // Cloud adapters carry a key and a spending budget per request:
+            // `crate::cloud::adapter_for` builds them. Helper calls (intent,
+            // condensing) never go to the cloud through here.
+            RuntimeKind::Cloud => Err(CommandError::new(
+                "unsupported",
+                "Modelos de nuvem não fazem tarefas auxiliares.",
+            )),
             RuntimeKind::Ollama
             | RuntimeKind::SdCpp
             | RuntimeKind::WhisperCpp

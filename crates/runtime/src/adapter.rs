@@ -25,6 +25,21 @@ pub enum RuntimeError {
     Protocol(String),
     #[error("transfer interrupted: {0}")]
     Interrupted(String),
+    /// A cloud provider needs an API key and none is saved.
+    #[error("no API key for this provider")]
+    MissingKey,
+    /// The provider refused the key (401/403).
+    #[error("the provider refused the API key")]
+    KeyRejected,
+    /// The account has no credit left at the provider (402).
+    #[error("no credit left at the provider: {0}")]
+    NoCredit(String),
+    /// Too many requests (429).
+    #[error("rate limited by the provider: {0}")]
+    RateLimited(String),
+    /// BURO's spending limit (per day or per conversation) was reached.
+    #[error("spending limit reached")]
+    SpendLimit,
 }
 
 impl RuntimeError {

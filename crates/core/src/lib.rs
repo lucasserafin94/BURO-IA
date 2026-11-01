@@ -98,6 +98,9 @@ pub enum RuntimeKind {
     WhisperCpp,
     /// Piper, used for text-to-speech (natural voices, local).
     Piper,
+    /// A cloud provider reached with the user's own API key (OpenRouter,
+    /// Ollama Cloud, any OpenAI-compatible service). Opt-in.
+    Cloud,
 }
 
 impl fmt::Display for RuntimeKind {
@@ -108,6 +111,7 @@ impl fmt::Display for RuntimeKind {
             RuntimeKind::SdCpp => "stable-diffusion.cpp",
             RuntimeKind::WhisperCpp => "whisper.cpp",
             RuntimeKind::Piper => "piper",
+            RuntimeKind::Cloud => "cloud",
         })
     }
 }

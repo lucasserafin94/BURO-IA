@@ -1,0 +1,575 @@
+//! Model cards ("fichas") of cloud models.
+//!
+//! The automatic part comes from each provider's `/models` API: context,
+//! prices, what the model accepts (images, audio), tools, reasoning and its
+//! size when the provider says. BURO's curated notes go on top for the main
+//! models (strengths, what to use it for, format cautions, roles), so BURO —
+//! and later a coordinator model handing out tasks — knows what each one is
+//! good at without guessing.
+
+use crate::cloud::{cloud_ref, CloudProvider, Pricing};
+use serde::{Deserialize, Serialize};
+
+/// What a model is good for. Used to describe the team to a coordinator
+/// model and to pick a model for a kind of task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelRole {
+    /// Plans, splits a request and delegates parts to other models.
+    Coordinator,
+    Reasoning,
+    Coding,
+    /// Long tool-using tasks (the BURO agent).
+    Agent,
+    Vision,
+    LongContext,
+    Writing,
+    Multilingual,
+    Fast,
+    Cheap,
+}
+
+/// Relative level (speed, quality) among cloud models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tier {
+    Low,
+    Medium,
+    High,
+}
+
+/// Input kinds a model accepts. Output is always text here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Modalities {
+    pub text: bool,
+    pub image: bool,
+    pub audio: bool,
+    pub video: bool,
+    pub file: bool,
+}
+
+/// BURO's own notes about a model family, written by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratedNotes {
+    /// Stable family id (`deepseek-v4-pro`), the same on every provider.
+    pub family: String,
+    pub name: String,
+    pub maker: String,
+    pub summary: String,
+    pub strengths: Vec<String>,
+    pub best_for: Vec<String>,
+    pub cautions: Vec<String>,
+    pub roles: Vec<ModelRole>,
+    pub speed: Tier,
+    pub quality: Tier,
+}
+
+/// Everything BURO knows about one cloud model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudModelCard {
+    /// `cloud:<provider>/<id>`, the name used everywhere in BURO.
+    pub reference: String,
+    pub provider: CloudProvider,
+    /// The provider's model id.
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub context_length: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    /// `None`: the provider does not say (plan-based, like Ollama Cloud).
+    pub pricing: Option<Pricing>,
+    pub input: Modalities,
+    pub tools: bool,
+    pub reasoning: bool,
+    /// Total parameters, in billions.
+    pub parameters_b: Option<f64>,
+    /// Parameters active per token (mixture of experts), in billions.
+    pub active_parameters_b: Option<f64>,
+    pub open_weights: Option<bool>,
+    pub curated: Option<CuratedNotes>,
+}
+
+impl CloudModelCard {
+    pub fn display_name(&self) -> &str {
+        self.curated.as_ref().map_or(&self.name, |c| &c.name)
+    }
+
+    pub fn has_role(&self, role: ModelRole) -> bool {
+        self.curated
+            .as_ref()
+            .is_some_and(|c| c.roles.contains(&role))
+    }
+
+    /// One line describing the model, for a coordinator model choosing who
+    /// does what (F13) or for the chat model to know what it runs on.
+    pub fn brief(&self) -> String {
+        let mut parts = vec![format!(
+            "{} (nuvem, {})",
+            self.display_name(),
+            self.provider.label()
+        )];
+        if let Some(p) = self.parameters_b {
+            parts.push(format!("{} de parâmetros", size_label(p)));
+        }
+        if let Some(c) = self.context_length {
+            parts.push(format!("contexto de {} tokens", tokens_label(c)));
+        }
+        match self.pricing {
+            Some(p) if p.is_free() => parts.push("grátis".into()),
+            Some(p) => parts.push(format!(
+                "{} entrada / {} saída por 1M tokens",
+                usd(p.input_per_million),
+                usd(p.output_per_million)
+            )),
+            None => parts.push("custo pelo plano do provedor".into()),
+        }
+        let mut can = Vec::new();
+        if self.tools {
+            can.push("ferramentas");
+        }
+        if self.input.image {
+            can.push("imagens");
+        }
+        if self.input.audio {
+            can.push("áudio");
+        }
+        if self.reasoning {
+            can.push("raciocínio");
+        }
+        if !can.is_empty() {
+            parts.push(format!("aceita {}", can.join(", ")));
+        }
+        if let Some(c) = &self.curated {
+            if !c.best_for.is_empty() {
+                parts.push(format!("bom para {}", c.best_for.join("; ")));
+            }
+            if !c.cautions.is_empty() {
+                parts.push(format!("cuidado: {}", c.cautions.join("; ")));
+            }
+        }
+        parts.join(" — ")
+    }
+}
+
+/// "1,6 tri" / "117 bi".
+pub fn size_label(billions: f64) -> String {
+    if billions >= 1000.0 {
+        format!("{} tri", decimal_comma(billions / 1000.0))
+    } else {
+        format!("{} bi", decimal_comma(billions))
+    }
+}
+
+/// "1M" / "262 mil".
+pub fn tokens_label(tokens: u32) -> String {
+    if tokens >= 1_000_000 {
+        format!("{}M", decimal_comma(tokens as f64 / 1_048_576.0))
+    } else {
+        format!("{} mil", tokens / 1000)
+    }
+}
+
+/// "US$ 1,60".
+pub fn usd(v: f64) -> String {
+    format!("US$ {v:.2}").replace('.', ",")
+}
+
+fn decimal_comma(v: f64) -> String {
+    let s = if (v - v.round()).abs() < 0.05 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    };
+    s.replace('.', ",")
+}
+
+/// One curated family and the ids it has on each provider.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CuratedEntry {
+    ids: Vec<String>,
+    parameters_b: Option<f64>,
+    active_parameters_b: Option<f64>,
+    open_weights: Option<bool>,
+    #[serde(flatten)]
+    notes: CuratedNotes,
+}
+
+const CURATED_JSON: &str = include_str!("cloud_curated.json");
+
+fn curated_entries() -> Vec<CuratedEntry> {
+    match serde_json::from_str(CURATED_JSON) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, "curated cloud model notes are malformed");
+            Vec::new()
+        }
+    }
+}
+
+/// Whether a provider id is `base` or a dated snapshot of it
+/// (`deepseek/deepseek-v4-pro-0813`, `deepseek-v4-pro:0813`).
+fn same_family(id: &str, base: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    let base = base.to_ascii_lowercase();
+    match id.strip_prefix(&base) {
+        Some("") => true,
+        Some(rest) => {
+            let mut c = rest.chars();
+            matches!(c.next(), Some('-' | ':')) && rest.len() > 1 && c.all(|ch| ch.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// Families of the curated notes, for the UI and tests.
+pub fn curated_families() -> Vec<String> {
+    curated_entries()
+        .into_iter()
+        .map(|e| e.notes.family)
+        .collect()
+}
+
+/// Puts BURO's notes on the cards they describe, and fills sizes the
+/// provider did not report.
+pub fn apply_curated(cards: &mut [CloudModelCard]) {
+    let entries = curated_entries();
+    for card in cards.iter_mut() {
+        let Some(e) = entries
+            .iter()
+            .find(|e| e.ids.iter().any(|base| same_family(&card.id, base)))
+        else {
+            continue;
+        };
+        card.curated = Some(e.notes.clone());
+        card.parameters_b = card.parameters_b.or(e.parameters_b);
+        card.active_parameters_b = card.active_parameters_b.or(e.active_parameters_b);
+        card.open_weights = card.open_weights.or(e.open_weights);
+    }
+}
+
+// ------------------------------------------------------------ OpenAI-style `/models`
+
+#[derive(Deserialize)]
+struct ModelList {
+    #[serde(default)]
+    data: Vec<ApiModel>,
+}
+
+/// OpenRouter's `/models` entry. Other OpenAI-compatible providers send a
+/// subset (often just `id`), so everything else is optional.
+#[derive(Deserialize)]
+struct ApiModel {
+    id: String,
+    name: Option<String>,
+    description: Option<String>,
+    context_length: Option<u64>,
+    architecture: Option<Architecture>,
+    pricing: Option<ApiPricing>,
+    top_provider: Option<TopProvider>,
+    supported_parameters: Option<Vec<String>>,
+    hugging_face_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Architecture {
+    #[serde(default)]
+    input_modalities: Vec<String>,
+    #[serde(default)]
+    output_modalities: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiPricing {
+    prompt: Option<String>,
+    completion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TopProvider {
+    max_completion_tokens: Option<u64>,
+}
+
+/// US dollars per token (as a string) → per million tokens. Negative values
+/// mean "variable" (routers such as `openrouter/auto`).
+fn per_million(v: Option<&str>) -> Option<f64> {
+    let x: f64 = v?.trim().parse().ok()?;
+    (x >= 0.0 && x.is_finite()).then_some(x * 1_000_000.0)
+}
+
+fn clamp_u32(v: Option<u64>) -> Option<u32> {
+    v.filter(|n| *n > 0).map(|n| n.min(u32::MAX as u64) as u32)
+}
+
+/// Parses an OpenAI-style `/models` answer (OpenRouter's or any compatible
+/// provider's). Models that do not answer with text (image generators,
+/// embeddings) are left out.
+pub fn parse_openai_models(
+    provider: CloudProvider,
+    body: &str,
+) -> Result<Vec<CloudModelCard>, serde_json::Error> {
+    let list: ModelList = serde_json::from_str(body)?;
+    let mut out: Vec<CloudModelCard> = list
+        .data
+        .into_iter()
+        .filter(|m| {
+            m.architecture.as_ref().is_none_or(|a| {
+                a.output_modalities.is_empty() || a.output_modalities.iter().any(|o| o == "text")
+            }) && !m.id.to_ascii_lowercase().contains("embed")
+        })
+        .map(|m| {
+            let inputs: Vec<String> = m
+                .architecture
+                .as_ref()
+                .map(|a| a.input_modalities.clone())
+                .unwrap_or_default();
+            let has = |k: &str| inputs.iter().any(|i| i == k);
+            let params = m.supported_parameters.unwrap_or_default();
+            let pricing = m.pricing.as_ref().and_then(|p| {
+                Some(Pricing {
+                    input_per_million: per_million(p.prompt.as_deref())?,
+                    output_per_million: per_million(p.completion.as_deref())?,
+                })
+            });
+            CloudModelCard {
+                reference: cloud_ref(provider, &m.id),
+                provider,
+                name: m.name.unwrap_or_else(|| m.id.clone()),
+                description: m.description.filter(|d| !d.trim().is_empty()),
+                context_length: clamp_u32(m.context_length),
+                max_output_tokens: clamp_u32(m.top_provider.and_then(|t| t.max_completion_tokens)),
+                pricing,
+                input: Modalities {
+                    text: inputs.is_empty() || has("text"),
+                    image: has("image"),
+                    audio: has("audio"),
+                    video: has("video"),
+                    file: has("file"),
+                },
+                tools: params.iter().any(|p| p == "tools"),
+                reasoning: params.iter().any(|p| p == "reasoning"),
+                parameters_b: None,
+                active_parameters_b: None,
+                open_weights: m.hugging_face_id.map(|h| !h.trim().is_empty()),
+                curated: None,
+                id: m.id,
+            }
+        })
+        .collect();
+    apply_curated(&mut out);
+    Ok(out)
+}
+
+// ------------------------------------------------------------ Ollama Cloud
+
+#[derive(Deserialize)]
+struct OllamaTags {
+    #[serde(default)]
+    models: Vec<OllamaTag>,
+}
+
+#[derive(Deserialize)]
+struct OllamaTag {
+    name: String,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+/// Size and context from Ollama's `/api/show`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct OllamaDetails {
+    pub parameters: Option<u64>,
+    pub context_length: Option<u32>,
+}
+
+pub fn parse_ollama_show(body: &str) -> OllamaDetails {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+        return OllamaDetails::default();
+    };
+    let info = v.get("model_info").and_then(|i| i.as_object());
+    OllamaDetails {
+        parameters: info
+            .and_then(|i| i.get("general.parameter_count"))
+            .and_then(|p| p.as_u64())
+            .filter(|p| *p > 0),
+        context_length: info
+            .and_then(|i| {
+                i.iter()
+                    .find(|(k, _)| k.ends_with(".context_length"))
+                    .and_then(|(_, v)| v.as_u64())
+            })
+            .and_then(|c| clamp_u32(Some(c))),
+    }
+}
+
+/// Parses Ollama's `/api/tags`. Only models that write text
+/// (`completion`) are kept. Ollama Cloud is paid by plan, so there is no
+/// per-token price.
+pub fn parse_ollama_tags(body: &str) -> Result<Vec<CloudModelCard>, serde_json::Error> {
+    let tags: OllamaTags = serde_json::from_str(body)?;
+    let mut out: Vec<CloudModelCard> = tags
+        .models
+        .into_iter()
+        .filter(|m| m.capabilities.is_empty() || m.capabilities.iter().any(|c| c == "completion"))
+        .map(|m| {
+            let has = |k: &str| m.capabilities.iter().any(|c| c == k);
+            CloudModelCard {
+                reference: cloud_ref(CloudProvider::Ollama, &m.name),
+                provider: CloudProvider::Ollama,
+                name: m.name.clone(),
+                description: None,
+                context_length: None,
+                max_output_tokens: None,
+                pricing: None,
+                input: Modalities {
+                    text: true,
+                    image: has("vision"),
+                    ..Default::default()
+                },
+                tools: has("tools"),
+                reasoning: has("thinking"),
+                parameters_b: None,
+                active_parameters_b: None,
+                open_weights: None,
+                curated: None,
+                id: m.name,
+            }
+        })
+        .collect();
+    apply_curated(&mut out);
+    Ok(out)
+}
+
+/// Adds `/api/show` details to an Ollama card.
+pub fn apply_ollama_details(card: &mut CloudModelCard, d: OllamaDetails) {
+    if let Some(p) = d.parameters {
+        card.parameters_b = Some((p as f64 / 1e9 * 10.0).round() / 10.0);
+    }
+    card.context_length = d.context_length.or(card.context_length);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPENROUTER: &str = r#"{"data":[
+      {"id":"deepseek/deepseek-v4-pro","name":"DeepSeek: DeepSeek V4 Pro 0423",
+       "description":"DeepSeek V4 Pro is a large-scale Mixture-of-Experts model",
+       "context_length":1048576,
+       "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+       "pricing":{"prompt":"0.0000016","completion":"0.0000032"},
+       "top_provider":{"max_completion_tokens":393216},
+       "supported_parameters":["max_tokens","reasoning","tools"],
+       "hugging_face_id":"deepseek-ai/DeepSeek-V4-Pro"},
+      {"id":"moonshotai/kimi-k2.6","name":"MoonshotAI: Kimi K2.6","context_length":262144,
+       "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+       "pricing":{"prompt":"0.00000065","completion":"0.00000341"},
+       "supported_parameters":["tools","reasoning"]},
+      {"id":"openrouter/auto","name":"Auto Router","pricing":{"prompt":"-1","completion":"-1"}},
+      {"id":"some/image-model","architecture":{"input_modalities":["text"],"output_modalities":["image"]}},
+      {"id":"z-ai/glm-5.3-prime","name":"GLM 5.3 Prime"}
+    ]}"#;
+
+    #[test]
+    fn openrouter_cards_have_prices_and_capabilities() {
+        let cards = parse_openai_models(CloudProvider::OpenRouter, OPENROUTER).unwrap();
+        assert_eq!(cards.len(), 4, "image-only model is left out");
+        let ds = &cards[0];
+        assert_eq!(ds.reference, "cloud:openrouter/deepseek/deepseek-v4-pro");
+        assert_eq!(ds.context_length, Some(1_048_576));
+        assert_eq!(ds.max_output_tokens, Some(393_216));
+        let p = ds.pricing.unwrap();
+        assert!((p.input_per_million - 1.6).abs() < 1e-9);
+        assert!((p.output_per_million - 3.2).abs() < 1e-9);
+        assert!(ds.tools && ds.reasoning && !ds.input.image);
+        assert_eq!(ds.open_weights, Some(true));
+        // Curated notes fill what the API does not say.
+        let c = ds.curated.as_ref().unwrap();
+        assert_eq!(c.family, "deepseek-v4-pro");
+        assert_eq!(ds.parameters_b, Some(1600.0));
+        assert_eq!(ds.display_name(), "DeepSeek V4 Pro");
+        assert!(cards[1].input.image);
+        assert_eq!(cards[2].pricing, None, "variable price is unknown");
+        // A different model whose id starts like a curated one is not it.
+        assert!(cards[3].curated.is_none());
+    }
+
+    #[test]
+    fn dated_snapshots_share_the_notes() {
+        assert!(same_family(
+            "deepseek/deepseek-v4-pro-0813",
+            "deepseek/deepseek-v4-pro"
+        ));
+        assert!(same_family("deepseek-v4-pro:0813", "deepseek-v4-pro"));
+        assert!(!same_family("z-ai/glm-5.3-flash", "z-ai/glm-5.3"));
+        assert!(!same_family("z-ai/glm-5.3:batch", "z-ai/glm-5.3"));
+    }
+
+    #[test]
+    fn ollama_tags_and_show() {
+        let tags = r#"{"models":[
+          {"name":"kimi-k2.6","size":595148192736,"capabilities":["vision","thinking","completion","tools"]},
+          {"name":"clef:27b","capabilities":["decision","vision"]},
+          {"name":"gpt-oss:120b","capabilities":["completion","tools","thinking"]}]}"#;
+        let mut cards = parse_ollama_tags(tags).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].reference, "cloud:ollama/kimi-k2.6");
+        assert!(cards[0].input.image && cards[0].tools && cards[0].reasoning);
+        assert_eq!(cards[0].pricing, None);
+        assert_eq!(cards[0].curated.as_ref().unwrap().family, "kimi-k2.6");
+        let show = r#"{"model_info":{"general.parameter_count":1042000000000,"kimi-k2.context_length":262144}}"#;
+        apply_ollama_details(&mut cards[0], parse_ollama_show(show));
+        assert_eq!(cards[0].parameters_b, Some(1042.0));
+        assert_eq!(cards[0].context_length, Some(262_144));
+        assert_eq!(cards[1].curated.as_ref().unwrap().family, "gpt-oss-120b");
+    }
+
+    #[test]
+    fn minimal_compatible_list() {
+        let cards = parse_openai_models(
+            CloudProvider::Custom,
+            r#"{"object":"list","data":[{"id":"meu-modelo","object":"model"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cards[0].reference, "cloud:custom/meu-modelo");
+        assert!(cards[0].input.text);
+        assert_eq!(cards[0].pricing, None);
+    }
+
+    #[test]
+    fn curated_notes_are_complete() {
+        let entries = curated_entries();
+        assert!(entries.len() >= 12);
+        for e in &entries {
+            let n = &e.notes;
+            assert!(!e.ids.is_empty(), "{}", n.family);
+            assert!(
+                !n.summary.is_empty() && !n.strengths.is_empty(),
+                "{}",
+                n.family
+            );
+            assert!(
+                !n.best_for.is_empty() && !n.roles.is_empty(),
+                "{}",
+                n.family
+            );
+        }
+        for f in ["deepseek-v4-pro", "kimi-k2.6", "glm-5.3", "gpt-oss-120b"] {
+            assert!(curated_families().iter().any(|x| x == f), "{f}");
+        }
+    }
+
+    #[test]
+    fn brief_for_a_coordinator() {
+        let mut cards = parse_openai_models(CloudProvider::OpenRouter, OPENROUTER).unwrap();
+        let b = cards.remove(0).brief();
+        assert!(b.starts_with("DeepSeek V4 Pro (nuvem, OpenRouter)"), "{b}");
+        assert!(b.contains("1,6 tri de parâmetros"), "{b}");
+        assert!(b.contains("contexto de 1M tokens"), "{b}");
+        assert!(b.contains("US$ 1,60 entrada"), "{b}");
+        assert!(b.contains("bom para"), "{b}");
+    }
+}

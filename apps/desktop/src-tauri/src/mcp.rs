@@ -316,8 +316,22 @@ fn spawn_start(app: &AppHandle, id: String) {
     });
 }
 
-/// At launch: starts the enabled servers that can run now (installed, and
-/// with the internet on when they need it).
+/// Whether an enabled server can start now: its tokens are saved and, if
+/// it needs the internet, the internet is on.
+fn can_start(s: &ServerConfig, internet_on: bool) -> bool {
+    s.enabled
+        && (internet_on || !s.needs_internet)
+        && s.secrets.iter().all(|x| {
+            x.label.contains("opcional")
+                || crate::secrets::get(&secret_name(&s.id, &x.key))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| !v.is_empty())
+        })
+}
+
+/// At launch: starts (installing first if needed: the person added them)
+/// the enabled servers that can run now.
 pub fn start_enabled(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
@@ -328,7 +342,7 @@ pub fn start_enabled(app: &AppHandle) {
         .map(|s| s.internet != InternetAccess::Off)
         .unwrap_or(false);
     for s in state.mcp.servers() {
-        if s.enabled && state.mcp.host.is_installed(&s) && (internet_on || !s.needs_internet) {
+        if can_start(&s, internet_on) {
             spawn_start(app, s.id.clone());
         }
     }
@@ -346,16 +360,28 @@ async fn ensure_running(state: &AppState) {
         let st = state.mcp.host.status(&s.id).state;
         let idle = matches!(st, ServerState::Stopped)
             || (st == ServerState::Running && !state.mcp.host.is_running(&s.id).await);
-        if s.enabled
-            && idle
-            && state.mcp.host.is_installed(&s)
-            && (internet_on || !s.needs_internet)
-        {
+        if idle && state.mcp.host.is_installed(&s) && can_start(&s, internet_on) {
             if let Err(e) = start_server(state, &s.id).await {
                 tracing::warn!(server = %s.id, error = %e.message, "MCP server did not start");
             }
         }
     }
+}
+
+/// Words that point a request at a server: its catalog keywords, its name
+/// and the name of the folder or file chosen for it ("projetos", "loja").
+fn server_words(s: &ServerConfig) -> Vec<String> {
+    let mut kw = s.keywords.clone();
+    kw.push(s.name.clone());
+    for v in s.values.values() {
+        if let Some(stem) = std::path::Path::new(v).file_stem() {
+            let stem = stem.to_string_lossy().to_string();
+            if stem.chars().count() >= 4 {
+                kw.push(stem);
+            }
+        }
+    }
+    kw
 }
 
 /// Tools of the running servers for the agent, plus each server's words
@@ -371,11 +397,51 @@ pub async fn agent_tools(
             continue;
         };
         tools.extend(buro_mcp::tools_for(&state.mcp.host, &s, &defs));
-        let mut kw = s.keywords.clone();
-        kw.push(s.name.clone());
+        let kw = server_words(&s);
         words.insert(format!("mcp:{}", s.id), kw);
     }
     (tools, words)
+}
+
+/// For the agent's prompt: the connected servers and the folder or file
+/// chosen for each, so small models use the right paths.
+pub fn prompt_section(state: &AppState) -> String {
+    let lines: Vec<String> = state
+        .mcp
+        .servers()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            let chosen: Vec<String> = s
+                .params
+                .iter()
+                .filter_map(|p| {
+                    s.values
+                        .get(&p.key)
+                        .map(|v| format!("{}: {v}", p.label.to_lowercase()))
+                })
+                .collect();
+            let prefix = buro_mcp::tool::exposed_name(&s.id, "");
+            if chosen.is_empty() {
+                format!("- {} (ferramentas {prefix}*)", s.name)
+            } else {
+                format!(
+                    "- {} (ferramentas {prefix}*); {}. Use caminhos completos dentro dele.",
+                    s.name,
+                    chosen.join("; ")
+                )
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nServidores MCP conectados pelo usuário:\n{}\nPara pedidos sobre eles, use as \
+         ferramentas deles (não fs_* nem shell_run). Use os nomes reais (tabelas, arquivos) que \
+         as ferramentas mostrarem; se não souber, liste primeiro.",
+        lines.join("\n")
+    )
 }
 
 /// What a request needs from the MCP servers, decided by rules before
@@ -396,8 +462,7 @@ pub fn route(state: &AppState, text: &str) -> McpRoute {
         .unwrap_or(false);
     let mut blocked = None;
     for s in state.mcp.servers().into_iter().filter(|s| s.enabled) {
-        let mut kw = s.keywords.clone();
-        kw.push(s.name.clone());
+        let kw = server_words(&s);
         let group = format!("mcp:{}", s.id);
         let c = [buro_capability_router::tools::ToolCandidate {
             name: "",

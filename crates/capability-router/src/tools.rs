@@ -225,7 +225,15 @@ pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize)
             .collect();
     }
     // Family first, then the tool's own match, then registry order.
-    scored.sort_by(|a, b| (b.0 + b.1).cmp(&(a.0 + a.1)).then(a.2.cmp(&b.2)));
+    // On a tie, a connected server's tool comes before BURO's own: the
+    // person added that server for exactly this kind of request.
+    let is_mcp = |i: usize| candidates[i].group.starts_with("mcp:");
+    scored.sort_by(|a, b| {
+        (b.0 + b.1)
+            .cmp(&(a.0 + a.1))
+            .then(is_mcp(b.2).cmp(&is_mcp(a.2)))
+            .then(a.2.cmp(&b.2))
+    });
     scored
         .into_iter()
         .take(max)

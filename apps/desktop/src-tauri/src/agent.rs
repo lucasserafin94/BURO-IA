@@ -268,8 +268,9 @@ pub async fn run(
     let home = home_dir();
     // Same window as chat, so switching between the two never reloads.
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
-    let system =
-        system_prompt(&home, settings.internet) + &crate::user_memory::prompt_section(state);
+    let system = system_prompt(&home, settings.internet)
+        + &crate::user_memory::prompt_section(state)
+        + &crate::mcp::prompt_section(state);
     let budget = num_ctx
         .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
     let mut messages = vec![AgentMessage::new("system", system)];

@@ -50,3 +50,11 @@ export const CATEGORIES: { cap: Capability; label: string }[] = [
 const GB = 1024 ** 3;
 export const size = (b: number | null | undefined) =>
   !b ? '—' : b >= GB ? `${(b / GB).toFixed(1)} GB` : `${Math.round(b / 1024 ** 2)} MB`;
+
+/** "45 s", "2 min 10 s", "1 h 5 min". */
+export function elapsed(secs: number): string {
+  if (secs < 60) return `${secs} s`;
+  const m = Math.floor(secs / 60);
+  if (m < 60) return secs % 60 ? `${m} min ${secs % 60} s` : `${m} min`;
+  return `${Math.floor(m / 60)} h ${m % 60} min`;
+}

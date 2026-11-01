@@ -10,6 +10,7 @@ import * as Speech from 'expo-speech';
 import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import type { Execution } from '@buro/shared-types';
 import { useRemote } from '../lib/remote';
+import { elapsed } from '../lib/labels';
 import { useTheme } from '../lib/theme';
 import { Btn, useAction } from './ui';
 
@@ -297,7 +298,9 @@ export function Details({ details }: { details: unknown }) {
     tokPerSec ? `${tokPerSec.toFixed(1)} tok/s` : null,
     e.error ? `erro: ${e.error}` : null,
     e.firstTokenMs != null ? `1º token ${(e.firstTokenMs / 1000).toFixed(1)} s` : null,
-    e.latencyMs != null ? `total ${(e.latencyMs / 1000).toFixed(1)} s` : null,
+    e.latencyMs != null
+      ? `total ${e.latencyMs < 60_000 ? `${(e.latencyMs / 1000).toFixed(1)} s` : elapsed(Math.round(e.latencyMs / 1000))}`
+      : null,
   ].filter(Boolean);
   if (!parts.length) return null;
   return <Text style={{ color: t.textFaint, fontSize: 11, marginTop: 4 }}>{parts.join(' · ')}</Text>;

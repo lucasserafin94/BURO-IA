@@ -7,6 +7,7 @@ import { qk, sendChat } from '../lib/chat';
 import { useChat, useComposerFiles, useUi } from '../store/ui';
 import { Composer } from './Composer';
 import { Activity } from './Activity';
+import { DownloadsMenu } from './DownloadsMenu';
 import { MessageItem } from './MessageItem';
 import { Icon, Logo } from './Icon';
 
@@ -173,6 +174,7 @@ export function ChatView() {
         <div className="chat-head-actions">
           <ModelPicker value={modelOverride} onChange={setModelOverride} />
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
+          <DownloadsMenu />
           <button
             type="button"
             className={`icon-btn${browserOpen ? ' active' : ''}`}

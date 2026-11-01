@@ -26,6 +26,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Motor de IA embutido (llama.cpp, `crates/llama`) | ✅ | **Único motor de conversa; sem dependências externas.** `llama-server` b12007 fixado (CUDA 13/12, Vulkan, Metal, CPU, escolhido pelo hardware) + GGUF do Hugging Face, tudo com sha256 e retomada. Processo filho sem janela, só em 127.0.0.1, chave por processo, Job Object no Windows (morre junto com o BURO, validado com `taskkill /F`); troca de modelo, descarregar, reinício se cair. Streaming, raciocínio, ferramentas (agente) e visão; divisão GPU/RAM com `-ngl`; camadas e KV do cabeçalho GGUF. Validado em máquina real (Windows, RTX 5090, CUDA 13) |
 | Primeira mensagem sem nenhum modelo | ✅ | "olá" instala o motor e o modelo recomendado (sem perguntar, mesmo com instalação automática desligada) e responde quando termina |
 | Downloads (progresso, ETA, retry, cancelamento, disco) | ✅ | Arquivos com sha256 + retomada via `Range` |
+| Ícone de downloads no topo do chat | ✅ código | Ao lado do Navegador: anel com o progresso total e número de downloads ativos; clicado abre um painel com cada download (barra, velocidade, tempo restante, Cancelar), os últimos concluídos/falhos e "Limpar concluídos". Não visto no app real ainda |
 | Ollama | ❌ removido | Saiu do produto em 2026-10-31: o app não detecta, não inicia nem instala o Ollama. O `OllamaAdapter` ainda existe em `crates/runtime`, sem nenhum caminho do app até ele |
 | Chat com streaming, raciocínio recolhível, parar | ✅ | |
 | Conversas, busca, exportação, histórico | ✅ | |

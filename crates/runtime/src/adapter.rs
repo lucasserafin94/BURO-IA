@@ -149,6 +149,10 @@ pub struct ChatRequest {
     /// `None` lets the runtime decide (Ollama fits as many as possible).
     #[serde(default)]
     pub num_gpu: Option<u32>,
+    /// Reasoning effort chosen under the message box (`None`: model
+    /// default). `Off`/`On` override `think`.
+    #[serde(default)]
+    pub effort: Option<crate::Effort>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,6 +9,8 @@
 mod adapter;
 mod cloud;
 mod cloud_catalog;
+mod cloud_usage;
+mod controls;
 mod llamacpp;
 mod ndjson;
 mod ollama;
@@ -23,6 +25,8 @@ pub use cloud_catalog::{
     apply_curated, curated_families, size_label, tokens_label, usd, CloudModelCard, CuratedNotes,
     Modalities, ModelRole, Tier,
 };
+pub use cloud_usage::{ProviderUsage, UsageBar, UsageUnit};
+pub use controls::{effort_from_template, Effort, EffortControl, ModelControlSpec};
 pub use llamacpp::{image_mime, openai_messages, LlamaCppAdapter};
 pub use ndjson::NdjsonDecoder;
 pub use ollama::{kv_bytes_from_info, parse_block_count, OllamaAdapter};

@@ -48,6 +48,7 @@ fn chat(model: &str, text: &str) -> ChatRequest {
         think: None,
         images: Vec::new(),
         num_gpu: None,
+        effort: None,
     }
 }
 
@@ -552,5 +553,143 @@ async fn catalog_with_a_refused_key() {
     assert!(matches!(
         adapter(&s).fetch_catalog().await.unwrap_err(),
         RuntimeError::KeyRejected
+    ));
+}
+
+#[tokio::test]
+async fn effort_and_fast_mode_in_each_dialect() {
+    let s = MockServer::start().await;
+    // OpenRouter: `reasoning.effort` and the fastest provider.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({
+            "model": "z-ai/glm-5.3",
+            "reasoning": {"effort": "high"},
+            "provider": {"sort": "throughput"}
+        })))
+        .respond_with(stream_response(sse(&[delta("ok")])))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = adapter(&s).with_effort(Some(Effort::High)).with_fast(true);
+    a.chat_stream(
+        chat("cloud:openrouter/z-ai/glm-5.3", "oi"),
+        &|_| {},
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    // Ollama: `reasoning_effort`, "none" turns thinking off; no fast mode.
+    let o = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["reasoning_effort"], "none");
+            assert!(body.get("provider").is_none());
+            assert!(body.get("reasoning").is_none());
+            stream_response(sse(&[delta("ok")]))
+        })
+        .expect(1)
+        .mount(&o)
+        .await;
+    let mut req = chat("cloud:ollama/deepseek-v4-pro:0813", "oi");
+    req.effort = Some(Effort::Off);
+    CloudAdapter::new(CloudProvider::Ollama, o.uri(), Some(KEY.into()))
+        .with_fast(true)
+        .chat_stream(req, &|_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn local_effort_goes_to_the_chat_template() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(serde_json::json!({
+            "chat_template_kwargs": {"reasoning_effort": "low"}
+        })))
+        .respond_with(stream_response(sse(&[delta("ok")])))
+        .expect(1)
+        .mount(&s)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(serde_json::json!({
+            "chat_template_kwargs": {"enable_thinking": false}
+        })))
+        .respond_with(stream_response(sse(&[delta("ok")])))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = LlamaCppAdapter::new(s.uri());
+    let mut req = chat("gpt-oss-20b", "oi");
+    req.effort = Some(Effort::Low);
+    a.chat_stream(req, &|_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    let mut req = chat("qwen3-8b", "oi");
+    req.effort = Some(Effort::Off);
+    req.think = Some(true);
+    a.chat_stream(req, &|_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn openrouter_usage_from_the_key() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/key"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"data":{"limit":10,"limit_remaining":7.5,"limit_reset":"daily","usage":40,
+                "usage_daily":2.5,"usage_weekly":6,"usage_monthly":40,"is_free_tier":false}}"#,
+        ))
+        .expect(1)
+        .mount(&s)
+        .await;
+    let u = adapter(&s).fetch_usage().await.unwrap();
+    assert_eq!(u.bars[0].label, "Limite da chave (por dia)");
+    assert_eq!(u.bars[0].used, 2.5);
+    assert_eq!(u.bars[0].limit, Some(10.0));
+    assert!(u.bars[0].resets_at.is_some());
+}
+
+#[tokio::test]
+async fn ollama_usage_from_balance_and_usage() {
+    let s = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"included":{"balance_usd":90,"allowance_usd":100,"period":{"from":"2026-10-15T09:30:00Z","until":"2026-11-15T09:30:00Z"}}}"#,
+        ))
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/usage"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"range":"24h","totals":{"usage_usd":0.42}}"#),
+        )
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(
+        CloudProvider::Ollama,
+        format!("{}/v1", s.uri()),
+        Some(KEY.into()),
+    );
+    let u = a.fetch_usage().await.unwrap();
+    assert_eq!(u.bars.len(), 2);
+    assert_eq!(u.bars[0].used, 10.0);
+    assert_eq!(u.bars[1].used, 0.42);
+    assert_eq!(u.bars[1].limit, None);
+    // A compatible provider has no usage API: nothing invented.
+    let c = CloudAdapter::new(CloudProvider::Custom, s.uri(), None);
+    assert!(matches!(
+        c.fetch_usage().await,
+        Err(RuntimeError::Unsupported(_))
     ));
 }

@@ -298,6 +298,61 @@ export interface CloudModelCard {
   activeParametersB: number | null;
   openWeights: boolean | null;
   curated: CuratedNotes | null;
+  /** Reasoning effort the provider lets BURO choose. */
+  effort: EffortControl | null;
+}
+
+// ------------------------------------------------- controls under the message box
+
+/** `off`/`on`: thinking switch; the rest: named effort levels. */
+export type Effort = 'off' | 'on' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface EffortControl {
+  /** Lowest first; `off` first when thinking can be turned off. */
+  levels: Effort[];
+  default: Effort | null;
+}
+
+export interface ModelControlSpec {
+  effort: EffortControl | null;
+  /** The provider can route to its fastest servers (OpenRouter). */
+  fast: boolean;
+}
+
+export interface ModelControlsEntry {
+  /** The model these controls apply to (the one "Automático" would use). */
+  model: string;
+  displayName: string;
+  cloud: boolean;
+  spec: ModelControlSpec;
+  effort: Effort | null;
+  fast: boolean;
+}
+
+/** One entry per model of the conversation (one today; a team in F13). */
+export interface ModelControlsView {
+  models: ModelControlsEntry[];
+}
+
+export type UsageUnit = 'usd' | 'percent' | 'requests';
+
+export interface UsageBar {
+  label: string;
+  used: number;
+  /** null: just a number, no limit. */
+  limit: number | null;
+  unit: UsageUnit;
+  resetsAt: string | null;
+}
+
+export interface CloudUsageView {
+  provider: CloudProvider;
+  providerLabel: string;
+  /** Spending counted by BURO against its own limits. */
+  buro: UsageBar[];
+  /** What the provider reports (empty when it reports nothing). */
+  providerBars: UsageBar[];
+  notes: string[];
 }
 
 export interface CloudModelView extends CloudModelCard {

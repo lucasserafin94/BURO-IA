@@ -13,6 +13,7 @@ use crate::adapter::*;
 use crate::cloud_catalog::{
     apply_ollama_details, parse_ollama_show, parse_ollama_tags, parse_openai_models, CloudModelCard,
 };
+use crate::controls::Effort;
 use crate::llamacpp::{
     content_with_images, error_message, normalize_turns, openai_messages, read_sse,
 };
@@ -194,6 +195,8 @@ pub struct CloudAdapter {
     pricing: Option<Pricing>,
     budget_usd: Option<f64>,
     max_output: Option<u32>,
+    effort: Option<Effort>,
+    fast: bool,
     meter: Arc<Mutex<Meter>>,
 }
 
@@ -224,6 +227,8 @@ impl CloudAdapter {
             pricing: None,
             budget_usd: None,
             max_output: None,
+            effort: None,
+            fast: false,
             meter: Default::default(),
         }
     }
@@ -241,6 +246,20 @@ impl CloudAdapter {
     }
 
     /// Longest answer the model allows (from its card).
+    /// Reasoning effort chosen under the message box (all requests,
+    /// agent steps included).
+    pub fn with_effort(mut self, effort: Option<Effort>) -> Self {
+        self.effort = effort;
+        self
+    }
+
+    /// Fast mode: OpenRouter routes to the provider with the highest
+    /// throughput (which may cost more). No effect elsewhere.
+    pub fn with_fast(mut self, fast: bool) -> Self {
+        self.fast = fast;
+        self
+    }
+
     pub fn with_max_output(mut self, tokens: Option<u32>) -> Self {
         self.max_output = tokens;
         self
@@ -362,6 +381,7 @@ impl CloudAdapter {
         model: &str,
         messages: Vec<serde_json::Value>,
         cap: &Cap,
+        effort: Option<Effort>,
     ) -> serde_json::Value {
         let mut body = json!({
             "model": api_model(model),
@@ -375,6 +395,12 @@ impl CloudAdapter {
         if self.provider == CloudProvider::OpenRouter {
             // The exact charge comes back in the last chunk.
             body["usage"] = json!({ "include": true });
+            if self.fast {
+                body["provider"] = json!({ "sort": "throughput" });
+            }
+        }
+        if let Some(e) = effort {
+            apply_effort(&mut body, self.provider, e);
         }
         body
     }
@@ -426,12 +452,14 @@ impl CloudAdapter {
             .collect();
         let prompt_est = estimate_prompt(&messages, request.images.len());
         let cap = self.answer_cap(prompt_est)?;
-        let mut body = self.base_body(&request.model, messages, &cap);
+        let effort = request.effort.or(self.effort).or(match request.think {
+            Some(true) => Some(Effort::On),
+            Some(false) => Some(Effort::Off),
+            None => None,
+        });
+        let mut body = self.base_body(&request.model, messages, &cap, effort);
         if let Some(t) = request.temperature {
             body["temperature"] = json!(t);
-        }
-        if let (Some(think), CloudProvider::OpenRouter) = (request.think, self.provider) {
-            body["reasoning"] = json!({ "enabled": think });
         }
         let mut out = ChatOutcome::default();
         let resp = tokio::select! {
@@ -526,7 +554,7 @@ impl CloudAdapter {
         let prompt_est =
             estimate_prompt(&messages, images) + estimate_tokens_of(json!(tools).to_string().len());
         let cap = self.answer_cap(prompt_est)?;
-        let mut body = self.base_body(&request.model, messages, &cap);
+        let mut body = self.base_body(&request.model, messages, &cap, self.effort);
         body["tools"] = json!(tools);
         let mut out = ToolChatOutcome::default();
         let resp = tokio::select! {
@@ -612,6 +640,48 @@ impl CloudAdapter {
             .map_err(|e| RuntimeError::Protocol(format!("lista de modelos: {e}")))
     }
 
+    /// What the provider reports about the key's spending (see
+    /// `cloud_usage`). Providers without such an API answer `Unsupported`.
+    pub async fn fetch_usage(&self) -> RuntimeResult<crate::ProviderUsage> {
+        self.check_key()?;
+        let protocol = |e: serde_json::Error| RuntimeError::Protocol(format!("uso: {e}"));
+        match self.provider {
+            CloudProvider::OpenRouter => {
+                let body = self.get_text(&format!("{}/key", self.base)).await?;
+                crate::cloud_usage::parse_openrouter_key(&body, chrono::Utc::now())
+                    .map_err(protocol)
+            }
+            CloudProvider::Ollama => {
+                let root = self.base.trim_end_matches("/v1").to_string();
+                let (balance_url, day_url) = (
+                    format!("{root}/api/balance"),
+                    format!("{root}/api/usage?range=24h"),
+                );
+                let (balance, day) =
+                    tokio::join!(self.get_text(&balance_url), self.get_text(&day_url));
+                let mut u =
+                    crate::cloud_usage::parse_ollama_balance(&balance?).map_err(protocol)?;
+                if let Some(v) = day
+                    .ok()
+                    .as_deref()
+                    .and_then(crate::cloud_usage::parse_ollama_usage)
+                {
+                    u.bars.push(crate::UsageBar {
+                        label: "Gasto nas últimas 24 h no Ollama".into(),
+                        used: v,
+                        limit: None,
+                        unit: crate::UsageUnit::Usd,
+                        resets_at: None,
+                    });
+                }
+                Ok(u)
+            }
+            CloudProvider::Custom => {
+                Err(RuntimeError::Unsupported("usage of a compatible provider"))
+            }
+        }
+    }
+
     async fn get_text(&self, url: &str) -> RuntimeResult<String> {
         let resp = self.request(reqwest::Method::GET, url).send().await?;
         let status = resp.status();
@@ -655,6 +725,28 @@ impl CloudAdapter {
             }
         }
         Ok(cards)
+    }
+}
+
+/// Puts the chosen effort in the request, in each provider's dialect:
+/// OpenRouter's `reasoning` object, `reasoning_effort` elsewhere (Ollama
+/// maps "none" to thinking off and any level to on for on/off models).
+fn apply_effort(body: &mut serde_json::Value, provider: CloudProvider, e: Effort) {
+    match provider {
+        CloudProvider::OpenRouter => {
+            body["reasoning"] = match e {
+                Effort::Off => json!({ "enabled": false }),
+                Effort::On => json!({ "enabled": true }),
+                level => json!({ "effort": level.level_name() }),
+            };
+        }
+        CloudProvider::Ollama | CloudProvider::Custom => {
+            body["reasoning_effort"] = json!(match e {
+                Effort::Off => "none",
+                Effort::On => "high",
+                level => level.level_name().unwrap_or("medium"),
+            });
+        }
     }
 }
 

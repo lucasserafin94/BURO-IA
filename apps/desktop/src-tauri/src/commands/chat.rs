@@ -1698,6 +1698,7 @@ pub async fn orchestrate(
         think: None,
         images,
         num_gpu,
+        effort: None,
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses

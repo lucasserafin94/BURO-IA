@@ -683,6 +683,7 @@ mod tests {
             active_parameters_b: None,
             open_weights: Some(true),
             curated: None,
+            effort: None,
         }
     }
 

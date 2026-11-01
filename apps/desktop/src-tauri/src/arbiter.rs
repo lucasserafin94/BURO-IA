@@ -92,6 +92,7 @@ pub async fn arbitrate(
         think: Some(false),
         images: Vec::new(),
         num_gpu,
+        effort: None,
     };
     let run = |r: ChatRequest| {
         let adapter = adapter.clone();

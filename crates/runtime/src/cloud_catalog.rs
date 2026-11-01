@@ -8,6 +8,7 @@
 //! good at without guessing.
 
 use crate::cloud::{cloud_ref, CloudProvider, Pricing};
+use crate::controls::{Effort, EffortControl};
 use serde::{Deserialize, Serialize};
 
 /// What a model is good for. Used to describe the team to a coordinator
@@ -90,6 +91,9 @@ pub struct CloudModelCard {
     pub active_parameters_b: Option<f64>,
     pub open_weights: Option<bool>,
     pub curated: Option<CuratedNotes>,
+    /// Reasoning effort the provider lets BURO choose (levels and default).
+    #[serde(default)]
+    pub effort: Option<EffortControl>,
 }
 
 impl CloudModelCard {
@@ -272,6 +276,49 @@ struct ApiModel {
     top_provider: Option<TopProvider>,
     supported_parameters: Option<Vec<String>>,
     hugging_face_id: Option<String>,
+    reasoning: Option<ApiReasoning>,
+}
+
+/// OpenRouter's per-model `reasoning` object.
+#[derive(Deserialize)]
+struct ApiReasoning {
+    #[serde(default)]
+    mandatory: bool,
+    /// Omitted: no effort levels; `null`: every gateway level.
+    #[serde(default)]
+    supported_efforts: Option<serde_json::Value>,
+    default_effort: Option<String>,
+    default_enabled: Option<bool>,
+}
+
+/// The effort control of an OpenRouter-style model.
+fn api_effort(reasoning: Option<&ApiReasoning>, params: &[String]) -> Option<EffortControl> {
+    let Some(r) = reasoning else {
+        // Only `reasoning` among the parameters: on/off, default unknown.
+        return params
+            .iter()
+            .any(|p| p == "reasoning")
+            .then(|| EffortControl::on_off(None));
+    };
+    let mut levels: Vec<Effort> = match &r.supported_efforts {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().and_then(Effort::from_api))
+            .filter(|e| *e != Effort::Off)
+            .collect(),
+        Some(serde_json::Value::Null) => vec![Effort::Low, Effort::Medium, Effort::High],
+        _ => vec![Effort::On],
+    };
+    if !r.mandatory {
+        levels.push(Effort::Off);
+    }
+    let default = match (r.default_enabled, r.default_effort.as_deref()) {
+        (Some(false), _) | (_, Some("none")) => Some(Effort::Off),
+        (_, Some(e)) => Effort::from_api(e).or(Some(Effort::On)),
+        (Some(true), None) => Some(Effort::On),
+        (None, None) => None,
+    };
+    EffortControl::new(levels, default)
 }
 
 #[derive(Deserialize)]
@@ -328,6 +375,7 @@ pub fn parse_openai_models(
                 .unwrap_or_default();
             let has = |k: &str| inputs.iter().any(|i| i == k);
             let params = m.supported_parameters.unwrap_or_default();
+            let effort = api_effort(m.reasoning.as_ref(), &params);
             let pricing = m.pricing.as_ref().and_then(|p| {
                 Some(Pricing {
                     input_per_million: per_million(p.prompt.as_deref())?,
@@ -355,6 +403,7 @@ pub fn parse_openai_models(
                 active_parameters_b: None,
                 open_weights: m.hugging_face_id.map(|h| !h.trim().is_empty()),
                 curated: None,
+                effort,
                 id: m.id,
             }
         })
@@ -379,10 +428,11 @@ struct OllamaTag {
 }
 
 /// Size and context from Ollama's `/api/show`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct OllamaDetails {
     pub parameters: Option<u64>,
     pub context_length: Option<u32>,
+    pub effort: Option<EffortControl>,
 }
 
 pub fn parse_ollama_show(body: &str) -> OllamaDetails {
@@ -402,6 +452,7 @@ pub fn parse_ollama_show(body: &str) -> OllamaDetails {
                     .and_then(|(_, v)| v.as_u64())
             })
             .and_then(|c| clamp_u32(Some(c))),
+        effort: v.get("thinking").and_then(EffortControl::from_ollama),
     }
 }
 
@@ -435,6 +486,8 @@ pub fn parse_ollama_tags(body: &str) -> Result<Vec<CloudModelCard>, serde_json::
                 active_parameters_b: None,
                 open_weights: None,
                 curated: None,
+                // Refined by `/api/show` (named levels) when it answers.
+                effort: has("thinking").then(|| EffortControl::on_off(None)),
                 id: m.name,
             }
         })
@@ -449,6 +502,9 @@ pub fn apply_ollama_details(card: &mut CloudModelCard, d: OllamaDetails) {
         card.parameters_b = Some((p as f64 / 1e9 * 10.0).round() / 10.0);
     }
     card.context_length = d.context_length.or(card.context_length);
+    if d.effort.is_some() {
+        card.effort = d.effort;
+    }
 }
 
 #[cfg(test)]
@@ -463,7 +519,8 @@ mod tests {
        "pricing":{"prompt":"0.0000016","completion":"0.0000032"},
        "top_provider":{"max_completion_tokens":393216},
        "supported_parameters":["max_tokens","reasoning","tools"],
-       "hugging_face_id":"deepseek-ai/DeepSeek-V4-Pro"},
+       "hugging_face_id":"deepseek-ai/DeepSeek-V4-Pro",
+       "reasoning":{"mandatory":false,"supported_efforts":["max","high","low"],"default_effort":"high","default_enabled":true}},
       {"id":"moonshotai/kimi-k2.6","name":"MoonshotAI: Kimi K2.6","context_length":262144,
        "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
        "pricing":{"prompt":"0.00000065","completion":"0.00000341"},
@@ -491,6 +548,17 @@ mod tests {
         assert_eq!(c.family, "deepseek-v4-pro");
         assert_eq!(ds.parameters_b, Some(1600.0));
         assert_eq!(ds.display_name(), "DeepSeek V4 Pro");
+        let e = ds.effort.as_ref().unwrap();
+        assert_eq!(
+            e.levels,
+            vec![Effort::Off, Effort::Low, Effort::High, Effort::Max]
+        );
+        assert_eq!(e.default, Some(Effort::High));
+        // Only "reasoning" among the parameters: on/off.
+        assert_eq!(
+            cards[1].effort.as_ref().unwrap().levels,
+            vec![Effort::Off, Effort::On]
+        );
         assert!(cards[1].input.image);
         assert_eq!(cards[2].pricing, None, "variable price is unknown");
         // A different model whose id starts like a curated one is not it.
@@ -520,10 +588,12 @@ mod tests {
         assert!(cards[0].input.image && cards[0].tools && cards[0].reasoning);
         assert_eq!(cards[0].pricing, None);
         assert_eq!(cards[0].curated.as_ref().unwrap().family, "kimi-k2.6");
-        let show = r#"{"model_info":{"general.parameter_count":1042000000000,"kimi-k2.context_length":262144}}"#;
+        let show = r#"{"model_info":{"general.parameter_count":1042000000000,"kimi-k2.context_length":262144},
+            "thinking":{"values":[false,true],"default":true}}"#;
         apply_ollama_details(&mut cards[0], parse_ollama_show(show));
         assert_eq!(cards[0].parameters_b, Some(1042.0));
         assert_eq!(cards[0].context_length, Some(262_144));
+        assert_eq!(cards[0].effort.as_ref().unwrap().default, Some(Effort::On));
         assert_eq!(cards[1].curated.as_ref().unwrap().family, "gpt-oss-120b");
     }
 
@@ -571,5 +641,27 @@ mod tests {
         assert!(b.contains("contexto de 1M tokens"), "{b}");
         assert!(b.contains("US$ 1,60 entrada"), "{b}");
         assert!(b.contains("bom para"), "{b}");
+    }
+
+    #[test]
+    fn mandatory_reasoning_cannot_be_turned_off() {
+        let r = ApiReasoning {
+            mandatory: true,
+            supported_efforts: Some(serde_json::json!(["high", "medium", "low"])),
+            default_effort: Some("medium".into()),
+            default_enabled: Some(true),
+        };
+        let e = api_effort(Some(&r), &[]).unwrap();
+        assert_eq!(e.levels, vec![Effort::Low, Effort::Medium, Effort::High]);
+        assert!(api_effort(None, &["tools".into()]).is_none());
+        let off = ApiReasoning {
+            mandatory: false,
+            supported_efforts: None,
+            default_effort: None,
+            default_enabled: Some(false),
+        };
+        let e = api_effort(Some(&off), &[]).unwrap();
+        assert_eq!(e.levels, vec![Effort::Off, Effort::On]);
+        assert_eq!(e.default, Some(Effort::Off));
     }
 }

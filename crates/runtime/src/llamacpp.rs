@@ -359,8 +359,22 @@ impl LlamaCppAdapter {
         if let Some(t) = request.temperature {
             body["temperature"] = json!(t);
         }
-        if let Some(think) = request.think {
-            body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+        // Template switches: `enable_thinking` (Qwen3 style) or
+        // `reasoning_effort` (gpt-oss).
+        let mut kwargs = serde_json::Map::new();
+        let think = match request.effort {
+            Some(crate::Effort::Off) => Some(false),
+            Some(crate::Effort::On) => Some(true),
+            _ => request.think,
+        };
+        if let Some(think) = think {
+            kwargs.insert("enable_thinking".into(), json!(think));
+        }
+        if let Some(level) = request.effort.and_then(crate::Effort::level_name) {
+            kwargs.insert("reasoning_effort".into(), json!(level));
+        }
+        if !kwargs.is_empty() {
+            body["chat_template_kwargs"] = serde_json::Value::Object(kwargs);
         }
         let mut out = ChatOutcome::default();
         let resp = tokio::select! {

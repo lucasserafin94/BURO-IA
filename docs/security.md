@@ -149,3 +149,18 @@ nenhuma chave, pública ou secreta, de teste fica no repositório.
   pasta do BURO; áudio é decodificado em Rust puro (`symphonia`), sem programa externo.
 - **Não implementado:** revisão externa da implementação Noise em TS (antes de produção), relay
   público com TLS (use `wss://`), push.
+
+## WhatsApp (aparelho conectado, não oficial)
+
+Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.
+
+- Desligado por padrão; só conexões de saída (`whatsapp-rust` dentro do processo, sem sidecar).
+- Chaves da sessão em `<dados>/whatsapp/session.db` (não no log, nas configurações nem no git);
+  apagadas por "Desconectar e apagar a sessão" ou quando o aparelho é removido no celular.
+- Por padrão só o self-chat é atendido; outros contatos só com lista explícita ou "qualquer
+  conversa individual"; grupos nunca. Prefixo `[BURO]` + ids enviados evitam responder a si mesmo.
+- Contatos que não são o dono são *convidados*: só conversa, sem agente, skills, tarefas, memória,
+  configurações, internet nem dados do dono no prompt.
+- Aprovações do agente nunca são respondidas pelo WhatsApp (só no PC ou no app do celular).
+- Auditoria `whatsapp.*` com números mascarados e sem conteúdo; o crate `log` fica em `warn`.
+- Risco aceito e avisado na tela: o WhatsApp pode restringir a conta; sugerimos número dedicado.

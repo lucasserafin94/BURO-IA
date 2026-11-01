@@ -19,6 +19,31 @@ use tauri::State;
 use tokio_util::sync::CancellationToken;
 
 const MAX_INPUT_CHARS: usize = 100_000;
+/// A stuck model ("banana banana banana…") is stopped once this much of the
+/// end of its answer is one snippet repeated.
+const LOOP_TAIL_CHARS: usize = 1500;
+/// Longest repeated snippet looked for.
+const LOOP_MAX_PERIOD: usize = 200;
+/// How often (in new characters) the answer is checked.
+const LOOP_CHECK_EVERY: usize = 256;
+const LOOP_NOTICE: &str = "
+
+_(Parei aqui: a resposta estava se repetindo. Peça de outro jeito se quiser continuar.)_";
+
+/// True when the end of `text` is one snippet (up to [LOOP_MAX_PERIOD]
+/// characters) repeated for at least [LOOP_TAIL_CHARS] characters.
+fn is_looping(text: &str) -> bool {
+    let tail: Vec<char> = text
+        .chars()
+        .rev()
+        .take(LOOP_TAIL_CHARS + LOOP_MAX_PERIOD)
+        .collect();
+    if tail.len() < LOOP_TAIL_CHARS {
+        return false;
+    }
+    // `tail` is reversed: tail[i] == tail[i + p] for the newest LOOP_TAIL_CHARS.
+    (1..=LOOP_MAX_PERIOD).any(|p| (0..LOOP_TAIL_CHARS - p).all(|i| tail[i] == tail[i + p]))
+}
 const PERSIST_INTERVAL: Duration = Duration::from_millis(1500);
 /// Tokens kept free in the context window for the model's answer.
 pub const ANSWER_RESERVE: u32 = 1024;
@@ -1487,6 +1512,8 @@ pub async fn orchestrate(
     let started = Instant::now();
     let first_token: Mutex<Option<Duration>> = Mutex::new(None);
     let buffer = Mutex::new((String::new(), Instant::now()));
+    let looped = std::sync::atomic::AtomicBool::new(false);
+    let checked_at = std::sync::atomic::AtomicUsize::new(0);
     let on_delta = |t: &str| {
         if let Ok(mut ft) = first_token.lock() {
             ft.get_or_insert_with(|| started.elapsed());
@@ -1496,6 +1523,14 @@ pub async fn orchestrate(
         });
         if let Ok(mut b) = buffer.lock() {
             b.0.push_str(t);
+            let len = b.0.len();
+            if len >= checked_at.load(std::sync::atomic::Ordering::Relaxed) + LOOP_CHECK_EVERY {
+                checked_at.store(len, std::sync::atomic::Ordering::Relaxed);
+                if is_looping(&b.0) {
+                    looped.store(true, std::sync::atomic::Ordering::Relaxed);
+                    token.cancel();
+                }
+            }
             if b.1.elapsed() >= PERSIST_INTERVAL {
                 b.1 = Instant::now();
                 if let Ok(store) = state.store() {
@@ -1508,8 +1543,16 @@ pub async fn orchestrate(
     let mut result = adapter
         .chat_stream(request.clone(), &on_delta, token.clone())
         .await;
-    // Runtime failure recovery: if the server went away, restart once and retry.
-    if matches!(result, Err(RuntimeError::NotRunning)) {
+    // Runtime failure recovery: if the server went away before answering,
+    // restart once and retry. Not after part of the answer was shown: a retry
+    // would print it again from the start.
+    let streamed = buffer.lock().map(|b| !b.0.is_empty()).unwrap_or(true);
+    if !streamed
+        && matches!(
+            result,
+            Err(RuntimeError::NotRunning | RuntimeError::Network(_))
+        )
+    {
         tracing::warn!(runtime = %chosen.runtime, "runtime not reachable mid-chat; restarting and retrying once");
         if adapter.start().await.is_ok() {
             result = adapter.chat_stream(request, &on_delta, token.clone()).await;
@@ -1526,7 +1569,18 @@ pub async fn orchestrate(
         .map(|d| d.as_millis() as i64);
     let partial = buffer.lock().map(|b| b.0.clone()).unwrap_or_default();
 
+    let looped = looped.load(std::sync::atomic::Ordering::Relaxed);
+    if looped {
+        tracing::warn!(model = %chosen.model.name, "answer was repeating itself; stopped");
+    }
     let (content, status, error, prompt_tokens, completion_tokens) = match &result {
+        Ok(out) if looped => (
+            format!("{}{LOOP_NOTICE}", out.content.trim_end()),
+            MessageStatus::Complete,
+            None,
+            out.prompt_tokens.map(|v| v as i64),
+            out.completion_tokens.map(|v| v as i64),
+        ),
         Ok(out) => (
             out.content.clone(),
             if out.cancelled {
@@ -1648,7 +1702,18 @@ pub async fn orchestrate(
         }
         Err(e) => {
             tracing::error!(error = %e, model = %chosen.model.name, "generation failed");
-            let (code, msg) = friendly_error(&e);
+            let (code, msg) = if !content.is_empty()
+                && matches!(e, RuntimeError::NotRunning | RuntimeError::Network(_))
+            {
+                (
+                    "runtime_stopped".to_string(),
+                    "O motor de IA parou no meio da resposta (o que veio até aqui ficou salvo). Ele \
+                     volta sozinho no próximo pedido: peça de novo para continuar."
+                        .to_string(),
+                )
+            } else {
+                friendly_error(&e)
+            };
             send(ChatEvent::Failed {
                 code,
                 error: msg,
@@ -1678,6 +1743,14 @@ pub fn claims_action(text: &str) -> bool {
         "desliguei",
         "movi",
         "renomeei",
+        // "Apagando a pasta X." as the whole answer: an action narrated,
+        // never done (plain chat cannot touch the computer).
+        "apagando",
+        "deletando",
+        "excluindo",
+        "formatando",
+        "desinstalando",
+        "executando",
     ];
     let t = buro_capability_router::normalize(&strip_thinking(text));
     t.split(|c: char| !c.is_alphanumeric())
@@ -1810,6 +1883,25 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn stops_an_answer_stuck_in_a_loop_only() {
+        assert!(is_looping(&"banana ".repeat(400)));
+        assert!(is_looping(&format!("Claro! {}", "ha".repeat(1000))));
+        let phrase = "O mar é grande e azul, e eu gosto muito dele. ";
+        assert!(is_looping(&format!(
+            "Começo normal.\n{}",
+            phrase.repeat(60)
+        )));
+        // Long but varied answers go on.
+        let counting: String = (1..=600).map(|n| format!("{n}\n")).collect();
+        assert!(!is_looping(&counting));
+        let story: String = (0..300)
+            .map(|i| format!("Frase número {i} da história. "))
+            .collect();
+        assert!(!is_looping(&story));
+        assert!(!is_looping("curto"));
+    }
 
     #[test]
     fn numbers_use_the_decimal_comma() {

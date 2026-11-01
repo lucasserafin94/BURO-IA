@@ -474,8 +474,17 @@ pub async fn run_image_generation(
     let prompt = craft_prompt(state, &request_text, media, &cancel).await;
 
     progress("Aguardando a placa de vídeo", None, None);
-    let _gpu = GPU_LOCK.lock().await;
-    let freed = make_room(state, memory).await;
+    // Waiting for another image to finish listens to "Parar": the stop button
+    // used to do nothing until the card was free (minutes, on a busy GPU).
+    let gpu = tokio::select! {
+        g = GPU_LOCK.lock() => Some(g),
+        _ = cancel.cancelled() => None,
+    };
+    let freed = if gpu.is_some() {
+        make_room(state, memory).await
+    } else {
+        Default::default()
+    };
     if !freed.is_empty() {
         progress("Memória da placa de vídeo liberada", None, None);
     }
@@ -520,11 +529,15 @@ pub async fn run_image_generation(
     progress(&format!("Carregando o modelo de {noun}"), None, None);
     let step_label = format!("Gerando {noun}");
     let on_step = |cur: u32, total: u32| progress(&step_label, Some(cur), Some(total));
-    let result = state
-        .image
-        .generate(&model_id, &variant_id, &spec, &req, &out, &on_step, &cancel)
-        .await;
-    drop(_gpu);
+    let result = if gpu.is_some() {
+        state
+            .image
+            .generate(&model_id, &variant_id, &spec, &req, &out, &on_step, &cancel)
+            .await
+    } else {
+        Err(buro_runtime::RuntimeError::Cancelled)
+    };
+    drop(gpu);
     restore_models(state, &freed).await;
     let latency_ms = started.elapsed().as_millis() as i64;
 

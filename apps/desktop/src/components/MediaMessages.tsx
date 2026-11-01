@@ -44,8 +44,11 @@ function GeneratingCard({
   const firstStep = useRef<{ at: number; step: number } | null>(null);
   const cur = progress?.current ?? null;
   const total = progress?.total ?? null;
+  // When the step last changed: a step stuck for a minute means a busy card.
+  const lastStep = useRef(Date.now());
   useEffect(() => {
     if (cur !== null && cur > 0 && !firstStep.current) firstStep.current = { at: Date.now(), step: cur };
+    lastStep.current = Date.now();
   }, [cur]);
   const drawing = cur !== null && total !== null && total > 0;
   const stage = !drawing ? 0 : cur >= total ? 2 : 1;
@@ -92,6 +95,12 @@ function GeneratingCard({
       <div className={`gen-bar${pct === null ? ' indeterminate' : ''}`}>
         <div className="gen-fill" style={pct === null ? undefined : { width: `${pct}%` }} />
       </div>
+      {drawing && cur < total && now - lastStep.current > 60_000 && (
+        <div className="gen-slow">
+          Está demorando mais que o normal: outro programa (um jogo, outra IA, um emulador) pode estar usando a placa de
+          vídeo. Você pode cancelar e tentar depois.
+        </div>
+      )}
       <div className="gen-foot">
         <span>{pct !== null ? `${Math.round(pct)}%${left ? ` · falta cerca de ${left}` : ''}` : hint}</span>
         <span className="muted">Para cancelar, use ■ na caixa de mensagem.</span>

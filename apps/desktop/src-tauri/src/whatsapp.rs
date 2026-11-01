@@ -399,18 +399,20 @@ async fn run_worker(app: AppHandle, cancel: CancellationToken) {
     tracing::info!("whatsapp connector started");
 
     let mut exit = Exit::Ended;
+    let mut finished = false;
     loop {
         tokio::select! {
             _ = cancel.cancelled() => { exit = Exit::Stopped; break; }
-            _ = &mut handle => break,
+            _ = &mut handle => { finished = true; break; }
             Some((ev, c)) = rx.recv() => {
-                if on_event(&app, &ev, c).await {
-                    exit = Exit::LoggedOut;
+                if let Some(e) = on_event(&app, &ev, c).await {
+                    exit = e;
+                    break;
                 }
             }
         }
     }
-    if matches!(exit, Exit::Stopped) {
+    if !finished {
         client.disconnect().await;
         let _ = tokio::time::timeout(Duration::from_secs(10), &mut handle).await;
     }
@@ -453,17 +455,16 @@ async fn run_worker(app: AppHandle, cancel: CancellationToken) {
                     );
                 }
             }
-            if let Some(c) = lock(&state.whatsapp.worker).take() {
-                c.cancel();
-            }
         }
         Exit::Stopped => {}
     }
+    // Not running any more (a newer worker has its own token).
+    cancel.cancel();
     tracing::info!("whatsapp connector stopped");
 }
 
-/// Handles one library event. Returns true when the device was logged out.
-async fn on_event(app: &AppHandle, ev: &Event, client: Arc<Client>) -> bool {
+/// Handles one library event. Returns how the worker should end, if it should.
+async fn on_event(app: &AppHandle, ev: &Event, client: Arc<Client>) -> Option<Exit> {
     let state = app.state::<AppState>();
     match ev {
         Event::PairingQrCode(qr) => {
@@ -496,7 +497,8 @@ async fn on_event(app: &AppHandle, ev: &Event, client: Arc<Client>) -> bool {
                 set_phase(&state, Phase::Reconnecting);
             }
         }
-        Event::LoggedOut(_) => return true,
+        Event::LoggedOut(_) => return Some(Exit::LoggedOut),
+        Event::PairingQrCodesExhausted(_) => return Some(Exit::Ended),
         Event::TemporaryBan(b) => {
             set_error(
                 &state,
@@ -524,7 +526,7 @@ async fn on_event(app: &AppHandle, ev: &Event, client: Arc<Client>) -> bool {
             }
         }
     }
-    false
+    None
 }
 
 async fn handle_message(app: &AppHandle, client: &Arc<Client>, m: &InboundMessage) {

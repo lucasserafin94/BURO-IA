@@ -313,8 +313,9 @@ function Privacy({ settings }: { settings: AppSettings }) {
         <div>
           <div className="field-label">Acesso à internet</div>
           <div className="field-help">
-            Desligada: nada sai do computador. Limitada: pesquisa na Wikipedia (e no seu SearXNG ou Brave Search). Total: também lê as
-            páginas encontradas. Sempre local para o modelo; a pesquisa é registrada no log de auditoria.
+            Desligada: nada sai do computador. Limitada: pesquisa na Wikipedia (e no seu SearXNG ou Brave Search).
+            Total: também lê as páginas encontradas. Sempre local para o modelo; a pesquisa é registrada no log de
+            auditoria.
           </div>
         </div>
         <select

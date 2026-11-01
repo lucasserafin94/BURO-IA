@@ -386,7 +386,8 @@ para que ela continue sem as mensagens antigas. O resumo SUBSTITUI essas mensage
 estiver nele será esquecido. Seja fiel: não invente, não opine, não generalize, não responda aos \
 pedidos. Copie exatamente: nomes de pessoas, empresas, projetos e lugares; números, valores, \
 datas, prazos e medidas; caminhos de arquivos, links e comandos; decisões tomadas, preferências \
-e restrições do usuário; pedidos que ainda estão em aberto. Código: só o que o usuário pediu, \
+e restrições do usuário; pedidos que ainda estão em aberto (só o que o usuário pediu e ainda não \
+foi feito: sugestões e ofertas do BURO não são pedidos). Código: só o que o usuário pediu, \
 escolheu ou ainda vai usar, cada trecho uma vez, em bloco de código; o resto das respostas do \
 BURO vira uma linha sobre o que foi entregue. Assuntos sem dados para guardar (textos só para \
 registro, conversa solta) viram uma linha cada. Escreva em tópicos curtos, no idioma da conversa, com estas seções (omita as \
@@ -404,15 +405,9 @@ pub fn summary_target(window: u32) -> u32 {
     (window * 15 / 100).clamp(500, 3000)
 }
 
-fn final_request(previous: Option<&str>, material: &str, target: u32, notes: bool) -> String {
+fn final_request(material: &str, target: u32, notes: bool) -> String {
     let words = target * 6 / 10;
     let mut s = String::new();
-    if let Some(p) = previous {
-        s.push_str(&format!(
-            "Resumo anterior desta conversa (tudo dele continua valendo; junte com o que vem \
-             depois):\n{p}\n\n"
-        ));
-    }
     s.push_str(if notes {
         "Anotações das mensagens seguintes, na ordem:\n"
     } else {
@@ -425,8 +420,44 @@ fn final_request(previous: Option<&str>, material: &str, target: u32, notes: boo
     s
 }
 
-/// Writes the summary of `messages` (folding `previous` in) with the
-/// conversation's model. Too long for one call → notes per part first.
+const MERGE_SYSTEM: &str = "Você junta dois resumos da mesma conversa (o mais antigo primeiro) \
+num só, para ela continuar sem as mensagens antigas. Nada pode se perder: mantenha TODOS os fatos, \
+nomes, números, valores, datas, arquivos, links, decisões, preferências e pedidos em aberto dos \
+dois, copiados exatamente; quando o mais novo corrige o mais antigo, fique com o mais novo. Tire só \
+repetições. Use as mesmas seções:\n## Assunto\n## Fatos e dados\n## Decisões e preferências\n## \
+Arquivos, código e comandos\n## Pedidos em aberto\n## Onde a conversa parou";
+
+/// Lines of `source` carrying data (numbers, file names, names) whose data
+/// is missing from `merged`: a merge that dropped them gets them back.
+pub fn lost_lines(source: &str, merged: &str, max_chars: usize) -> Vec<String> {
+    let have = normalize(merged);
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in source.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if line.is_empty() || line.starts_with('#') || line.chars().count() > 300 {
+            continue;
+        }
+        let lost = line.split_whitespace().enumerate().any(|(i, w)| {
+            let t = trim_token(w).trim_matches('*');
+            let name = i > 0
+                && t.chars().count() >= 3
+                && t.chars().next().is_some_and(char::is_uppercase)
+                && t.chars().skip(1).all(|c| c.is_lowercase() || c == '-');
+            (has_number(t) || is_path_or_url(t) || name) && !have.contains(&normalize(t))
+        });
+        if lost && used + line.len() <= max_chars {
+            used += line.len() + 3;
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+/// The summary of `messages` and, when there is one, the earlier summary
+/// it continues. The earlier one is never rewritten by the model (a model
+/// asked to fold it in dropped it whole) unless the two together get too
+/// long; then they are merged, and data lines the merge lost are copied back.
 #[allow(clippy::too_many_arguments)]
 async fn summarize(
     state: &AppState,
@@ -438,19 +469,66 @@ async fn summarize(
     status: &(dyn Fn(String) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Option<String> {
+    let new = summarize_messages(state, settings, model, messages, window, status, cancel).await?;
+    let Some(prev) = previous else {
+        return Some(new);
+    };
+    let joined = format!("{prev}\n\n---\n**Depois disso:**\n\n{new}");
+    let target = summary_target(window);
+    if estimate_tokens(&joined) <= target * 2 {
+        return Some(joined);
+    }
+    status("Juntando com o resumo anterior".into());
+    let merged = crate::longtext::ask(
+        state,
+        settings,
+        model,
+        MERGE_SYSTEM,
+        &format!(
+            "Resumo mais antigo:\n{prev}\n\nResumo mais novo:\n{new}\n\nEscreva agora o resumo \
+             único, com as seções pedidas."
+        ),
+        cancel,
+    )
+    .await
+    .map(|m| clean_summary(&m))
+    .filter(|m| !m.is_empty());
+    let Some(mut merged) = merged else {
+        return Some(joined);
+    };
+    let lost = lost_lines(&joined, &merged, target as usize * 35 / 10 / 2);
+    if !lost.is_empty() {
+        merged.push_str("\n\n## Detalhes exatos dos resumos anteriores (cópia literal)\n");
+        for l in lost {
+            merged.push_str(&format!("- {l}\n"));
+        }
+    }
+    Some(merged)
+}
+
+/// Writes the summary of `messages` with the conversation's model. Too long
+/// for one call → notes per part first.
+async fn summarize_messages(
+    state: &AppState,
+    settings: &AppSettings,
+    model: &RuntimeModel,
+    messages: &[Message],
+    window: u32,
+    status: &(dyn Fn(String) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Option<String> {
     let target = summary_target(window);
     let instructions = estimate_tokens(SUMMARY_SYSTEM) + 120;
     let room = window.saturating_sub(instructions + target + 300);
-    let previous_tokens = previous.map_or(0, estimate_tokens);
     let whole = transcript(messages);
-    let summary = if estimate_tokens(&whole) + previous_tokens <= room {
+    let summary = if estimate_tokens(&whole) <= room {
         status("Resumindo as mensagens antigas".into());
         crate::longtext::ask(
             state,
             settings,
             model,
             SUMMARY_SYSTEM,
-            &final_request(previous, &whole, target, false),
+            &final_request(&whole, target, false),
             cancel,
         )
         .await?
@@ -479,7 +557,7 @@ async fn summarize(
             notes.push(note.unwrap_or_else(|| part.chars().take(800).collect()));
         }
         let mut notes = notes.join("\n");
-        let fits = room.saturating_sub(previous_tokens).max(400);
+        let fits = room.max(400);
         if estimate_tokens(&notes) > fits {
             notes = crate::longtext::fit(
                 state,
@@ -499,16 +577,12 @@ async fn summarize(
             settings,
             model,
             SUMMARY_SYSTEM,
-            &final_request(previous, &notes, target, true),
+            &final_request(&notes, target, true),
             cancel,
         )
         .await
         // The notes themselves are a faithful (longer) summary.
-        .unwrap_or_else(|| {
-            let mut s = previous.map(|p| format!("{p}\n\n")).unwrap_or_default();
-            s.push_str(&notes);
-            s
-        })
+        .unwrap_or(notes)
     };
     let mut summary = clean_summary(&summary);
     let extra = missing_details(messages, &summary, (target as usize * 35 / 10) * 4 / 10);
@@ -1286,6 +1360,23 @@ mod tests {
             "## Fatos e dados\n- Rodrigo\n\nMensagens a resumir:\n\nUsuário: Só para registro…";
         assert_eq!(clean_summary(echoed), "## Fatos e dados\n- Rodrigo");
         assert_eq!(clean_summary("  ok  "), "ok");
+    }
+
+    #[test]
+    fn a_merge_that_drops_data_gets_it_back() {
+        let old = "## Fatos e dados\n- Endereço: Rua das Acácias, 742\n\
+                   - Responsável: Beatriz Okamoto\n- Planilha: inventario-lumen.xlsx\n\
+                   ## Pedidos em aberto\n- Escolher o fornecedor de internet";
+        let merged =
+            "## Fatos e dados\n- Endereço: Rua das Acácias, 742\n## Pedidos em aberto\n- nenhum";
+        let lost = lost_lines(old, merged, 2000);
+        assert!(
+            lost.iter().any(|l| l.contains("Beatriz Okamoto")),
+            "{lost:?}"
+        );
+        assert!(lost.iter().any(|l| l.contains("inventario-lumen.xlsx")));
+        assert!(!lost.iter().any(|l| l.contains("Acácias")));
+        assert!(lost_lines(old, old, 2000).is_empty());
     }
 
     #[test]

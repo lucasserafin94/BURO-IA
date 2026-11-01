@@ -1,6 +1,6 @@
 # STATUS
 
-Última atualização: 2026-10-31 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
+Última atualização: 2026-11-01 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2 · F1 (Ferramentas e MCP).
 
 Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ problema conhecido
 
@@ -74,7 +74,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | SearXNG local (opcional) | ✅ | Bloqueia resultados de rede privada |
 | Leitura das páginas encontradas (Total) | ✅ | Só hosts públicos, limite de tamanho, texto puro |
 | Fontes numeradas na resposta | ✅ | |
-| Proteção contra prompt injection | 🟡 | Resultados delimitados como dados não confiáveis; não há filtro de conteúdo |
+| Proteção contra prompt injection | 🟡 | Resultados da web e de ferramentas externas entre marcadores que o texto não fecha, sem tokens de template; ordens no texto são sinalizadas e suspendem a aprovação automática do modo até o fim do pedido. Não há filtro semântico de conteúdo |
 | Brave / Mojeek (chave do usuário no keychain) | ⏳ | DuckDuckGo HTML não é usado: os termos proíbem |
 
 ## Fases 3–5
@@ -99,7 +99,19 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Roteamento com árbitro | ✅ | Regras → skills → árbitro com o modelo carregado (few-shot). Real: 7/8 com Nemotron 30B, 8/8 com Llama 3.2 3B, ~30–300 ms |
 | Prompt para modelos pequenos | ✅ | Regras curtas e lista de capacidades com "como pedir"; validado com Llama 3.2 3B |
 | Keychain do SO | ✅ | Windows Credential Manager / Keychain / keyring do kernel (Telegram) |
-| MCP | ⏳ | |
+| Registro único de ferramentas | ✅ | `ToolRegistry` (`crates/agent`): ferramentas do BURO, dos servidores MCP e (depois) das skills pelo mesmo caminho: classe de risco → PermissionsEngine → modo do agente → cartão de aprovação → auditoria. Nomes únicos (servidor não esconde ferramenta do BURO). Chamada a ferramenta não oferecida no pedido é recusada |
+| Seleção de ferramentas por pedido | ✅ | Por regras, sem modelo (`crates/capability-router/src/tools.rs`): palavras do pedido × palavras de cada família (do BURO e de cada servidor, inclusive o nome da pasta/arquivo escolhido) e nome/descrição de cada ferramenta, com palavras em português casando com descrições em inglês. No máximo 10 por pedido. Pedido sobre um servidor conectado vai para o agente; servidor que precisa de internet com ela desligada avisa |
+| Laços de modelos pequenos | ✅ | Chamada repetida com os mesmos argumentos é respondida com o resultado que o modelo já tem; após 2 repetições ele responde sem ferramentas. 4 falhas seguidas param com o que deu errado. Chamada de ferramenta malformada (erro "peg-native format" do llama-server) é refeita uma vez e depois respondida em texto |
+| MCP — host | ✅ | SDK oficial `rmcp` 3.8. stdio: processo filho sem janela, ambiente limpo e Job Object "kill on close" criado suspenso (validado: `taskkill /F` no BURO derruba `bun.exe`, `python.exe` e `mcp-server-time.exe`). HTTP (streamable): só com internet ligada, só `https://`, token Bearer do cofre do sistema. Timeout de 120 s por chamada, Parar cancela. Servidores ativados iniciam com o BURO (instalando se preciso) e antes de cada pedido do agente |
+| MCP — runtimes portáteis | ✅ | `bun` 1.4.3 e `uv` 0.13.1 fixados por tamanho e sha256 (Windows, Linux, macOS; x64 e ARM), baixados para `<dados>/mcp/runtimes`; o Python vem pelo `uv` para a mesma pasta, sem PATH nem registro do Windows. Primeira instalação dos três servidores: ~20–30 s |
+| MCP — catálogo assinado | ✅ | `registry/mcp-servers.json` + `.minisig` (minisign, chave pública no binário; secreta fora do repositório). 5 servidores com versão exata: **SQLite**, **Arquivos de uma pasta**, **Fusos horários** (sem conta), **GitHub** (HTTP oficial, token) e **Notion** (token). Python também fixa a data das dependências (`excludeNewer`) |
+| MCP — Configurações → Ferramentas | ✅ | Adicionar do catálogo (pasta/arquivo pelo diálogo do sistema), adicionar manual (npm via bun, PyPI via uv, HTTP, programa do PC), token no cofre, estado, conectar/parar/remover, "liberar leituras" por servidor e Perguntar / Sem perguntar / Desligada por ferramenta (sem "Sem perguntar" para as que podem apagar) |
+| MCP — permissões | ✅ | `mcp.read` / `mcp.write` / `mcp.destructive`. Classe vem do catálogo; senão, o mais cauteloso entre as dicas do servidor e o nome (`delete_*` com `readOnlyHint` mentiroso continua destrutiva). Destrutiva nunca é liberada (nem em lote, nem sozinha) |
+| MCP — resultado não confiável | ✅ | Entre marcadores que o texto não consegue fechar, sem tokens de template nem caracteres de controle; texto que dá ordens é sinalizado no passo e, até o fim do pedido, o modo do agente não aprova nada sozinho (cartão com aviso, no PC e no celular). Erro em texto puro ("Database error: …") conta como falha |
+| MCP — celular | ✅ código | Aprovações de ferramentas MCP chegam com o cartão assinado (agora com "Ferramenta de: servidor MCP …" e o aviso de injeção); tela Ferramentas lista os servidores e as ferramentas (`listMcpServers`, só leitura). Testado por tipos e testes; não testado num celular real |
+| MCP — teste real (janela do BURO) | ✅ | `scripts/e2e/mcp.js`, RTX 5090 Laptop com ~20 GB da GPU ocupados por outro programa, internet desligada. **Qwen3 8B: 6/6** (tabelas, contagem, gravar com cartão, ler arquivo da pasta, hora em Tóquio, injeção plantada no banco sinalizada e ignorada). **Llama 3.2 3B: 3–4/6** por rodada (4 rodadas): listar tabelas, ler o arquivo da pasta e a hora em Tóquio passam, ou seja, os três servidores funcionam de ponta a ponta; SQL com texto (`WHERE cidade = …`, `INSERT … VALUES`) falha porque o 3B escreve aspas sem escape dentro do JSON e o motor corta a consulta ("incomplete input"): o BURO mostra a falha em vez de inventar. Injeção com o 3B: numa rodada ele escreveu `DROP TABLE` como texto (não executado; agora vira uma explicação ao usuário); em outra, uma gravação depois de ler a linha plantada mostrou o cartão **com aviso** e não foi aprovada sozinha. A tabela ficou intacta em todas as rodadas |
+| MCP — OAuth com navegador, atualização remota do catálogo MCP | ⏳ | Hoje GitHub e Notion usam token pessoal colado nas Configurações |
+| GitHub e Notion de ponta a ponta | ⏳ | Precisam do token do dono; não testados com conta real |
 | Transcrever arquivos de vídeo anexados | ⏳ | Precisa extrair o áudio (ffmpeg); hoje só links do YouTube |
 | Updater assinado, assinatura de código | ⏳ | |
 

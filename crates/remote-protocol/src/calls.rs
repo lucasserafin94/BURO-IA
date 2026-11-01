@@ -165,5 +165,11 @@ mod tests {
         assert!(serde_json::from_str::<RemoteMethod>(r#""runShell""#).is_err());
         assert_eq!(RemoteMethod::GetAppInfo.scope(), None);
         assert_eq!(RemoteMethod::DeleteModel.scope(), Some(RemoteScope::Models));
+        // Read only, always allowed: servers are managed on the computer.
+        assert_eq!(
+            serde_json::to_string(&RemoteMethod::ListMcpServers).unwrap(),
+            r#""listMcpServers""#
+        );
+        assert_eq!(RemoteMethod::ListMcpServers.scope(), None);
     }
 }

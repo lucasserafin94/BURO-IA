@@ -153,8 +153,15 @@ impl AppSettings {
                 );
             }
         }
-        if let Some(m) = &self.chat_model {
-            if m.len() > 200 || m.chars().any(char::is_control) {
+        // Model references name folders under BURO's data: never a path.
+        for m in [&self.chat_model, &self.speech_model, &self.image_model]
+            .into_iter()
+            .flatten()
+        {
+            if m.len() > 200
+                || m.chars().any(|c| c.is_control() || c == '\\')
+                || m.split(['/', ':']).any(|part| part == "..")
+            {
                 return Err("Nome de modelo inválido.".into());
             }
         }
@@ -195,6 +202,22 @@ mod tests {
             ..Default::default()
         };
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn model_references_are_never_paths() {
+        for bad in ["../../evil", "llamacpp:../x", "llamacpp:a/..", r"piper:a\b"] {
+            let s = AppSettings {
+                chat_model: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(s.validate().is_err(), "{bad}");
+        }
+        let ok = AppSettings {
+            chat_model: Some("llamacpp:gemma3-12b/q4_k_m".into()),
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
     }
 
     #[test]

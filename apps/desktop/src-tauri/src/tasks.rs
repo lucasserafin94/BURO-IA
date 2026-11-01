@@ -14,6 +14,8 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 const TICK: Duration = Duration::from_secs(20);
+/// Longest task sentence: it runs as a prompt every time the task fires.
+const MAX_TASK_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +106,10 @@ pub fn handle_chat(
     conversation_id: &str,
     text: &str,
 ) -> CmdResult<Option<Message>> {
+    // A long message is a document, not a task ("…amanhã às 9h…" inside it).
+    if text.chars().count() > MAX_TASK_CHARS {
+        return Ok(None);
+    }
     let (content, meta) = match create(state, text, Some(conversation_id)) {
         Ok(None) => return Ok(None),
         Ok(Some(t)) => {
@@ -282,6 +288,11 @@ pub fn list_tasks(state: State<'_, AppState>) -> CmdResult<Vec<TaskView>> {
 /// Creates a task from a sentence typed in the Tasks screen.
 #[tauri::command]
 pub fn create_task(state: State<'_, AppState>, text: String) -> CmdResult<TaskView> {
+    if text.trim().chars().count() > MAX_TASK_CHARS {
+        return Err(CommandError::invalid(format!(
+            "Uma tarefa tem até {MAX_TASK_CHARS} caracteres. Descreva em poucas frases o que fazer e quando."
+        )));
+    }
     match create(&state, text.trim(), None)? {
         Some(t) => Ok(view(t)),
         None => Err(CommandError::invalid(

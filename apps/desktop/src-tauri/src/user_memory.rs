@@ -9,6 +9,9 @@ use tauri::State;
 
 /// Most characters of memory given to a model.
 const PROMPT_BUDGET_CHARS: usize = 4000;
+/// Longest single memory: a fact, not a document. A pasted book used to be
+/// stored whole and push every other memory out of the prompt.
+pub const MAX_MEMORY_CHARS: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryCommand {
@@ -62,7 +65,8 @@ pub fn parse(text: &str) -> Option<MemoryCommand> {
         let n = skip + prefix.chars().count();
         let rest: String = original.chars().skip(n).collect();
         let rest = rest.trim().trim_end_matches(['.', '!']).trim();
-        if rest.is_empty() {
+        // Too long for a fact: the model gets the message as a normal one.
+        if rest.is_empty() || rest.chars().count() > MAX_MEMORY_CHARS {
             return None;
         }
         let mut c = rest.chars();
@@ -93,11 +97,15 @@ pub fn prompt_section(state: &AppState) -> String {
     let mut used = 0;
     let mut picked: Vec<&str> = Vec::new();
     for m in items.iter().rev() {
-        used += m.content.len() + 3;
-        if used > PROMPT_BUDGET_CHARS {
-            break;
+        // One oversized memory (saved before the limit) must not hide the rest.
+        if used + m.content.len() + 3 > PROMPT_BUDGET_CHARS {
+            continue;
         }
+        used += m.content.len() + 3;
         picked.push(&m.content);
+    }
+    if picked.is_empty() {
+        return String::new();
     }
     picked.reverse();
     format!(
@@ -117,8 +125,13 @@ pub fn add_memory(state: State<'_, AppState>, content: String) -> CmdResult<Memo
     if content.trim().is_empty() {
         return Err(CommandError::invalid("Escreva o que o BURO deve lembrar."));
     }
+    if content.trim().chars().count() > MAX_MEMORY_CHARS {
+        return Err(CommandError::invalid(format!(
+            "Uma memória tem até {MAX_MEMORY_CHARS} caracteres: guarde um fato curto."
+        )));
+    }
     let store = state.store()?;
-    let m = store.add_memory(&content, None)?;
+    let m = store.add_memory(content.trim(), None)?;
     let _ = store.audit("user", "memory.add", None, "allowed", None);
     Ok(m)
 }
@@ -134,6 +147,14 @@ pub fn delete_memory(state: State<'_, AppState>, id: String) -> CmdResult<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_document_is_not_a_memory() {
+        let long = format!("lembre que {}", "a".repeat(MAX_MEMORY_CHARS + 1));
+        assert_eq!(parse(&long), None);
+        let fits = format!("lembre que {}", "a".repeat(MAX_MEMORY_CHARS));
+        assert!(matches!(parse(&fits), Some(MemoryCommand::Remember(_))));
+    }
 
     #[test]
     fn recognizes_explicit_requests_only() {

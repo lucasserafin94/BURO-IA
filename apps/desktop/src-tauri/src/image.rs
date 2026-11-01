@@ -451,7 +451,7 @@ pub async fn run_image_generation(
         Role::Assistant,
         "",
         MessageStatus::Streaming,
-        Some(json!({ "type": media.kind(), "status": "generating", "model": model_name })),
+        Some(json!({ "type": media.kind(), "status": "generating", "model": model_name, "request": request_text })),
     )?;
     emit(ChatEvent::Started {
         user_message,

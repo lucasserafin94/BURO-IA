@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { CatalogEntry, Message, MessageMeta } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
@@ -8,7 +8,7 @@ import { selectDownloadFor, useDownloads, type StreamState } from '../store/ui';
 import { DownloadProgress, RatingBadge } from './models';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
-import { Activity } from './Activity';
+import { formatElapsed } from './Activity';
 
 type InstallMeta = Extract<MessageMeta, { type: 'installRequired' }>;
 type ImageMeta = Extract<MessageMeta, { type: 'image' | 'video' }>;
@@ -19,6 +19,87 @@ const USABLE = new Set(['excellent', 'good', 'compatible', 'slow']);
  * Inline install offer for a missing capability. Picking a model starts the
  * download; the original request runs by itself when it finishes.
  */
+type GenProgress = NonNullable<StreamState['progress']>;
+
+/** While an image or video is made: what was asked, which stage it is in
+ *  (load the model → draw step by step → save), a bar that always moves,
+ *  and the time left once steps are running. */
+function GeneratingCard({
+  video,
+  request,
+  progress,
+  startedAt,
+}: {
+  video: boolean;
+  request?: string;
+  progress: GenProgress | null;
+  startedAt: number | null;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(t);
+  }, []);
+  // When the first step arrived: the pace of the steps gives the time left.
+  const firstStep = useRef<{ at: number; step: number } | null>(null);
+  const cur = progress?.current ?? null;
+  const total = progress?.total ?? null;
+  useEffect(() => {
+    if (cur !== null && cur > 0 && !firstStep.current) firstStep.current = { at: Date.now(), step: cur };
+  }, [cur]);
+  const drawing = cur !== null && total !== null && total > 0;
+  const stage = !drawing ? 0 : cur >= total ? 2 : 1;
+  const pct = drawing ? Math.min(100, (cur / total) * 100) : null;
+  const f = firstStep.current;
+  const left =
+    drawing && f && cur > f.step && cur < total ? formatElapsed(((now - f.at) / (cur - f.step)) * (total - cur)) : null;
+  const elapsed = startedAt !== null ? now - startedAt : null;
+  const noun = video ? 'vídeo' : 'imagem';
+  const stages = [
+    'Carregando o modelo',
+    drawing && stage === 1 ? `Desenhando · passo ${cur} de ${total}` : 'Desenhando',
+    'Salvando',
+  ];
+  let hint = 'Preparando…';
+  if (elapsed !== null && elapsed > 20000) {
+    hint = `Na primeira vez o modelo de ${noun} é carregado na placa de vídeo; as próximas começam mais rápido.`;
+  } else if (video) {
+    hint = 'Vídeos levam alguns minutos.';
+  }
+  return (
+    <div className={`gen-card${video ? ' video' : ''}`} role="status" aria-live="polite">
+      <div className="gen-head">
+        <span className="activity-mark" aria-hidden="true">
+          <i />
+          <i />
+          <i />
+          <i />
+        </span>
+        <span className="gen-title">{video ? 'Criando seu vídeo' : 'Criando sua imagem'}</span>
+        {elapsed !== null && <span className="gen-time">{formatElapsed(elapsed)}</span>}
+      </div>
+      {request && <div className="gen-request">“{request}”</div>}
+      <ol className="gen-stages">
+        {stages.map((label, i) => (
+          <li key={label} className={i < stage ? 'done' : i === stage ? 'active' : ''}>
+            <span className="gen-dot" aria-hidden="true">
+              {i < stage ? '✓' : ''}
+            </span>
+            {label}
+          </li>
+        ))}
+      </ol>
+      <div className={`gen-bar${pct === null ? ' indeterminate' : ''}`}>
+        <div className="gen-fill" style={pct === null ? undefined : { width: `${pct}%` }} />
+      </div>
+      <div className="gen-foot">
+        <span>{pct !== null ? `${Math.round(pct)}%${left ? ` · falta cerca de ${left}` : ''}` : hint}</span>
+        <span className="muted">Para cancelar, use ■ na caixa de mensagem.</span>
+      </div>
+    </div>
+  );
+}
+
 export function InstallCard({ message, meta }: { message: Message; meta: InstallMeta }) {
   const qc = useQueryClient();
   const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
@@ -171,31 +252,14 @@ export function ImageMessage({
   const noun = video ? 'vídeo' : 'imagem';
 
   if (live || meta.status === 'generating') {
-    const p = live ? stream?.progress : null;
-    const pct = p?.current && p.total ? (p.current / p.total) * 100 : null;
     return (
       <div className="msg assistant">
-        <div
-          className="image-frame generating"
-          style={{ aspectRatio: `${meta.width ?? (video ? 16 : 1)} / ${meta.height ?? (video ? 9 : 1)}` }}
-        >
-          <div className="image-gen-status">
-            <Activity
-              label={p?.label || (video ? 'Criando seu vídeo' : 'Criando sua imagem')}
-              since={stream?.startedAt ?? null}
-            />
-            {p?.current !== null && p?.current !== undefined && p.total ? (
-              <span className="muted">
-                {p.current}/{p.total}
-              </span>
-            ) : null}
-          </div>
-          {pct !== null && (
-            <div className="dl-bar image-bar">
-              <div className="dl-fill" style={{ width: `${pct}%` }} />
-            </div>
-          )}
-        </div>
+        <GeneratingCard
+          video={video}
+          request={meta.request ?? meta.prompt}
+          progress={live ? (stream?.progress ?? null) : null}
+          startedAt={live ? (stream?.startedAt ?? null) : null}
+        />
         {!live && <div className="msg-flag">Geração interrompida ao fechar o app.</div>}
       </div>
     );

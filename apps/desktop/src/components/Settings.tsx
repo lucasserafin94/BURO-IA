@@ -214,7 +214,7 @@ function Discover() {
         ))}
         <label className="toggle-inline right">
           <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} />
-          Avançado
+          Detalhes técnicos
         </label>
       </div>
       {category && !category.runnable && (

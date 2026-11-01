@@ -22,6 +22,9 @@ const ACTION: Record<string, string> = {
   ShellExecute: 'Comando no terminal',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
+  McpRead: 'Ferramenta MCP (leitura)',
+  McpWrite: 'Ferramenta MCP (altera)',
+  McpDestructive: 'Ferramenta MCP (pode apagar)',
 };
 
 export default function Agent() {

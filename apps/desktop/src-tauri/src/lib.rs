@@ -15,6 +15,7 @@ mod error;
 mod escalation;
 mod image;
 mod longtext;
+mod mcp;
 mod memory;
 mod remote;
 mod resume;
@@ -104,6 +105,7 @@ pub fn run() {
             telegram::start_if_configured(app.handle());
             remote::start(app.handle());
             tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
+            mcp::start_enabled(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -191,6 +193,16 @@ pub fn run() {
             user_memory::list_memories,
             user_memory::add_memory,
             user_memory::delete_memory,
+            mcp::mcp_overview,
+            mcp::mcp_add_catalog,
+            mcp::mcp_add_manual,
+            mcp::mcp_start,
+            mcp::mcp_stop,
+            mcp::mcp_set_enabled,
+            mcp::mcp_set_allow_reads,
+            mcp::mcp_set_tool_policy,
+            mcp::mcp_set_secret,
+            mcp::mcp_remove,
         ])
         .build(tauri::generate_context!());
 
@@ -218,8 +230,12 @@ pub fn run() {
             // Stop the chat engine (llama-server) with the app.
             if let Some(state) = handle.try_state::<AppState>() {
                 let llamacpp = state.llamacpp.clone();
+                let mcp = state.mcp.host.clone();
                 tauri::async_runtime::block_on(async move {
                     llamacpp.stop_server().await;
+                    // MCP servers would die with BURO anyway (job object);
+                    // this closes them politely first.
+                    mcp.stop_all().await;
                 });
             }
         }

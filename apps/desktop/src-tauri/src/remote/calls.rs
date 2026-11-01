@@ -341,6 +341,9 @@ pub async fn call(
             arg(args, "id")?,
         )),
         M::ListSkills => to_value(crate::skills::list_skills(s())),
+        M::ListMcpServers => to_value(Ok::<_, crate::error::CommandError>(crate::mcp::summaries(
+            &s(),
+        ))),
         M::SetSkillEnabled => to_value(crate::skills::set_skill_enabled(
             s(),
             arg(args, "id")?,
@@ -374,6 +377,7 @@ pub async fn call(
             | M::GetLoadedModels
             | M::ListTasks
             | M::ListSkills
+            | M::ListMcpServers
             | M::ListMemories
     );
     if !read_only {

@@ -586,6 +586,7 @@ dependencies = [
  "buro-hardware",
  "buro-image",
  "buro-llama",
+ "buro-mcp",
  "buro-model-manager",
  "buro-model-registry",
  "buro-permissions",

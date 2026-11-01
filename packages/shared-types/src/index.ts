@@ -466,6 +466,83 @@ export type ChatEvent =
     }
   | { event: 'agent'; data: { messageId: string; event: AgentEvent } };
 
+// ---------------------------------------------------------------- MCP
+
+export type McpToolRisk = 'read' | 'write' | 'destructive';
+export type McpToolPolicy = 'ask' | 'allow' | 'off';
+export type McpServerState = 'stopped' | 'installing' | 'starting' | 'running' | 'failed';
+
+export interface McpServerStatus {
+  state: McpServerState;
+  message: string | null;
+  tools: number;
+}
+
+export interface McpToolView {
+  name: string;
+  description: string;
+  risk: McpToolRisk;
+  policy: McpToolPolicy;
+}
+
+export interface McpCatalogItem {
+  id: string;
+  name: string;
+  description: string;
+  publisher: string;
+  homepage: string;
+  source: string;
+  needsInternet: boolean;
+  needsToken: boolean;
+  added: boolean;
+}
+
+export interface McpServerView {
+  id: string;
+  name: string;
+  description: string;
+  fromCatalog: boolean;
+  source: string;
+  needsInternet: boolean;
+  enabled: boolean;
+  allowReads: boolean;
+  installed: boolean;
+  status: McpServerStatus;
+  params: { key: string; label: string; value: string }[];
+  secrets: { key: string; label: string; helpUrl: string; set: boolean }[];
+  tools: McpToolView[];
+}
+
+export interface McpOverview {
+  catalog: McpCatalogItem[];
+  catalogError: string | null;
+  servers: McpServerView[];
+}
+
+/** A server added by hand in Configurações → Ferramentas. */
+export interface McpManualServer {
+  name: string;
+  kind: 'npm' | 'pypi' | 'http' | 'exe';
+  package: string;
+  version: string;
+  bin: string;
+  args: string[];
+  url: string;
+  tokenEnv: string;
+}
+
+/** What the phone shows (`listMcpServers`). */
+export interface McpServerSummary {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  state: McpServerState;
+  message: string | null;
+  needsInternet: boolean;
+  tools: McpToolView[];
+}
+
 export interface ApprovalRequest {
   approvalId: string;
   permission: string;

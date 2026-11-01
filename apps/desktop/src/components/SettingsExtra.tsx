@@ -99,6 +99,9 @@ const ACTION_LABEL: Record<string, string> = {
   SoftwareInstall: 'Instalar programa',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
+  McpRead: 'Ferramenta MCP (leitura)',
+  McpWrite: 'Ferramenta MCP (altera)',
+  McpDestructive: 'Ferramenta MCP (pode apagar)',
 };
 
 /** What the agent can do, how it is protected, and what it did. */

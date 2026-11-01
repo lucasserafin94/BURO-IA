@@ -18,7 +18,12 @@
         "excludeNewer": "2025-05-01T00:00:00Z"
       },
       "params": [
-        { "key": "database", "label": "Arquivo do banco de dados", "kind": "file", "extensions": ["db", "sqlite", "sqlite3"] }
+        {
+          "key": "database",
+          "label": "Arquivo do banco de dados",
+          "kind": "file",
+          "extensions": ["db", "sqlite", "sqlite3"]
+        }
       ],
       "toolRisk": {
         "read_query": "read",
@@ -28,7 +33,21 @@
         "create_table": "write",
         "append_insight": "write"
       },
-      "keywords": ["sqlite", "banco de dados", "banco", "base de dados", "tabela", "tabelas", "sql", "consulta", "registros", "linhas", "database", "table", "query"]
+      "keywords": [
+        "sqlite",
+        "banco de dados",
+        "banco",
+        "base de dados",
+        "tabela",
+        "tabelas",
+        "sql",
+        "consulta",
+        "registros",
+        "linhas",
+        "database",
+        "table",
+        "query"
+      ]
     },
     {
       "id": "filesystem",
@@ -81,7 +100,19 @@
         "get_current_time": "read",
         "convert_time": "read"
       },
-      "keywords": ["fuso", "fusos", "fuso horario", "horario", "que horas", "hora em", "horas em", "converter horario", "timezone", "time zone", "time in"]
+      "keywords": [
+        "fuso",
+        "fusos",
+        "fuso horario",
+        "horario",
+        "que horas",
+        "hora em",
+        "horas em",
+        "converter horario",
+        "timezone",
+        "time zone",
+        "time in"
+      ]
     },
     {
       "id": "github",
@@ -105,7 +136,19 @@
         "push_files": "destructive",
         "create_or_update_file": "destructive"
       },
-      "keywords": ["github", "repositorio", "repositorios", "repo", "issue", "issues", "pull request", "pull requests", "commit", "commits", "branch"]
+      "keywords": [
+        "github",
+        "repositorio",
+        "repositorios",
+        "repo",
+        "issue",
+        "issues",
+        "pull request",
+        "pull requests",
+        "commit",
+        "commits",
+        "branch"
+      ]
     },
     {
       "id": "notion",

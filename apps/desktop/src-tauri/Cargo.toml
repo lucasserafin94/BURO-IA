@@ -25,6 +25,7 @@ buro-core.workspace = true
 buro-hardware.workspace = true
 buro-image.workspace = true
 buro-llama.workspace = true
+buro-mcp.workspace = true
 buro-relay.workspace = true
 buro-web.workspace = true
 buro-remote-crypto.workspace = true

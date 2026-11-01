@@ -55,6 +55,8 @@ pub struct AppState {
     pub browser: Arc<buro_browser::SharedBrowser>,
     /// Last native file drop, claimable once by the UI.
     pub dropped: crate::attachments::PendingDrop,
+    /// MCP servers (catalog, the person's servers, their processes).
+    pub mcp: crate::mcp::McpRuntime,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -124,7 +126,9 @@ impl AppState {
                 .as_ref()
                 .and_then(|h| h.best_gpu().map(|g| g.model.clone())),
         );
+        let mcp = crate::mcp::McpRuntime::new(&paths.data_dir);
         Self {
+            mcp,
             image,
             speech,
             tts,

@@ -12,6 +12,7 @@ const MAX_STRING: u64 = 1 << 20;
 /// Arrays up to this length are kept (per-layer values); longer ones skipped.
 const MAX_KEPT_ARRAY: u64 = 4096;
 const MAX_KEYS: u64 = 1 << 16;
+const MAX_TENSORS: u64 = 1 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GgufError {
@@ -27,13 +28,24 @@ pub struct GgufInfo {
     /// Transformer blocks (without the output layer).
     pub block_count: Option<u32>,
     pub context_length: Option<u32>,
+    /// f16 KV cache per token of context.
     pub kv_bytes_per_token: Option<u64>,
+    /// Multi-token-prediction layers (`nextn_predict_layers`): the model
+    /// drafts its own next tokens (`--spec-type draft-mtp`).
+    pub mtp_layers: u32,
+    /// Bytes of Mixture-of-Experts weights in each block, by block index;
+    /// empty for dense models. `--n-cpu-moe N` keeps the first N in RAM.
+    pub expert_bytes: Vec<u64>,
 }
 
 impl GgufInfo {
     /// Layers `-ngl` can offload: blocks plus the output layer.
     pub fn offloadable_layers(&self) -> Option<u32> {
         self.block_count.map(|b| b + 1)
+    }
+
+    pub fn is_moe(&self) -> bool {
+        self.expert_bytes.iter().any(|b| *b > 0)
     }
 }
 
@@ -43,8 +55,20 @@ pub fn read_metadata(path: &Path) -> Result<serde_json::Map<String, serde_json::
     read_metadata_from(&mut r)
 }
 
+/// Metadata plus what the tensor table says (expert weights per layer).
 pub fn read_info(path: &Path) -> Result<GgufInfo, GgufError> {
-    Ok(info_from(&read_metadata(path)?))
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut r = BufReader::new(file);
+    let meta = read_metadata_from(&mut r)?;
+    let mut info = info_from(&meta);
+    let alignment = meta
+        .get("general.alignment")
+        .and_then(|v| v.as_u64())
+        .filter(|a| *a > 0)
+        .unwrap_or(32);
+    info.expert_bytes = expert_bytes(&read_tensors(&mut r, alignment, len)?);
+    Ok(info)
 }
 
 pub fn info_from(meta: &serde_json::Map<String, serde_json::Value>) -> GgufInfo {
@@ -62,8 +86,73 @@ pub fn info_from(meta: &serde_json::Map<String, serde_json::Value>) -> GgufInfo 
         block_count: num("block_count"),
         context_length: num("context_length"),
         kv_bytes_per_token: buro_runtime::kv_bytes_from_info(meta),
+        mtp_layers: num("nextn_predict_layers").unwrap_or(0),
+        expert_bytes: Vec::new(),
         architecture: arch,
     }
+}
+
+/// Tensor names and byte sizes, from the tensor table that follows the
+/// metadata (`r` positioned right after it). Sizes come from the offsets.
+fn read_tensors<R: BufRead + Seek>(
+    r: &mut R,
+    alignment: u64,
+    file_len: u64,
+) -> Result<Vec<(String, u64)>, GgufError> {
+    let table = r.stream_position()?;
+    // The tensor count is in the header, after the magic and the version.
+    r.seek(std::io::SeekFrom::Start(8))?;
+    let count = u64_le(r)?;
+    r.seek(std::io::SeekFrom::Start(table))?;
+    if count > MAX_TENSORS {
+        return Err(GgufError::Invalid(format!("{count} tensores")));
+    }
+    let mut tensors = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let name = read_string(r)?;
+        let dims = u32_le(r)?;
+        if dims > 8 {
+            return Err(GgufError::Invalid(format!("tensor com {dims} dimensões")));
+        }
+        skip(r, u64::from(dims) * 8)?;
+        let _ty = u32_le(r)?;
+        tensors.push((name, u64_le(r)?));
+    }
+    let data_start = r.stream_position()?.next_multiple_of(alignment);
+    let data_len = file_len.saturating_sub(data_start);
+    let mut ends: Vec<u64> = tensors.iter().map(|(_, o)| *o).collect();
+    ends.sort_unstable();
+    Ok(tensors
+        .into_iter()
+        .map(|(name, offset)| {
+            let next = ends
+                .get(ends.partition_point(|o| *o <= offset))
+                .copied()
+                .unwrap_or(data_len);
+            (name, next.saturating_sub(offset))
+        })
+        .collect())
+}
+
+/// Bytes of expert tensors (`blk.N.ffn_*_exps.*`) per block.
+fn expert_bytes(tensors: &[(String, u64)]) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for (name, size) in tensors {
+        let Some(rest) = name.strip_prefix("blk.") else {
+            continue;
+        };
+        let Some((n, tensor)) = rest.split_once('.') else {
+            continue;
+        };
+        let (Ok(n), true) = (n.parse::<usize>(), tensor.contains("_exps")) else {
+            continue;
+        };
+        if n >= out.len() {
+            out.resize(n + 1, 0);
+        }
+        out[n] += size;
+    }
+    out
 }
 
 /// Metadata from the first bytes of a GGUF (a ranged download of a remote
@@ -229,10 +318,18 @@ pub(crate) mod tests {
 
     /// Builds a GGUF v3 header with the given key/values (no tensors).
     pub(crate) fn build(kvs: &[(&str, serde_json::Value)]) -> Vec<u8> {
+        build_with_tensors(kvs, &[])
+    }
+
+    /// A GGUF with key/values and tensors of the given byte sizes (zeros).
+    pub(crate) fn build_with_tensors(
+        kvs: &[(&str, serde_json::Value)],
+        tensors: &[(&str, u64)],
+    ) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(MAGIC);
         b.extend_from_slice(&3u32.to_le_bytes());
-        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
         b.extend_from_slice(&(kvs.len() as u64 + 1).to_le_bytes());
         let s = |b: &mut Vec<u8>, t: &str| {
             b.extend_from_slice(&(t.len() as u64).to_le_bytes());
@@ -266,6 +363,18 @@ pub(crate) mod tests {
         b.extend_from_slice(&3u64.to_le_bytes());
         for t in ["<s>", "olá", "</s>"] {
             s(&mut b, t);
+        }
+        let mut offset = 0u64;
+        for (name, size) in tensors {
+            s(&mut b, name);
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(&24u32.to_le_bytes()); // i8
+            b.extend_from_slice(&offset.to_le_bytes());
+            offset = (offset + size).next_multiple_of(32);
+        }
+        if !tensors.is_empty() {
+            b.resize(b.len().next_multiple_of(32) + offset as usize, 0);
         }
         b
     }
@@ -311,6 +420,48 @@ pub(crate) mod tests {
         assert!(!read_metadata(&p)
             .unwrap()
             .contains_key("tokenizer.ggml.tokens"));
+    }
+
+    #[test]
+    fn finds_expert_weights_and_the_mtp_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("moe.gguf");
+        let meta = [
+            ("general.architecture", "qwen35moe".into()),
+            ("qwen35moe.block_count", 3.into()),
+            ("qwen35moe.nextn_predict_layers", 1.into()),
+        ];
+        std::fs::write(
+            &p,
+            build_with_tensors(
+                &meta,
+                &[
+                    ("token_embd.weight", 64),
+                    ("blk.0.attn_q.weight", 32),
+                    ("blk.0.ffn_up_exps.weight", 256),
+                    ("blk.0.ffn_down_exps.weight", 256),
+                    ("blk.1.ffn_gate_up_exps.weight", 512),
+                    ("blk.2.attn_q.weight", 40),
+                    ("output.weight", 64),
+                ],
+            ),
+        )
+        .unwrap();
+        let info = read_info(&p).unwrap();
+        assert_eq!(info.mtp_layers, 1);
+        assert!(info.is_moe());
+        // Block 2 has no experts; its attention tensor (40 bytes, padded
+        // to 64 by the alignment) is not counted.
+        assert_eq!(info.expert_bytes, vec![512, 512]);
+        let dense = dir.path().join("dense.gguf");
+        std::fs::write(
+            &dense,
+            build_with_tensors(&meta[..2], &[("blk.0.ffn_up.weight", 128)]),
+        )
+        .unwrap();
+        let info = read_info(&dense).unwrap();
+        assert!(!info.is_moe());
+        assert_eq!(info.mtp_layers, 0);
     }
 
     #[test]

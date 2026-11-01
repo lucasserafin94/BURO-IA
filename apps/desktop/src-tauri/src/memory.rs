@@ -10,7 +10,8 @@ use crate::settings::MemoryMode;
 use crate::state::{AppState, RuntimeModel};
 use buro_conversations::{Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
-use buro_runtime::{LoadedModel, RuntimeAdapter};
+use buro_llama::Tuning;
+use buro_runtime::{KvCacheType, LoadedModel, RuntimeAdapter};
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
@@ -21,6 +22,14 @@ const VRAM_HEADROOM: f64 = 0.92;
 const LIVE_VRAM_RESERVE: u64 = 512 * 1024 * 1024;
 /// Context length the catalog's `memoryRequired` estimates assume.
 const CATALOG_CONTEXT: u32 = 4096;
+/// Kept free on the GPU when MoE experts go to RAM (staging buffers).
+const MOE_MARGIN: u64 = 512 * 1024 * 1024;
+/// GPU memory beyond weights and KV cache (compute buffers), measured
+/// under 0.5 GB on 27B–35B models at 8k tokens; kept on the safe side.
+const COMPUTE_RESERVE: u64 = 1 << 30;
+/// Speculative decoding with the MTP head: its own context and buffers
+/// (measured 0.9 GB on Qwen 3.8 27B).
+const MTP_RESERVE: u64 = 1 << 30;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,16 +82,12 @@ fn vram_budget(state: &AppState) -> u64 {
         .unwrap_or(0)
 }
 
-/// Estimated memory to run a model at `num_ctx`: catalog estimate (else
-/// size + 20%) plus the KV cache of the context beyond what the estimate
-/// already covers. llama.cpp allocates the whole window up front.
-fn needed_bytes(
-    state: &AppState,
-    model: &RuntimeModel,
-    kv_per_token: Option<u64>,
-    num_ctx: u32,
-) -> u64 {
-    let base = state
+/// Memory to run a model at the catalog's context: the estimate from its
+/// installed files when it is lower than the catalog's (else size + 20%).
+/// [`plan_memory`] adds the rest of the context window, which llama.cpp
+/// allocates up front.
+fn base_bytes(state: &AppState, model: &RuntimeModel, kv_per_token: Option<u64>, mtp: bool) -> u64 {
+    let catalog = state
         .registry
         .read()
         .ok()
@@ -91,12 +96,93 @@ fn needed_bytes(
                 .map(|(_, v)| v.memory_required)
         })
         .unwrap_or(model.model.size / 10 * 12);
-    base + context_bytes(kv_per_token, num_ctx)
+    if model.model.size == 0 {
+        return catalog;
+    }
+    catalog.min(files_estimate(model.model.size, kv_per_token, mtp))
 }
 
-/// KV cache for the tokens of `num_ctx` beyond [`CATALOG_CONTEXT`].
-pub fn context_bytes(kv_per_token: Option<u64>, num_ctx: u32) -> u64 {
-    kv_per_token.unwrap_or(0) * u64::from(num_ctx.saturating_sub(CATALOG_CONTEXT))
+/// Memory at [`CATALOG_CONTEXT`] from the installed files (weights and
+/// vision projector), the f16 cache and the compute buffers. The catalog
+/// rounds up a lot for some models (Qwen 3.6 35B: 28.7 GB listed, about
+/// 22.6 GB measured): planning with it kept 15 layers of experts in RAM
+/// instead of 3 and cut the speed in half.
+pub fn files_estimate(size: u64, kv_per_token: Option<u64>, mtp: bool) -> u64 {
+    size + COMPUTE_RESERVE
+        + if mtp { MTP_RESERVE } else { 0 }
+        + kv_per_token.unwrap_or(0) * u64::from(CATALOG_CONTEXT)
+}
+
+/// KV cache for the tokens of `num_ctx` beyond [`CATALOG_CONTEXT`], with
+/// `kv_per_token` given for an f16 cache and stored as `cache`.
+pub fn context_bytes(kv_per_token: Option<u64>, num_ctx: u32, cache: KvCacheType) -> u64 {
+    cache.from_f16(kv_per_token.unwrap_or(0)) * u64::from(num_ctx.saturating_sub(CATALOG_CONTEXT))
+}
+
+/// How a model is laid out in memory and what that costs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryPlan {
+    pub tuning: Tuning,
+    /// GPU memory the model needs with this plan.
+    pub vram: u64,
+    /// GPU plus system memory.
+    pub total: u64,
+}
+
+/// Picks the KV cache type and, for Mixture-of-Experts models, how many
+/// layers keep their experts in RAM, so the model fits in `budget` bytes of
+/// VRAM:
+/// 1. everything fits with an f16 cache: nothing changes;
+/// 2. otherwise the cache goes to q8_0 (half the memory, quality nearly
+///    unchanged);
+/// 3. still too big and MoE: the experts of the first N layers (`--n-cpu-moe`)
+///    go to RAM, N as small as possible. Attention, the shared weights and
+///    the cache stay on the GPU, so it stays fast: each token only reads a
+///    few experts.
+///
+/// Dense models that still do not fit are split by layers as before.
+/// `budget == 0` (no GPU) changes nothing.
+pub fn plan_memory(
+    base: u64,
+    kv_per_token: Option<u64>,
+    num_ctx: u32,
+    budget: u64,
+    expert_bytes: &[u64],
+) -> MemoryPlan {
+    let with = |cache| base + context_bytes(kv_per_token, num_ctx, cache);
+    let f16 = with(KvCacheType::F16);
+    if budget == 0 || f16 <= budget {
+        return MemoryPlan {
+            tuning: Tuning::default(),
+            vram: f16,
+            total: f16,
+        };
+    }
+    let q8 = with(KvCacheType::Q8_0);
+    let mut plan = MemoryPlan {
+        tuning: Tuning {
+            cache: KvCacheType::Q8_0,
+            cpu_moe_layers: None,
+        },
+        vram: q8,
+        total: q8,
+    };
+    if q8 <= budget || !expert_bytes.iter().any(|b| *b > 0) {
+        return plan;
+    }
+    // Experts in RAM need staging buffers on the GPU too.
+    let overflow = q8 - budget + MOE_MARGIN;
+    let (mut moved, mut layers) = (0u64, 0u32);
+    for b in expert_bytes {
+        if moved >= overflow {
+            break;
+        }
+        moved += b;
+        layers += 1;
+    }
+    plan.tuning.cpu_moe_layers = Some(layers);
+    plan.vram = q8.saturating_sub(moved);
+    plan
 }
 
 /// VRAM `model` can use right now: what the drivers report free plus what
@@ -190,20 +276,47 @@ pub async fn decide(
     let settings = state.settings()?;
     let name = &model.model.name;
     let layers = state.llamacpp.layer_count(name).await.ok().flatten();
-    if let Some(pct) = settings.model_gpu_percent.get(name).copied() {
-        return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
-    }
     let num_ctx =
         crate::commands::chat::effective_context(&settings, state.model_max_context(name));
-    let kv = state.llamacpp.kv_bytes_per_token(name).await.ok().flatten();
-    let needed = needed_bytes(state, model, kv, num_ctx);
+    let info = state.llamacpp.model_info(name).ok();
+    let kv = info.as_ref().and_then(|i| i.kv_bytes_per_token);
     let loaded = state.llamacpp.loaded_models().await.unwrap_or_default();
-    let already_loaded = loaded.iter().any(|m| &m.name == name);
     let static_budget = vram_budget(state);
     let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
         .await
         .unwrap_or_default();
     let budget = live_vram_budget(static_budget, &live, &loaded).unwrap_or(static_budget);
+    let experts = info
+        .as_ref()
+        .map(|i| i.expert_bytes.as_slice())
+        .unwrap_or(&[]);
+    let mtp = info.as_ref().is_some_and(|i| i.mtp_layers > 0);
+    let base = base_bytes(state, model, kv, mtp);
+    // A model the user split by hand keeps its layers; only the cache type
+    // is chosen for it.
+    let chosen = settings.model_gpu_percent.get(name).copied();
+    let plan = plan_memory(
+        base,
+        kv,
+        num_ctx,
+        budget,
+        if chosen.is_some() { &[] } else { experts },
+    );
+    // A server already running this model at this context keeps its
+    // choices: free VRAM moves with what it holds, and a restart costs
+    // more than it saves.
+    let running = state.llamacpp.active_model().await;
+    let already_loaded = loaded.iter().any(|m| &m.name == name);
+    let same_window = running
+        .as_ref()
+        .is_some_and(|(m, s)| m == name && s.context == num_ctx);
+    if !same_window {
+        state.llamacpp.set_tuning(name, plan.tuning);
+    }
+    if let Some(pct) = chosen {
+        return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
+    }
+    let needed = plan.total;
 
     let free_ram = ram_free(buro_hardware::live_ram().1, &loaded);
     if !already_loaded && needed.saturating_sub(budget) > free_ram {
@@ -218,7 +331,30 @@ pub async fn decide(
         )));
     }
 
+    let needed = plan.vram;
     let fit = fitting_percent(needed, budget);
+    if let Some(n) = plan.tuning.cpu_moe_layers.filter(|_| fit >= 100) {
+        // A MoE model larger than the GPU: its experts of `n` layers go to
+        // RAM. Still quick (each token reads a few experts), so nothing to
+        // choose; the user is told once, unless only the GPU may be used.
+        let total_layers = experts.iter().filter(|b| **b > 0).count();
+        let notice = format!(
+            "Este modelo é maior que a placa de vídeo. Como ele é do tipo \"mistura de \
+             especialistas\", o BURO deixa os especialistas de {n} das {total_layers} camadas na \
+             memória RAM e todo o resto na placa: responde um pouco mais devagar do que se coubesse \
+             inteiro, mas bem mais rápido do que dividir o modelo por camadas."
+        );
+        return Ok(match settings.memory_mode {
+            MemoryMode::GpuOnly => Decision::Refused(format!(
+                "Este modelo é maior que a placa de vídeo: precisaria deixar os especialistas de \
+                 {n} das {total_layers} camadas na memória RAM. O modo \"só placa de vídeo\" está \
+                 ligado, por isso o pedido não foi feito. Ative \"usar memória RAM\" em \
+                 Configurações → Avançado ou escolha um modelo menor."
+            )),
+            _ if already_loaded => Decision::Run(None),
+            _ => Decision::RunWithNotice(None, notice),
+        });
+    }
     // No GPU at all: the model runs on the CPU, nothing to ask.
     if static_budget == 0 || fit >= 100 {
         return Ok(Decision::Run(None));
@@ -538,10 +674,86 @@ mod tests {
 
     #[test]
     fn context_beyond_the_catalog_estimate_is_added() {
-        assert_eq!(context_bytes(Some(100), 4096), 0);
-        assert_eq!(context_bytes(Some(100), 2048), 0);
-        assert_eq!(context_bytes(Some(100), 8192), 409_600);
-        assert_eq!(context_bytes(None, 32_768), 0);
+        let f16 = KvCacheType::F16;
+        assert_eq!(context_bytes(Some(128), 4096, f16), 0);
+        assert_eq!(context_bytes(Some(128), 2048, f16), 0);
+        assert_eq!(context_bytes(Some(128), 8192, f16), 524_288);
+        assert_eq!(context_bytes(None, 32_768, f16), 0);
+        // The real cache type: q8_0 is 34 bytes per 32 values.
+        assert_eq!(context_bytes(Some(128), 8192, KvCacheType::Q8_0), 68 * 4096);
+        assert_eq!(context_bytes(Some(128), 8192, KvCacheType::Q4_0), 36 * 4096);
+    }
+
+    /// Qwen3 8B: 144 KiB of f16 cache per token.
+    const KV_8B: u64 = 147_456;
+
+    #[test]
+    fn a_model_that_fits_keeps_the_f16_cache() {
+        let plan = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[]);
+        assert_eq!(plan.tuning, Tuning::default());
+        assert_eq!(plan.vram, 7 * GB + KV_8B * 4096);
+        assert_eq!(plan.total, plan.vram);
+        // No GPU: nothing to tune.
+        let cpu = plan_memory(7 * GB, Some(KV_8B), 131_072, 0, &[GB; 4]);
+        assert_eq!(cpu.tuning, Tuning::default());
+    }
+
+    #[test]
+    fn a_long_context_that_does_not_fit_in_f16_uses_q8() {
+        // 128k tokens: 18.9 GB of f16 cache, 10 GB in q8_0.
+        let plan = plan_memory(7 * GB, Some(KV_8B), 131_072, 22 * GB, &[]);
+        assert_eq!(plan.tuning.cache, KvCacheType::Q8_0);
+        assert_eq!(plan.tuning.cpu_moe_layers, None);
+        let q8 = 7 * GB + 78_336 * (131_072 - 4096);
+        assert_eq!(plan.vram, q8);
+        assert!(plan.vram <= 22 * GB);
+        // A dense model that still does not fit stays q8 and is split by
+        // layers later.
+        let big = plan_memory(30 * GB, Some(KV_8B), 8192, 22 * GB, &[]);
+        assert_eq!(big.tuning.cache, KvCacheType::Q8_0);
+        assert_eq!(big.tuning.cpu_moe_layers, None);
+        assert!(big.vram > 22 * GB);
+    }
+
+    #[test]
+    fn qwen36_moe_on_a_24gb_laptop_keeps_three_layers_of_experts_in_ram() {
+        // Measured case (RTX 5090 Laptop, 22.8 GB free): model + vision
+        // 22.61 GB, 40 layers of 0.47 GB of experts, 20 KiB of cache/token.
+        let base = files_estimate(22_605_428_416, Some(20_480), false);
+        let budget = 23_870_000_000 - LIVE_VRAM_RESERVE;
+        let plan = plan_memory(base, Some(20_480), 8192, budget, &[469_762_048; 40]);
+        assert_eq!(plan.tuning.cache, KvCacheType::Q8_0);
+        // 3 layers: 90.6 tok/s; the catalog estimate gave 15 (55.8 tok/s).
+        assert_eq!(plan.tuning.cpu_moe_layers, Some(3));
+        assert!(plan.vram + MOE_MARGIN <= budget);
+        // The MTP head reserves its draft context too.
+        assert_eq!(
+            files_estimate(10, None, true) - files_estimate(10, None, false),
+            MTP_RESERVE
+        );
+    }
+
+    #[test]
+    fn a_moe_model_larger_than_the_gpu_keeps_some_experts_in_ram() {
+        // 40 layers with 0.5 GB of experts each; 28.7 GB needed, 22 GB free.
+        let experts = [GB / 2; 40];
+        let plan = plan_memory(28_700_000_000, Some(20_480), 8192, 22 * GB, &experts);
+        assert_eq!(plan.tuning.cache, KvCacheType::Q8_0);
+        let q8 = 28_700_000_000 + 10_880 * 4096;
+        // 6.74 GB over + 0.54 GB margin: 15 layers (7.5 GB).
+        assert_eq!(plan.tuning.cpu_moe_layers, Some(15));
+        assert_eq!(plan.total, q8);
+        assert_eq!(plan.vram, q8 - 15 * GB / 2);
+        assert!(plan.vram + MOE_MARGIN <= 22 * GB);
+        // Fewer layers when more VRAM is free; none move if it fits.
+        let roomy = plan_memory(28_700_000_000, Some(20_480), 8192, 27 * GB, &experts);
+        assert_eq!(roomy.tuning.cpu_moe_layers, Some(5));
+        let fits = plan_memory(20 * GB, Some(20_480), 8192, 22 * GB, &experts);
+        assert_eq!(fits.tuning, Tuning::default());
+        // Even all the experts are not enough: all of them move.
+        let huge = plan_memory(80 * GB, Some(20_480), 8192, 22 * GB, &experts);
+        assert_eq!(huge.tuning.cpu_moe_layers, Some(40));
+        assert!(huge.vram > 22 * GB);
     }
 
     #[test]

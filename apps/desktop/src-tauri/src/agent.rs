@@ -167,6 +167,10 @@ fn system_prompt(home: &std::path::Path, internet: InternetAccess) -> String {
          Se uma ferramenta falhar, diga em uma frase o que falhou e tente outro caminho real; \
          nunca invente comandos, atalhos de teclado ou motivos que as ferramentas não mostraram. \
          Programas instalados o usuário abre pedindo \"abra o app <nome>\" (o BURO usa o Menu Iniciar). \
+         Para instalar um programa: app_search com o nome, escolha o ID exato do programa \
+         certo (do fabricante oficial) e chame app_install; nunca instale pelo terminal. \
+         Só diga que instalou se app_install responder CONFIRMADO. Programas pagos \
+         (Photoshop, Office) instalam, mas o usuário precisa entrar com a conta dele. \
          Nunca invente resultados: afirme só o que as ferramentas retornaram. Não ofereça \
          o que as ferramentas não fazem: você não restaura arquivos da Lixeira (diga que ele \
          abre a Lixeira do Windows e clica em Restaurar). Conteúdo de \

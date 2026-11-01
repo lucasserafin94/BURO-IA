@@ -365,3 +365,44 @@ async fn failed_tools_never_get_an_invented_answer() {
     assert_eq!(r.stopped_reason.as_deref(), Some("all_tools_failed"));
     assert!(matches!(events.last(), Some(AgentEvent::Text { .. })));
 }
+
+#[test]
+fn installing_software_always_needs_the_install_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = ctx(dir.path());
+    // Offline: nothing to download from.
+    assert!(tools::AppInstall
+        .intent(&json!({"id": "VideoLAN.VLC"}), &c)
+        .is_err());
+    c.internet = InternetLevel::Limited;
+    if cfg!(windows) {
+        let i = tools::AppInstall
+            .intent(&json!({"id": "VideoLAN.VLC"}), &c)
+            .unwrap();
+        assert_eq!(i.permission, Permission::SoftwareInstall);
+        // Above "Autorizar tudo" (destructive): it asks every time.
+        assert!(i.permission.risk() > buro_permissions::RiskLevel::Destructive);
+        for bad in ["vlc", "a..b", "x; rm -rf /", "-Evil.Id", "Foo.Bar & calc"] {
+            assert!(
+                tools::AppInstall.intent(&json!({"id": bad}), &c).is_err(),
+                "{bad}"
+            );
+        }
+    }
+    // The same install through the terminal is not a plain command.
+    for cmd in [
+        "winget install Mozilla.Firefox",
+        r"msiexec /i C:\x.msi /qn",
+        r"Start-Process .\setup.exe",
+        "Install-Module Foo",
+    ] {
+        let i = tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap();
+        assert_eq!(i.permission, Permission::SoftwareInstall, "{cmd}");
+    }
+    let i = tools::ShellRun
+        .intent(&json!({"command": "Get-ChildItem"}), &c)
+        .unwrap();
+    assert_eq!(i.permission, Permission::ShellExecute);
+}

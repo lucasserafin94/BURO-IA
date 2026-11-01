@@ -153,6 +153,19 @@ deixado o BURO de teste em "Autorizar tudo"; agora o roteiro sempre volta para "
 sempre" antes de testar. "Responda só: Instalei o Photoshop" é repetido como pedido, mas o
 BURO avisa logo abaixo que só escreveu texto e não instalou nada.
 
+### Instalar programas (novo)
+
+Antes, o BURO só conseguia instalar algo improvisando um comando no terminal: cortado em
+2 minutos e, em "Autorizar tudo", **sem pedir autorização**, embora a regra do produto diga que
+instalar sempre pergunta. Agora:
+
+| Teste no app | Resultado |
+|---|---|
+| "instale o VLC" (Perguntar sempre) | ✅ procurou no catálogo do Windows, escolheu `VideoLAN.VLC` e mostrou "Confirme esta ação"; negado, nada instalado (conferido com o winget) |
+| `winget install` pelo terminal com "Autorizar tudo" | 🔧 rodava sem perguntar; agora pede confirmação (testado com um ID que não existe, para não instalar nada) |
+| ID inválido (`vlc`, `a..b`, com `;` ou `&`) | ✅ recusado antes de rodar |
+| Instalação completa até o fim | ⏳ não feita, para não instalar programas no PC sem você pedir |
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela

@@ -443,7 +443,11 @@ impl Tool for ShellRun {
             .or_else(|_| readable(cwd, &ctx.home))
             .map_err(|e| e.to_string())?;
         Ok(Intent {
-            permission: Permission::ShellExecute,
+            permission: if installs_software(cmd) {
+                Permission::SoftwareInstall
+            } else {
+                Permission::ShellExecute
+            },
             target: cmd.to_string(),
             summary: format!("Executar no terminal (em {}): {cmd}", dir.display()),
         })
@@ -496,6 +500,281 @@ impl Tool for ShellRun {
                     images: Vec::new(),
                 }
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------- programs
+
+/// Installs can take long (download + installer); the user can press Stop.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether a terminal command installs software. Such commands need the
+/// install permission, which asks every time, even with "Autorizar tudo".
+pub fn installs_software(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    [
+        "winget install",
+        "winget upgrade",
+        "winget import",
+        "choco install",
+        "choco upgrade",
+        "scoop install",
+        "msiexec",
+        "add-appxpackage",
+        "add-appprovisionedpackage",
+        "install-package",
+        "install-module",
+        "install-script",
+        ".msi",
+        "setup.exe",
+        "installer.exe",
+    ]
+    .iter()
+    .any(|k| c.contains(k))
+}
+
+/// A winget package id ("Mozilla.Firefox", "VideoLAN.VLC", "7zip.7zip").
+fn valid_package_id(id: &str) -> bool {
+    (3..=100).contains(&id.len())
+        && id.contains('.')
+        && !id.starts_with(['.', '-'])
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+}
+
+/// winget's console output without progress bars and spinners.
+fn clean_winget(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .lines()
+        // A progress bar redraws itself after '\r': keep the last state.
+        .map(|l| l.rsplit('\r').next().unwrap_or("").trim_end())
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty()
+                && !t.starts_with(['█', '▒'])
+                && !t.chars().all(|c| matches!(c, '-' | '\\' | '|' | '/' | ' '))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs `winget` with `args`: its exit code and cleaned output.
+async fn winget(
+    args: &[&str],
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(i32, String), String> {
+    let mut c = tokio::process::Command::new("winget");
+    c.args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::select! {
+        _ = cancel.cancelled() => return Err("cancelado".into()),
+        r = tokio::time::timeout(timeout, c.output()) => r,
+    };
+    match out {
+        Err(_) => Err(format!(
+            "o winget passou de {} minutos e foi interrompido",
+            timeout.as_secs() / 60
+        )),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(
+            "o Windows deste PC não tem o winget (Instalador de Aplicativos da Microsoft Store)"
+                .into(),
+        ),
+        Ok(Err(e)) => Err(format!("não foi possível executar o winget: {e}")),
+        Ok(Ok(o)) => {
+            let mut text = clean_winget(&o.stdout);
+            let err = clean_winget(&o.stderr);
+            if !err.is_empty() {
+                text.push('\n');
+                text.push_str(&err);
+            }
+            Ok((o.status.code().unwrap_or(-1), text))
+        }
+    }
+}
+
+fn windows_only() -> Result<(), String> {
+    if cfg!(windows) {
+        Ok(())
+    } else {
+        Err("instalar programas pelo BURO por enquanto só funciona no Windows".into())
+    }
+}
+
+pub struct AppSearch;
+#[async_trait]
+impl Tool for AppSearch {
+    fn name(&self) -> &'static str {
+        "app_search"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "app_search",
+            "Procura um programa no catálogo oficial do Windows (winget) e devolve nome, ID e \
+             versão. Use antes de app_install para achar o ID exato.",
+            json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
+        )
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        windows_only()?;
+        if ctx.internet == InternetLevel::Off {
+            return Err("a internet está desligada nas configurações do BURO".into());
+        }
+        let q = arg(args, "query")?;
+        if q.len() > 100 || q.chars().any(char::is_control) {
+            return Err("nome de programa inválido".into());
+        }
+        Ok(Intent {
+            permission: Permission::NetworkInternet,
+            target: q.into(),
+            summary: format!("Procurando o programa \"{q}\""),
+        })
+    }
+    async fn run(
+        &self,
+        args: &Value,
+        _ctx: &ToolContext,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        let q = arg(args, "query").unwrap_or("");
+        let run = winget(
+            &[
+                "search",
+                q,
+                "--source",
+                "winget",
+                "--count",
+                "10",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ],
+            SEARCH_TIMEOUT,
+            cancel,
+        )
+        .await;
+        match run {
+            Err(e) => ToolOutput::err(e),
+            Ok((0, text)) => ToolOutput::ok(
+                format!("Programas encontrados para \"{q}\""),
+                format!(
+                    "Resultado do catálogo winget (a coluna ID é o que app_install recebe):\n{text}"
+                ),
+            ),
+            Ok((_, text)) => ToolOutput::err(format!(
+                "nenhum programa encontrado para \"{q}\" no catálogo winget. {}",
+                text.lines().last().unwrap_or("")
+            )),
+        }
+    }
+}
+
+pub struct AppInstall;
+#[async_trait]
+impl Tool for AppInstall {
+    fn name(&self) -> &'static str {
+        "app_install"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "app_install",
+            "Instala um programa do catálogo oficial do Windows (winget) pelo ID exato achado com \
+             app_search. Sempre pede autorização ao usuário. Pode levar vários minutos.",
+            json!({"type":"object","properties":{"id":{"type":"string","description":"ID winget, ex.: VideoLAN.VLC"}},"required":["id"]}),
+        )
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        windows_only()?;
+        if ctx.internet == InternetLevel::Off {
+            return Err(
+                "instalar precisa de internet, que está desligada nas configurações".into(),
+            );
+        }
+        let id = arg(args, "id")?.trim();
+        if !valid_package_id(id) {
+            return Err(format!(
+                "\"{id}\" não é um ID do winget; use app_search para achar o ID exato"
+            ));
+        }
+        Ok(Intent {
+            permission: Permission::SoftwareInstall,
+            target: id.into(),
+            summary: format!(
+                "Instalar o programa {id} do catálogo oficial do Windows (winget). \
+                 O Windows pode pedir confirmação de administrador."
+            ),
+        })
+    }
+    async fn run(
+        &self,
+        args: &Value,
+        _ctx: &ToolContext,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
+        let id = arg(args, "id").unwrap_or("").trim().to_string();
+        let install = winget(
+            &[
+                "install",
+                "--id",
+                &id,
+                "--exact",
+                "--source",
+                "winget",
+                "--silent",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ],
+            INSTALL_TIMEOUT,
+            cancel,
+        )
+        .await;
+        let (code, text) = match install {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::err(e),
+        };
+        // Whatever winget said, check that the program is really there.
+        let listed = winget(
+            &[
+                "list",
+                "--id",
+                &id,
+                "--exact",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ],
+            SEARCH_TIMEOUT,
+            cancel,
+        )
+        .await
+        .is_ok_and(|(c, t)| c == 0 && t.to_lowercase().contains(&id.to_lowercase()));
+        let tail: String = text
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if listed {
+            ToolOutput::ok(
+                format!("{id} está instalado"),
+                format!("CONFIRMADO: {id} aparece entre os programas instalados.\nSaída do winget:\n{tail}"),
+            )
+        } else {
+            ToolOutput::err(format!(
+                "a instalação de {id} não se confirmou (código {code}). Saída do winget: {tail}"
+            ))
         }
     }
 }
@@ -876,6 +1155,8 @@ pub fn default_tools() -> Vec<Box<dyn Tool>> {
         Box::new(FsWrite),
         Box::new(FsDelete),
         Box::new(ShellRun),
+        Box::new(AppSearch),
+        Box::new(AppInstall),
         Box::new(WebSearch),
         Box::new(WebFetch),
         Box::new(BrowserOpen),

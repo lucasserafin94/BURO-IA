@@ -96,6 +96,7 @@ const ACTION_LABEL: Record<string, string> = {
   FilesystemWrite: 'Criar/alterar arquivo',
   FilesystemDelete: 'Apagar (Lixeira)',
   ShellExecute: 'Comando no terminal',
+  SoftwareInstall: 'Instalar programa',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
 };
@@ -124,6 +125,10 @@ export function AgentSettings() {
         </li>
         <li>
           <b>Apagar</b>: pede toda vez e manda para a Lixeira.
+        </li>
+        <li>
+          <b>Instalar programas</b> (catálogo oficial do Windows, winget): pede toda vez, mesmo com &quot;Autorizar
+          tudo&quot;. Programas pagos continuam precisando da sua conta.
         </li>
         <li>
           <b>Internet</b>: segue o botão do globo (desligada, limitada ou total).

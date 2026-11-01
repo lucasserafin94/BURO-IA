@@ -85,6 +85,10 @@ export const api = {
   listDownloads: () => invoke<DownloadState[]>('list_downloads'),
   // the person's own models (Hugging Face / a .gguf on this computer)
   hfSearch: (query: string) => invoke<HfRepo[]>('hf_search', { query }),
+  // web search engine (Brave Search key in the OS credential store)
+  searchKeyStatus: () => invoke<boolean>('search_key_status'),
+  /** null removes the key. */
+  setSearchKey: (key: string | null) => invoke<boolean>('set_search_key', { key }),
   hfRepoFiles: (repo: string) => invoke<HfFile[]>('hf_repo_files', { repo }),
   addHfModel: (repo: string, file: string, mmproj: string | null) =>
     invoke<CustomModelAdded>('add_hf_model', { repo, file, mmproj }),

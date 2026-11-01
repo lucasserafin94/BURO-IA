@@ -3,7 +3,9 @@
 //! Search goes through [`SearchProvider`]s that BURO is allowed to call from
 //! a distributed desktop app:
 //! - Wikipedia / MediaWiki API (no key; identified User-Agent required);
-//! - a SearXNG instance the user runs (JSON API).
+//! - a SearXNG instance the user runs (JSON API);
+//! - the Brave Search API, with a key the user creates (official API, free
+//!   tier): the general web, news and prices.
 //!
 //! Scraping search engines that forbid it (e.g. DuckDuckGo HTML) is
 //! deliberately not supported. Fetched pages are reduced to plain text and
@@ -242,6 +244,95 @@ impl SearchProvider for WikipediaProvider {
 
 /// A SearXNG instance with the JSON format enabled (`search.formats` in
 /// `settings.yml`). Intended for an instance the user runs locally.
+/// Brave Search API (`X-Subscription-Token`). Results in Portuguese
+/// first; private / non-HTTP addresses are dropped like SearXNG's.
+pub struct BraveProvider {
+    client: reqwest::Client,
+    key: String,
+    base: String,
+}
+
+impl BraveProvider {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            client: client(),
+            key: key.into(),
+            base: "https://api.search.brave.com".into(),
+        }
+    }
+
+    /// Overrides the API host (tests).
+    pub fn with_base(mut self, base: impl Into<String>) -> Self {
+        self.base = base.into().trim_end_matches('/').to_string();
+        self
+    }
+}
+
+#[async_trait]
+impl SearchProvider for BraveProvider {
+    fn name(&self) -> &'static str {
+        "Brave Search"
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchResult>, WebError> {
+        #[derive(Deserialize)]
+        struct Hit {
+            title: String,
+            url: String,
+            #[serde(default)]
+            description: String,
+        }
+        #[derive(Deserialize)]
+        struct Web {
+            #[serde(default)]
+            results: Vec<Hit>,
+        }
+        #[derive(Deserialize)]
+        struct Resp {
+            web: Option<Web>,
+        }
+        let resp = self
+            .client
+            .get(format!("{}/res/v1/web/search", self.base))
+            .header("X-Subscription-Token", &self.key)
+            .header("Accept", "application/json")
+            .query(&[
+                ("q", query),
+                ("count", &limit.min(20).to_string()),
+                ("search_lang", "pt"),
+                ("country", "BR"),
+            ])
+            .send()
+            .await?;
+        if matches!(resp.status().as_u16(), 401 | 403 | 422) {
+            return Err(WebError::Protocol(
+                "a chave do Brave Search foi recusada (confira em Configurações → Privacidade)"
+                    .into(),
+            ));
+        }
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(WebError::Protocol(
+                "o limite de buscas do Brave Search acabou por agora".into(),
+            ));
+        }
+        let body: Resp = resp.error_for_status()?.json().await?;
+        Ok(body
+            .web
+            .map(|w| w.results)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|h| is_public_http_url(&h.url))
+            .take(limit)
+            .map(|h| SearchResult {
+                title: collapse_ws(&strip_tags(&h.title)),
+                url: h.url,
+                snippet: collapse_ws(&strip_tags(&h.description)),
+                source: "Brave Search".into(),
+            })
+            .collect())
+    }
+}
+
 pub struct SearxngProvider {
     client: reqwest::Client,
     base: String,
@@ -598,6 +689,33 @@ mod tests {
         assert_eq!(r[0].url, "https://en.wikipedia.org/wiki/GeForce_50_series");
         assert!(r[0].snippet.contains("family of GPUs"));
         assert_eq!(r[0].source, "Wikipedia (en)");
+    }
+
+    #[tokio::test]
+    async fn brave_sends_the_key_and_reports_a_bad_one() {
+        use wiremock::matchers::header;
+        let s = MockServer::start().await;
+        Mock::given(path("/res/v1/web/search"))
+            .and(header("X-Subscription-Token", "k1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"web":{"results":[{"title":"Dólar <strong>hoje</strong>","url":"https://example.org/usd","description":"R$ 5,40"},
+                                        {"title":"local","url":"http://10.0.0.1/","description":"x"}]}}"#,
+            ))
+            .mount(&s)
+            .await;
+        let r = BraveProvider::new("k1")
+            .with_base(s.uri())
+            .search("dólar", 5)
+            .await
+            .unwrap();
+        assert_eq!(r.len(), 1, "private result must be filtered");
+        assert_eq!(r[0].title, "Dólar hoje");
+        assert_eq!(r[0].source, "Brave Search");
+        let e = BraveProvider::new("errada")
+            .with_base(s.uri())
+            .search("q", 5)
+            .await;
+        assert!(e.is_err());
     }
 
     #[tokio::test]

@@ -313,7 +313,7 @@ function Privacy({ settings }: { settings: AppSettings }) {
         <div>
           <div className="field-label">Acesso à internet</div>
           <div className="field-help">
-            Desligada: nada sai do computador. Limitada: pesquisa na Wikipedia (e no seu SearXNG). Total: também lê as
+            Desligada: nada sai do computador. Limitada: pesquisa na Wikipedia (e no seu SearXNG ou Brave Search). Total: também lê as
             páginas encontradas. Sempre local para o modelo; a pesquisa é registrada no log de auditoria.
           </div>
         </div>
@@ -343,6 +343,7 @@ function Privacy({ settings }: { settings: AppSettings }) {
           aria-label="Endereço do SearXNG"
         />
       </div>
+      <SearchEngine />
       {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
       {info && (
         <dl className="kv">
@@ -354,6 +355,60 @@ function Privacy({ settings }: { settings: AppSettings }) {
           <dd>{info.logDir}</dd>
         </dl>
       )}
+    </div>
+  );
+}
+
+/** "Buscador da web": the Brave Search API key (stored in the OS credential
+ *  store), so internet answers cover news, prices and the whole web. */
+function SearchEngine() {
+  const qc = useQueryClient();
+  const status = useQuery({ queryKey: ['search-key'], queryFn: api.searchKeyStatus });
+  const [key, setKey] = useState('');
+  const save = useMutation({
+    mutationFn: (k: string | null) => api.setSearchKey(k),
+    onSuccess: (on) => {
+      setKey('');
+      qc.setQueryData(['search-key'], on);
+    },
+  });
+  return (
+    <div className="field">
+      <div>
+        <div className="field-label">Buscador da web (Brave Search)</div>
+        <div className="field-help">
+          Sem ele, a pesquisa usa só a Wikipedia: nada de cotações, notícias ou preços do dia. Crie uma chave grátis em
+          api.search.brave.com (plano gratuito) e cole aqui; ela fica no cofre de senhas do Windows.
+          {status.data ? ' Ativo: as respostas com internet usam a web inteira.' : ''}
+        </div>
+      </div>
+      {status.data ? (
+        <button type="button" className="ghost-btn small" disabled={save.isPending} onClick={() => save.mutate(null)}>
+          Remover a chave
+        </button>
+      ) : (
+        <form
+          className="memory-add"
+          onSubmit={(e) => {
+            e.preventDefault();
+            save.mutate(key);
+          }}
+        >
+          <input
+            type="password"
+            className="text-input"
+            placeholder="Chave da API"
+            value={key}
+            autoComplete="off"
+            onChange={(e) => setKey(e.target.value)}
+            aria-label="Chave do Brave Search"
+          />
+          <button type="submit" className="primary-btn small" disabled={!key.trim() || save.isPending}>
+            Salvar
+          </button>
+        </form>
+      )}
+      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
     </div>
   );
 }

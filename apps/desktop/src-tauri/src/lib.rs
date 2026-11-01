@@ -140,6 +140,8 @@ pub fn run() {
             attachments::remove_attachment,
             attachments::save_text_file,
             attachments::attach_pasted_text,
+            web::search_key_status,
+            web::set_search_key,
             custom_models::hf_search,
             custom_models::hf_repo_files,
             custom_models::add_hf_model,

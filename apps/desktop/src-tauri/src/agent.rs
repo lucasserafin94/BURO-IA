@@ -84,7 +84,9 @@ struct UiApprover {
 #[async_trait]
 impl Approver for UiApprover {
     async fn approve(&self, request: ApprovalRequest) -> ApprovalAnswer {
-        if self.auto_up_to.is_some_and(|max| request.risk <= max) {
+        // After a tool result that tried to give orders, the mode does not
+        // approve on its own: the person decides.
+        if !request.after_injection && self.auto_up_to.is_some_and(|max| request.risk <= max) {
             return ApprovalAnswer::AllowedByMode;
         }
         let (tx, rx) = oneshot::channel();

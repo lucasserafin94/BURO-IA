@@ -472,6 +472,13 @@ pub enum Message {
         /// destructive or privileged actions).
         #[serde(default)]
         can_allow_conversation: bool,
+        /// Who provides the tool: "BURO" or e.g. "servidor MCP SQLite".
+        #[serde(default)]
+        origin: String,
+        /// A tool result earlier in this request tried to give the assistant
+        /// orders; the card warns about it.
+        #[serde(default)]
+        after_injection: bool,
         expires_at: DateTime<Utc>,
     },
     AssetCreated {

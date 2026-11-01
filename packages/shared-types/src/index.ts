@@ -473,6 +473,10 @@ export interface ApprovalRequest {
   target: string;
   summary: string;
   canAllowConversation: boolean;
+  /** Who provides the tool: "BURO" or e.g. "servidor MCP SQLite". */
+  origin: string;
+  /** A tool result earlier in this request tried to give the assistant orders. */
+  afterInjection: boolean;
 }
 
 export type AgentEvent =

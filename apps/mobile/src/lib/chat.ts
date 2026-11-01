@@ -19,6 +19,10 @@ export interface Approval {
   risk: RiskLevel;
   /** "Nesta conversa" may be offered (never for risky actions). */
   canAllowConversation?: boolean;
+  /** Who provides the tool: "BURO" or e.g. "servidor MCP SQLite". */
+  origin?: string;
+  /** A tool result earlier in this request tried to give the assistant orders. */
+  afterInjection?: boolean;
   expiresAt: string;
   status: 'pending' | 'sending' | 'allowed' | 'denied';
 }

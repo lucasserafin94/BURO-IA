@@ -49,7 +49,16 @@ export function ApprovalCard({
   return (
     <View style={[styles.card, { backgroundColor: t.bgElev, borderColor: risky ? t.danger : t.accent }]}>
       <Text style={{ color: t.text, fontWeight: '700' }}>Posso fazer isto no computador?</Text>
+      {approval.afterInjection ? (
+        <Text style={{ color: t.danger }}>
+          Atenção: um resultado de ferramenta nesta tarefa tentou dar ordens ao BURO. Confira se foi você quem pediu
+          isto.
+        </Text>
+      ) : null}
       <Text style={{ color: t.text }}>{approval.summary || approval.action}</Text>
+      {approval.origin && approval.origin !== 'BURO' ? (
+        <Text style={{ color: t.textSoft, fontSize: 12 }}>Ferramenta de: {approval.origin}</Text>
+      ) : null}
       <Text style={[styles.target, { color: t.textSoft, backgroundColor: t.bgSunken }]} selectable>
         {approval.target}
       </Text>

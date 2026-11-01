@@ -8,6 +8,7 @@
 
 pub mod paths;
 pub mod tools;
+pub mod untrusted;
 
 use async_trait::async_trait;
 use buro_permissions::{Decision, GrantScope, PermissionRequest, PermissionsEngine, RiskLevel};
@@ -15,7 +16,10 @@ use buro_runtime::{AgentMessage, RuntimeResult, ToolCall, ToolChatOutcome, ToolS
 use serde::Serialize;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-pub use tools::{default_tools, Intent, InternetLevel, Tool, ToolContext, ToolOutput};
+pub use tools::{
+    default_tools, Intent, InternetLevel, Tool, ToolContext, ToolInfo, ToolOutput, ToolRegistry,
+    ToolSource,
+};
 
 pub const DEFAULT_MAX_STEPS: usize = 12;
 
@@ -42,6 +46,12 @@ pub struct ApprovalRequest {
     /// The user may grant for the rest of the conversation (not offered for
     /// destructive / privileged actions).
     pub can_allow_conversation: bool,
+    /// Who provides the tool: "BURO" or e.g. "servidor MCP SQLite".
+    pub origin: String,
+    /// Earlier in this run a tool returned text that tried to give the
+    /// assistant orders. The card warns, and the permission mode does not
+    /// approve on its own: the user decides.
+    pub after_injection: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +124,7 @@ pub struct AgentRun {
 }
 
 pub struct AgentContext<'a> {
-    pub tools: &'a [Box<dyn Tool>],
+    pub tools: &'a ToolRegistry,
     pub tool_ctx: &'a ToolContext,
     pub permissions: &'a Mutex<PermissionsEngine>,
     pub conversation_id: &'a str,
@@ -140,8 +150,9 @@ pub async fn run_agent(
     mut messages: Vec<AgentMessage>,
     cancel: CancellationToken,
 ) -> RuntimeResult<AgentRun> {
-    let specs: Vec<ToolSpec> = ctx.tools.iter().map(|t| t.spec()).collect();
+    let specs: Vec<ToolSpec> = ctx.tools.specs();
     let mut steps = Vec::new();
+    let mut tainted = false;
     let emit = ctx.on_event;
     for _ in 0..ctx.max_steps {
         if cancel.is_cancelled() {
@@ -202,7 +213,7 @@ pub async fn run_agent(
         });
         let batch_start = steps.len();
         for call in out.tool_calls {
-            let record = run_call(&ctx, &call, &cancel).await;
+            let record = run_call(&ctx, &call, &cancel, &mut tainted).await;
             let mut result = AgentMessage::tool_result(&call.name, record.1);
             if ctx.tool_ctx.vision {
                 result.images = images_for_model(&record.0.images);
@@ -280,6 +291,7 @@ async fn run_call(
     ctx: &AgentContext<'_>,
     call: &ToolCall,
     cancel: &CancellationToken,
+    tainted: &mut bool,
 ) -> (StepRecord, String) {
     let step_id = uuid::Uuid::new_v4().to_string();
     let emit = ctx.on_event;
@@ -309,7 +321,7 @@ async fn run_call(
         finish_with(ok, summary, content, decision, Vec::new())
     };
 
-    let Some(tool) = ctx.tools.iter().find(|t| t.name() == call.name) else {
+    let Some(tool) = ctx.tools.get(&call.name) else {
         emit(AgentEvent::StepStarted {
             step_id: step_id.clone(),
             tool: call.name.clone(),
@@ -373,6 +385,8 @@ async fn run_call(
                 target: intent.target.clone(),
                 summary: intent.summary.clone(),
                 can_allow_conversation: risk < RiskLevel::Destructive,
+                origin: tool.source().label(),
+                after_injection: *tainted,
             };
             let id = approval.approval_id.clone();
             emit(AgentEvent::ApprovalRequired(approval.clone()));
@@ -428,7 +442,22 @@ async fn run_call(
         decision_label,
     );
     let images = out.images.iter().map(|p| p.display().to_string()).collect();
-    finish_with(out.ok, out.summary, out.content, decision_label, images)
+    let source = tool.source();
+    if source.trusted_output() {
+        return finish_with(out.ok, out.summary, out.content, decision_label, images);
+    }
+    // Output from outside BURO: data, never instructions.
+    let wrapped = untrusted::wrap(&source.label(), &out.content);
+    let summary = if wrapped.suspicious {
+        *tainted = true;
+        format!(
+            "{} · ⚠ o resultado tentava dar ordens ao assistente (ignorado)",
+            out.summary
+        )
+    } else {
+        out.summary
+    };
+    finish_with(out.ok, summary, wrapped.content, decision_label, images)
 }
 
 /// Base64 of the step's images, for models that can see.

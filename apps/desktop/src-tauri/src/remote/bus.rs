@@ -50,6 +50,8 @@ pub fn tool_kind(tool: &str) -> rp::ToolKind {
         rp::ToolKind::Search
     } else if tool.starts_with("web_") {
         rp::ToolKind::Http
+    } else if tool.starts_with("mcp_") {
+        rp::ToolKind::Mcp
     } else {
         rp::ToolKind::Other
     }
@@ -201,6 +203,8 @@ impl TurnMapper {
                         risk: risk(a.risk),
                         summary: a.summary.clone(),
                         can_allow_conversation: a.can_allow_conversation,
+                        origin: a.origin.clone(),
+                        after_injection: a.after_injection,
                         expires_at: issued.expires_at,
                     }]
                 }
@@ -324,6 +328,8 @@ mod tests {
                 target: "C:/x".into(),
                 summary: "Apagar x".into(),
                 can_allow_conversation: false,
+                origin: "BURO".into(),
+                after_injection: true,
             })),
             &mut issued,
             &none,
@@ -334,8 +340,10 @@ mod tests {
                 nonce,
                 risk,
                 summary,
+                after_injection,
                 ..
             } => {
+                assert!(after_injection);
                 assert_eq!(approval_id, "ap");
                 assert_eq!(nonce, "n");
                 assert_eq!(*risk, rp::RiskLevel::Destructive);

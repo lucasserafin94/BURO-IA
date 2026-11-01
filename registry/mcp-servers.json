@@ -1,0 +1,135 @@
+{
+  "schema": 1,
+  "version": 1,
+  "servers": [
+    {
+      "id": "sqlite",
+      "name": "SQLite",
+      "description": "Consulta e altera um banco de dados SQLite do seu computador: lista tabelas, faz consultas SQL e cria tabelas.",
+      "publisher": "Model Context Protocol (servidor de referência)",
+      "homepage": "https://pypi.org/project/mcp-server-sqlite/",
+      "launch": {
+        "kind": "pypi",
+        "package": "mcp-server-sqlite",
+        "version": "2025.4.25",
+        "bin": "mcp-server-sqlite",
+        "args": ["--db-path", "{database}"],
+        "python": "3.12",
+        "excludeNewer": "2025-05-01T00:00:00Z"
+      },
+      "params": [
+        { "key": "database", "label": "Arquivo do banco de dados", "kind": "file", "extensions": ["db", "sqlite", "sqlite3"] }
+      ],
+      "toolRisk": {
+        "read_query": "read",
+        "list_tables": "read",
+        "describe_table": "read",
+        "write_query": "destructive",
+        "create_table": "write",
+        "append_insight": "write"
+      },
+      "keywords": ["sqlite", "banco de dados", "banco", "base de dados", "tabela", "tabelas", "sql", "consulta", "registros", "linhas", "database", "table", "query"]
+    },
+    {
+      "id": "filesystem",
+      "name": "Arquivos de uma pasta",
+      "description": "Lê, procura e edita arquivos só dentro da pasta que você escolher.",
+      "publisher": "Model Context Protocol (servidor de referência)",
+      "homepage": "https://www.npmjs.com/package/@modelcontextprotocol/server-filesystem",
+      "launch": {
+        "kind": "npm",
+        "package": "@modelcontextprotocol/server-filesystem",
+        "version": "2.0.1",
+        "bin": "mcp-server-filesystem",
+        "args": ["{folder}"]
+      },
+      "params": [{ "key": "folder", "label": "Pasta liberada", "kind": "folder" }],
+      "toolRisk": {
+        "read_file": "read",
+        "read_text_file": "read",
+        "read_media_file": "read",
+        "read_multiple_files": "read",
+        "list_directory": "read",
+        "list_directory_with_sizes": "read",
+        "directory_tree": "read",
+        "search_files": "read",
+        "get_file_info": "read",
+        "list_allowed_directories": "read",
+        "create_directory": "write",
+        "edit_file": "write",
+        "move_file": "write",
+        "write_file": "destructive"
+      },
+      "keywords": ["pasta", "arquivo", "arquivos", "documento", "documentos", "diretorio", "folder", "file", "files"]
+    },
+    {
+      "id": "time",
+      "name": "Fusos horários",
+      "description": "Hora atual em qualquer cidade ou fuso e conversão de horários entre fusos.",
+      "publisher": "Model Context Protocol (servidor de referência)",
+      "homepage": "https://pypi.org/project/mcp-server-time/",
+      "launch": {
+        "kind": "pypi",
+        "package": "mcp-server-time",
+        "version": "2026.10.19",
+        "bin": "mcp-server-time",
+        "args": [],
+        "python": "3.12",
+        "excludeNewer": "2026-10-20T00:00:00Z"
+      },
+      "toolRisk": {
+        "get_current_time": "read",
+        "convert_time": "read"
+      },
+      "keywords": ["fuso", "fusos", "fuso horario", "horario", "que horas", "hora em", "horas em", "converter horario", "timezone", "time zone", "time in"]
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "description": "Repositórios, issues e pull requests do GitHub com o seu token. Só funciona com a internet ligada.",
+      "publisher": "GitHub",
+      "homepage": "https://github.com/github/github-mcp-server",
+      "launch": { "kind": "http", "url": "https://api.githubcopilot.com/mcp/" },
+      "secrets": [
+        {
+          "key": "token",
+          "label": "Token de acesso pessoal do GitHub",
+          "helpUrl": "https://github.com/settings/personal-access-tokens/new",
+          "target": { "kind": "bearer" }
+        }
+      ],
+      "needsInternet": true,
+      "toolRisk": {
+        "merge_pull_request": "destructive",
+        "delete_file": "destructive",
+        "push_files": "destructive",
+        "create_or_update_file": "destructive"
+      },
+      "keywords": ["github", "repositorio", "repositorios", "repo", "issue", "issues", "pull request", "pull requests", "commit", "commits", "branch"]
+    },
+    {
+      "id": "notion",
+      "name": "Notion",
+      "description": "Procura, lê e cria páginas e bancos do Notion com o token da sua integração. Só funciona com a internet ligada.",
+      "publisher": "Notion",
+      "homepage": "https://www.npmjs.com/package/@notionhq/notion-mcp-server",
+      "launch": {
+        "kind": "npm",
+        "package": "@notionhq/notion-mcp-server",
+        "version": "2.5.2",
+        "bin": "notion-mcp-server",
+        "args": []
+      },
+      "secrets": [
+        {
+          "key": "token",
+          "label": "Token da integração do Notion",
+          "helpUrl": "https://www.notion.so/profile/integrations",
+          "target": { "kind": "env", "name": "NOTION_TOKEN" }
+        }
+      ],
+      "needsInternet": true,
+      "keywords": ["notion", "pagina do notion", "paginas do notion", "workspace"]
+    }
+  ]
+}

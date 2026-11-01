@@ -454,9 +454,7 @@ impl BrowserSession {
             .call("Page.navigate", json!({ "url": url }))
             .await?;
         if let Some(e) = r.get("errorText").and_then(Value::as_str) {
-            return Err(BrowserError::Protocol(format!(
-                "não foi possível abrir: {e}"
-            )));
+            return Err(BrowserError::Protocol(navigation_error(e)));
         }
         self.wait_loaded().await;
         self.decline_cookies().await;
@@ -939,9 +937,40 @@ impl SharedBrowser {
     }
 }
 
+/// Chromium's `net::ERR_…` code in words; the code stays for support.
+fn navigation_error(code: &str) -> String {
+    let why = if code.contains("NAME_NOT_RESOLVED") {
+        "esse endereço não existe ou a internet está fora"
+    } else if code.contains("INTERNET_DISCONNECTED") {
+        "este computador está sem internet"
+    } else if code.contains("CONNECTION_REFUSED") || code.contains("CONNECTION_RESET") {
+        "o site recusou a conexão"
+    } else if code.contains("TIMED_OUT") {
+        "o site demorou demais para responder"
+    } else if code.contains("UNSAFE_PORT") || code.contains("BLOCKED") {
+        "o navegador bloqueia esse endereço por segurança"
+    } else if code.contains("CERT") || code.contains("SSL") {
+        "o certificado de segurança do site é inválido"
+    } else {
+        "o site não abriu"
+    };
+    format!("Não consegui abrir a página: {why} ({code}).")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_errors_are_explained() {
+        let m = navigation_error("net::ERR_UNSAFE_PORT");
+        assert!(
+            m.contains("bloqueia") && m.contains("ERR_UNSAFE_PORT"),
+            "{m}"
+        );
+        assert!(navigation_error("net::ERR_NAME_NOT_RESOLVED").contains("não existe"));
+        assert!(navigation_error("net::ERR_XYZ").contains("não abriu"));
+    }
 
     #[test]
     fn base64_decodes() {

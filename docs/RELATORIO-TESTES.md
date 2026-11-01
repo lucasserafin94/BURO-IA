@@ -166,6 +166,57 @@ instalar sempre pergunta. Agora:
 | ID inválido (`vlc`, `a..b`, com `;` ou `&`) | ✅ recusado antes de rodar |
 | "instale o 7-Zip", autorizado | ✅ achou `7zip.7zip`, instalou, conferiu e respondeu "instalação confirmada"; o Windows mostra 7-Zip 26.05 instalado |
 
+### Motor mais rápido (F5, 01/11, noite)
+
+Benchmark fixo: mesmo `llama-server` (b12007, CUDA 13), mesma RTX 5090 Laptop (24 GB) sem outros
+programas na placa, mesmo pedido ("Explique … a fotossíntese …", 512 tokens, temperatura 0,
+semente 42, raciocínio desligado), 3 rodadas depois de um aquecimento. "Antes" são os argumentos
+do `main`; "depois" são os que o BURO escolhe agora. VRAM é o que o processo ocupou acima da placa
+ociosa; RAM é a memória do processo (inclui o arquivo mapeado). Script:
+`bench.py` (fora do repositório, na pasta de rascunho da sessão).
+
+| Modelo | Configuração | tok/s (geração) | tok/s (prompt) | VRAM | RAM |
+|---|---|---|---|---|---|
+| Qwen 3.8 27B Q4_0 + visão, 8k (denso, com MTP) | antes (`-c 8192`, `--fit` automático) | 29,9 | 441 | 16,3 GiB | 15,3 GiB |
+| | só flash attention (`-fa on`) | 30,4 | 530 | 16,4 GiB | 15,3 GiB |
+| | **depois** (`-fa on` + MTP) | **56,5** (+89%) | 458 | 17,4 GiB | 15,7 GiB |
+| Qwen 3.8 27B, 64k de contexto | antes (cache f16) | 28,6 | 457 | 19,9 GiB | 15,3 GiB |
+| | **depois** (cache q8_0 + MTP) | **52,8** (+85%) | 445 | 19,2 GiB | 15,8 GiB |
+| Qwen 3.6 35B-A3B MXFP4 + visão, 8k (MoE, 22,6 GB, maior que a placa) | antes, cartão "usar RAM" (`-ngl 32`) | 31,9 | 190 | 17,2 GiB | 20,1 GiB |
+| | antes, modo "usar RAM" sem perguntar (`--fit` automático) | 84,7 | 850 | 21,1 GiB | 20,7 GiB |
+| | 1ª versão da F5 (N = 15, base do catálogo) | 55,8 | 165 | 15,1 GiB | 19,3 GiB |
+| | **depois** (`--n-cpu-moe 3` + cache q8_0) | **90,6** | 438 | 20,2 GiB | 20,6 GiB |
+| | referência: N = 2 (fora da margem de segurança) | 101,1 | 532 | 20,6 GiB | 20,6 GiB |
+
+- **MTP** é o maior ganho: o Qwen 3.8 27B prevê os próximos tokens com a própria cabeça MTP e
+  56% deles são aceitos. Funciona com a visão (`--mmproj`) ligada. Com temperatura 0 o texto
+  começa igual ao de antes; custa ~1 GB de VRAM, que a conta de memória reserva.
+- **Flash attention** quase não muda neste PC: no b12007 o `auto` já a ligava na CUDA. O BURO
+  passa `-fa on` para poder dizer, com certeza, que ela está ligada.
+- **q8_0** só entra quando o contexto não cabe em f16. Em 64k economizou ~2 GB de cache.
+- **MoE:** a primeira versão calculou N pela estimativa do catálogo (28,7 GB, bem acima dos
+  22,6 GB reais), mandou 15 camadas de especialistas para a RAM e ficou **mais lenta** que o
+  `--fit` automático de antes. A conta agora usa o tamanho real dos arquivos instalados (o menor
+  entre os dois) mais reservas para cálculo e MTP: N = 3, 90,6 tok/s. Dividir por camadas, como o
+  cartão "usar RAM" fazia, era o pior caso (31,9).
+- **`--cache-reuse`:** o `llama-server` avisa "cache_reuse is not supported by multimodal" e o
+  desliga quando há `mmproj`. O BURO só o passa para modelos sem visão, e a frase de detalhes não o
+  menciona.
+- **Modelo rascunho pequeno** (para quem não tem MTP), medido com o Qwen3 0.6B como rascunho:
+  **não vale a pena** e não foi ligado. Qwen3 4B: 137,8 → 88,7 tok/s (53% aceitos; o alvo já é
+  rápido e o rascunho custa quase o mesmo por token). Qwen3 32B: 22,8 → 2,9 tok/s, porque os dois
+  juntos não cabem nos 24 GB e transbordam para a memória compartilhada.
+- **Não medido ainda:** PC só com CPU (o critério do plano pede; não havia um disponível) e Vulkan.
+
+Na janela do app (build de release desta branch, pasta de teste `buro-e2e-llama`):
+
+| Bateria | Modelo | Resultado |
+|---|---|---|
+| Dia a dia, internet desligada (`off`, 23 pedidos, inclui imagem e vídeo) | Qwen 3.8 27B (MTP) | ✅ 23/23. Os detalhes de cada resposta gravaram "Motor: Ligado: flash attention e previsão de vários tokens por vez (MTP)." |
+| Casos difíceis (`hard`, 16 pedidos) | Qwen 3.6 35B MoE (especialistas na RAM) | ⚠️ 15/16. O aviso "maior que a placa de vídeo… especialistas de 5 das 40 camadas na memória RAM" aparece uma vez; detalhes: "Ligado: flash attention, memória do contexto em 8 bits e especialistas de 5 camadas na memória RAM." A falha é do modelo: em "arquivo-inexistente" ele responde "não consigo ler arquivos do seu computador" em vez de tentar ler |
+| — primeira rodada da mesma bateria | Qwen 3.6 35B MoE | 🔧 13/16. Começou com "Autorizar tudo" e internet "Total" deixados pelo celular às 16:13: a gravação dos ajustes no início do roteiro não pegou, e "criar-negado" **criou o arquivo** (auditoria: `approved_by_mode`) e "previsao" pesquisou na internet. Não tem relação com o motor; o roteiro agora confere os ajustes depois de recarregar e se recusa a rodar se não estiverem em "Perguntar sempre" e na internet pedida. Repetida, os ajustes ficaram em `off`/`ask` do começo ao fim |
+| `cargo test -p buro-llama --test engine -- --ignored` | Llama 3.2 1B | ✅ instala, responde em streaming, descarrega, com os argumentos novos |
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela

@@ -11,6 +11,9 @@ import type {
   AppSettings,
   Capability,
   ChatEvent,
+  CloudModelsView,
+  CloudProvider,
+  CloudStatus,
   CommandError,
   ContextUsage,
   Conversation,
@@ -90,6 +93,13 @@ export const api = {
   /** null removes the key. */
   setSearchKey: (key: string | null) => invoke<boolean>('set_search_key', { key }),
   hfRepoFiles: (repo: string) => invoke<HfFile[]>('hf_repo_files', { repo }),
+  // cloud models with the user's key (keys in the OS credential store)
+  cloudStatus: (conversationId: string | null = null) => invoke<CloudStatus>('cloud_status', { conversationId }),
+  /** null removes the key (and the cached model list). */
+  setCloudKey: (provider: CloudProvider, key: string | null) => invoke<CloudStatus>('set_cloud_key', { provider, key }),
+  refreshCloudModels: (provider: CloudProvider) => invoke<CloudStatus>('refresh_cloud_models', { provider }),
+  /** all = every cached model (settings); otherwise the picker's list. */
+  listCloudModels: (all = false) => invoke<CloudModelsView>('list_cloud_models', { all }),
   addHfModel: (repo: string, file: string, mmproj: string | null) =>
     invoke<CustomModelAdded>('add_hf_model', { repo, file, mmproj }),
   /** Opens the native file picker in the backend; null = cancelled. */

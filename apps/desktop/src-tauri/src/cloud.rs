@@ -1,0 +1,754 @@
+//! Cloud models with the user's own key (OpenRouter, Ollama Cloud or any
+//! OpenAI-compatible provider). The user pays the provider directly.
+//!
+//! Local-first rules: off by default, only with the internet on, never
+//! picked by "Automático" unless the person allowed it, a spending limit per
+//! day and per conversation, and the keys stay in the OS credential store.
+//! The computer is the only one that calls the cloud: the phone and the
+//! relay only see the answers. Logs never carry message content or keys.
+
+use crate::error::{CmdResult, CommandError};
+use crate::settings::{AppSettings, InternetAccess};
+use crate::state::{AppState, RuntimeModel};
+use buro_conversations::CloudUsage;
+use buro_core::{Capability, RuntimeKind};
+use buro_runtime::{
+    parse_cloud_ref, size_label, usd, CloudAdapter, CloudModelCard, CloudProvider, InstalledModel,
+    Meter, ModelRole, Tier,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+/// A provider's model list, cached on disk (`<data>/cloud/<provider>.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogFile {
+    pub fetched_at: DateTime<Utc>,
+    pub base_url: String,
+    pub models: Vec<CloudModelCard>,
+}
+
+/// Cached catalogs of every provider.
+pub struct CloudState {
+    dir: PathBuf,
+    catalogs: RwLock<BTreeMap<CloudProvider, CatalogFile>>,
+}
+
+impl CloudState {
+    pub fn new(dir: PathBuf) -> Self {
+        let mut catalogs = BTreeMap::new();
+        for p in CloudProvider::ALL {
+            let path = dir.join(format!("{}.json", p.id()));
+            if let Some(c) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<CatalogFile>(&t).ok())
+            {
+                catalogs.insert(p, c);
+            }
+        }
+        Self {
+            dir,
+            catalogs: RwLock::new(catalogs),
+        }
+    }
+
+    pub fn catalog(&self, p: CloudProvider) -> Option<CatalogFile> {
+        self.catalogs.read().ok()?.get(&p).cloned()
+    }
+
+    pub fn card(&self, reference: &str) -> Option<CloudModelCard> {
+        let (p, _) = parse_cloud_ref(reference)?;
+        self.catalogs
+            .read()
+            .ok()?
+            .get(&p)?
+            .models
+            .iter()
+            .find(|m| m.reference == reference)
+            .cloned()
+    }
+
+    fn save(&self, p: CloudProvider, file: CatalogFile) -> CmdResult<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        std::fs::write(
+            self.dir.join(format!("{}.json", p.id())),
+            serde_json::to_vec_pretty(&file)?,
+        )?;
+        if let Ok(mut c) = self.catalogs.write() {
+            c.insert(p, file);
+        }
+        Ok(())
+    }
+
+    fn forget(&self, p: CloudProvider) {
+        let _ = std::fs::remove_file(self.dir.join(format!("{}.json", p.id())));
+        if let Ok(mut c) = self.catalogs.write() {
+            c.remove(&p);
+        }
+    }
+}
+
+fn key_name(p: CloudProvider) -> String {
+    format!("cloud-key-{}", p.id())
+}
+
+/// The provider's key from the OS credential store.
+fn key(p: CloudProvider) -> Option<String> {
+    crate::secrets::get(&key_name(p))
+        .ok()
+        .flatten()
+        .filter(|k| !k.trim().is_empty())
+}
+
+fn base_url(p: CloudProvider, settings: &AppSettings) -> Option<String> {
+    match p.default_base_url() {
+        Some(u) => Some(u.to_string()),
+        None => settings
+            .cloud
+            .custom_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(String::from),
+    }
+}
+
+/// Whether a provider can be called: an address and, when needed, a key.
+fn provider_ready(p: CloudProvider, settings: &AppSettings) -> bool {
+    base_url(p, settings).is_some() && (!p.requires_key() || key(p).is_some())
+}
+
+/// Why no cloud model can answer right now (`None`: they can).
+pub fn unavailable_reason(settings: &AppSettings) -> Option<String> {
+    if !settings.cloud.enabled {
+        return Some(
+            "Os modelos de nuvem estão desligados. Ligue em Configurações → Nuvem.".into(),
+        );
+    }
+    if settings.internet == InternetAccess::Off {
+        return Some(
+            "A internet está desligada, e os modelos de nuvem precisam dela. Ligue no botão do globo, abaixo da caixa de mensagem."
+                .into(),
+        );
+    }
+    if !CloudProvider::ALL
+        .iter()
+        .any(|p| provider_ready(*p, settings))
+    {
+        return Some(
+            "Nenhum provedor de nuvem tem chave. Adicione uma em Configurações → Nuvem.".into(),
+        );
+    }
+    None
+}
+
+/// Why one cloud model cannot answer right now.
+pub fn model_unavailable_reason(
+    state: &AppState,
+    settings: &AppSettings,
+    reference: &str,
+) -> String {
+    if let Some(r) = unavailable_reason(settings) {
+        return r;
+    }
+    let Some((p, _)) = parse_cloud_ref(reference) else {
+        return "Modelo de nuvem inválido.".into();
+    };
+    if !provider_ready(p, settings) {
+        return format!(
+            "Falta a chave do {}. Adicione em Configurações → Nuvem.",
+            p.label()
+        );
+    }
+    if state.cloud.card(reference).is_none() {
+        return format!(
+            "O {} não lista mais esse modelo. Atualize a lista em Configurações → Nuvem ou escolha outro.",
+            p.label()
+        );
+    }
+    "Esse modelo de nuvem não está disponível agora.".into()
+}
+
+/// Cloud models offered in the model picker: BURO's curated ones and those
+/// the person pinned, from providers that have a key. Empty while cloud
+/// models are off or the internet is off.
+pub fn picker_models(state: &AppState, settings: &AppSettings) -> Vec<CloudModelCard> {
+    if unavailable_reason(settings).is_some() {
+        return Vec::new();
+    }
+    let mut out: Vec<CloudModelCard> = CloudProvider::ALL
+        .into_iter()
+        .filter(|p| provider_ready(*p, settings))
+        .filter_map(|p| state.cloud.catalog(p))
+        .flat_map(|c| c.models)
+        .filter(|m| m.curated.is_some() || settings.cloud.pinned.contains(&m.reference))
+        .collect();
+    let quality = |m: &CloudModelCard| match m.curated.as_ref().map(|c| c.quality) {
+        Some(Tier::High) => 0,
+        Some(Tier::Medium) => 1,
+        Some(Tier::Low) => 2,
+        None => 3,
+    };
+    out.sort_by(|a, b| {
+        a.provider
+            .cmp(&b.provider)
+            .then(quality(a).cmp(&quality(b)))
+            .then(a.display_name().cmp(b.display_name()))
+    });
+    out
+}
+
+/// What BURO can do with a cloud model (for the router and the picker).
+pub fn capabilities(card: &CloudModelCard) -> Vec<Capability> {
+    let mut caps = vec![Capability::Chat];
+    if card.reasoning || card.has_role(ModelRole::Reasoning) {
+        caps.push(Capability::Reasoning);
+    }
+    if card.has_role(ModelRole::Coding) {
+        caps.push(Capability::Coding);
+    }
+    if card.tools {
+        caps.push(Capability::Tools);
+    }
+    if card.input.image {
+        caps.push(Capability::Vision);
+    }
+    caps
+}
+
+fn as_runtime_model(card: &CloudModelCard) -> RuntimeModel {
+    RuntimeModel {
+        runtime: RuntimeKind::Cloud,
+        model: InstalledModel {
+            name: card.reference.clone(),
+            size: 0,
+            digest: None,
+            family: card.curated.as_ref().map(|c| c.family.clone()),
+            parameter_size: card.parameters_b.map(size_label),
+            quantization: None,
+            modified_at: None,
+        },
+    }
+}
+
+/// Cloud models the chat may use for this request: the picker's when
+/// "Automático" may use the cloud, and the one the person chose.
+pub fn chat_candidates(
+    state: &AppState,
+    settings: &AppSettings,
+    explicit: Option<&str>,
+) -> Vec<RuntimeModel> {
+    if unavailable_reason(settings).is_some() {
+        return Vec::new();
+    }
+    let chosen = explicit.or(if settings.auto_mode {
+        None
+    } else {
+        settings.chat_model.as_deref()
+    });
+    let mut out: Vec<RuntimeModel> = Vec::new();
+    if settings.cloud.use_in_auto {
+        out.extend(picker_models(state, settings).iter().map(as_runtime_model));
+    }
+    if let Some(card) = chosen
+        .filter(|r| parse_cloud_ref(r).is_some_and(|(p, _)| provider_ready(p, settings)))
+        .and_then(|r| state.cloud.card(r))
+    {
+        if !out.iter().any(|m| m.model.name == card.reference) {
+            out.push(as_runtime_model(&card));
+        }
+    }
+    out
+}
+
+/// The cloud model the person picked for this request, if any.
+pub fn wanted(settings: &AppSettings, explicit: Option<&str>) -> Option<String> {
+    explicit
+        .or(if settings.auto_mode {
+            None
+        } else {
+            settings.chat_model.as_deref()
+        })
+        .filter(|r| buro_runtime::is_cloud_ref(r))
+        .map(String::from)
+}
+
+/// Spent so far, in US dollars.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spend {
+    pub today_usd: f64,
+    pub conversation_usd: f64,
+}
+
+fn start_of_today() -> DateTime<Utc> {
+    let now = chrono::Local::now();
+    now.date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|d| d.and_local_timezone(chrono::Local).earliest())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|| now.with_timezone(&Utc) - chrono::Duration::hours(24))
+}
+
+pub fn spend(state: &AppState, conversation_id: Option<&str>) -> CmdResult<Spend> {
+    let store = state.store()?;
+    Ok(Spend {
+        today_usd: store.cloud_spend_since(start_of_today())?,
+        conversation_usd: match conversation_id {
+            Some(id) => store.cloud_spend_for_conversation(id)?,
+            None => 0.0,
+        },
+    })
+}
+
+fn cents(c: u32) -> f64 {
+    c as f64 / 100.0
+}
+
+/// The message shown when a limit stops (or prevents) an answer.
+pub fn limit_message(settings: &AppSettings, s: Spend) -> String {
+    let day = cents(settings.cloud.daily_limit_cents);
+    let conv = cents(settings.cloud.conversation_limit_cents);
+    let which = if day - s.today_usd <= conv - s.conversation_usd {
+        format!("de hoje ({})", usd(day))
+    } else {
+        format!("desta conversa ({})", usd(conv))
+    };
+    format!(
+        "Parei aqui: o limite de gasto com modelos de nuvem {which} foi atingido. Para continuar, \
+         aumente o limite em Configurações → Nuvem ou escolha um modelo local."
+    )
+}
+
+/// Builds the adapter for one request, with the dollars it may still
+/// spend. Refuses when cloud models are off, the key is missing or a
+/// spending limit is already reached.
+pub fn adapter_for(
+    state: &AppState,
+    settings: &AppSettings,
+    reference: &str,
+    conversation_id: &str,
+) -> CmdResult<Arc<CloudAdapter>> {
+    if let Some(r) = unavailable_reason(settings) {
+        return Err(CommandError::new("cloud_off", r));
+    }
+    let (provider, _) = parse_cloud_ref(reference)
+        .ok_or_else(|| CommandError::invalid("Modelo de nuvem inválido."))?;
+    let base = base_url(provider, settings).ok_or_else(|| {
+        CommandError::new(
+            "cloud_off",
+            "Falta o endereço do provedor (Configurações → Nuvem).",
+        )
+    })?;
+    let key = key(provider);
+    if provider.requires_key() && key.is_none() {
+        return Err(CommandError::new(
+            "cloud_key",
+            format!(
+                "Falta a chave do {}. Adicione em Configurações → Nuvem.",
+                provider.label()
+            ),
+        ));
+    }
+    let card = state.cloud.card(reference);
+    let pricing = card.as_ref().and_then(|c| c.pricing);
+    let s = spend(state, Some(conversation_id))?;
+    let left = (cents(settings.cloud.daily_limit_cents) - s.today_usd)
+        .min(cents(settings.cloud.conversation_limit_cents) - s.conversation_usd);
+    let paid = pricing.is_some_and(|p| !p.is_free());
+    if paid && left <= 0.0 {
+        return Err(CommandError::new("spend_limit", limit_message(settings, s)));
+    }
+    Ok(Arc::new(
+        CloudAdapter::new(provider, base, key)
+            .with_pricing(pricing)
+            .with_budget(paid.then_some(left))
+            .with_max_output(card.and_then(|c| c.max_output_tokens)),
+    ))
+}
+
+/// Logs what a request used (the spending limits read this log).
+pub fn record_usage(
+    state: &AppState,
+    conversation_id: &str,
+    message_id: &str,
+    model: &str,
+    meter: &Meter,
+) {
+    if meter.requests == 0 {
+        return;
+    }
+    let res = state.store().and_then(|s| {
+        Ok(s.record_cloud_usage(&CloudUsage {
+            conversation_id: conversation_id.to_string(),
+            message_id: Some(message_id.to_string()),
+            model: model.to_string(),
+            prompt_tokens: meter.prompt_tokens as i64,
+            completion_tokens: meter.completion_tokens as i64,
+            cost_usd: meter.cost_usd,
+            created_at: Utc::now(),
+        })?)
+    });
+    if let Err(e) = res {
+        tracing::error!(error = %e.message, "could not log cloud usage");
+    }
+    tracing::info!(
+        provider = parse_cloud_ref(model).map(|(p, _)| p.id()).unwrap_or(""),
+        requests = meter.requests,
+        prompt_tokens = meter.prompt_tokens,
+        completion_tokens = meter.completion_tokens,
+        cost_usd = meter.cost_usd,
+        limited = meter.limited,
+        "cloud request finished"
+    );
+}
+
+/// The system-prompt line telling the model where it runs.
+pub fn runs_on(card: Option<&CloudModelCard>, reference: &str) -> String {
+    let provider = parse_cloud_ref(reference).map_or("", |(p, _)| p.label());
+    let name = card.map_or(buro_runtime::api_model(reference), |c| c.display_name());
+    format!(
+        "\nVocê está rodando com o modelo {name}, na nuvem ({provider}), escolhido pelo usuário com a \
+         chave dele; o BURO continua rodando neste computador."
+    )
+}
+
+// ------------------------------------------------------------------ commands
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStatus {
+    pub id: CloudProvider,
+    pub label: &'static str,
+    pub has_key: bool,
+    pub requires_key: bool,
+    pub base_url: Option<String>,
+    pub keys_url: Option<&'static str>,
+    pub model_count: usize,
+    pub fetched_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudStatus {
+    /// Cloud models can answer right now.
+    pub available: bool,
+    pub reason: Option<String>,
+    pub providers: Vec<ProviderStatus>,
+    pub spent_today_usd: f64,
+    pub spent_conversation_usd: f64,
+    pub daily_limit_usd: f64,
+    pub conversation_limit_usd: f64,
+}
+
+pub fn status(
+    state: &AppState,
+    settings: &AppSettings,
+    conversation_id: Option<&str>,
+) -> CmdResult<CloudStatus> {
+    let s = spend(state, conversation_id)?;
+    let reason = unavailable_reason(settings);
+    Ok(CloudStatus {
+        available: reason.is_none(),
+        reason,
+        providers: CloudProvider::ALL
+            .into_iter()
+            .map(|p| {
+                let cat = state.cloud.catalog(p);
+                ProviderStatus {
+                    id: p,
+                    label: p.label(),
+                    has_key: key(p).is_some(),
+                    requires_key: p.requires_key(),
+                    base_url: base_url(p, settings),
+                    keys_url: p.keys_url(),
+                    model_count: cat.as_ref().map_or(0, |c| c.models.len()),
+                    fetched_at: cat.map(|c| c.fetched_at),
+                }
+            })
+            .collect(),
+        spent_today_usd: s.today_usd,
+        spent_conversation_usd: s.conversation_usd,
+        daily_limit_usd: cents(settings.cloud.daily_limit_cents),
+        conversation_limit_usd: cents(settings.cloud.conversation_limit_cents),
+    })
+}
+
+#[tauri::command]
+pub fn cloud_status(
+    state: tauri::State<'_, AppState>,
+    conversation_id: Option<String>,
+) -> CmdResult<CloudStatus> {
+    status(&state, &state.settings()?, conversation_id.as_deref())
+}
+
+fn provider_arg(id: &str) -> CmdResult<CloudProvider> {
+    CloudProvider::from_id(id).ok_or_else(|| CommandError::invalid("Provedor desconhecido."))
+}
+
+/// Saves (or, with `None`, removes) a provider's key in the OS credential
+/// store. Removing a key also forgets its model list.
+#[tauri::command]
+pub fn set_cloud_key(
+    state: tauri::State<'_, AppState>,
+    provider: String,
+    key: Option<String>,
+) -> CmdResult<CloudStatus> {
+    let p = provider_arg(&provider)?;
+    match key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => {
+            if k.len() > 400 || !k.chars().all(|c| c.is_ascii_graphic()) {
+                return Err(CommandError::invalid("Essa chave não parece válida."));
+            }
+            crate::secrets::set(&key_name(p), k)?;
+        }
+        None => {
+            crate::secrets::delete(&key_name(p))?;
+            state.cloud.forget(p);
+        }
+    }
+    let on = self::key(p).is_some();
+    let _ = state.store().map(|s| {
+        s.audit(
+            "user",
+            "cloud.key",
+            Some(p.label()),
+            if on { "allowed" } else { "removed" },
+            None,
+        )
+    });
+    status(&state, &state.settings()?, None)
+}
+
+/// Downloads a provider's model list (`/models`) and caches it. Only with
+/// the internet on; sends the key, never a conversation.
+#[tauri::command]
+pub async fn refresh_cloud_models(
+    state: tauri::State<'_, AppState>,
+    provider: String,
+) -> CmdResult<CloudStatus> {
+    let p = provider_arg(&provider)?;
+    let settings = state.settings()?;
+    if settings.internet == InternetAccess::Off {
+        return Err(CommandError::new(
+            "internet_off",
+            "Ligue a internet para buscar a lista de modelos do provedor.",
+        ));
+    }
+    let base = base_url(p, &settings).ok_or_else(|| {
+        CommandError::invalid("Informe o endereço do provedor compatível primeiro.")
+    })?;
+    let adapter = CloudAdapter::new(p, base.clone(), key(p));
+    let models = adapter.fetch_catalog().await.map_err(|e| {
+        CommandError::new(
+            "cloud",
+            match e {
+                buro_runtime::RuntimeError::MissingKey => {
+                    format!("Falta a chave do {}.", p.label())
+                }
+                buro_runtime::RuntimeError::KeyRejected => {
+                    format!("O {} recusou a chave. Confira e salve de novo.", p.label())
+                }
+                other => format!("Não consegui buscar a lista de modelos: {other}"),
+            },
+        )
+    })?;
+    let count = models.len();
+    state.cloud.save(
+        p,
+        CatalogFile {
+            fetched_at: Utc::now(),
+            base_url: base,
+            models,
+        },
+    )?;
+    let _ = state.store().map(|s| {
+        s.audit(
+            "user",
+            "network.cloud.models",
+            Some(p.label()),
+            "allowed",
+            Some(&format!("{count} modelos")),
+        )
+    });
+    status(&state, &state.settings()?, None)
+}
+
+/// One model as the UI shows it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudModelView {
+    #[serde(flatten)]
+    pub card: CloudModelCard,
+    pub display_name: String,
+    pub capabilities: Vec<Capability>,
+    pub pinned: bool,
+    /// One line for the picker ("1,6 tri · US$ 1,60 / US$ 3,20 por 1M").
+    pub price_label: String,
+}
+
+pub fn price_label(card: &CloudModelCard) -> String {
+    match card.pricing {
+        Some(p) if p.is_free() => "grátis".into(),
+        Some(p) => format!(
+            "{} entrada · {} saída por 1M tokens",
+            usd(p.input_per_million),
+            usd(p.output_per_million)
+        ),
+        None => "pelo plano do provedor".into(),
+    }
+}
+
+pub fn view(card: CloudModelCard, settings: &AppSettings) -> CloudModelView {
+    CloudModelView {
+        display_name: card.display_name().to_string(),
+        capabilities: capabilities(&card),
+        pinned: settings.cloud.pinned.contains(&card.reference),
+        price_label: price_label(&card),
+        card,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudModelsView {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub models: Vec<CloudModelView>,
+}
+
+/// The picker's cloud section (`all = false`), or every cached model of the
+/// providers with a key, for Configurações → Nuvem (`all = true`).
+pub fn models_view(state: &AppState, settings: &AppSettings, all: bool) -> CloudModelsView {
+    let reason = unavailable_reason(settings);
+    let cards = if all {
+        CloudProvider::ALL
+            .into_iter()
+            .filter(|p| provider_ready(*p, settings))
+            .filter_map(|p| state.cloud.catalog(p))
+            .flat_map(|c| c.models)
+            .collect()
+    } else {
+        picker_models(state, settings)
+    };
+    CloudModelsView {
+        available: reason.is_none(),
+        reason,
+        models: cards.into_iter().map(|c| view(c, settings)).collect(),
+    }
+}
+
+#[tauri::command]
+pub fn list_cloud_models(
+    state: tauri::State<'_, AppState>,
+    all: Option<bool>,
+) -> CmdResult<CloudModelsView> {
+    Ok(models_view(
+        &state,
+        &state.settings()?,
+        all.unwrap_or(false),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buro_runtime::{Modalities, Pricing};
+
+    fn card(reference: &str, image: bool) -> CloudModelCard {
+        let (provider, id) = parse_cloud_ref(reference).unwrap();
+        CloudModelCard {
+            reference: reference.into(),
+            provider,
+            id: id.into(),
+            name: id.into(),
+            description: None,
+            context_length: Some(262_144),
+            max_output_tokens: None,
+            pricing: Some(Pricing {
+                input_per_million: 0.65,
+                output_per_million: 3.41,
+            }),
+            input: Modalities {
+                text: true,
+                image,
+                ..Default::default()
+            },
+            tools: true,
+            reasoning: true,
+            parameters_b: Some(1042.0),
+            active_parameters_b: None,
+            open_weights: Some(true),
+            curated: None,
+        }
+    }
+
+    #[test]
+    fn off_by_default_and_needs_internet() {
+        let mut s = AppSettings::default();
+        assert!(unavailable_reason(&s).unwrap().contains("desligados"));
+        s.cloud.enabled = true;
+        assert!(unavailable_reason(&s).unwrap().contains("internet"));
+    }
+
+    #[test]
+    fn capabilities_follow_the_card() {
+        let caps = capabilities(&card("cloud:openrouter/moonshotai/kimi-k2.6", true));
+        assert!(caps.contains(&Capability::Vision));
+        assert!(caps.contains(&Capability::Tools));
+        assert!(caps.contains(&Capability::Reasoning));
+        let caps = capabilities(&card("cloud:openrouter/z-ai/glm-5.3", false));
+        assert!(!caps.contains(&Capability::Vision));
+    }
+
+    #[test]
+    fn wanted_only_in_manual_or_explicit() {
+        let mut s = AppSettings {
+            chat_model: Some("cloud:openrouter/z-ai/glm-5.3".into()),
+            ..Default::default()
+        };
+        assert_eq!(wanted(&s, None), None, "auto mode ignores the saved model");
+        s.auto_mode = false;
+        assert_eq!(
+            wanted(&s, None).as_deref(),
+            Some("cloud:openrouter/z-ai/glm-5.3")
+        );
+        assert_eq!(wanted(&s, Some("llamacpp:qwen3/q4")), None);
+    }
+
+    #[test]
+    fn limit_message_names_the_limit_hit() {
+        let s = AppSettings::default();
+        let m = limit_message(
+            &s,
+            Spend {
+                today_usd: 1.0,
+                conversation_usd: 0.1,
+            },
+        );
+        assert!(m.contains("de hoje (US$ 1,00)"), "{m}");
+        let m = limit_message(
+            &s,
+            Spend {
+                today_usd: 0.2,
+                conversation_usd: 0.5,
+            },
+        );
+        assert!(m.contains("desta conversa (US$ 0,50)"), "{m}");
+    }
+
+    #[test]
+    fn prices_for_the_picker() {
+        let c = card("cloud:openrouter/moonshotai/kimi-k2.6", true);
+        assert_eq!(
+            price_label(&c),
+            "US$ 0,65 entrada · US$ 3,41 saída por 1M tokens"
+        );
+        let mut plan = c.clone();
+        plan.pricing = None;
+        assert_eq!(price_label(&plan), "pelo plano do provedor");
+    }
+}

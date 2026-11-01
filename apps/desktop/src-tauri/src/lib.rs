@@ -7,6 +7,7 @@ mod apps;
 mod arbiter;
 mod attachments;
 mod browser_panel;
+mod cloud;
 mod code_outputs;
 mod commands;
 mod custom_models;
@@ -143,6 +144,10 @@ pub fn run() {
             attachments::attach_pasted_text,
             web::search_key_status,
             web::set_search_key,
+            cloud::cloud_status,
+            cloud::set_cloud_key,
+            cloud::refresh_cloud_models,
+            cloud::list_cloud_models,
             custom_models::hf_search,
             custom_models::hf_repo_files,
             custom_models::add_hf_model,

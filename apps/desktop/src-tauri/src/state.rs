@@ -55,6 +55,8 @@ pub struct AppState {
     pub browser: Arc<buro_browser::SharedBrowser>,
     /// Last native file drop, claimable once by the UI.
     pub dropped: crate::attachments::PendingDrop,
+    /// Cached model lists of the cloud providers (opt-in).
+    pub cloud: crate::cloud::CloudState,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -111,6 +113,7 @@ impl AppState {
         let image = Arc::new(SdCppEngine::new(paths.data_dir.join("image")));
         let speech = Arc::new(WhisperEngine::new(paths.data_dir.join("speech")));
         let tts = Arc::new(buro_speech::PiperEngine::new(paths.data_dir.join("tts")));
+        let cloud = crate::cloud::CloudState::new(paths.data_dir.join("cloud"));
         let browser = Arc::new(buro_browser::SharedBrowser::new(
             paths.data_dir.join("browser-profile"),
         ));
@@ -142,6 +145,7 @@ impl AppState {
             remote: crate::remote::RemoteRuntime::new(),
             browser,
             dropped: crate::attachments::PendingDrop::default(),
+            cloud,
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
@@ -321,6 +325,9 @@ impl AppState {
 
     /// Maximum context of an installed model, when the catalog knows it.
     pub fn model_max_context(&self, name: &str) -> Option<u32> {
+        if buro_runtime::is_cloud_ref(name) {
+            return self.cloud.card(name)?.context_length;
+        }
         let reg = self.registry.read().ok()?;
         reg.match_install_ref(name).map(|(m, _)| m.context_length)
     }
@@ -329,6 +336,13 @@ impl AppState {
     /// Unknown models (pulled outside BURO) are assumed to be chat models,
     /// except obvious embedding models.
     pub fn capabilities_of(&self, name: &str) -> Vec<Capability> {
+        if buro_runtime::is_cloud_ref(name) {
+            return self
+                .cloud
+                .card(name)
+                .map(|c| crate::cloud::capabilities(&c))
+                .unwrap_or_else(|| vec![Capability::Chat]);
+        }
         if let Ok(reg) = self.registry.read() {
             if let Some((m, _)) = reg.match_install_ref(name) {
                 return m.capabilities.clone();

@@ -69,6 +69,9 @@ pub enum RemoteMethod {
     ListOutputs,
     /// Installs voice recognition on the computer (first voice message).
     PrepareSpeech,
+    /// Cloud models the computer offers in the picker, with their price and
+    /// whether they can answer now. The computer is the one that calls them.
+    ListCloudModels,
     // settings
     GetSettings,
     UpdateSettings,
@@ -128,7 +131,7 @@ impl RemoteMethod {
         Some(match self {
             GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
             | TranscribeUpload | GetSpeechStatus | GetTtsStatus | SpeakMessage
-            | GetContextUsage | ListOutputs => return None,
+            | GetContextUsage | ListOutputs | ListCloudModels => return None,
             GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
             | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel | PrepareSpeech
@@ -162,5 +165,10 @@ mod tests {
         assert!(serde_json::from_str::<RemoteMethod>(r#""runShell""#).is_err());
         assert_eq!(RemoteMethod::GetAppInfo.scope(), None);
         assert_eq!(RemoteMethod::DeleteModel.scope(), Some(RemoteScope::Models));
+        assert_eq!(
+            serde_json::to_string(&RemoteMethod::ListCloudModels).unwrap(),
+            r#""listCloudModels""#
+        );
+        assert_eq!(RemoteMethod::ListCloudModels.scope(), None);
     }
 }

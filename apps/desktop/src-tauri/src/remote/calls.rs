@@ -224,6 +224,7 @@ pub async fn call(
             )
             .await,
         ),
+        M::ListCloudModels => to_value(crate::cloud::list_cloud_models(s(), Some(false))),
         M::ListOutputs => to_value(crate::commands::outputs::list_outputs(
             s(),
             arg(args, "conversationId")?,
@@ -363,6 +364,7 @@ pub async fn call(
             | M::TranscribeUpload
             | M::GetSettings
             | M::GetContextUsage
+            | M::ListCloudModels
             | M::ListOutputs
             | M::GetMemoryStatus
             | M::ExportConversation

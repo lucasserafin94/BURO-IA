@@ -112,6 +112,9 @@ pub struct Execution {
     pub first_token_ms: Option<i64>,
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Estimated or charged cost in US dollars (cloud models only).
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -199,6 +202,19 @@ pub const MEMORY_MAX_CHARS: usize = 500;
 pub const MEMORY_MAX_ITEMS: usize = 200;
 /// Events kept per conversation (older ones are covered by `GetMessages`).
 pub const EVENTS_KEPT: i64 = 5000;
+
+/// What one cloud answer used and cost.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudUsage {
+    pub conversation_id: String,
+    pub message_id: Option<String>,
+    pub model: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost_usd: f64,
+    pub created_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -627,8 +643,8 @@ impl Store {
     pub fn record_execution(&self, e: &Execution) -> StoreResult<()> {
         self.conn.execute(
             "INSERT INTO executions (id, message_id, plan, model, runtime, locality, prompt_tokens,
-                completion_tokens, latency_ms, first_token_ms, error, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                completion_tokens, latency_ms, first_token_ms, error, created_at, cost_usd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 e.id,
                 e.message_id,
@@ -641,17 +657,59 @@ impl Store {
                 e.latency_ms,
                 e.first_token_ms,
                 e.error,
-                e.created_at.to_rfc3339()
+                e.created_at.to_rfc3339(),
+                e.cost_usd
             ],
         )?;
         Ok(())
+    }
+
+    // ------------------------------------------------------------- cloud usage
+
+    /// Logs what one cloud answer cost. Kept when the conversation is
+    /// deleted, so the daily spending limit still counts it.
+    pub fn record_cloud_usage(&self, u: &CloudUsage) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO cloud_usage (id, conversation_id, message_id, model, prompt_tokens,
+                completion_tokens, cost_usd, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                u.conversation_id,
+                u.message_id,
+                u.model,
+                u.prompt_tokens,
+                u.completion_tokens,
+                u.cost_usd,
+                u.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Dollars spent on cloud models since `since`.
+    pub fn cloud_spend_since(&self, since: DateTime<Utc>) -> StoreResult<f64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM cloud_usage WHERE created_at >= ?1",
+            [since.to_rfc3339()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Dollars spent on cloud models in one conversation.
+    pub fn cloud_spend_for_conversation(&self, conversation_id: &str) -> StoreResult<f64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM cloud_usage WHERE conversation_id = ?1",
+            [conversation_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn list_messages(&self, conversation_id: &str) -> StoreResult<Vec<Message>> {
         let mut st = self.conn.prepare(
             "SELECT m.id, m.conversation_id, m.role, m.content, m.status, m.created_at,
                     e.id, e.plan, e.model, e.runtime, e.locality, e.prompt_tokens, e.completion_tokens,
-                    e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta
+                    e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta, e.cost_usd
              FROM messages m LEFT JOIN executions e ON e.message_id = m.id
              WHERE m.conversation_id = ?1
              ORDER BY m.created_at ASC, m.rowid ASC",
@@ -674,6 +732,7 @@ impl Store {
                         first_token_ms: r.get(14)?,
                         error: r.get(15)?,
                         created_at: ts(r.get(16)?),
+                        cost_usd: r.get(18)?,
                     })
                 }
                 None => None,
@@ -1249,6 +1308,7 @@ mod tests {
             first_token_ms: Some(200),
             error: None,
             created_at: Utc::now(),
+            cost_usd: Some(0.0012),
         })
         .unwrap();
         let msgs = s.list_messages(&c.id).unwrap();
@@ -1257,6 +1317,7 @@ mod tests {
         let e = msgs[1].execution.as_ref().unwrap();
         assert_eq!(e.model.as_deref(), Some("qwen3:8b"));
         assert_eq!(e.completion_tokens, Some(2));
+        assert_eq!(e.cost_usd, Some(0.0012));
         assert!(msgs[0].execution.is_none());
     }
 
@@ -1483,5 +1544,32 @@ mod tests {
         );
         assert!(s.delete_task(&t.id).unwrap());
         assert!(s.list_tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cloud_spend_survives_deleting_the_conversation() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("Nuvem").unwrap();
+        let other = s.create_conversation("Outra").unwrap();
+        let use_ = |conv: &str, cost: f64, at: DateTime<Utc>| CloudUsage {
+            conversation_id: conv.into(),
+            message_id: None,
+            model: "cloud:openrouter/deepseek/deepseek-v4-pro".into(),
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            cost_usd: cost,
+            created_at: at,
+        };
+        let now = Utc::now();
+        let yesterday = now - chrono::Duration::days(1);
+        s.record_cloud_usage(&use_(&c.id, 0.25, now)).unwrap();
+        s.record_cloud_usage(&use_(&c.id, 0.5, yesterday)).unwrap();
+        s.record_cloud_usage(&use_(&other.id, 0.1, now)).unwrap();
+        let today = now - chrono::Duration::hours(1);
+        assert!((s.cloud_spend_since(today).unwrap() - 0.35).abs() < 1e-9);
+        assert!((s.cloud_spend_for_conversation(&c.id).unwrap() - 0.75).abs() < 1e-9);
+        s.delete_conversation(&c.id).unwrap();
+        assert!((s.cloud_spend_since(today).unwrap() - 0.35).abs() < 1e-9);
+        assert_eq!(s.cloud_spend_for_conversation("nada").unwrap(), 0.0);
     }
 }

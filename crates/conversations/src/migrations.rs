@@ -143,4 +143,21 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (conversation_id, seq)
     );
     "#,
+    // 6 — cloud models (F12): cost of each answer, and a spending log that
+    // outlives deleted conversations so the daily limit cannot be dodged
+    r#"
+    ALTER TABLE executions ADD COLUMN cost_usd REAL;
+    CREATE TABLE cloud_usage (
+        id                 TEXT PRIMARY KEY,
+        conversation_id    TEXT NOT NULL,
+        message_id         TEXT,
+        model              TEXT NOT NULL,
+        prompt_tokens      INTEGER NOT NULL,
+        completion_tokens  INTEGER NOT NULL,
+        cost_usd           REAL NOT NULL,
+        created_at         TEXT NOT NULL
+    );
+    CREATE INDEX idx_cloud_usage_day ON cloud_usage(created_at);
+    CREATE INDEX idx_cloud_usage_conversation ON cloud_usage(conversation_id);
+    "#,
 ];

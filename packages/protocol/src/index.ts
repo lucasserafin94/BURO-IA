@@ -33,6 +33,7 @@ export const RemoteMethod = z.enum([
   'getContextUsage',
   'listOutputs',
   'prepareSpeech',
+  'listCloudModels',
   'getSettings',
   'updateSettings',
   'listAuditLog',

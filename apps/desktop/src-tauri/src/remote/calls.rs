@@ -400,7 +400,10 @@ mod tests {
 
     #[test]
     fn settings_patch_is_limited_and_widening_is_detected() {
-        let old = AppSettings::default();
+        let old = AppSettings {
+            auto_install: false,
+            ..AppSettings::default()
+        };
         let new = merge_settings(&old, &json!({ "internet": "full" }))
             .ok()
             .unwrap();

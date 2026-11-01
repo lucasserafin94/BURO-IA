@@ -139,10 +139,11 @@ pub struct HfRepo {
 }
 
 /// Searches Hugging Face for repositories with GGUF files, most downloaded first.
+/// An empty query lists the most downloaded GGUF repositories.
 #[tauri::command]
 pub async fn hf_search(state: State<'_, AppState>, query: String) -> CmdResult<Vec<HfRepo>> {
     let q = query.trim();
-    if q.is_empty() || q.chars().count() > 100 {
+    if q.chars().count() > 100 {
         return Err(CommandError::invalid(
             "Digite o nome de um modelo (até 100 caracteres).",
         ));
@@ -155,16 +156,16 @@ pub async fn hf_search(state: State<'_, AppState>, query: String) -> CmdResult<V
         #[serde(default)]
         likes: u64,
     }
-    let raw: Vec<Raw> = state
-        .http
-        .get(format!("{HF}/api/models"))
-        .query(&[
-            ("search", q),
-            ("filter", "gguf"),
-            ("sort", "downloads"),
-            ("direction", "-1"),
-            ("limit", "30"),
-        ])
+    let mut req = state.http.get(format!("{HF}/api/models")).query(&[
+        ("filter", "gguf"),
+        ("sort", "downloads"),
+        ("direction", "-1"),
+        ("limit", "30"),
+    ]);
+    if !q.is_empty() {
+        req = req.query(&[("search", q)]);
+    }
+    let raw: Vec<Raw> = req
         .send()
         .await
         .and_then(|r| r.error_for_status())

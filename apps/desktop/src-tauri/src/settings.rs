@@ -93,8 +93,9 @@ pub struct AppSettings {
     /// Install missing capabilities (e.g. an image model) without asking,
     /// using the recommended model for this hardware.
     pub auto_install: bool,
-    /// "Sem censura": relaxa as regras do prompt e deixa o modelo responder
-    /// mesmo quando falta uma capacidade ainda não implementada (aviso no final).
+    /// "Sem censura": o modelo fala de qualquer assunto sem sermões, prompts de
+    /// imagem/vídeo mantêm a intenção do pedido, e uma capacidade que falta não
+    /// bloqueia a resposta. As regras de não inventar continuam valendo.
     pub uncensored_mode: bool,
     /// Preferred image model install reference (`sdcpp:<model>/<variant>`).
     pub image_model: Option<String>,
@@ -126,7 +127,7 @@ impl Default for AppSettings {
             theme: Theme::System,
             show_details: false,
             context_window: 8192,
-            auto_install: false,
+            auto_install: true,
             // The owner wants the app uncensored out of the box; the toggle
             // in Configurações → Geral turns it back on/off.
             uncensored_mode: true,

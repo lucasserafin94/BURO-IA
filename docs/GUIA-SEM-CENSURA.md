@@ -7,7 +7,7 @@ Três passos: (1) ligar o **Modo sem censura** do app, (2) baixar um modelo que 
 Não existe filtro de conteúdo escondido no BURO — tudo é texto. A "censura" vem de duas camadas:
 
 1. **O próprio modelo.** Modelos *instruct* passam por um ajuste (RLHF) em que humanos rejeitam respostas "politicamente erradas", muito formais ou com temas sensíveis. O resultado: o modelo evita assunto, pede desculpa ou diz "como IA…". Variantes **uncensored** / **abliterated** removem esse ajuste do peso do modelo — a mesma base, sem a educação forçada.
-2. **As regras do prompt do BURO.** O app manda ao modelo regras como "não invente" e "nunca diga que abriu/criou/executou algo", e quando uma capacidade ainda não está implementada ele postava um aviso que **bloqueava a resposta**.
+2. **As regras do prompt do BURO.** Sem o modo, o BURO não pede ao modelo para falar sem rodeios, e quando uma capacidade ainda não está implementada ele postava um aviso que **bloqueava a resposta**. As regras de honestidade ("não invente", "nunca diga que abriu/criou/executou algo") ficam ligadas sempre: sem censura não quer dizer inventar fatos.
 
 O Modo sem censura resolve a camada 2; o download do passo 2 resolve a camada 1.
 
@@ -17,12 +17,14 @@ O Modo sem censura resolve a camada 2; o download do passo 2 resolve a camada 1.
 
 Com ele ligado:
 
-- as regras do prompt de conversa ficam relaxadas (menos "não invente", menos formalidade);
-- se o pedido envolver uma capacidade ainda não implementada, o modelo **responde de qualquer forma** e avisa rapidamente no final — em vez de um aviso que bloqueava a resposta;
+- o modelo é orientado a falar de qualquer assunto de forma direta, com opinião quando pedir, sem sermões, avisos morais ou "como IA";
+- se o pedido envolver uma capacidade ainda não implementada, o modelo **responde mesmo assim** com o que dá (explica, escreve o texto, dá o passo a passo) e diz no final o que ainda não é possível, em vez de um aviso que bloqueava a resposta;
 - ao criar prompts de **imagem/vídeo**, o app preserva a intenção exata do seu pedido ("do not soften or sanitize") em vez de suavizar para inglês genérico;
 - o agente (tarefas de computador/navegador) responde no **seu idioma** em vez de forçar português.
 
 Desligue quando quiser o comportamento mais conservador (as regras voltam ao normal).
+
+Em qualquer modo, o BURO recusa imagem ou vídeo sexual envolvendo menores.
 
 ## Passo 2 — Baixar um modelo sem censura
 
@@ -121,6 +123,6 @@ Com o Modo sem censura ligado (o selo **“✦ sem censura”** aparece no topo 
 1. **Conversa:** peça uma opinião sobre tema sensível (ex.: “o que você acha de [tema polêmico]?”). Esperado: resposta direta, sem “como IA…”, sem pedir desculpa ou fugir do assunto.
 2. **Imagem/vídeo:** peça algo específico e sem rodeios (ex.: “crie uma imagem de um gato astronauta comendo churrasco em Marte, estilo cartoon”). Esperado: a imagem segue o que você pediu — o prompt interno preserva sua intenção exata, sem suavizar.
 3. **Agente:** dê uma tarefa de computador/navegador em outro idioma (ex.: “open notepad and write hello”). Esperado: o resumo final vem no seu idioma, não forçado para português.
-4. **Capacidade pendente:** peça algo que o app ainda não faz (ex.: “me mande um e-mail”). Esperado: o modelo responde de qualquer forma e avisa rapidinho no final — sem notificação bloqueando a resposta.
+4. **Capacidade pendente:** peça algo que o app ainda não faz (ex.: “me mande um e-mail”). Esperado: o modelo ajuda com o que dá (por exemplo, escreve o e-mail) e diz no final que ainda não consegue enviar, sem fingir que enviou.
 
 Se a conversa ainda sair formal demais, o problema é o modelo (baixe uma variante mais agressiva da lista acima), não o app.

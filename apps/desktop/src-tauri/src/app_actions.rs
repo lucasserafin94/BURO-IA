@@ -251,7 +251,10 @@ mod tests {
     use super::*;
 
     fn s() -> AppSettings {
-        AppSettings::default()
+        AppSettings {
+            auto_install: false,
+            ..AppSettings::default()
+        }
     }
 
     #[test]

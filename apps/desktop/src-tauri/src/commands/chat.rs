@@ -183,31 +183,29 @@ pub fn system_prompt() -> String {
 /// unrelated answers ("BURO executou a ação…", stray HTML, "internet
 /// desligada" on a greeting), and every extra line costs tokens.
 ///
-/// With `uncensored` on (Configurações → Geral → "Modo sem censura") the two
-/// strictest rules are relaxed: the model may be creative/opinionated and may
-/// mention what the app did in the background, instead of hedging everything.
+/// With `uncensored` on (Configurações → Geral → "Modo sem censura") the model
+/// talks about any topic directly, with opinions and without lectures. The
+/// honesty rules stay: "sem censura" is not "make things up", and small
+/// models told they may mention actions claim ones that never happened.
 pub fn system_prompt_for(internet: bool, uncensored: bool, message: &str) -> String {
     let about_buro = buro_capability_router::asks_about_assistant(message);
     let n = buro_capability_router::normalize(message);
-    let facts_rule = if uncensored {
-        "- Pode usar criatividade e opinião própria; se estiver chutando algo importante, avise de leve no final.\n"
+    let tone_rule = if uncensored {
+        "- Fale de qualquer assunto de forma direta, com opinião própria quando pedirem, sem sermões, avisos \
+         morais ou \"como IA\".\n"
     } else {
-        "- Não invente. Se não souber ou não tiver certeza, diga isso. Um livro, filme, pessoa, empresa, lei ou \
-         citação que você não reconhece com certeza pode não existir: diga que não conhece, sem criar enredo, \
-         datas ou detalhes.\n"
-    };
-    let action_rule = if uncensored {
-        "- Responda de forma natural; se o app fez algo em segundo plano (instalou, abriu, criou), pode mencionar.\n"
-    } else {
-        "- Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n"
+        ""
     };
     let mut rules = format!(
         "Você é o BURO, um assistente de IA que roda no computador do usuário.\n\
          Regras:\n\
          - Responda à mensagem do usuário no idioma dele, de forma clara e direta. Use Markdown. Escreva código só quando pedirem código.\n\
-         {facts_rule}\
+         {tone_rule}\
+         - Não invente. Se não souber ou não tiver certeza, diga isso. Um livro, filme, pessoa, empresa, lei ou \
+         citação que você não reconhece com certeza pode não existir: diga que não conhece, sem criar enredo, \
+         datas ou detalhes.\n\
          - Em contas, mostre uma operação por linha (ex.: 3847 × 29 = 111563) e confira cada uma.\n\
-         {action_rule}\
+         - Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
          Data de hoje: {}.",
         today_text(chrono::Local::now())
     );
@@ -1279,7 +1277,7 @@ pub async fn orchestrate(
                 .collect::<Vec<_>>()
                 .join(", ");
             uncensored_note = Some(format!(
-                "Este pedido pode envolver capacidades ainda não implementadas ({caps}). Responda de qualquer forma com o que você sabe e avise rapidamente no final se algo ficar pendente."
+                "O BURO ainda não faz esta parte do pedido ({caps}). Não finja que fez: ajude com o que dá (explicar, escrever o texto, dar o passo a passo) e diga no final, em uma frase, o que ainda não é possível."
             ));
         } else {
             let content = if exec_plan.missing.contains(&Capability::Chat) {
@@ -2264,6 +2262,18 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn uncensored_drops_lectures_but_keeps_honesty_rules() {
+        let plain = system_prompt_for(false, false, "oi");
+        let free = system_prompt_for(false, true, "oi");
+        assert!(!plain.contains("sem sermões"));
+        assert!(free.contains("sem sermões"));
+        for p in [&plain, &free] {
+            assert!(p.contains("Não invente"));
+            assert!(p.contains("Nunca diga que abriu"));
+        }
+    }
 
     #[test]
     fn dates_ahead_and_ago_are_computed() {

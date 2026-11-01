@@ -57,8 +57,8 @@ export function HuggingFaceBrowser() {
 
   const repos = useQuery({
     queryKey: ['hf-search', searched],
+    // Empty search lists the most downloaded GGUF repositories right away.
     queryFn: () => api.hfSearch(searched),
-    enabled: searched.length > 0,
     staleTime: 60_000,
   });
   const importLocal = useMutation({
@@ -151,6 +151,21 @@ export function HuggingFaceBrowser() {
         <RepoFiles repo={repo} onBack={() => setRepo(null)} />
       ) : (
         <>
+          <div className="hf-curated-head">
+            <span className="model-name">{searched ? `Resultados para “${searched}”` : 'Mais baixados com GGUF'}</span>
+            {searched && (
+              <button
+                type="button"
+                className="ghost-btn small"
+                onClick={() => {
+                  setQuery('');
+                  setSearched('');
+                }}
+              >
+                Ver mais baixados
+              </button>
+            )}
+          </div>
           {repos.isLoading && <div className="loading-card">Buscando…</div>}
           {repos.error && <div className="error-text">{errorMessage(repos.error)}</div>}
           {repos.data && repos.data.length === 0 && <div className="empty-card">Nada encontrado com GGUF.</div>}

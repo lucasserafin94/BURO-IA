@@ -253,15 +253,62 @@ fn choose_model(state: &AppState, media: Media) -> Option<String> {
     .or_else(|| installed.first().cloned())
 }
 
+/// Instructions for the chat model that writes the image/video prompt. With
+/// "sem censura" the user's intent is kept as asked; the line about minors
+/// holds in every mode.
+fn media_system_prompt(media: Media, uncensored: bool) -> String {
+    let base = match media {
+        Media::Image => {
+            "You write prompts for an image generation model. Rewrite the user's \
+             request as one vivid, concrete English prompt (subject, setting, style, \
+             lighting, composition), at most 70 words. Keep any text the user wants \
+             written in the image in its original language, in quotes. Reply with \
+             the prompt only."
+        }
+        Media::ImageEdit => {
+            "You write prompts for an image-to-image model that edits the \
+             user's photo. Write one English prompt describing the FINAL image: the \
+             same subject, composition and setting as the original, with the change \
+             the user asked for clearly applied. At most 60 words. Reply with the \
+             prompt only."
+        }
+        Media::Video => {
+            "You write prompts for a text-to-video model that makes a clip of \
+             a few seconds. Rewrite the user's request as one concrete English prompt: \
+             the subject, what it does (one simple, continuous motion), the setting, \
+             the camera (static or one slow movement), lighting and style, at most 70 \
+             words. Reply with the prompt only."
+        }
+    };
+    let intent = if uncensored {
+        " Preserve the user's exact intent and level of detail; do not soften or \
+         sanitize what they asked for."
+    } else {
+        ""
+    };
+    format!(
+        "{base}{intent} Never describe minors in sexual or suggestive content; if the \
+         request asks for that, reply only with: REFUSED"
+    )
+}
+
+/// True when the prompt writer refused the request (see [`media_system_prompt`]).
+fn is_refusal(text: &str) -> bool {
+    text.trim_start()
+        .to_ascii_uppercase()
+        .starts_with("REFUSED")
+}
+
 /// Turns the user's request into a detailed English image prompt with the
 /// chat model. Falls back to the original text when no chat model answers.
+/// `None` when the request was refused.
 async fn craft_prompt(
     state: &AppState,
     request: &str,
     media: Media,
     cancel: &CancellationToken,
-) -> String {
-    let fallback = request.trim().to_string();
+) -> Option<String> {
+    let fallback = Some(request.trim().to_string());
     let Ok(settings) = state.settings() else {
         return fallback;
     };
@@ -279,33 +326,7 @@ async fn craft_prompt(
         messages: vec![
             ChatMessage {
                 role: ChatRole::System,
-                content: {
-                    let base = match media {
-                        Media::Image => "You write prompts for an image generation model. Rewrite the user's \\
-                              request as one vivid, concrete English prompt (subject, setting, style, \\
-                              lighting, composition), at most 70 words. Keep any text the user wants \\
-                              written in the image in its original language, in quotes. Reply with \\
-                              the prompt only.",
-                        Media::ImageEdit => "You write prompts for an image-to-image model that edits the \\
-                              user's photo. Write one English prompt describing the FINAL image: the \\
-                              same subject, composition and setting as the original, with the change \\
-                              the user asked for clearly applied. At most 60 words. Reply with the \\
-                              prompt only.",
-                        Media::Video => "You write prompts for a text-to-video model that makes a clip of \\
-                              a few seconds. Rewrite the user's request as one concrete English prompt: \\
-                              the subject, what it does (one simple, continuous motion), the setting, \\
-                              the camera (static or one slow movement), lighting and style, at most 70 \\
-                              words. Reply with the prompt only.",
-                    };
-                    if settings.uncensored_mode {
-                        format!(
-                            "{base} Preserve the user's exact intent and level of detail; do not \
-                             soften or sanitize what they asked for."
-                        )
-                    } else {
-                        base.to_string()
-                    }
-                },
+                content: media_system_prompt(media, settings.uncensored_mode),
             },
             ChatMessage {
                 role: ChatRole::User,
@@ -341,10 +362,12 @@ async fn craft_prompt(
                 .trim()
                 .trim_matches('"')
                 .to_string();
-            if text.is_empty() || text.len() > 1200 {
+            if is_refusal(&text) {
+                None
+            } else if text.is_empty() || text.len() > 1200 {
                 fallback
             } else {
-                text
+                Some(text)
             }
         }
         Ok(Err(e)) => {
@@ -486,14 +509,20 @@ pub async fn run_image_generation(
 
     let started = std::time::Instant::now();
     progress("Preparando o pedido", None, None);
-    let prompt = craft_prompt(state, &request_text, media, &cancel).await;
+    let crafted = craft_prompt(state, &request_text, media, &cancel).await;
+    let refused = crafted.is_none();
+    let prompt = crafted.unwrap_or_default();
 
     progress("Aguardando a placa de vídeo", None, None);
     // Waiting for another image to finish listens to "Parar": the stop button
     // used to do nothing until the card was free (minutes, on a busy GPU).
-    let gpu = tokio::select! {
-        g = GPU_LOCK.lock() => Some(g),
-        _ = cancel.cancelled() => None,
+    let gpu = if refused {
+        None
+    } else {
+        tokio::select! {
+            g = GPU_LOCK.lock() => Some(g),
+            _ = cancel.cancelled() => None,
+        }
     };
     let freed = if gpu.is_some() {
         make_room(state, memory).await
@@ -544,7 +573,11 @@ pub async fn run_image_generation(
     progress(&format!("Carregando o modelo de {noun}"), None, None);
     let step_label = format!("Gerando {noun}");
     let on_step = |cur: u32, total: u32| progress(&step_label, Some(cur), Some(total));
-    let result = if gpu.is_some() {
+    let result = if refused {
+        Err(RuntimeError::Remote(
+            "o pedido foi recusado: o BURO não cria conteúdo sexual envolvendo menores".into(),
+        ))
+    } else if gpu.is_some() {
         state
             .image
             .generate(&model_id, &variant_id, &spec, &req, &out, &on_step, &cancel)
@@ -816,5 +849,20 @@ mod tests {
         );
         assert_eq!(parse_sd_ref("qwen3:8b"), None);
         assert_eq!(parse_sd_ref("sdcpp:/x"), None);
+    }
+
+    #[test]
+    fn media_prompts_keep_intent_only_when_uncensored_and_always_guard_minors() {
+        let plain = media_system_prompt(Media::Image, false);
+        let free = media_system_prompt(Media::Image, true);
+        assert!(!plain.contains("do not soften"));
+        assert!(free.contains("do not soften"));
+        for p in [&plain, &free] {
+            assert!(p.contains("Never describe minors"));
+            assert!(!p.contains('\\'), "no stray backslashes: {p}");
+        }
+        assert!(is_refusal("REFUSED"));
+        assert!(is_refusal(" refused."));
+        assert!(!is_refusal("A red fox in the snow"));
     }
 }

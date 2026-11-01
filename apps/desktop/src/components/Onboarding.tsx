@@ -4,6 +4,7 @@ import type { AppSettings, Rating } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { HardwareCard, ModelCard } from './models';
+import { HuggingFaceBrowser } from './HuggingFace';
 import { Logo } from './Icon';
 
 type Step = 'hardware' | 'model';
@@ -115,6 +116,9 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
                 </div>
               </>
             )}
+            <div className="section-label">Buscar outro modelo (Hugging Face)</div>
+            <p className="muted">Inclui os sem censura. Cada arquivo mostra se cabe na sua placa de vídeo.</p>
+            <HuggingFaceBrowser />
           </section>
         )}
       </div>

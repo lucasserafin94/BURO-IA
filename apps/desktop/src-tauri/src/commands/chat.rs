@@ -269,7 +269,11 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          - Abaixo da caixa de mensagem: globo = internet (Desligada/Limitada/Total); cadeado = o que você faz no \
          computador sem perguntar; clipe = anexar arquivos; microfone = falar.\n\
          - Barra lateral: conversas, Tarefas, Skills e Configurações (Modelos, Memória, Privacidade, Conexões: \
-         celular e Telegram; Avançado: janela de contexto). Painel à direita: ambiente, contexto e memória de vídeo/RAM.\n\
+         celular e Telegram; Avançado: janela de contexto). Painel à direita: ambiente, contexto, memória de vídeo/RAM \
+         e Saídas.\n\
+         - Saídas (painel à direita): todo código que você escrever em bloco (```), os arquivos que o agente criar e \
+         as imagens, vídeos e áudios desta conversa ficam lá, com botão para baixar. Ao entregar código, use um bloco \
+         por arquivo com o nome logo antes (ex.: **app.py**) e diga que ele está em Saídas para baixar.\n\
          - Você pode mudar configurações do BURO pelo usuário, com a confirmação dele: diga o que mudaria e peça \
          que ele escreva o pedido, como \"ative a internet\", \"aumente o contexto\", \"autorize edições\" ou \
          \"pode usar a RAM\"; o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
@@ -1601,6 +1605,15 @@ pub async fn orchestrate(
         ),
     };
 
+    // Code in a finished answer also goes to "Saídas", ready to save.
+    if status == MessageStatus::Complete {
+        crate::code_outputs::save_code(
+            state,
+            &conversation_id,
+            &assistant.id,
+            &strip_thinking(&content),
+        );
+    }
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;

@@ -433,6 +433,18 @@ pub async fn run(
             Some(e.to_string()),
         ),
     };
+    // Files the agent wrote, and code in its answer, go to "Saídas".
+    if let Ok(run) = &result {
+        let written = crate::code_outputs::written_files(
+            run.steps
+                .iter()
+                .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
+        );
+        crate::code_outputs::save_written(state, conversation_id, &assistant.id, &written);
+        if status == MessageStatus::Complete {
+            crate::code_outputs::save_code(state, conversation_id, &assistant.id, &content);
+        }
+    }
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;

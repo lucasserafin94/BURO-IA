@@ -7,6 +7,7 @@ mod apps;
 mod arbiter;
 mod attachments;
 mod browser_panel;
+mod code_outputs;
 mod commands;
 mod dialogs;
 mod error;
@@ -192,7 +193,18 @@ pub fn run() {
     };
 
     app.run(|handle, event| {
+        // Says in the log why BURO went away: a closed window (the X, Alt+F4,
+        // the installer) versus a crash, which leaves no such line.
+        if let tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { .. },
+            ..
+        } = &event
+        {
+            tracing::info!(window = %label, "window close requested");
+        }
         if let tauri::RunEvent::Exit = event {
+            tracing::info!("BURO exiting");
             // Stop the chat engine (llama-server) with the app.
             if let Some(state) = handle.try_state::<AppState>() {
                 let llamacpp = state.llamacpp.clone();

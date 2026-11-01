@@ -429,14 +429,17 @@ function Outputs() {
     enabled: !!activeId,
   });
   const shown = showAll ? data : data.slice(0, 5);
-  const run = (p: Promise<null>) => {
+  const run = (p: Promise<unknown>) => {
     setError(null);
     p.catch((e: unknown) => setError(errorMessage(e)));
   };
   return (
     <Section title="Saídas">
       {!activeId || data.length === 0 ? (
-        <div className="muted small">Arquivos exportados desta conversa aparecem aqui.</div>
+        <div className="muted small">
+          Códigos, arquivos, imagens, vídeos e áudios que o BURO gerar nesta conversa aparecem aqui, prontos para
+          baixar.
+        </div>
       ) : (
         <>
           {shown.map((o) => (
@@ -451,6 +454,17 @@ function Outputs() {
               >
                 {o.fileName}
               </button>
+              {o.exists && (
+                <button
+                  type="button"
+                  className="icon-btn tiny"
+                  aria-label={`Baixar ${o.fileName}`}
+                  title="Baixar (salvar uma cópia)"
+                  onClick={() => run(api.saveAssetCopy(o.id, o.fileName))}
+                >
+                  <Icon name="download" size={14} />
+                </button>
+              )}
               {o.exists ? (
                 <button
                   type="button"

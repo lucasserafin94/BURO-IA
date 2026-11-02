@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import type { AgentPermissions, AppSettings, InternetAccess } from '@buro/shared-types';
-import type { Progress } from '../lib/chat';
+import type { Progress, Stage } from '../lib/chat';
 import { elapsed } from '../lib/labels';
 import { useTheme } from '../lib/theme';
 import { useAction, useCallData } from './ui';
@@ -31,17 +31,24 @@ export function Thinking({ text, live }: { text: string; live: boolean }) {
 }
 
 /** "Gerando imagem · passo 4 de 8 · 12 s", with a bar when steps are known. */
-export function Working({ progress, since }: { progress?: Progress; since?: number }) {
+export function Working({ progress, since, stages }: { progress?: Progress; since?: number; stages?: Stage[] }) {
   const t = useTheme();
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
-  const secs = since ? Math.max(0, Math.round((now - since) / 1000)) : null;
+  // The timer counts the current step, like on the computer.
+  const from = progress?.at ?? since;
+  const secs = from ? Math.max(0, Math.round((now - from) / 1000)) : null;
   const steps = progress?.total ? ` · passo ${progress.current ?? 0} de ${progress.total}` : '';
   return (
     <View style={{ gap: 4 }}>
+      {(stages ?? []).map((st, i) => (
+        <Text key={i} style={{ color: t.textFaint, fontSize: 12 }}>
+          ✓ {st.label} · {elapsed(Math.round(st.ms / 1000))}
+        </Text>
+      ))}
       <Text style={{ color: t.textFaint }}>
         {progress?.label ?? 'Pensando'}
         {steps}
@@ -158,6 +165,16 @@ export function QuickSettings() {
         options={AGENT}
         onPick={(v) => void update({ agentPermissions: v })}
       />
+      {s.uncensoredMode ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Modo sem censura ativo"
+          onPress={() => router.push('/settings')}
+          style={[styles.chip, { borderColor: t.border, backgroundColor: t.bgSunken }]}
+        >
+          <Text style={{ color: t.textSoft, fontSize: 13 }}>✦ sem censura</Text>
+        </Pressable>
+      ) : null}
       {action.error ? <Text style={{ color: t.danger, fontSize: 12, width: '100%' }}>{action.error}</Text> : null}
     </>
   );

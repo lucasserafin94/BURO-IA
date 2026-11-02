@@ -28,6 +28,16 @@ export interface Progress {
   label: string;
   current?: number;
   total?: number;
+  /** When this step started, on this phone's clock (live timer). */
+  at?: number;
+  /** When it started, on the computer's clock (finished-step durations). */
+  hostAt?: number;
+}
+
+/** A finished step of an answer ("Carregando o modelo · 1 min 4 s"). */
+export interface Stage {
+  label: string;
+  ms: number;
 }
 
 export interface AssetInfo {
@@ -44,6 +54,8 @@ export interface ConversationState {
   steps: ToolStep[];
   approvals: Approval[];
   progress: Record<string, Progress>;
+  /** Steps already finished per message, with how long each took. */
+  stages: Record<string, Stage[]>;
   /** When the current turn started (for the elapsed timer). */
   startedAt?: number;
   assets: Record<string, AssetInfo>;
@@ -62,6 +74,7 @@ export const emptyConversation = (): ConversationState => ({
   steps: [],
   approvals: [],
   progress: {},
+  stages: {},
   assets: {},
   outgoing: [],
   busy: false,
@@ -142,21 +155,36 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
         state: { ...s, messages: patch(s.messages, env.payload.messageId, (m) => ({ ...m, content: '' })) },
         gap,
       };
-    case 'ProgressUpdated':
-      return {
-        state: {
-          ...s,
-          progress: {
-            ...s.progress,
-            [env.payload.messageId]: {
-              label: env.payload.label,
-              current: env.payload.current,
-              total: env.payload.total,
-            },
-          },
-        },
-        gap,
-      };
+    case 'ProgressUpdated': {
+      const id = env.payload.messageId;
+      const label = env.payload.label;
+      const prev = s.progress[id];
+      const hostNow = Date.parse(env.ts);
+      if (prev && prev.label === label) {
+        const same = { ...prev, current: env.payload.current, total: env.payload.total };
+        return { state: { ...s, progress: { ...s.progress, [id]: same } }, gap };
+      }
+      // A new step: the previous one stays listed with its duration.
+      const stages =
+        prev?.label && prev.hostAt !== undefined && !Number.isNaN(hostNow)
+          ? {
+              ...s.stages,
+              [id]: [...(s.stages[id] ?? []), { label: prev.label, ms: Math.max(0, hostNow - prev.hostAt) }],
+            }
+          : s.stages;
+      const progress = { ...s.progress };
+      // An empty label clears the step (back to "Pensando").
+      if (label) {
+        progress[id] = {
+          label,
+          current: env.payload.current,
+          total: env.payload.total,
+          at: Date.now(),
+          hostAt: Number.isNaN(hostNow) ? undefined : hostNow,
+        };
+      } else delete progress[id];
+      return { state: { ...s, progress, stages }, gap };
+    }
     case 'ToolStarted':
       return {
         state: {
@@ -216,10 +244,12 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
       const m = env.payload.message;
       const progress = { ...s.progress };
       delete progress[m.id];
+      const stages = { ...s.stages };
+      delete stages[m.id];
       // A notice (reminder created, missing model…) also answers the
       // phone's pending text, if any.
       const outgoing = m.role === 'notice' ? s.outgoing.slice(1) : s.outgoing;
-      return { state: { ...s, busy: false, progress, outgoing, messages: upsert(s.messages, m) }, gap };
+      return { state: { ...s, busy: false, progress, stages, outgoing, messages: upsert(s.messages, m) }, gap };
     }
     case 'TurnFailed': {
       const messages = env.payload.message ? upsert(s.messages, env.payload.message) : s.messages;

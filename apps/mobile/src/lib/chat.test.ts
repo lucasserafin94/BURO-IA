@@ -112,3 +112,22 @@ describe('turns', () => {
     expect(s.steps).toEqual([]);
   });
 });
+
+describe('steps of an answer', () => {
+  it('lists finished steps with their duration, timed on the computer', () => {
+    const at = (secs: number, body: Record<string, unknown>) =>
+      ({ ...head, ts: new Date(Date.parse(head.ts) + secs * 1000).toISOString(), ...body }) as Envelope;
+    const step = (label: string) => ({ type: 'ProgressUpdated', payload: { messageId: 'a', label } });
+    let s = emptyConversation();
+    s = applyEvent(s, at(0, step('Carregando o modelo'))).state;
+    s = applyEvent(s, at(64, step('Lendo o pedido'))).state;
+    s = applyEvent(s, at(66, step('Lendo o pedido'))).state;
+    expect(s.stages.a).toEqual([{ label: 'Carregando o modelo', ms: 64_000 }]);
+    expect(s.progress.a?.label).toBe('Lendo o pedido');
+    s = applyEvent(s, at(70, step(''))).state;
+    expect(s.progress.a).toBeUndefined();
+    expect(s.stages.a?.map((x) => x.ms)).toEqual([64_000, 6_000]);
+    s = applyEvent(s, at(80, { type: 'TurnCompleted', payload: { message: msg('a', 'assistant', 'Pronto') } })).state;
+    expect(s.stages.a).toBeUndefined();
+  });
+});

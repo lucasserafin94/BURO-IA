@@ -16,6 +16,7 @@ import { useTheme } from '../lib/theme';
 import { Progress } from '../components/DownloadProgress';
 import { CAPABILITY_LABEL, CATEGORIES, PLACEMENT_LABEL, RATING_LABEL, size } from '../lib/labels';
 import { Btn, Label, Row, Section, Segmented, Status, useAction, useCallData } from '../components/ui';
+import { HuggingFace } from '../components/HuggingFace';
 
 const ACTIVE = new Set(['queued', 'downloading', 'verifying']);
 const CHAT = new Set(['CHAT', 'CODING', 'REASONING']);
@@ -250,23 +251,26 @@ function Installed({ downloads, refresh }: { downloads: DownloadState[]; refresh
 
 export default function Models() {
   const t = useTheme();
-  const [tab, setTab] = useState<'installed' | 'discover'>('installed');
+  const [tab, setTab] = useState<'installed' | 'discover' | 'hf'>('installed');
   const { list, refresh } = useDownloads();
   return (
     <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
-      <Segmented<'installed' | 'discover'>
+      <Segmented<'installed' | 'discover' | 'hf'>
         value={tab}
         onChange={setTab}
         options={[
           { value: 'installed', label: 'Instalados' },
-          { value: 'discover', label: 'Descobrir e instalar' },
+          { value: 'discover', label: 'Descobrir' },
+          { value: 'hf', label: 'Hugging Face' },
         ]}
       />
       <View style={{ height: 12 }} />
       {tab === 'installed' ? (
         <Installed downloads={list} refresh={refresh} />
-      ) : (
+      ) : tab === 'discover' ? (
         <Discover downloads={list} refresh={refresh} />
+      ) : (
+        <HuggingFace downloads={list} refresh={refresh} />
       )}
       <Text style={{ color: t.textFaint, fontSize: 12, marginTop: 8 }}>
         Os modelos ficam e rodam no computador. A nota de cada um é para o hardware do seu computador. Apagar pede

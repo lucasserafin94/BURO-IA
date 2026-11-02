@@ -837,7 +837,7 @@ fn friendly_error(e: &RuntimeError) -> (String, String) {
         ),
         RuntimeError::StartFailed(m) if m.starts_with(buro_llama::UNSUPPORTED_FORMAT) => (
             "unsupported_model_format",
-            "Este arquivo de modelo usa um formato de compressão de uma versão modificada do llama.cpp, que o motor do BURO não roda. Remova-o em Modelos e instale outro arquivo do mesmo modelo (por exemplo Q4_K_M).".to_string(),
+            "Este arquivo de modelo usa um formato de compressão de uma versão modificada do llama.cpp que o BURO ainda não roda (só os da PrismML, como o Ternary Bonsai). Remova-o em Modelos e instale outro arquivo do mesmo modelo (por exemplo Q4_K_M).".to_string(),
         ),
         RuntimeError::StartFailed(m) if m.contains("model loading error") || m.contains("failed to load model") => (
             "model_load_failed",
@@ -1761,8 +1761,33 @@ pub async fn orchestrate(
             label
         });
     }
+    // A model quantized for a fork (PrismML's PTQ1_0 / PQ2_0) runs on that
+    // fork's build: installed here, once, if the model came before it.
+    let engine_ready = match state.llamacpp.missing_engine(&chosen.model.name) {
+        Some((flavor, package)) if chosen.runtime == RuntimeKind::LlamaCpp => {
+            let mb = package.download_size() / 1_000_000;
+            let label =
+                format!("Baixando o motor compatível com este modelo ({mb} MB) — só uma vez");
+            let progress = |done: u64, total: u64| {
+                send(ChatEvent::Progress {
+                    message_id: assistant.id.clone(),
+                    label: label.clone(),
+                    current: Some(u32::try_from(done / 1_000_000).unwrap_or(u32::MAX)),
+                    total: Some(u32::try_from(total / 1_000_000).unwrap_or(u32::MAX)),
+                })
+            };
+            progress(0, package.download_size());
+            state
+                .llamacpp
+                .install_runtime_for(flavor, package, &progress, &token)
+                .await
+        }
+        _ => Ok(()),
+    };
     crate::memory::keep_only(state, &chosen.model.name).await;
-    let preload = if needs_load {
+    let preload = if let Err(e) = engine_ready {
+        Err(e)
+    } else if needs_load {
         adapter
             .load_model_with(&chosen.model.name, num_gpu, Some(num_ctx))
             .await

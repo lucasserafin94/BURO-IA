@@ -305,15 +305,16 @@ fn check_architecture(state: &AppState, arch: &str) -> CmdResult<()> {
     }
 }
 
-/// Refuses a file quantized with a fork's own format (Ternary/Bonsai and
-/// similar), before the download: the engine could not load it.
+/// Refuses, before the download, a file quantized with a fork's own format
+/// that no build BURO knows loads. PrismML's (Ternary Bonsai PTQ1_0, PQ2_0)
+/// is accepted: its build is installed with the model.
 fn check_format(meta: &serde_json::Map<String, serde_json::Value>) -> CmdResult<()> {
-    if buro_llama::gguf::known_file_type(meta) {
+    if buro_llama::gguf::flavor_for_file_type(meta).is_some() {
         Ok(())
     } else {
         Err(CommandError::invalid(
-            "Este arquivo usa um formato de compressão de uma versão modificada do llama.cpp, que \
-             o motor do BURO não roda. Escolha outro arquivo do mesmo modelo (por exemplo Q4_K_M).",
+            "Este arquivo usa um formato de compressão de uma versão modificada do llama.cpp que \
+             o BURO ainda não roda. Escolha outro arquivo do mesmo modelo (por exemplo Q4_K_M).",
         ))
     }
 }

@@ -3,6 +3,7 @@
 //! loading it. Tensor data is never read; large arrays (the tokenizer
 //! vocabulary) are skipped.
 
+use crate::release::Flavor;
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::path::Path;
 
@@ -28,11 +29,30 @@ pub enum GgufError {
 /// refuses with "model loading error".
 pub const MAX_GGML_TYPE: u32 = 63;
 
-/// `general.file_type` ids the same way (`llama_ftype`; 1024 = guessed).
-pub fn known_file_type(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
-    meta.get("general.file_type")
-        .and_then(|v| v.as_u64())
-        .is_none_or(|t| t <= u64::from(MAX_GGML_TYPE) || t == 1024)
+/// Tensor types only PrismML's fork loads (PQ2_0, PTQ1_0).
+const PRISM_TENSOR_TYPES: &[u32] = &[142, 143];
+/// Their `general.file_type` ids (`llama_ftype`: PQ2_0, its legacy id, PTQ1_0).
+const PRISM_FILE_TYPES: &[u64] = &[141, 142, 143];
+
+/// The llama.cpp build that loads tensors of these unknown types (`None`:
+/// no build BURO knows).
+pub fn flavor_for_tensor_types(unknown: &[u32]) -> Option<Flavor> {
+    if unknown.is_empty() {
+        Some(Flavor::Official)
+    } else if unknown.iter().all(|t| PRISM_TENSOR_TYPES.contains(t)) {
+        Some(Flavor::Prism)
+    } else {
+        None
+    }
+}
+
+/// The same from `general.file_type`, read before download (1024 = guessed).
+pub fn flavor_for_file_type(meta: &serde_json::Map<String, serde_json::Value>) -> Option<Flavor> {
+    match meta.get("general.file_type").and_then(|v| v.as_u64()) {
+        Some(t) if PRISM_FILE_TYPES.contains(&t) => Some(Flavor::Prism),
+        Some(t) if t > u64::from(MAX_GGML_TYPE) && t != 1024 => None,
+        _ => Some(Flavor::Official),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,6 +362,26 @@ fn read_value<R: Read + Seek>(r: &mut R, ty: u32) -> Result<Option<serde_json::V
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn prism_formats_need_the_prism_build_and_other_forks_none() {
+        let meta = |t: u64| {
+            let mut m = serde_json::Map::new();
+            m.insert("general.file_type".into(), t.into());
+            m
+        };
+        assert_eq!(flavor_for_file_type(&meta(15)), Some(Flavor::Official));
+        assert_eq!(flavor_for_file_type(&meta(1024)), Some(Flavor::Official));
+        assert_eq!(
+            flavor_for_file_type(&serde_json::Map::new()),
+            Some(Flavor::Official)
+        );
+        assert_eq!(flavor_for_file_type(&meta(143)), Some(Flavor::Prism));
+        assert_eq!(flavor_for_file_type(&meta(200)), None);
+        assert_eq!(flavor_for_tensor_types(&[]), Some(Flavor::Official));
+        assert_eq!(flavor_for_tensor_types(&[143, 142]), Some(Flavor::Prism));
+        assert_eq!(flavor_for_tensor_types(&[143, 150]), None);
+    }
 
     /// Builds a GGUF v3 header with the given key/values (no tensors).
     pub(crate) fn build(kvs: &[(&str, serde_json::Value)]) -> Vec<u8> {

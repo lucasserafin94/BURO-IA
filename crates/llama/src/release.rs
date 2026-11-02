@@ -198,6 +198,172 @@ pub fn package_by_id(id: &str) -> Option<&'static Package> {
     PACKAGES.iter().find(|p| p.id == id)
 }
 
+/// PrismML's fork of llama.cpp: the only one that loads its own group-128
+/// quantizations (PTQ1_0 ternary, PQ2_0), used by the "Bonsai" models.
+/// Same archive layout as upstream; digests from the GitHub release API.
+pub const PRISM_TAG: &str = "prism-b12128-d7b2896";
+pub const PRISM_DOWNLOAD: &str = "https://github.com/PrismML-Eng/llama.cpp/releases/download";
+
+/// Which llama.cpp build a model needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Flavor {
+    Official,
+    Prism,
+}
+
+impl Flavor {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Flavor::Official => LLAMA_CPP_TAG,
+            Flavor::Prism => PRISM_TAG,
+        }
+    }
+
+    pub fn packages(self) -> &'static [Package] {
+        match self {
+            Flavor::Official => PACKAGES,
+            Flavor::Prism => PRISM_PACKAGES,
+        }
+    }
+
+    /// The build of this flavor with the same id (`win-cuda13`, …).
+    pub fn package(self, id: &str) -> Option<&'static Package> {
+        self.packages().iter().find(|p| p.id == id)
+    }
+}
+
+const P_WIN_CPU: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-win-cpu-x64.zip",
+    size: 21_387_846,
+    sha256: "a6e41db401ce93a28f4a2ed20fb7809455302231dd37037c9f1b4505d33fe00b",
+};
+const P_WIN_VULKAN: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-win-vulkan-x64.zip",
+    size: 28_692_091,
+    sha256: "ec1479514a34272c815b3d194046d27003867aa9c95069d9cd3031b5c31e01ff",
+};
+const P_WIN_CUDA12: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-win-cuda-12.4-x64.zip",
+    size: 355_011_546,
+    sha256: "14969ae6831abfc836295e8f4b8e09e686a063b559a8c974412001d9f5ce4f7f",
+};
+const P_WIN_CUDA13: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-win-cuda-13.3-x64.zip",
+    size: 198_836_745,
+    sha256: "86c6546685ffe2f0954bac062d0bdb347694a2b5eee6f5ddeb1bbfe82d2be1b6",
+};
+const P_WIN_CUDART13: Archive = Archive {
+    name: "cudart-llama-bin-win-cuda-13.3-x64.zip",
+    size: 390_970_417,
+    sha256: "1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b854808d03e",
+};
+const P_LINUX_CPU: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-ubuntu-x64.tar.gz",
+    size: 19_765_994,
+    sha256: "67bdd24e458715fd2fbb128297c44f480b3b4bbea254adf5e571feb3e82c5f53",
+};
+const P_LINUX_VULKAN: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-ubuntu-vulkan-x64.tar.gz",
+    size: 33_757_914,
+    sha256: "a73a76f26b161e2fff3815cc3ae6f1daeee5991e1269982561aa620e8e07cca4",
+};
+const P_LINUX_CUDA12: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-linux-cuda-12.8-x64.tar.gz",
+    size: 228_535_760,
+    sha256: "d800a807295e73742d4dff7d3aa3a3438d6147882c9b609ef8bacba333bead01",
+};
+const P_LINUX_CUDA13: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-linux-cuda-13.3-x64.tar.gz",
+    size: 204_301_954,
+    sha256: "9f3a8d2de2b69936b8ec7c994579ad419cb2918785483d80091b6b2776b880bd",
+};
+const P_MAC_ARM: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-macos-arm64.tar.gz",
+    size: 13_172_028,
+    sha256: "7072bcece7b2ae5cc97db85b65f4a57d96a4f1b926555bc97cf48d6357b3e532",
+};
+const P_MAC_X64: Archive = Archive {
+    name: "llama-prism-b12128-d7b2896-bin-macos-x64.tar.gz",
+    size: 12_620_946,
+    sha256: "50aa0c304908a12a6ddea723c111bd6abb91fbd6a8ccbb573874f47fb801d14f",
+};
+
+/// Same ids as [`PACKAGES`], so the fork build matches the official one
+/// already chosen for this machine. CUDA 12.4 runtime DLLs are the same
+/// archive upstream publishes.
+pub const PRISM_PACKAGES: &[Package] = &[
+    Package {
+        id: "win-cuda13",
+        os: "windows",
+        arch: "x86_64",
+        backend: LlamaBackend::Cuda,
+        archives: &[P_WIN_CUDA13, P_WIN_CUDART13],
+    },
+    Package {
+        id: "win-cuda12",
+        os: "windows",
+        arch: "x86_64",
+        backend: LlamaBackend::Cuda,
+        archives: &[P_WIN_CUDA12, WIN_CUDART12],
+    },
+    Package {
+        id: "win-vulkan",
+        os: "windows",
+        arch: "x86_64",
+        backend: LlamaBackend::Vulkan,
+        archives: &[P_WIN_VULKAN],
+    },
+    Package {
+        id: "win-cpu",
+        os: "windows",
+        arch: "x86_64",
+        backend: LlamaBackend::Cpu,
+        archives: &[P_WIN_CPU],
+    },
+    Package {
+        id: "linux-cuda13",
+        os: "linux",
+        arch: "x86_64",
+        backend: LlamaBackend::Cuda,
+        archives: &[P_LINUX_CUDA13],
+    },
+    Package {
+        id: "linux-cuda12",
+        os: "linux",
+        arch: "x86_64",
+        backend: LlamaBackend::Cuda,
+        archives: &[P_LINUX_CUDA12],
+    },
+    Package {
+        id: "linux-vulkan",
+        os: "linux",
+        arch: "x86_64",
+        backend: LlamaBackend::Vulkan,
+        archives: &[P_LINUX_VULKAN],
+    },
+    Package {
+        id: "linux-cpu",
+        os: "linux",
+        arch: "x86_64",
+        backend: LlamaBackend::Cpu,
+        archives: &[P_LINUX_CPU],
+    },
+    Package {
+        id: "macos-metal",
+        os: "macos",
+        arch: "aarch64",
+        backend: LlamaBackend::Metal,
+        archives: &[P_MAC_ARM],
+    },
+    Package {
+        id: "macos-cpu",
+        os: "macos",
+        arch: "x86_64",
+        backend: LlamaBackend::Cpu,
+        archives: &[P_MAC_X64],
+    },
+];
+
 fn find(os: &str, arch: &str, id_suffix: &str) -> Option<&'static Package> {
     PACKAGES
         .iter()
@@ -267,6 +433,17 @@ pub fn select_package(
 mod tests {
     use super::*;
     use buro_hardware::{CpuInfo, GpuInfo, OsFamily, OsInfo};
+
+    #[test]
+    fn every_official_build_has_a_prism_counterpart() {
+        for p in PACKAGES {
+            let twin = Flavor::Prism.package(p.id).expect(p.id);
+            assert_eq!(
+                (twin.os, twin.arch, twin.backend),
+                (p.os, p.arch, p.backend)
+            );
+        }
+    }
 
     fn hw(gpus: Vec<GpuInfo>) -> HardwareProfile {
         HardwareProfile {
@@ -388,7 +565,7 @@ mod tests {
 
     #[test]
     fn archives_are_pinned() {
-        for p in PACKAGES {
+        for p in PACKAGES.iter().chain(PRISM_PACKAGES) {
             assert!(!p.archives.is_empty());
             for a in p.archives {
                 assert_eq!(a.sha256.len(), 64, "{}", a.name);

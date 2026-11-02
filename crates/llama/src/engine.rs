@@ -2,8 +2,10 @@
 //! BURO's own directory and runs one supervised `llama-server` process,
 //! bound to 127.0.0.1 with a per-process API key, for the active model.
 
-use crate::gguf::{read_info, GgufInfo};
-use crate::release::{package_by_id, Package, GITHUB_DOWNLOAD, LLAMA_CPP_TAG};
+use crate::gguf::{flavor_for_tensor_types, read_info, GgufInfo};
+use crate::release::{
+    package_by_id, Flavor, Package, GITHUB_DOWNLOAD, LLAMA_CPP_TAG, PRISM_DOWNLOAD,
+};
 use async_trait::async_trait;
 use buro_core::RuntimeKind;
 use buro_model_manager::archive::extract;
@@ -215,6 +217,7 @@ pub struct LlamaEngine {
     client: buro_model_manager::http::Client,
     hf_base: String,
     gh_base: String,
+    prism_base: String,
     server: tokio::sync::Mutex<Option<Server>>,
     /// The server being started, while `server` is locked for the load
     /// (minutes for a big model): status and memory checks must still see it.
@@ -244,6 +247,7 @@ impl LlamaEngine {
             client: buro_model_manager::http::default_client(),
             hf_base: HF_BASE.into(),
             gh_base: GITHUB_DOWNLOAD.into(),
+            prism_base: PRISM_DOWNLOAD.into(),
             server: tokio::sync::Mutex::new(None),
             loading: std::sync::Mutex::new(None),
             abort_load: std::sync::atomic::AtomicBool::new(false),
@@ -299,17 +303,40 @@ impl LlamaEngine {
     }
 
     fn runtime_dir(&self) -> PathBuf {
-        self.root.join("runtime").join(LLAMA_CPP_TAG)
+        self.runtime_dir_for(Flavor::Official)
     }
 
-    /// Path of the installed `llama-server`, if any.
+    fn runtime_dir_for(&self, flavor: Flavor) -> PathBuf {
+        self.root.join("runtime").join(flavor.tag())
+    }
+
+    /// Path of the installed official `llama-server`, if any.
     pub fn binary(&self) -> Option<PathBuf> {
-        let name = if cfg!(windows) {
-            "llama-server.exe"
-        } else {
-            "llama-server"
-        };
-        find_file(&self.runtime_dir(), name, 3)
+        self.binary_for(Flavor::Official)
+    }
+
+    pub fn binary_for(&self, flavor: Flavor) -> Option<PathBuf> {
+        find_file(&self.runtime_dir_for(flavor), server_name(), 3)
+    }
+
+    /// Build a model needs, from the tensor types in its file (`None`: a
+    /// format no build BURO knows loads).
+    pub fn flavor_for(&self, reference: &str) -> Option<Flavor> {
+        match self.gguf_info(reference) {
+            Ok(i) => flavor_for_tensor_types(&i.unknown_tensor_types),
+            Err(_) => Some(Flavor::Official),
+        }
+    }
+
+    /// The fork build a model needs and that is not installed yet: the
+    /// counterpart of the official build on this machine.
+    pub fn missing_engine(&self, reference: &str) -> Option<(Flavor, &'static Package)> {
+        let flavor = self.flavor_for(reference)?;
+        if flavor == Flavor::Official || self.binary_for(flavor).is_some() {
+            return None;
+        }
+        let id = self.installed_package()?.id;
+        Some((flavor, flavor.package(id)?))
     }
 
     pub fn runtime_installed(&self) -> bool {
@@ -392,15 +419,32 @@ impl LlamaEngine {
         on_progress: &(dyn Fn(u64, u64) + Send + Sync),
         cancel: &CancellationToken,
     ) -> RuntimeResult<()> {
-        if self.runtime_installed() {
+        self.install_runtime_for(Flavor::Official, package, on_progress, cancel)
+            .await
+    }
+
+    /// [`Self::install_runtime`] for a given build (the official one or a
+    /// fork a model needs), each in its own folder.
+    pub async fn install_runtime_for(
+        &self,
+        flavor: Flavor,
+        package: &Package,
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> RuntimeResult<()> {
+        if self.binary_for(flavor).is_some() {
             return Ok(());
         }
+        let base = match flavor {
+            Flavor::Official => &self.gh_base,
+            Flavor::Prism => &self.prism_base,
+        };
         let total = package.download_size();
         let mut done_before = 0u64;
         let mut files = Vec::new();
         for a in package.archives {
             let dest = self.root.join("downloads").join(a.name);
-            let url = format!("{}/{LLAMA_CPP_TAG}/{}", self.gh_base, a.name);
+            let url = format!("{base}/{}/{}", flavor.tag(), a.name);
             let progress = |done: u64, _t: u64| on_progress(done_before + done, total);
             download_file(
                 &self.client,
@@ -415,7 +459,7 @@ impl LlamaEngine {
             done_before += a.size;
             files.push(dest);
         }
-        let target = self.runtime_dir();
+        let target = self.runtime_dir_for(flavor);
         let staging = target.with_extension("staging");
         let staging_task = staging.clone();
         let files_task = files.clone();
@@ -443,13 +487,13 @@ impl LlamaEngine {
         for f in files {
             let _ = std::fs::remove_file(f);
         }
-        if !self.runtime_installed() {
+        if self.binary_for(flavor).is_none() {
             return Err(RuntimeError::Remote(
                 "o pacote baixado não contém o llama-server".into(),
             ));
         }
         tracing::info!(
-            tag = LLAMA_CPP_TAG,
+            tag = flavor.tag(),
             package = package.id,
             "installed llama.cpp"
         );
@@ -798,18 +842,18 @@ impl LlamaEngine {
     }
 
     async fn spawn(&self, reference: &str, settings: LaunchSettings) -> RuntimeResult<Server> {
-        let bin = self.binary().ok_or(RuntimeError::NotInstalled)?;
-        // A fork's own quantization: llama.cpp would exit at once with a
-        // generic "model loading error".
-        if let Some(t) = self
-            .gguf_info(reference)
-            .ok()
-            .and_then(|i| i.unknown_tensor_types.first().copied())
-        {
+        // A fork's own quantization runs on that fork's build; one no build
+        // loads would exit at once with a generic "model loading error".
+        let Some(flavor) = self.flavor_for(reference) else {
+            let types = self
+                .gguf_info(reference)
+                .map(|i| i.unknown_tensor_types)
+                .unwrap_or_default();
             return Err(RuntimeError::StartFailed(format!(
-                "{UNSUPPORTED_FORMAT} (tensor type {t})"
+                "{UNSUPPORTED_FORMAT} (tensor types {types:?})"
             )));
-        }
+        };
+        let bin = self.binary_for(flavor).ok_or(RuntimeError::NotInstalled)?;
         let (dir, man) = self
             .manifest(reference)
             .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
@@ -859,7 +903,7 @@ impl LlamaEngine {
                 }
             });
         }
-        tracing::info!(model = %reference, port, ?settings, device = ?device, "starting llama-server");
+        tracing::info!(model = %reference, port, ?settings, device = ?device, ?flavor, "starting llama-server");
         let api = LlamaCppAdapter::new(format!("http://127.0.0.1:{port}")).with_api_key(key);
         let mut server = Server {
             child,

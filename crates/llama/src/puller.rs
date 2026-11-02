@@ -50,6 +50,21 @@ impl Puller for LlamaPuller {
         }
         self.engine
             .install_model(reference, on_progress, &cancel)
-            .await
+            .await?;
+        // A model quantized for a fork (PrismML) also needs that build.
+        if let Some((flavor, package)) = self.engine.missing_engine(reference) {
+            let progress = |done: u64, total: u64| {
+                on_progress(PullProgress {
+                    status: "pulling runtime".into(),
+                    digest: Some(format!("runtime-{}", flavor.tag())),
+                    total: Some(total),
+                    completed: Some(done),
+                })
+            };
+            self.engine
+                .install_runtime_for(flavor, package, &progress, &cancel)
+                .await?;
+        }
+        Ok(())
     }
 }

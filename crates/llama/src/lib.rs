@@ -20,7 +20,7 @@ pub use engine::{
     UNSUPPORTED_FORMAT,
 };
 pub use puller::LlamaPuller;
-pub use release::{select_package, LlamaBackend, Package, LLAMA_CPP_TAG};
+pub use release::{select_package, Flavor, LlamaBackend, Package, LLAMA_CPP_TAG};
 
 /// The build for this machine (`std::env::consts` names match the table).
 pub fn package_for(hw: Option<&buro_hardware::HardwareProfile>) -> Option<&'static Package> {

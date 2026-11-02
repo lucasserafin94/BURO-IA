@@ -666,6 +666,21 @@ impl Store {
         Ok(())
     }
 
+    /// Model of the latest answer that ran on `runtime` without an error
+    /// (the one to have ready when the app opens).
+    pub fn last_model_for_runtime(&self, runtime: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT model FROM executions
+                 WHERE runtime = ?1 AND model IS NOT NULL AND error IS NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                params![runtime],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
     // ------------------------------------------------------------- cloud usage
 
     /// Logs what one cloud answer cost. Kept when the conversation is
@@ -1321,6 +1336,35 @@ mod tests {
         assert_eq!(e.completion_tokens, Some(2));
         assert_eq!(e.cost_usd, Some(0.0012));
         assert!(msgs[0].execution.is_none());
+        assert_eq!(
+            s.last_model_for_runtime("ollama").unwrap().as_deref(),
+            Some("qwen3:8b")
+        );
+        // A failed answer does not make its model the one to preload.
+        let m2 = s
+            .add_message(&c.id, Role::Assistant, "", MessageStatus::Error)
+            .unwrap();
+        s.record_execution(&Execution {
+            id: "e2".into(),
+            message_id: m2.id.clone(),
+            plan: serde_json::json!({}),
+            model: Some("quebrado".into()),
+            runtime: Some("ollama".into()),
+            locality: "LOCAL".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            latency_ms: None,
+            first_token_ms: None,
+            error: Some("runtime_not_running".into()),
+            created_at: Utc::now(),
+            cost_usd: None,
+        })
+        .unwrap();
+        assert_eq!(
+            s.last_model_for_runtime("ollama").unwrap().as_deref(),
+            Some("qwen3:8b")
+        );
+        assert_eq!(s.last_model_for_runtime("llamacpp").unwrap(), None);
     }
 
     #[test]

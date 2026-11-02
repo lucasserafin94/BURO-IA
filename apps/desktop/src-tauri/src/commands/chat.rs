@@ -1971,7 +1971,7 @@ pub async fn orchestrate(
     if needs_load {
         let label = load_label(chosen.model.size, num_gpu.is_some());
         stage(if loading.as_deref() == Some(chosen.model.name.as_str()) {
-            label.replace(" — só na primeira mensagem", " de volta")
+            label.replace(" — só na primeira mensagem", "")
         } else {
             label
         });

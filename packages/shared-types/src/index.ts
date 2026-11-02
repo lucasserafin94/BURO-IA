@@ -221,6 +221,8 @@ export interface AppSettings {
   uncensoredMode: boolean;
   /** Looks for a new BURO version on GitHub at launch (nothing installs without a click). */
   checkUpdates: boolean;
+  /** Loads the chat model in the background when the app opens (only when it fits without asking). */
+  preloadModel: boolean;
   imageModel: string | null;
   speechModel: string | null;
   internet: InternetAccess;

@@ -21,6 +21,7 @@ mod longtext;
 mod mcp;
 mod memory;
 mod model_controls;
+mod preload;
 mod remote;
 mod resume;
 mod secrets;
@@ -119,6 +120,7 @@ pub fn run() {
             mcp::start_enabled(app.handle());
             app.manage(updates::PendingUpdate::default());
             updates::check_at_launch(app.handle());
+            preload::at_launch(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

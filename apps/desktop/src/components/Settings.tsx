@@ -113,6 +113,22 @@ function General({ settings }: { settings: AppSettings }) {
       </div>
       <div className="field">
         <div>
+          <div className="field-label">Deixar o modelo pronto ao abrir</div>
+          <div className="field-help">
+            Ao abrir o BURO, o último modelo que você usou já começa a carregar, e a primeira mensagem não espera. Só
+            acontece quando ele cabe na placa de vídeo (ou você já escolheu como dividir com a RAM).
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={settings.preloadModel}
+          onChange={(e) => set({ preloadModel: e.target.checked })}
+          aria-label="Deixar o modelo pronto ao abrir"
+        />
+      </div>
+      <div className="field">
+        <div>
           <div className="field-label">Modo sem censura</div>
           <div className="field-help">
             Respostas diretas sobre qualquer assunto, sem sermões; imagens e vídeos seguem o pedido como foi feito; e o

@@ -263,6 +263,58 @@ pub enum Decision {
     Refused(String),
 }
 
+/// How to load `model` right after the app opens, without asking anything
+/// (`Some(gpu layers)`), or `None` to leave it to the first message, which
+/// may ask: only a split the person already chose, or a model that fits the
+/// card as it is now (experts of a MoE model in RAM included, which the chat
+/// also does without asking). Sets the same cache choices as [`decide`], so
+/// the first message reuses the loaded server.
+pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Option<u32>> {
+    if model.runtime != RuntimeKind::LlamaCpp {
+        return None;
+    }
+    let settings = state.settings().ok()?;
+    let name = &model.model.name;
+    let layers = state.llamacpp.layer_count(name).await.ok().flatten();
+    let static_budget = vram_budget(state);
+    // No GPU: nothing to gain from loading into RAM ahead of time.
+    if static_budget == 0 {
+        return None;
+    }
+    let num_ctx =
+        crate::commands::chat::effective_context(&settings, state.model_max_context(name));
+    let info = state.llamacpp.model_info(name).ok();
+    let kv = info.as_ref().and_then(|i| i.kv_bytes_per_token);
+    let loaded = state.llamacpp.loaded_models().await.unwrap_or_default();
+    let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
+        .await
+        .unwrap_or_default();
+    let budget = live_vram_budget(static_budget, &live, &loaded).unwrap_or(static_budget);
+    let experts = info
+        .as_ref()
+        .map(|i| i.expert_bytes.as_slice())
+        .unwrap_or(&[]);
+    let mtp = info.as_ref().is_some_and(|i| i.mtp_layers > 0);
+    let base = base_bytes(state, model, kv, mtp);
+    let chosen = settings.model_gpu_percent.get(name).copied();
+    let plan = plan_memory(
+        base,
+        kv,
+        num_ctx,
+        budget,
+        if chosen.is_some() { &[] } else { experts },
+    );
+    let split = match chosen {
+        Some(pct) => Some(layers.map(|l| layers_for(pct, l))),
+        None if fitting_percent(plan.vram, budget) >= 100 => Some(None),
+        None => None,
+    };
+    if split.is_some() {
+        state.llamacpp.set_tuning(name, plan.tuning);
+    }
+    split
+}
+
 /// Decides how to load `model` for a turn.
 pub async fn decide(
     state: &AppState,

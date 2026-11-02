@@ -141,6 +141,9 @@ pub struct AppSettings {
     /// Looks for a new BURO version on GitHub at launch (nothing is installed
     /// without a click). The only automatic network call; off in Privacidade.
     pub check_updates: bool,
+    /// Loads the chat model in the background when the app opens (only when
+    /// it fits without asking), so the first message does not wait.
+    pub preload_model: bool,
     /// Preferred image model install reference (`sdcpp:<model>/<variant>`).
     pub image_model: Option<String>,
     /// Preferred speech model install reference (`whisper:<model>/<variant>`).
@@ -178,6 +181,7 @@ impl Default for AppSettings {
             // on in Configurações → Geral (a saved choice is kept).
             uncensored_mode: false,
             check_updates: true,
+            preload_model: true,
             image_model: None,
             speech_model: None,
             internet: InternetAccess::Off,

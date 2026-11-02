@@ -168,9 +168,9 @@ impl Default for AppSettings {
             show_details: false,
             context_window: 8192,
             auto_install: true,
-            // The owner wants the app uncensored out of the box; the toggle
-            // in Configurações → Geral turns it back on/off.
-            uncensored_mode: true,
+            // Off for a fresh install of the public app; the person turns it
+            // on in Configurações → Geral (a saved choice is kept).
+            uncensored_mode: false,
             image_model: None,
             speech_model: None,
             internet: InternetAccess::Off,

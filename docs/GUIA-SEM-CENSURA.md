@@ -13,7 +13,7 @@ O Modo sem censura resolve a camada 2; o download do passo 2 resolve a camada 1.
 
 ## Passo 1 — Modo sem censura (sem baixar nada)
 
-**Configurações → Geral → "Modo sem censura"** (ligado por padrão).
+**Configurações → Geral → "Modo sem censura"** (desligado por padrão numa instalação nova; quem já usava mantém a escolha).
 
 Com ele ligado:
 

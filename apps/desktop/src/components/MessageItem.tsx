@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
 import { Markdown } from './Markdown';
-import { Activity } from './Activity';
+import { Activity, formatElapsed } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
 import { selectDownloadFor, useDownloads, type StreamState } from '../store/ui';
@@ -525,10 +525,20 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
       )}
       {streaming && stream?.approval && <ApprovalCard req={stream.approval} />}
       {(!streaming || answer) && <Thinking text={thinking} open={false} />}
+      {streaming && !answer && stream && stream.doneStages.length > 0 && (
+        <ul className="stages-done" aria-label="Etapas concluídas">
+          {stream.doneStages.map((st, i) => (
+            <li key={i}>
+              <Icon name="check" size={13} /> {st.label}
+              <span className="activity-time">{formatElapsed(st.ms)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
       {streaming && !answer && (
         <Activity
           label={stream?.progress?.label || (thinkingOpen || thinking ? 'Pensando' : 'Preparando a resposta')}
-          since={stream?.startedAt ?? null}
+          since={stream?.progressAt ?? stream?.startedAt ?? null}
         />
       )}
       {answer && <Markdown text={answer} />}

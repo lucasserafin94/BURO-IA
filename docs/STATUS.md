@@ -33,6 +33,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Chat com streaming, raciocínio recolhível, parar | ✅ | |
 | Conversas, busca, exportação, histórico | ✅ | |
 | Painel lateral (Ambiente, Contexto, Memória, Saídas) | ✅ | Contexto é estimado (≈3,5 caracteres/token) e mostra o medido pelo motor |
+| Etapas antes da resposta | ✅ código | "Carregando o modelo (58,1 GB) na placa de vídeo e na RAM — só na primeira mensagem" → "Lendo a conversa" → resposta; etapas concluídas ficam listadas com o tempo de cada uma; o painel Memória mostra o modelo enquanto carrega. Não testado no app real |
 | Janela de contexto explícita (`num_ctx`) | ✅ | Padrão 8k, limitada ao máximo do modelo |
 
 ## Fase 2 — Multimodal
@@ -43,10 +44,10 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | "Instalar e continuar" + PendingExecution | ✅ | Pedido fica pendente e roda sozinho após a instalação (também após reiniciar o app) |
 | Instalação automática (sem perguntar) | ✅ | Configuração "Instalar automaticamente o que faltar", **ligada por padrão** (o usuário pode desligar) |
 | Seletor de modelo no cartão de instalação | ✅ | Recomendado + alternativas compatíveis |
-| Troca de VRAM (descarrega LLM antes da imagem) | ✅ | Cenário D; o processo de imagem termina e libera a VRAM |
+| Troca de VRAM (descarrega LLM antes da imagem) | ✅ | Cenário D; o processo de imagem termina e libera a VRAM. Um modelo de chat ainda **carregando** agora conta como ocupando a placa: o carregamento é interrompido antes da imagem (antes ele passava despercebido e a imagem vazava para a memória compartilhada, ~25× mais lenta). Não testado no app real |
 | Volta rápida ao modelo de chat | ✅ | Logo após a imagem/vídeo, o modelo descarregado é recarregado em segundo plano com a mesma divisão GPU/RAM e o mesmo `num_ctx` |
 | Geração de vídeo (Wan 2.2 TI2V 5B) | ✅ | sd-cli `vid_gen`, ~3 s em 832×480, saída WebM com player no chat; instalação automática + retomada. Validado em máquina real (RTX 5090 Laptop, Vulkan, Q4_K_M): 49 quadros 832×480 em 104 s, WebM de 1,5 MB que toca no webview |
-| Prompt de imagem melhorado pelo LLM | ✅ | Com fallback para o texto original |
+| Prompt de imagem melhorado pelo LLM | ✅ | Com fallback para o texto original. Se o modelo de chat não está carregado e é grande demais para dividir a placa com a imagem, usa o pedido como está em vez de carregá-lo só para isso |
 | Imagem no chat com Baixar / Abrir / Pasta | ✅ | Guardada no AssetStore, listada em Saídas |
 | Modelos do Hugging Face e .gguf do PC (como o LM Studio) | ✅ | Descobrir → Hugging Face (e também na tela Bem-vindo, abaixo do modelo recomendado, com os sem censura curados): abre já com os 30 repositórios GGUF mais baixados, busca qualquer GGUF, lista os arquivos com quantização, tamanho e se cabe na placa (ou usa RAM / grande demais), opção de visão (mmproj). Ao instalar, o arquivo é fixado por tamanho + sha256 do próprio Hugging Face e a arquitetura é lida do cabeçalho (só os primeiros 512 KB) e conferida contra o motor; tipo desconhecido é recusado antes de baixar. "Importar .gguf do PC" copia o arquivo (o original fica onde está). Tudo vai para um catálogo pessoal (custom-models.json), marcado "não verificado", que sobrevive às atualizações do catálogo oficial. Real: busca "Qwen3-0.6B" → instalou 639 MB → respondeu "A capital do Brasil é Brasília"; repo/arquivo com ../ recusados |
 | Código e arquivos em Saídas | ✅ | Cada bloco de código da resposta (3+ linhas) vira arquivo (nome da linha anterior, ex. **app.py**, ou codigo-N.ext); arquivos criados pelo agente também; botão Baixar. O guia do app ensina todo modelo a entregar código assim. Real: contador.py e index.html |

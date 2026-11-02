@@ -87,6 +87,10 @@ export interface StreamState {
   approval: ApprovalRequest | null;
   /** Step of a long-running message (image generation). */
   progress: { label: string; current: number | null; total: number | null } | null;
+  /** Steps already finished in this message (model load, …), with how long each took. */
+  doneStages: { label: string; ms: number }[];
+  /** When the current step started. */
+  progressAt: number | null;
 }
 
 interface ChatStore {
@@ -114,6 +118,8 @@ const empty: StreamState = {
   text: '',
   error: null,
   progress: null,
+  doneStages: [],
+  progressAt: null,
   startedAt: null,
   runtime: null,
   media: null,
@@ -148,7 +154,15 @@ export const useChat = create<ChatStore>((set) => ({
       if (!cur) return s;
       // An empty label clears the step (back to the default activity).
       const progress = label ? { label, current, total } : null;
-      return { streams: { ...s.streams, [cid]: { ...cur, progress } } };
+      const now = Date.now();
+      const prev = cur.progress?.label;
+      if (prev === label) return { streams: { ...s.streams, [cid]: { ...cur, progress } } };
+      // A finished step stays listed with its duration ("Carregando o modelo · 1 min 4 s").
+      const doneStages =
+        prev && cur.progressAt !== null
+          ? [...cur.doneStages, { label: prev, ms: now - cur.progressAt }]
+          : cur.doneStages;
+      return { streams: { ...s.streams, [cid]: { ...cur, progress, doneStages, progressAt: label ? now : null } } };
     }),
   fail: (cid, error) => set((s) => ({ streams: { ...s.streams, [cid]: { ...(s.streams[cid] ?? empty), error } } })),
   end: (cid) =>

@@ -2981,3 +2981,20 @@ svg.flip {
     grid-template-columns: 1fr minmax(380px, 50vw);
   }
 }
+
+/* Finished steps above the activity line (model load, reading the chat). */
+.stages-done {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--text-faint);
+}
+.stages-done li {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}

@@ -36,18 +36,16 @@ describe('DownloadsMenu', () => {
   });
 
   it('lists active and finished downloads when opened', async () => {
-    useDownloads
-      .getState()
-      .setAll([
-        dl({}),
-        dl({
-          id: 'b',
-          modelId: 'Whisper Small',
-          status: 'failed',
-          error: 'sem espaço',
-          startedAt: '2026-11-01T09:00:00Z',
-        }),
-      ]);
+    useDownloads.getState().setAll([
+      dl({}),
+      dl({
+        id: 'b',
+        modelId: 'Whisper Small',
+        status: 'failed',
+        error: 'sem espaço',
+        startedAt: '2026-11-01T09:00:00Z',
+      }),
+    ]);
     render(<DownloadsMenu />);
     await userEvent.click(screen.getByRole('button', { name: /Downloads: 1 em andamento \(25%\)/ }));
     expect(screen.getByText('Qwen3 8B')).toBeInTheDocument();

@@ -72,6 +72,14 @@ pub enum RemoteMethod {
     /// MCP servers connected on the computer and their tools (read only:
     /// servers are added and allowed on the computer).
     ListMcpServers,
+    /// Cloud models the computer offers in the picker, with their price and
+    /// whether they can answer now. The computer is the one that calls them.
+    ListCloudModels,
+    /// Usage popover of a cloud model: BURO's limits and the provider's.
+    GetCloudUsage,
+    /// Effort and fast mode under the message box, per conversation.
+    GetModelControls,
+    SetModelControls,
     // settings
     GetSettings,
     UpdateSettings,
@@ -146,7 +154,8 @@ impl RemoteMethod {
         Some(match self {
             GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
             | TranscribeUpload | GetSpeechStatus | GetTtsStatus | SpeakMessage
-            | GetContextUsage | ListOutputs | ListMcpServers => return None,
+            | GetContextUsage | ListOutputs | ListMcpServers | ListCloudModels | GetCloudUsage
+            | GetModelControls | SetModelControls => return None,
             GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry | SearchKeyStatus
             | SetSearchKey => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
@@ -199,5 +208,10 @@ mod tests {
             r#""listMcpServers""#
         );
         assert_eq!(RemoteMethod::ListMcpServers.scope(), None);
+        assert_eq!(
+            serde_json::to_string(&RemoteMethod::ListCloudModels).unwrap(),
+            r#""listCloudModels""#
+        );
+        assert_eq!(RemoteMethod::ListCloudModels.scope(), None);
     }
 }

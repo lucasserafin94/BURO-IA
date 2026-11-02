@@ -350,6 +350,7 @@ async fn craft_prompt(
         think: Some(false),
         images: Vec::new(),
         num_gpu,
+        effort: None,
     };
     let run = |r: ChatRequest| {
         let adapter = adapter.clone();
@@ -744,6 +745,7 @@ pub async fn run_image_generation(
         first_token_ms: None,
         error: error.clone(),
         created_at: chrono::Utc::now(),
+        cost_usd: None,
     })?;
     let final_message = store.get_message(conversation_id, &assistant.id)?;
     drop(store);

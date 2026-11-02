@@ -74,6 +74,44 @@ pub enum Theme {
     Dark,
 }
 
+/// Cloud models with the user's own key (OpenRouter, Ollama Cloud, any
+/// compatible provider). Off by default; the keys live in the OS
+/// credential store, never here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CloudSettings {
+    /// Master switch. Turning it on means the person read that the
+    /// conversation leaves the computer for the chosen provider.
+    pub enabled: bool,
+    /// "Automático" may answer with a cloud model when no local model can
+    /// (missing, or lacking the needed capability).
+    pub use_in_auto: bool,
+    /// Spending limit per day, all conversations, in US cents.
+    pub daily_limit_cents: u32,
+    /// Spending limit per conversation, in US cents.
+    pub conversation_limit_cents: u32,
+    /// Address of "Outro provedor compatível" (OpenAI-compatible API root).
+    pub custom_url: Option<String>,
+    /// Cloud models shown in the model picker besides BURO's curated ones.
+    pub pinned: Vec<String>,
+}
+
+/// Largest spending limit accepted (US$ 1.000).
+pub const MAX_LIMIT_CENTS: u32 = 100_000;
+
+impl Default for CloudSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_in_auto: false,
+            daily_limit_cents: 100,
+            conversation_limit_cents: 50,
+            custom_url: None,
+            pinned: Vec::new(),
+        }
+    }
+}
+
 /// User preferences. Persisted as one JSON document in the settings table.
 /// Never put secrets here (they go to the OS credential store).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +152,8 @@ pub struct AppSettings {
     pub tts_voice: Option<String>,
     /// Share (5–100%) of each model kept on the GPU; the rest runs from RAM.
     pub model_gpu_percent: std::collections::BTreeMap<String, u8>,
+    /// Cloud models (off by default).
+    pub cloud: CloudSettings,
 }
 
 pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 2048..=131_072;
@@ -140,6 +180,7 @@ impl Default for AppSettings {
             speak_mode: None,
             tts_voice: None,
             model_gpu_percent: std::collections::BTreeMap::new(),
+            cloud: CloudSettings::default(),
         }
     }
 }
@@ -159,6 +200,29 @@ impl AppSettings {
                     "O SearXNG precisa usar HTTPS ou rodar neste computador (localhost).".into(),
                 );
             }
+        }
+        let c = &self.cloud;
+        if c.daily_limit_cents > MAX_LIMIT_CENTS || c.conversation_limit_cents > MAX_LIMIT_CENTS {
+            return Err("O limite de gasto vai até US$ 1.000.".into());
+        }
+        if let Some(u) = c.custom_url.as_deref().filter(|u| !u.trim().is_empty()) {
+            let l = u.trim().to_ascii_lowercase();
+            if u.len() > 300
+                || !(l.starts_with("https://")
+                    || l.starts_with("http://localhost")
+                    || l.starts_with("http://127.0.0.1"))
+            {
+                return Err(
+                    "O endereço do provedor precisa usar HTTPS (ou rodar neste computador).".into(),
+                );
+            }
+        }
+        if c.pinned.len() > 200
+            || c.pinned
+                .iter()
+                .any(|r| r.len() > 200 || !buro_runtime::is_cloud_ref(r))
+        {
+            return Err("Lista de modelos de nuvem inválida.".into());
         }
         // Model references name folders under BURO's data: never a path.
         for m in [&self.chat_model, &self.speech_model, &self.image_model]
@@ -225,6 +289,25 @@ mod tests {
             ..Default::default()
         };
         assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn cloud_is_off_by_default_and_validated() {
+        let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!s.cloud.enabled && !s.cloud.use_in_auto);
+        assert_eq!(s.cloud.daily_limit_cents, 100);
+        let mut s = AppSettings::default();
+        s.cloud.custom_url = Some("http://example.com/v1".into());
+        assert!(s.validate().is_err(), "plain http to another host");
+        s.cloud.custom_url = Some("https://api.example.com/v1".into());
+        assert!(s.validate().is_ok());
+        s.cloud.pinned = vec!["../x".into()];
+        assert!(s.validate().is_err());
+        s.cloud.pinned = vec!["cloud:openrouter/z-ai/glm-5.3".into()];
+        s.chat_model = Some("cloud:openrouter/z-ai/glm-5.3".into());
+        assert!(s.validate().is_ok());
+        s.cloud.daily_limit_cents = MAX_LIMIT_CENTS + 1;
+        assert!(s.validate().is_err());
     }
 
     #[test]

@@ -110,7 +110,7 @@ const STOP_MARKERS: [&str; 6] = [
     "<|im_start|>",
 ];
 
-fn connect_error(e: reqwest::Error) -> RuntimeError {
+pub(crate) fn connect_error(e: reqwest::Error) -> RuntimeError {
     if e.is_connect() {
         RuntimeError::NotRunning
     } else {
@@ -119,7 +119,7 @@ fn connect_error(e: reqwest::Error) -> RuntimeError {
 }
 
 /// `{"error": {"message": …}}` (OpenAI style) or `{"error": "…"}`.
-fn error_message(text: &str) -> Option<String> {
+pub(crate) fn error_message(text: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let e = v.get("error")?;
     e.get("message")
@@ -142,7 +142,7 @@ pub fn image_mime(b64: &str) -> &'static str {
 }
 
 /// OpenAI content: plain text, or text plus `image_url` parts.
-fn content_with_images(text: &str, images: &[String]) -> serde_json::Value {
+pub(crate) fn content_with_images(text: &str, images: &[String]) -> serde_json::Value {
     if images.is_empty() {
         return json!(text);
     }
@@ -200,49 +200,56 @@ struct ModelEntry {
 }
 
 #[derive(Deserialize)]
-struct SseChunk {
+pub(crate) struct SseChunk {
     #[serde(default)]
-    choices: Vec<SseChoice>,
-    usage: Option<Usage>,
+    pub(crate) choices: Vec<SseChoice>,
+    pub(crate) usage: Option<Usage>,
 }
 
 #[derive(Deserialize)]
-struct SseChoice {
-    delta: Option<SseDelta>,
-    finish_reason: Option<String>,
+pub(crate) struct SseChoice {
+    pub(crate) delta: Option<SseDelta>,
+    pub(crate) finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct SseDelta {
-    content: Option<String>,
-    reasoning_content: Option<String>,
+pub(crate) struct SseDelta {
+    pub(crate) content: Option<String>,
+    /// llama.cpp, DeepSeek and most OpenAI-compatible servers.
+    pub(crate) reasoning_content: Option<String>,
+    /// OpenRouter and Ollama.
+    pub(crate) reasoning: Option<String>,
     #[serde(default)]
-    tool_calls: Vec<SseToolCall>,
+    pub(crate) tool_calls: Vec<SseToolCall>,
 }
 
 #[derive(Deserialize)]
-struct SseToolCall {
+pub(crate) struct SseToolCall {
     #[serde(default)]
-    index: usize,
-    function: Option<SseFunction>,
+    pub(crate) index: usize,
+    pub(crate) function: Option<SseFunction>,
+    /// Provider extras to echo back (Gemini's thought signature).
+    pub(crate) extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
-struct SseFunction {
-    name: Option<String>,
-    arguments: Option<String>,
+pub(crate) struct SseFunction {
+    pub(crate) name: Option<String>,
+    pub(crate) arguments: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Usage {
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
+pub(crate) struct Usage {
+    pub(crate) prompt_tokens: Option<u64>,
+    pub(crate) completion_tokens: Option<u64>,
+    /// Exact charge in US dollars (OpenRouter, with `usage.include`).
+    pub(crate) cost: Option<f64>,
 }
 
 /// Reads `data:` lines of an OpenAI SSE stream and hands each parsed chunk
 /// to `on_chunk`. Returns `Ok(true)` at `[DONE]` / end of stream and
 /// `Ok(false)` when cancelled.
-async fn read_sse(
+pub(crate) async fn read_sse(
     resp: reqwest::Response,
     cancel: &CancellationToken,
     mut on_chunk: impl FnMut(SseChunk),
@@ -260,6 +267,10 @@ async fn read_sse(
             None => (decoder.finish().into_iter().collect(), true),
         };
         for line in lines {
+            // `on_chunk` may cancel (spending limit) mid-buffer.
+            if cancel.is_cancelled() {
+                return Ok(false);
+            }
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
@@ -350,8 +361,22 @@ impl LlamaCppAdapter {
         if let Some(t) = request.temperature {
             body["temperature"] = json!(t);
         }
-        if let Some(think) = request.think {
-            body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+        // Template switches: `enable_thinking` (Qwen3 style) or
+        // `reasoning_effort` (gpt-oss).
+        let mut kwargs = serde_json::Map::new();
+        let think = match request.effort {
+            Some(crate::Effort::Off) => Some(false),
+            Some(crate::Effort::On) => Some(true),
+            _ => request.think,
+        };
+        if let Some(think) = think {
+            kwargs.insert("enable_thinking".into(), json!(think));
+        }
+        if let Some(level) = request.effort.and_then(crate::Effort::level_name) {
+            kwargs.insert("reasoning_effort".into(), json!(level));
+        }
+        if !kwargs.is_empty() {
+            body["chat_template_kwargs"] = serde_json::Value::Object(kwargs);
         }
         let mut out = ChatOutcome::default();
         let resp = tokio::select! {
@@ -370,7 +395,11 @@ impl LlamaCppAdapter {
             }
             for c in chunk.choices {
                 if let Some(d) = c.delta {
-                    if let Some(r) = d.reasoning_content.filter(|r| !r.is_empty()) {
+                    if let Some(r) = d
+                        .reasoning_content
+                        .or(d.reasoning)
+                        .filter(|r| !r.is_empty())
+                    {
                         if !in_thinking {
                             emit("<think>", &mut out);
                             in_thinking = true;

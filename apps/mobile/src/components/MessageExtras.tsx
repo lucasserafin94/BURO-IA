@@ -424,7 +424,12 @@ export function Details({ details }: { details: unknown }) {
     e.model,
     e.runtime,
     engine,
-    e.locality === 'CLOUD' ? 'nuvem' : 'local',
+    e.locality === 'CLOUD' ? '☁ nuvem' : 'local',
+    e.locality === 'CLOUD'
+      ? e.costUsd != null
+        ? `≈ US$ ${e.costUsd.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: e.costUsd < 0.01 ? 4 : 2 })}`
+        : 'plano do provedor'
+      : null,
     e.promptTokens != null ? `${e.promptTokens}→${e.completionTokens ?? '?'} tokens` : null,
     tokPerSec ? `${tokPerSec.toFixed(1)} tok/s` : null,
     e.error ? `erro: ${e.error}` : null,

@@ -19,7 +19,7 @@ export type Capability =
   | 'COMPUTER_USE'
   | 'WEB_SEARCH';
 
-export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp' | 'whisperCpp' | 'piper';
+export type RuntimeKind = 'ollama' | 'llamaCpp' | 'sdCpp' | 'whisperCpp' | 'piper' | 'cloud';
 
 // ---------------------------------------------------------------- hardware
 
@@ -230,6 +230,167 @@ export interface AppSettings {
   /** Preferred natural voice install reference (`piper:<model>/<variant>`). */
   ttsVoice: string | null;
   modelGpuPercent: Record<string, number>;
+  /** Cloud models with the user's own key (off by default). */
+  cloud: CloudSettings;
+}
+
+export interface CloudSettings {
+  enabled: boolean;
+  /** "Automático" may answer with a cloud model when no local model can. */
+  useInAuto: boolean;
+  dailyLimitCents: number;
+  conversationLimitCents: number;
+  /** API root of "Outro provedor compatível". */
+  customUrl: string | null;
+  /** Cloud model references shown in the picker besides the curated ones. */
+  pinned: string[];
+}
+
+// ---------------------------------------------------------------- cloud
+
+export type CloudProvider = 'openrouter' | 'anthropic' | 'openai' | 'google' | 'ollama' | 'custom';
+export type ModelRole =
+  | 'coordinator'
+  | 'reasoning'
+  | 'coding'
+  | 'agent'
+  | 'vision'
+  | 'longContext'
+  | 'writing'
+  | 'multilingual'
+  | 'fast'
+  | 'cheap';
+export type Tier = 'low' | 'medium' | 'high';
+
+export interface Pricing {
+  /** US dollars per million tokens. */
+  inputPerMillion: number;
+  outputPerMillion: number;
+}
+
+export interface CuratedNotes {
+  family: string;
+  name: string;
+  maker: string;
+  summary: string;
+  strengths: string[];
+  bestFor: string[];
+  cautions: string[];
+  roles: ModelRole[];
+  speed: Tier;
+  quality: Tier;
+}
+
+/** A cloud model's card ("ficha"): from the provider's API plus BURO's notes. */
+export interface CloudModelCard {
+  /** `cloud:<provider>/<id>`. */
+  reference: string;
+  provider: CloudProvider;
+  id: string;
+  name: string;
+  description: string | null;
+  contextLength: number | null;
+  maxOutputTokens: number | null;
+  /** null: paid by plan (Ollama Cloud) or not reported. */
+  pricing: Pricing | null;
+  input: { text: boolean; image: boolean; audio: boolean; video: boolean; file: boolean };
+  tools: boolean;
+  reasoning: boolean;
+  parametersB: number | null;
+  activeParametersB: number | null;
+  openWeights: boolean | null;
+  curated: CuratedNotes | null;
+  /** Reasoning effort the provider lets BURO choose. */
+  effort: EffortControl | null;
+  /** The provider has a paid fast mode for it (Claude Opus). */
+  fastMode: boolean;
+}
+
+// ------------------------------------------------- controls under the message box
+
+/** `off`/`on`: thinking switch; the rest: named effort levels. */
+export type Effort = 'off' | 'on' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface EffortControl {
+  /** Lowest first; `off` first when thinking can be turned off. */
+  levels: Effort[];
+  default: Effort | null;
+}
+
+export interface ModelControlSpec {
+  effort: EffortControl | null;
+  /** The provider can route to its fastest servers (OpenRouter). */
+  fast: boolean;
+}
+
+export interface ModelControlsEntry {
+  /** The model these controls apply to (the one "Automático" would use). */
+  model: string;
+  displayName: string;
+  cloud: boolean;
+  spec: ModelControlSpec;
+  effort: Effort | null;
+  fast: boolean;
+}
+
+/** One entry per model of the conversation (one today; a team in F13). */
+export interface ModelControlsView {
+  models: ModelControlsEntry[];
+}
+
+export type UsageUnit = 'usd' | 'percent' | 'requests';
+
+export interface UsageBar {
+  label: string;
+  used: number;
+  /** null: just a number, no limit. */
+  limit: number | null;
+  unit: UsageUnit;
+  resetsAt: string | null;
+}
+
+export interface CloudUsageView {
+  provider: CloudProvider;
+  providerLabel: string;
+  /** Spending counted by BURO against its own limits. */
+  buro: UsageBar[];
+  /** What the provider reports (empty when it reports nothing). */
+  providerBars: UsageBar[];
+  notes: string[];
+}
+
+export interface CloudModelView extends CloudModelCard {
+  displayName: string;
+  capabilities: Capability[];
+  pinned: boolean;
+  priceLabel: string;
+}
+
+export interface CloudModelsView {
+  available: boolean;
+  reason: string | null;
+  models: CloudModelView[];
+}
+
+export interface CloudProviderStatus {
+  id: CloudProvider;
+  label: string;
+  hasKey: boolean;
+  requiresKey: boolean;
+  baseUrl: string | null;
+  keysUrl: string | null;
+  modelCount: number;
+  fetchedAt: string | null;
+}
+
+export interface CloudStatus {
+  available: boolean;
+  reason: string | null;
+  providers: CloudProviderStatus[];
+  spentTodayUsd: number;
+  spentConversationUsd: number;
+  dailyLimitUsd: number;
+  conversationLimitUsd: number;
 }
 
 export type MemoryMode = 'ask' | 'allowRam' | 'gpuOnly';
@@ -310,6 +471,8 @@ export interface Execution {
   firstTokenMs: number | null;
   error: string | null;
   createdAt: string;
+  /** US dollars (cloud models only). */
+  costUsd: number | null;
 }
 
 export interface Message {

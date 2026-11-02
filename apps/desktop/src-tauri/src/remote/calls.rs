@@ -226,6 +226,28 @@ pub async fn call(
             )
             .await,
         ),
+        M::ListCloudModels => to_value(crate::cloud::list_cloud_models(s(), Some(false))),
+        M::GetCloudUsage => to_value(
+            crate::cloud::cloud_usage(s(), arg(args, "conversationId")?, arg(args, "model")?).await,
+        ),
+        M::GetModelControls => to_value(
+            crate::model_controls::get_model_controls(
+                s(),
+                arg(args, "conversationId")?,
+                arg(args, "model")?,
+            )
+            .await,
+        ),
+        M::SetModelControls => to_value(
+            crate::model_controls::set_model_controls(
+                s(),
+                arg(args, "conversationId")?,
+                arg(args, "model")?,
+                arg(args, "effort")?,
+                arg(args, "fast")?,
+            )
+            .await,
+        ),
         M::ListOutputs => to_value(crate::commands::outputs::list_outputs(
             s(),
             arg(args, "conversationId")?,
@@ -410,6 +432,9 @@ pub async fn call(
             | M::TranscribeUpload
             | M::GetSettings
             | M::GetContextUsage
+            | M::ListCloudModels
+            | M::GetCloudUsage
+            | M::GetModelControls
             | M::ListOutputs
             | M::GetMemoryStatus
             | M::ExportConversation

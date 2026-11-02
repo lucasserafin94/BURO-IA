@@ -1,9 +1,24 @@
 import { create } from 'zustand';
-import type { DownloadState, StagedAttachment, AgentEvent, AgentStep, ApprovalRequest } from '@buro/shared-types';
+import type {
+  DownloadState,
+  Effort,
+  StagedAttachment,
+  AgentEvent,
+  AgentStep,
+  ApprovalRequest,
+} from '@buro/shared-types';
+
+/** Effort / fast mode picked before the conversation exists (saved on the first message). */
+export interface ControlsDraft {
+  model: string;
+  effort: Effort | null;
+  fast: boolean;
+}
 
 export type SettingsSection =
   | 'general'
   | 'models'
+  | 'cloud'
   | 'memory'
   | 'skills'
   | 'tools'
@@ -44,6 +59,8 @@ interface UiState {
   browserOpen: boolean;
   setBrowserOpen: (open: boolean) => void;
   setModelOverride: (model: string | null) => void;
+  controlsDraft: ControlsDraft | null;
+  setControlsDraft: (d: ControlsDraft | null) => void;
   togglePanel: () => void;
   toggleSidebar: () => void;
   settingsOpen: boolean;
@@ -61,6 +78,8 @@ export const useUi = create<UiState>((set) => ({
   browserOpen: false,
   setBrowserOpen: (open) => set({ browserOpen: open }),
   setModelOverride: (model) => set({ modelOverride: model }),
+  controlsDraft: null,
+  setControlsDraft: (d) => set({ controlsDraft: d }),
   togglePanel: () =>
     set((s) => {
       writeOpenPref(PANEL_KEY, !s.panelOpen);
@@ -73,7 +92,7 @@ export const useUi = create<UiState>((set) => ({
     }),
   settingsOpen: false,
   settingsSection: 'general',
-  setActiveConversation: (id) => set({ activeConversationId: id, modelOverride: null }),
+  setActiveConversation: (id) => set({ activeConversationId: id, modelOverride: null, controlsDraft: null }),
   openSettings: (section) => set((s) => ({ settingsOpen: true, settingsSection: section ?? s.settingsSection })),
   closeSettings: () => set({ settingsOpen: false }),
 }));

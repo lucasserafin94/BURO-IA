@@ -7,6 +7,7 @@ mod apps;
 mod arbiter;
 mod attachments;
 mod browser_panel;
+mod cloud;
 mod code_outputs;
 mod commands;
 mod compaction;
@@ -18,6 +19,7 @@ mod image;
 mod longtext;
 mod mcp;
 mod memory;
+mod model_controls;
 mod remote;
 mod resume;
 mod secrets;
@@ -154,6 +156,13 @@ pub fn run() {
             attachments::attach_pasted_text,
             web::search_key_status,
             web::set_search_key,
+            cloud::cloud_status,
+            cloud::set_cloud_key,
+            cloud::refresh_cloud_models,
+            cloud::list_cloud_models,
+            cloud::cloud_usage,
+            model_controls::get_model_controls,
+            model_controls::set_model_controls,
             custom_models::hf_search,
             custom_models::hf_repo_files,
             custom_models::add_hf_model,

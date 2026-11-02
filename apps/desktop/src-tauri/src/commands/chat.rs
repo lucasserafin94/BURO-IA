@@ -562,15 +562,22 @@ pub fn select_model(
             return Some(found);
         }
     }
+    // "Automático" uses a cloud model only when the person allowed it, and
+    // then only when no local model has what the request needs.
     text_models
         .into_iter()
+        .filter(|m| m.runtime != RuntimeKind::Cloud || settings.cloud.use_in_auto)
         .max_by(|a, b| {
             let score = |m: &RuntimeModel| {
                 let caps = caps_of(&m.model.name);
-                let mut s = fit_score
-                    .get(&normalize_ollama_ref(&m.model.name))
-                    .copied()
-                    .unwrap_or(40.0);
+                let mut s = if m.runtime == RuntimeKind::Cloud {
+                    1.0
+                } else {
+                    fit_score
+                        .get(&normalize_ollama_ref(&m.model.name))
+                        .copied()
+                        .unwrap_or(40.0)
+                };
                 if primary != Capability::Chat && caps.contains(&primary) {
                     s += 60.0;
                 }
@@ -679,7 +686,12 @@ pub async fn get_context_usage(
     model: Option<String>,
 ) -> CmdResult<ContextUsage> {
     let settings = state.settings()?;
-    let installed = state.installed_models().await;
+    let mut installed = state.installed_models().await;
+    installed.extend(crate::cloud::chat_candidates(
+        &state,
+        &settings,
+        model.as_deref(),
+    ));
     let chosen = resolve_model(
         &state,
         Capability::Chat,
@@ -908,6 +920,11 @@ fn friendly_error(e: &RuntimeError) -> (String, String) {
             "out_of_memory",
             "O modelo não coube na memória disponível. Feche outros programas ou escolha um modelo menor.".to_string(),
         ),
+        RuntimeError::MissingKey => ("cloud_key", "Falta a chave do provedor de nuvem. Adicione em Configurações → Nuvem.".to_string()),
+        RuntimeError::KeyRejected => ("cloud_key", "O provedor de nuvem recusou a chave. Confira em Configurações → Nuvem.".to_string()),
+        RuntimeError::NoCredit(m) => ("cloud_credit", format!("Sua conta no provedor de nuvem está sem crédito ({m}). Adicione crédito no site do provedor ou escolha um modelo local.")),
+        RuntimeError::RateLimited(_) => ("cloud_busy", "O provedor de nuvem está limitando pedidos agora. Tente de novo em instantes ou escolha outro modelo.".to_string()),
+        RuntimeError::SpendLimit => ("spend_limit", "O limite de gasto com modelos de nuvem foi atingido. Aumente em Configurações → Nuvem ou escolha um modelo local.".to_string()),
         other => ("runtime", format!("O modelo falhou ao responder: {other}")),
     };
     (code.to_string(), msg)
@@ -1010,7 +1027,15 @@ pub async fn orchestrate(
 
     // 2. Route.
     let settings = state.settings()?;
-    let installed = state.installed_models().await;
+    let mut installed = state.installed_models().await;
+    // Cloud models join only when on, with the internet on and a key, and
+    // only the one the person chose (or the curated ones, when
+    // "Automático" may use the cloud).
+    installed.extend(crate::cloud::chat_candidates(
+        state,
+        &settings,
+        model.as_deref(),
+    ));
     let mut available = state.available_capabilities(&installed);
     let internet_on = settings.internet != crate::settings::InternetAccess::Off;
     if internet_on && !guest {
@@ -1339,6 +1364,21 @@ pub async fn orchestrate(
         return res;
     }
 
+    // The person chose a cloud model that cannot answer now (cloud off,
+    // internet off, no key): say why instead of silently using another.
+    if let Some(r) = crate::cloud::wanted(&settings, model.as_deref()) {
+        if !installed.iter().any(|m| m.model.name == r) {
+            let m = state.store()?.add_message(
+                &conversation_id,
+                Role::Notice,
+                &crate::cloud::model_unavailable_reason(state, &settings, &r),
+                MessageStatus::Complete,
+            )?;
+            send(ChatEvent::Notice { message: m });
+            return Ok(());
+        }
+    }
+
     // Tasks on the computer or in the browser go to the agent, which needs
     // a model that supports function calling.
     if matches!(exec_plan.intent, Intent::ComputerTask | Intent::BrowserTask) {
@@ -1441,6 +1481,7 @@ pub async fn orchestrate(
                     first_token_ms: None,
                     error: Some("capability_unavailable".into()),
                     created_at: chrono::Utc::now(),
+                    cost_usd: None,
                 })?;
                 store
                     .list_messages(&conversation_id)?
@@ -1472,7 +1513,29 @@ pub async fn orchestrate(
         &installed,
     )
     .ok_or_else(|| CommandError::new("no_model", "Nenhum modelo de conversa disponível."))?;
-    let adapter = state.adapter(chosen.runtime)?;
+    // A cloud model gets its own adapter, with the key and the dollars it
+    // may still spend in this conversation today.
+    let cloud = if chosen.runtime == RuntimeKind::Cloud {
+        match crate::cloud::adapter_for(state, &settings, &chosen.model.name, &conversation_id) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                let m = state.store()?.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    &e.message,
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let adapter: std::sync::Arc<dyn buro_runtime::RuntimeAdapter> = match &cloud {
+        Some(c) => c.clone(),
+        None => state.adapter(chosen.runtime)?,
+    };
 
     // Memory connector: does the model fit in VRAM? Ask before using RAM.
     let Some(num_gpu) = memory_gate(state, &chosen, &conversation_id, &user_message, send).await?
@@ -1561,7 +1624,12 @@ pub async fn orchestrate(
         system.push_str("\n\n");
         system.push_str(note);
     }
-    if let Some(name) = state.registry.read().ok().and_then(|r| {
+    if cloud.is_some() {
+        system.push_str(&crate::cloud::runs_on(
+            state.cloud.card(&chosen.model.name).as_ref(),
+            &chosen.model.name,
+        ));
+    } else if let Some(name) = state.registry.read().ok().and_then(|r| {
         r.match_install_ref(&chosen.model.name)
             .map(|(m, _)| m.name.clone())
     }) {
@@ -1819,6 +1887,11 @@ pub async fn orchestrate(
         think: None,
         images,
         num_gpu,
+        // Effort chosen under the message box (cloud adapters already
+        // carry it; for local models it goes to the chat template).
+        effort: crate::model_controls::choice_for(state, &conversation_id, &chosen.model.name)
+            .await
+            .and_then(|c| c.effort),
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses
@@ -1912,7 +1985,9 @@ pub async fn orchestrate(
         }
         _ => Ok(()),
     };
-    crate::memory::keep_only(state, &chosen.model.name).await;
+    if cloud.is_none() {
+        crate::memory::keep_only(state, &chosen.model.name).await;
+    }
     let preload = if let Err(e) = engine_ready {
         Err(e)
     } else if needs_load {
@@ -1967,7 +2042,34 @@ pub async fn orchestrate(
     if looped {
         tracing::warn!(model = %chosen.model.name, "answer was repeating itself; stopped");
     }
+    let meter = cloud.as_ref().map(|c| c.meter());
+    if let Some(m) = &meter {
+        crate::cloud::record_usage(
+            state,
+            &conversation_id,
+            &assistant.id,
+            &chosen.model.name,
+            m,
+        );
+    }
+    let spend_limited = matches!(&result, Ok(o) if o.done_reason.as_deref() == Some("spend_limit"));
     let (content, status, error, prompt_tokens, completion_tokens) = match &result {
+        Ok(out) if spend_limited => (
+            format!(
+                "{}
+
+_({})_",
+                out.content.trim_end(),
+                crate::cloud::limit_message(
+                    &settings,
+                    crate::cloud::spend(state, Some(&conversation_id)).unwrap_or_default()
+                )
+            ),
+            MessageStatus::Complete,
+            None,
+            out.prompt_tokens.map(|v| v as i64),
+            out.completion_tokens.map(|v| v as i64),
+        ),
         Ok(out) if looped => (
             format!("{}{LOOP_NOTICE}", out.content.trim_end()),
             MessageStatus::Complete,
@@ -2056,13 +2158,14 @@ pub async fn orchestrate(
             plan: plan_json,
             model: Some(chosen.model.name.clone()),
             runtime: Some(chosen.runtime.to_string()),
-            locality: "LOCAL".into(),
-            prompt_tokens,
-            completion_tokens,
+            locality: if cloud.is_some() { "CLOUD" } else { "LOCAL" }.into(),
+            prompt_tokens: prompt_tokens.or(meter.map(|m| m.prompt_tokens as i64)),
+            completion_tokens: completion_tokens.or(meter.map(|m| m.completion_tokens as i64)),
             latency_ms: Some(latency_ms),
             first_token_ms,
             error: error.clone(),
             created_at: chrono::Utc::now(),
+            cost_usd: meter.filter(|m| m.cost_known).map(|m| m.cost_usd),
         })?;
         store
             .list_messages(&conversation_id)?
@@ -2184,7 +2287,23 @@ pub async fn orchestrate(
         }
         Err(e) => {
             tracing::error!(error = %e, model = %chosen.model.name, "generation failed");
-            let (code, msg) = if !content.is_empty()
+            let (code, msg) = if matches!(e, RuntimeError::SpendLimit) {
+                (
+                    "spend_limit".to_string(),
+                    crate::cloud::limit_message(
+                        &settings,
+                        crate::cloud::spend(state, Some(&conversation_id)).unwrap_or_default(),
+                    ),
+                )
+            } else if cloud.is_some() && matches!(e, RuntimeError::Network(_)) {
+                (
+                    "network".to_string(),
+                    "Não consegui falar com o provedor de nuvem (o que veio até aqui ficou salvo).                      Confira a internet e peça de novo."
+                        .to_string(),
+                )
+            } else if cloud.is_some() {
+                friendly_error(&e)
+            } else if !content.is_empty()
                 && matches!(e, RuntimeError::NotRunning | RuntimeError::Network(_))
             {
                 (
@@ -2677,6 +2796,35 @@ mod tests {
         assert_eq!(chat.model.name, "general:8b");
         let code = select_model(&installed, Capability::Coding, &s, None, &caps, &scores).unwrap();
         assert_eq!(code.model.name, "coder:7b");
+    }
+
+    #[test]
+    fn automatic_never_picks_the_cloud_unless_allowed() {
+        let kimi = "cloud:openrouter/moonshotai/kimi-k2.6";
+        let mut cloud = rm(kimi);
+        cloud.runtime = RuntimeKind::Cloud;
+        let caps = |n: &str| match n {
+            n if n == kimi => vec![Capability::Chat, Capability::Coding, Capability::Vision],
+            _ => vec![Capability::Chat],
+        };
+        let installed = vec![rm("general:8b"), cloud.clone()];
+        let scores = HashMap::new();
+        let mut s = AppSettings::default();
+        // Not allowed: even a request only the cloud model could do stays local.
+        let m = select_model(&installed, Capability::Coding, &s, None, &caps, &scores).unwrap();
+        assert_eq!(m.model.name, "general:8b");
+        assert!(
+            select_model(&[cloud.clone()], Capability::Chat, &s, None, &caps, &scores).is_none()
+        );
+        // Chosen by the person: used.
+        let m = select_model(&installed, Capability::Chat, &s, Some(kimi), &caps, &scores).unwrap();
+        assert_eq!(m.model.name, kimi);
+        // Allowed: plain chat stays local; what local cannot do goes to the cloud.
+        s.cloud.use_in_auto = true;
+        let m = select_model(&installed, Capability::Chat, &s, None, &caps, &scores).unwrap();
+        assert_eq!(m.model.name, "general:8b");
+        let m = select_model(&installed, Capability::Coding, &s, None, &caps, &scores).unwrap();
+        assert_eq!(m.model.name, kimi);
     }
 
     #[test]

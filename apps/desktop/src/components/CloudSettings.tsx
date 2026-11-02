@@ -1,0 +1,384 @@
+// Configurações → Nuvem: cloud models with the user's own key (OpenRouter,
+// Ollama Cloud, any compatible provider). Off by default; turning it on
+// first says plainly that the conversation leaves the computer.
+
+import { useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { AppSettings, CloudModelView, CloudProvider, CloudProviderStatus } from '@buro/shared-types';
+import { api, errorMessage } from '../lib/ipc';
+import { qk } from '../lib/chat';
+import { contextLabel, formatUsd, sizeLabel } from '../lib/cloud';
+
+const CLOUD_STATUS = ['cloud-status'] as const;
+
+const PROVIDER_SHORT: Record<CloudProvider, string> = {
+  openrouter: 'OpenRouter',
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  google: 'Google',
+  ollama: 'Ollama Cloud',
+  custom: 'Compatível',
+};
+
+// Only API keys: signing in with a Claude, ChatGPT or Gemini subscription
+// is not offered (their terms forbid it in third-party apps).
+const PROVIDER_HELP: Record<CloudProvider, string> = {
+  openrouter: 'Uma chave dá acesso a centenas de modelos, pagos por token.',
+  anthropic:
+    'Claude pela API oficial, pago por token com uma chave de API. Não usa a assinatura Claude Pro/Max: ela não vale para outros apps.',
+  openai: 'Modelos GPT pela API oficial, pagos por token com uma chave de API. A assinatura do ChatGPT não vale aqui.',
+  google:
+    'Gemini pela API do Google AI Studio, com uma chave de API (há faixa grátis com limites). A assinatura Gemini AI Pro/Ultra não vale aqui.',
+  ollama: 'Modelos grandes hospedados pelo Ollama, pagos pelo plano da sua conta.',
+  custom: 'Qualquer serviço com a API de chat da OpenAI: informe o endereço (termina em /v1) e a chave, se houver.',
+};
+const CLOUD_ALL = ['cloud-models', 'all'] as const;
+
+function useCloudInvalidate() {
+  const qc = useQueryClient();
+  return () => {
+    void qc.invalidateQueries({ queryKey: CLOUD_STATUS });
+    void qc.invalidateQueries({ queryKey: ['cloud-models'] });
+  };
+}
+
+export function CloudSettings({ settings }: { settings: AppSettings }) {
+  const qc = useQueryClient();
+  const invalidate = useCloudInvalidate();
+  const status = useQuery({ queryKey: CLOUD_STATUS, queryFn: () => api.cloudStatus() });
+  const save = useMutation({
+    mutationFn: api.updateSettings,
+    onSuccess: (s) => {
+      qc.setQueryData(qk.settings, s);
+      invalidate();
+    },
+  });
+  const cloud = settings.cloud;
+  const set = (patch: Partial<AppSettings['cloud']>) => save.mutate({ ...settings, cloud: { ...cloud, ...patch } });
+  const [confirming, setConfirming] = useState(false);
+
+  return (
+    <div className="settings-body">
+      <h2>Modelos na nuvem</h2>
+      <div className="privacy-card">
+        <span className="badge cloud">☁ NUVEM</span>
+        <p>
+          Modelos gigantes (de centenas de bilhões a trilhões de parâmetros) que não cabem em nenhum PC, usados pela
+          internet com a <b>sua chave</b>. Você paga direto ao provedor; o BURO não cobra nada. Quando você usa um
+          deles, <b>a conversa sai deste computador</b>: suas mensagens, os arquivos e as imagens anexados vão para o
+          provedor escolhido. Os modelos locais continuam funcionando como antes.
+        </p>
+      </div>
+
+      <div className="field">
+        <div>
+          <div className="field-label">Usar modelos de nuvem</div>
+          <div className="field-help">
+            Desligado por padrão. Só funciona com a internet ligada.
+            {status.data?.reason && cloud.enabled ? ` ${status.data.reason}` : ''}
+          </div>
+        </div>
+        {cloud.enabled ? (
+          <button type="button" className="ghost-btn small" onClick={() => set({ enabled: false })}>
+            Desligar
+          </button>
+        ) : (
+          <button type="button" className="primary-btn small" onClick={() => setConfirming(true)}>
+            Ligar…
+          </button>
+        )}
+      </div>
+      {confirming && !cloud.enabled && (
+        <div className="cloud-confirm" role="alertdialog" aria-label="Confirmar modelos de nuvem">
+          <p>
+            <b>Antes de ligar:</b> cada mensagem que você mandar para um modelo de nuvem, com o histórico da conversa e
+            os anexos, será enviada pela internet ao provedor (OpenRouter, Ollama ou o que você configurar), que cobra
+            da sua conta. O BURO mostra o custo de cada resposta e para quando o limite de gasto é atingido. O modo
+            Automático continua só local, a menos que você permita abaixo.
+          </p>
+          <div className="remote-actions">
+            <button
+              type="button"
+              className="primary-btn small"
+              onClick={() => {
+                setConfirming(false);
+                set({ enabled: true });
+              }}
+            >
+              Entendi, ligar
+            </button>
+            <button type="button" className="ghost-btn small" onClick={() => setConfirming(false)}>
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="field">
+        <div>
+          <div className="field-label">O Automático pode usar a nuvem</div>
+          <div className="field-help">
+            Desligado: o Automático escolhe só modelos deste computador, e a nuvem é usada apenas quando você escolhe um
+            modelo ☁ no seletor. Ligado: quando nenhum modelo local serve para o pedido (falta visão, código ou nenhum
+            instalado), o Automático usa um modelo de nuvem recomendado.
+          </div>
+        </div>
+        <label className="toggle-inline">
+          <input
+            type="checkbox"
+            checked={cloud.useInAuto}
+            disabled={!cloud.enabled}
+            onChange={(e) => set({ useInAuto: e.target.checked })}
+          />
+          Permitir
+        </label>
+      </div>
+
+      <Limits settings={settings} onSave={set} />
+      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+
+      <h3 className="sub">Provedores</h3>
+      {status.error && <div className="error-text">{errorMessage(status.error)}</div>}
+      {status.data?.providers.map((p) => (
+        <ProviderRow key={p.id} provider={p} settings={settings} onSaveUrl={(u) => set({ customUrl: u })} />
+      ))}
+
+      <h3 className="sub">Modelos disponíveis</h3>
+      <ModelList settings={settings} onPin={(pinned) => set({ pinned })} />
+    </div>
+  );
+}
+
+function Limits({
+  settings,
+  onSave,
+}: {
+  settings: AppSettings;
+  onSave: (patch: Partial<AppSettings['cloud']>) => void;
+}) {
+  const status = useQuery({ queryKey: CLOUD_STATUS, queryFn: () => api.cloudStatus() });
+  const [day, setDay] = useState((settings.cloud.dailyLimitCents / 100).toFixed(2));
+  const [conv, setConv] = useState((settings.cloud.conversationLimitCents / 100).toFixed(2));
+  const cents = (v: string) => Math.max(0, Math.round(Number(v.replace(',', '.')) * 100) || 0);
+  return (
+    <div className="field">
+      <div>
+        <div className="field-label">Limite de gasto (US$)</div>
+        <div className="field-help">
+          Quando o limite é atingido, a resposta para com um aviso. Vale para modelos com preço por token (OpenRouter,
+          Anthropic, OpenAI, Google e compatíveis com preço conhecido); no Ollama Cloud o uso é pelo plano da sua conta.
+          {status.data ? ` Gasto hoje: ${formatUsd(status.data.spentTodayUsd)}.` : ''}
+        </div>
+      </div>
+      <div className="cloud-limits">
+        <label>
+          Por dia
+          <input
+            className="text-input small"
+            inputMode="decimal"
+            value={day}
+            onChange={(e) => setDay(e.target.value)}
+            onBlur={() => onSave({ dailyLimitCents: cents(day) })}
+            aria-label="Limite de gasto por dia, em dólares"
+          />
+        </label>
+        <label>
+          Por conversa
+          <input
+            className="text-input small"
+            inputMode="decimal"
+            value={conv}
+            onChange={(e) => setConv(e.target.value)}
+            onBlur={() => onSave({ conversationLimitCents: cents(conv) })}
+            aria-label="Limite de gasto por conversa, em dólares"
+          />
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function ProviderRow({
+  provider: p,
+  settings,
+  onSaveUrl,
+}: {
+  provider: CloudProviderStatus;
+  settings: AppSettings;
+  onSaveUrl: (url: string | null) => void;
+}) {
+  const qc = useQueryClient();
+  const invalidate = useCloudInvalidate();
+  const [key, setKey] = useState('');
+  const [url, setUrl] = useState(settings.cloud.customUrl ?? '');
+  const onStatus = {
+    onSuccess: (s: Awaited<ReturnType<typeof api.cloudStatus>>) => {
+      setKey('');
+      qc.setQueryData(CLOUD_STATUS, s);
+      invalidate();
+    },
+  };
+  const saveKey = useMutation({
+    mutationFn: (k: string | null) => api.setCloudKey(p.id, k),
+    ...onStatus,
+  });
+  const refresh = useMutation({ mutationFn: (id: CloudProvider) => api.refreshCloudModels(id), ...onStatus });
+  const ready = p.baseUrl !== null && (p.hasKey || !p.requiresKey);
+  const help = PROVIDER_HELP[p.id];
+  return (
+    <div className="field cloud-provider">
+      <div>
+        <div className="field-label">
+          {p.label} {p.hasKey && <span className="badge local">chave salva</span>}
+        </div>
+        <div className="field-help">
+          {help}
+          {p.keysUrl
+            ? ` Crie a chave em ${p.keysUrl.replace('https://', '')}; ela fica no cofre de senhas do sistema.`
+            : ''}
+          {p.modelCount > 0 && p.fetchedAt
+            ? ` ${p.modelCount} modelos na lista (atualizada em ${new Date(p.fetchedAt).toLocaleDateString('pt-BR')}).`
+            : ''}
+        </div>
+        {p.id === 'custom' && (
+          <input
+            className="text-input"
+            placeholder="https://api.exemplo.com/v1"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            onBlur={() => onSaveUrl(url.trim() || null)}
+            aria-label="Endereço do provedor compatível"
+          />
+        )}
+      </div>
+      <div className="cloud-provider-actions">
+        {p.hasKey ? (
+          <button
+            type="button"
+            className="ghost-btn small"
+            disabled={saveKey.isPending}
+            onClick={() => saveKey.mutate(null)}
+          >
+            Remover a chave
+          </button>
+        ) : (
+          <form
+            className="memory-add"
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveKey.mutate(key);
+            }}
+          >
+            <input
+              type="password"
+              className="text-input"
+              placeholder="Chave da API"
+              value={key}
+              autoComplete="off"
+              onChange={(e) => setKey(e.target.value)}
+              aria-label={`Chave do ${p.label}`}
+            />
+            <button type="submit" className="primary-btn small" disabled={!key.trim() || saveKey.isPending}>
+              Salvar
+            </button>
+          </form>
+        )}
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={!ready || refresh.isPending}
+          onClick={() => refresh.mutate(p.id)}
+          title={settings.internet === 'off' ? 'Ligue a internet primeiro' : undefined}
+        >
+          {refresh.isPending ? 'Buscando…' : 'Atualizar lista de modelos'}
+        </button>
+      </div>
+      {(saveKey.error || refresh.error) && (
+        <div className="error-text">{errorMessage(saveKey.error ?? refresh.error)}</div>
+      )}
+    </div>
+  );
+}
+
+function ModelList({ settings, onPin }: { settings: AppSettings; onPin: (pinned: string[]) => void }) {
+  const models = useQuery({ queryKey: CLOUD_ALL, queryFn: () => api.listCloudModels(true) });
+  const [query, setQuery] = useState('');
+  const list = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const all = models.data?.models ?? [];
+    const filtered = q
+      ? all.filter((m) => m.displayName.toLowerCase().includes(q) || m.id.toLowerCase().includes(q))
+      : all.filter((m) => m.curated || m.pinned);
+    return filtered.slice(0, 100);
+  }, [models.data, query]);
+  const pinned = settings.cloud.pinned;
+  const toggle = (m: CloudModelView) =>
+    onPin(m.pinned ? pinned.filter((r) => r !== m.reference) : [...pinned, m.reference]);
+
+  if (models.data && models.data.models.length === 0) {
+    return (
+      <div className="muted small">
+        Salve a chave de um provedor e clique em &quot;Atualizar lista de modelos&quot; para ver as fichas.
+      </div>
+    );
+  }
+  return (
+    <>
+      <p className="field-help">
+        Os recomendados pelo BURO aparecem sempre no seletor. Procure outros pelo nome e marque &quot;No seletor&quot;
+        para usá-los também.
+      </p>
+      <input
+        className="text-input"
+        placeholder="Procurar modelo (ex.: qwen, llama, mistral)"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        aria-label="Procurar modelo de nuvem"
+      />
+      {models.error && <div className="error-text">{errorMessage(models.error)}</div>}
+      <ul className="cloud-models">
+        {list.map((m) => (
+          <li key={m.reference} className="cloud-model">
+            <div className="cloud-model-head">
+              <b>☁ {m.displayName}</b>
+              <span className="muted small">
+                {[
+                  PROVIDER_SHORT[m.provider],
+                  sizeLabel(m.parametersB),
+                  m.contextLength ? `contexto ${contextLabel(m.contextLength)}` : null,
+                  m.priceLabel,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            </div>
+            <div className="muted small">
+              {[
+                m.tools && 'ferramentas',
+                m.input.image && 'imagens',
+                m.input.audio && 'áudio',
+                m.reasoning && 'raciocínio',
+              ]
+                .filter(Boolean)
+                .join(', ')}
+            </div>
+            {m.curated ? (
+              <div className="small">
+                {m.curated.summary}
+                {m.curated.bestFor.length > 0 && <div>Bom para: {m.curated.bestFor.join('; ')}.</div>}
+                {m.curated.cautions.length > 0 && (
+                  <div className="muted">Cuidado: {m.curated.cautions.join('; ')}.</div>
+                )}
+              </div>
+            ) : (
+              <label className="toggle-inline small">
+                <input type="checkbox" checked={m.pinned} onChange={() => toggle(m)} />
+                No seletor
+              </label>
+            )}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}

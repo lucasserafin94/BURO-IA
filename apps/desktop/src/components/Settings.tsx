@@ -13,10 +13,13 @@ import { SkillsSettings } from './SkillsSettings';
 import { McpSettings } from './McpSettings';
 import { TasksSettings } from './TasksSettings';
 import { HuggingFaceBrowser } from './HuggingFace';
+import { CloudSettings } from './CloudSettings';
+import { CloudOptions } from './ModelControls';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
   { id: 'models', label: 'Modelos' },
+  { id: 'cloud', label: 'Nuvem' },
   { id: 'tasks', label: 'Tarefas' },
   { id: 'skills', label: 'Skills' },
   { id: 'tools', label: 'Ferramentas (MCP)' },
@@ -87,6 +90,7 @@ function General({ settings }: { settings: AppSettings }) {
                 {m.displayName}
               </option>
             ))}
+            <CloudOptions />
           </select>
         </div>
       )}
@@ -324,8 +328,8 @@ function Privacy({ settings }: { settings: AppSettings }) {
         </span>
         <p>
           Suas conversas, arquivos e modelos ficam neste computador. O BURO não envia telemetria nem conteúdo para a
-          nuvem. As únicas conexões de rede são as que você inicia: baixar modelos e (se configurado) atualizar o
-          catálogo.
+          nuvem. As únicas conexões de rede são as que você inicia: baixar modelos, (se configurado) atualizar o
+          catálogo e, se você ligar em Configurações → Nuvem, conversar com um modelo de nuvem marcado com ☁.
         </p>
       </div>
       <div className="field">
@@ -653,6 +657,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           </button>
           {section === 'general' && <General settings={settings} />}
           {section === 'models' && <Models />}
+          {section === 'cloud' && <CloudSettings settings={settings} />}
           {section === 'tasks' && <TasksSettings />}
           {section === 'skills' && <SkillsSettings />}
           {section === 'tools' && <McpSettings />}

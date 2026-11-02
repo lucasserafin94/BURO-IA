@@ -233,10 +233,13 @@ pub async fn pick_tools_model(
 ) -> Option<RuntimeModel> {
     let text: Vec<RuntimeModel> = installed
         .iter()
-        .filter(|m| m.runtime == RuntimeKind::LlamaCpp)
+        .filter(|m| matches!(m.runtime, RuntimeKind::LlamaCpp | RuntimeKind::Cloud))
         .cloned()
         .collect();
     let has_tools = |name: String| async move {
+        if buro_runtime::is_cloud_ref(&name) {
+            return state.cloud.card(&name).is_some_and(|c| c.tools);
+        }
         state
             .llamacpp
             .model_capabilities(&name)
@@ -278,6 +281,25 @@ pub async fn run(
 ) -> CmdResult<()> {
     let settings = state.settings()?;
     let request_text = user_message.content.clone();
+    // A cloud model runs with its own adapter and spending budget; every
+    // tool call still goes through the PermissionsEngine here, on the PC.
+    let cloud = if chosen.runtime == RuntimeKind::Cloud {
+        match crate::cloud::adapter_for(state, &settings, &chosen.model.name, conversation_id) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                let m = state.store()?.add_message(
+                    conversation_id,
+                    Role::Notice,
+                    &e.message,
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let history = state.store()?.list_messages(conversation_id)?;
     let assistant = state.store()?.add_message_with_meta(
         conversation_id,
@@ -359,12 +381,19 @@ pub async fn run(
         search: crate::web::providers(&settings),
         use_trash: true,
         artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
-        vision: state
-            .llamacpp
-            .model_capabilities(&chosen.model.name)
-            .await
-            .map(|c| c.iter().any(|x| x == "vision"))
-            .unwrap_or(false),
+        vision: if cloud.is_some() {
+            state
+                .cloud
+                .card(&chosen.model.name)
+                .is_some_and(|c| c.input.image)
+        } else {
+            state
+                .llamacpp
+                .model_capabilities(&chosen.model.name)
+                .await
+                .map(|c| c.iter().any(|x| x == "vision"))
+                .unwrap_or(false)
+        },
         browser: Some(state.browser.clone()),
     };
     // Files produced by steps (screenshots) become assets: path → asset id.
@@ -446,9 +475,15 @@ pub async fn run(
             let _ = store.audit("agent", permission, Some(target), decision, None);
         }
     };
-    crate::memory::keep_only(state, &chosen.model.name).await;
+    let adapter: Arc<dyn RuntimeAdapter> = match &cloud {
+        Some(c) => c.clone(),
+        None => {
+            crate::memory::keep_only(state, &chosen.model.name).await;
+            state.llamacpp.clone()
+        }
+    };
     let llm = RuntimeLlm {
-        adapter: state.llamacpp.clone(),
+        adapter,
         model: chosen.model.name.clone(),
         num_ctx,
         num_gpu,
@@ -477,6 +512,11 @@ pub async fn run(
         p.end_conversation(conversation_id);
     }
     let latency_ms = started.elapsed().as_millis() as i64;
+    let meter = cloud.as_ref().map(|c| c.meter());
+    if let Some(m) = &meter {
+        crate::cloud::record_usage(state, conversation_id, &assistant.id, &chosen.model.name, m);
+    }
+    let limited = meter.is_some_and(|m| m.limited);
 
     let (content, status, meta, error) = match &result {
         Ok(run) => (
@@ -532,13 +572,14 @@ pub async fn run(
             plan: serde_json::to_value(plan)?,
             model: Some(chosen.model.name.clone()),
             runtime: Some(chosen.runtime.to_string()),
-            locality: "LOCAL".into(),
-            prompt_tokens: None,
-            completion_tokens: None,
+            locality: if cloud.is_some() { "CLOUD" } else { "LOCAL" }.into(),
+            prompt_tokens: meter.map(|m| m.prompt_tokens as i64),
+            completion_tokens: meter.map(|m| m.completion_tokens as i64),
             latency_ms: Some(latency_ms),
             first_token_ms: None,
             error: error.clone(),
             created_at: chrono::Utc::now(),
+            cost_usd: meter.filter(|m| m.cost_known).map(|m| m.cost_usd),
         })?;
         store.get_message(conversation_id, &assistant.id)?
     };
@@ -548,9 +589,23 @@ pub async fn run(
         }),
         Err(e) => {
             tracing::error!(error = %e, "agent run failed");
+            let (code, error) = if limited {
+                (
+                    "spend_limit".to_string(),
+                    crate::cloud::limit_message(
+                        &settings,
+                        crate::cloud::spend(state, Some(conversation_id)).unwrap_or_default(),
+                    ),
+                )
+            } else {
+                (
+                    "agent_failed".to_string(),
+                    format!("O agente parou com um erro: {e}"),
+                )
+            };
             send(ChatEvent::Failed {
-                code: "agent_failed".into(),
-                error: format!("O agente parou com um erro: {e}"),
+                code,
+                error,
                 message: Some(final_message),
             });
         }

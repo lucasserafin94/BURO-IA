@@ -3,10 +3,11 @@ name: Release
 # Draft GitHub Release with installers for every platform.
 # Trigger by pushing a tag like `v0.1.0`.
 #
-# Signing / updater (Phase 5): add these repository secrets before enabling
-# the Tauri updater plugin:
-#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-# and, for OS code signing, the Apple / Windows certificate secrets.
+# Updates: every build is signed with the updater key and the release gets a
+# `latest.json` that installed copies read. Required repository secret:
+#   TAURI_SIGNING_PRIVATE_KEY (contents of the key file; see docs/RELEASE.md)
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD only if the key has a password.
+# OS code signing (Apple / Windows certificates) is not set up yet.
 
 on:
   push:
@@ -60,5 +61,6 @@ jobs:
           releaseName: 'BURO AI ${{ github.ref_name }}'
           releaseBody: 'Veja CHANGELOG.md.'
           releaseDraft: true
+          includeUpdaterJson: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}

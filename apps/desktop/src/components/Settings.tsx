@@ -15,6 +15,7 @@ import { TasksSettings } from './TasksSettings';
 import { HuggingFaceBrowser } from './HuggingFace';
 import { CloudSettings } from './CloudSettings';
 import { CloudOptions } from './ModelControls';
+import { UpdateSettings } from './Updates';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
@@ -127,6 +128,7 @@ function General({ settings }: { settings: AppSettings }) {
           aria-label="Modo sem censura"
         />
       </div>
+      <UpdateSettings enabled={settings.checkUpdates} onToggle={(on) => set({ checkUpdates: on })} />
       <div className="field">
         <div>
           <div className="field-label">Aparência</div>

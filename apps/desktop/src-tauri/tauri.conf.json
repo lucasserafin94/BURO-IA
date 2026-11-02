@@ -41,6 +41,16 @@
       "wix": {
         "language": ["pt-BR", "en-US"]
       }
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEExMkVCOEZGQ0MwMzlGRDEKUldUUm53UE0vN2d1b2NENk5LTWNZQWZ1OFJSRmY5NmxpUlZEQ0EvTWh6SjB1YTJQQ3NaYS9TaGgK",
+      "endpoints": ["https://github.com/lucasserafin94/BURO-IA/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

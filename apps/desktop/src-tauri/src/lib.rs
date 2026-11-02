@@ -31,6 +31,7 @@ mod state;
 mod tasks;
 mod telegram;
 mod tts;
+mod updates;
 mod user_memory;
 mod web;
 mod whatsapp;
@@ -62,6 +63,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_webview_event(|webview, event| {
             // Dropped paths are taken from the native event, never from the
             // webview, so the UI cannot name arbitrary files to attach.
@@ -115,12 +117,16 @@ pub fn run() {
             remote::start(app.handle());
             tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
             mcp::start_enabled(app.handle());
+            app.manage(updates::PendingUpdate::default());
+            updates::check_at_launch(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::system::get_hardware_profile,
             commands::system::get_runtime_status,
             commands::system::get_app_info,
+            updates::check_update,
+            updates::install_update,
             commands::system::update_registry,
             commands::system::get_settings,
             commands::system::update_settings,

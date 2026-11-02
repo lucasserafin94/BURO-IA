@@ -138,6 +138,9 @@ pub struct AppSettings {
     /// imagem/vídeo mantêm a intenção do pedido, e uma capacidade que falta não
     /// bloqueia a resposta. As regras de não inventar continuam valendo.
     pub uncensored_mode: bool,
+    /// Looks for a new BURO version on GitHub at launch (nothing is installed
+    /// without a click). The only automatic network call; off in Privacidade.
+    pub check_updates: bool,
     /// Preferred image model install reference (`sdcpp:<model>/<variant>`).
     pub image_model: Option<String>,
     /// Preferred speech model install reference (`whisper:<model>/<variant>`).
@@ -174,6 +177,7 @@ impl Default for AppSettings {
             // Off for a fresh install of the public app; the person turns it
             // on in Configurações → Geral (a saved choice is kept).
             uncensored_mode: false,
+            check_updates: true,
             image_model: None,
             speech_model: None,
             internet: InternetAccess::Off,

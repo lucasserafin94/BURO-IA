@@ -38,6 +38,7 @@ import type {
   SpeechStatus,
   StagedAttachment,
   AuditEntry,
+  UpdateInfo,
   Memory,
   TelegramStatus,
   WhatsAppScope,
@@ -85,6 +86,8 @@ export const api = {
   getHardwareProfile: (refresh = false) => invoke<HardwareView>('get_hardware_profile', { refresh }),
   getRuntimeStatus: () => invoke<RuntimeStatus[]>('get_runtime_status'),
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
+  checkUpdate: () => invoke<UpdateInfo>('check_update'),
+  installUpdate: () => invoke<null>('install_update'),
   updateRegistry: () => invoke<boolean>('update_registry'),
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
@@ -274,4 +277,6 @@ export const api = {
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';
+export const UPDATE_EVENT = 'buro://update';
+export const UPDATE_AVAILABLE_EVENT = 'buro://update-available';
 export const CHAT_EVENT = 'buro://chat-event';

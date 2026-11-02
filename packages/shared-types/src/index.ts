@@ -219,6 +219,8 @@ export interface AppSettings {
   autoInstall: boolean;
   /** "Modo sem censura": regras de prompt relaxadas e respostas mesmo com capacidade pendente. */
   uncensoredMode: boolean;
+  /** Looks for a new BURO version on GitHub at launch (nothing installs without a click). */
+  checkUpdates: boolean;
   imageModel: string | null;
   speechModel: string | null;
   internet: InternetAccess;
@@ -580,6 +582,23 @@ export type MessageMeta =
       installRef?: string;
       modelName?: string;
     };
+
+// ---------------------------------------------------------------- updates
+
+export interface UpdateInfo {
+  currentVersion: string;
+  /** `null` when this is the latest version. */
+  version: string | null;
+  notes: string | null;
+  date: string | null;
+}
+
+export interface UpdateProgress {
+  done: number;
+  total: number | null;
+  status: 'downloading' | 'installing' | 'failed';
+  error: string | null;
+}
 
 export type ExportFormat = 'markdown' | 'json' | 'html';
 

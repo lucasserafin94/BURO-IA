@@ -10,7 +10,7 @@ Inclua a versão, o sistema operacional, os passos para reproduzir e o impacto.
 
 | Versão | Suporte |
 |---|---|
-| 0.1.x (pré-lançamento) | Correções na branch `main` |
+| 0.3.x | Correções na branch `main`, entregues pela atualização automática |
 
 ## Garantias de design
 

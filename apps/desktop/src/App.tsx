@@ -12,6 +12,7 @@ import { SettingsDialog } from './components/Settings';
 import { Logo } from './components/Icon';
 import { InfoPanel } from './components/InfoPanel';
 import { BrowserPanel } from './components/BrowserPanel';
+import { UpdateBanner } from './components/Updates';
 
 function useTheme(theme: Theme | undefined) {
   useEffect(() => {
@@ -101,6 +102,7 @@ export function App() {
       <ChatView />
       {browserOpen ? <BrowserPanel /> : panelOpen && <InfoPanel />}
       {settingsOpen && <SettingsDialog settings={settings.data} />}
+      <UpdateBanner />
     </div>
   );
 }

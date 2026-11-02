@@ -8,8 +8,20 @@ pedido para a capacidade adequada. **Sem dependências externas: o motor de IA v
 — nenhum outro programa precisa ser instalado ou aberto. O usuário não precisa saber o que é
 CUDA, GGUF ou quantização.
 
-> Status: **0.2.0 (em desenvolvimento)** — chat, imagem, voz, arquivos e internet. Veja o que
+> Status: **0.3.0** — primeira versão pública. Chat, imagem, vídeo, voz, arquivos, internet,
+> agente no PC, ferramentas MCP, modelos na nuvem com a sua chave e app do celular. Veja o que
 > funciona e o que falta em [docs/STATUS.md](docs/STATUS.md).
+
+## Baixar
+
+Os instaladores ficam em [Releases](https://github.com/lucasserafin94/BURO-IA/releases):
+`BURO.AI_0.3.0_x64-setup.exe` para Windows (instala só para o seu usuário, sem senha de
+administrador). Na primeira mensagem, o BURO baixa sozinho o motor de IA e o modelo certo
+para o seu computador.
+
+**Aviso do Windows:** o instalador ainda não tem assinatura digital, então o Windows mostra
+"O Windows protegeu o computador". Clique em **Mais informações → Executar assim mesmo**.
+As versões para macOS e Linux são geradas pelo mesmo processo, mas ainda não foram testadas.
 
 ## O que funciona hoje
 
@@ -20,9 +32,19 @@ CUDA, GGUF ou quantização.
 - Instalação de modelos pela interface, com progresso, velocidade, tempo restante e cancelamento.
 - Chat com respostas em streaming, raciocínio recolhível, Markdown e blocos de código.
 - Modo automático (o BURO escolhe o modelo) ou seleção manual.
-- **Sem censura**: modo que relaxa as regras do modelo (conversa, imagem e vídeo), deixa ele
-  responder mesmo com capacidade pendente e responde no seu idioma; mais download de modelos
-  uncensored/abliterated pelo Hugging Face com botões rápidos de busca ([guia com lista completa](docs/GUIA-SEM-CENSURA.md)).
+- **Sem censura** (desligado por padrão): o modelo fala de qualquer assunto de forma direta,
+  sem sermões, e continua sem inventar fatos nem fingir ações; mais download de modelos
+  uncensored/abliterated pelo Hugging Face ([guia](docs/GUIA-SEM-CENSURA.md)). Em qualquer
+  modo, o BURO recusa imagem ou vídeo sexual envolvendo menores.
+- **Qualquer GGUF do Hugging Face**, inclusive os quantizados pela PrismML (Ternary Bonsai),
+  que rodam no llama.cpp da PrismML, baixado e verificado automaticamente.
+- **Modelos na nuvem com a sua chave** (opcional, desligado por padrão): OpenRouter, Ollama
+  Cloud, Anthropic, OpenAI e Google, com limite de gasto e tela de uso.
+- **Ferramentas MCP**: conecte servidores MCP; cada ação passa pelas permissões do BURO.
+- **Compactar contexto**: resume as mensagens antigas quando a conversa fica longa (automático
+  ou pelo botão), com desfazer.
+- **Celular e WhatsApp**: o app do celular espelha o BURO do computador; o WhatsApp conecta por
+  QR como aparelho vinculado (método não oficial, desligado por padrão).
 - Histórico local em SQLite, busca, renomear/excluir e exportação para Markdown, JSON e HTML.
 - **Imagens**: "crie uma imagem de…" instala o modelo certo para a sua GPU (ou pergunta), e
   a imagem aparece no chat com Baixar/Abrir. A memória da GPU é liberada automaticamente.
@@ -81,9 +103,14 @@ docs/                    arquitetura, registry, segurança, status
 ## Privacidade
 
 Tudo roda localmente. Sem telemetria. As únicas conexões de rede são as que você inicia:
-baixar modelos e, se configurado, atualizar o catálogo. Veja [SECURITY.md](SECURITY.md).
+baixar modelos e motores, pesquisar na internet (desligada por padrão), atualizar o catálogo e,
+se você ligar, falar com modelos na nuvem, Telegram ou WhatsApp. Veja [SECURITY.md](SECURITY.md).
 
 ## Licença
 
-Ainda não definida. Repositório privado; todos os direitos reservados ao proprietário até
-que uma licença seja escolhida.
+[MIT](LICENSE).
+
+Componentes baixados pelo app, cada um com a sua licença: llama.cpp e o fork da PrismML
+(MIT), stable-diffusion.cpp (MIT), whisper.cpp (MIT) e Piper (MIT, com os dados do espeak-ng, GPL-3.0).
+Nenhum deles vem dentro do instalador: são baixados na primeira vez que você usa. Os modelos têm licenças próprias,
+mostradas na página de cada um no Hugging Face; confira antes de usar comercialmente.

@@ -60,5 +60,5 @@ jobs:
           releaseName: 'BURO AI ${{ github.ref_name }}'
           releaseBody: 'Veja CHANGELOG.md.'
           releaseDraft: true
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}

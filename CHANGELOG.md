@@ -4,7 +4,23 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-11-02
+
+Primeira versão pública.
+
 ### Adicionado
+- Motor de IA próprio (llama.cpp embutido), sem Ollama: instala sozinho na primeira mensagem, com a versão certa para a GPU (CUDA, Vulkan, Metal ou CPU).
+- Motor mais rápido: flash attention, cache q8_0, especialistas de MoE na RAM (`--n-cpu-moe`) e MTP.
+- Qualquer GGUF do Hugging Face (aba Descobrir, abre com os mais baixados) e importação de .gguf do PC; também na tela de boas-vindas.
+- Modelos quantizados pela PrismML (Ternary Bonsai PTQ1_0 e PQ2_0) rodam no llama.cpp da PrismML, baixado e verificado sozinho; outros formatos de fork são recusados antes de baixar.
+- Modelos na nuvem com a chave do usuário: OpenRouter, Ollama Cloud, Anthropic, OpenAI e Google, com limite de gasto, tela de uso, esforço e modo rápido.
+- Ferramentas MCP, com classes de risco e regras por ferramenta no PermissionsEngine.
+- Compactar contexto da conversa (automático e pelo botão), com desfazer.
+- App do celular que espelha o BURO do computador (pareamento, chat, aprovações).
+- Conector do WhatsApp por QR (aparelho vinculado, não oficial, desligado por padrão).
+- Etapas antes da resposta: "Carregando o modelo (X GB)…", "Lendo a conversa", com o tempo de cada uma.
+- Ícone de downloads no topo do chat e botão para esconder a lista de conversas.
+- Modo sem censura: respostas diretas, sem sermões, mantendo as regras de não inventar e não fingir ações; recusa sempre conteúdo sexual com menores.
 - Painel lateral: ambiente, uso da janela de contexto, memória da GPU e saídas.
 - Geração de imagem local (stable-diffusion.cpp) com Z-Image Turbo e FLUX.1 schnell.
 - "Instalar e continuar": pedidos que precisam de um modelo novo ficam pendentes e rodam sozinhos após a instalação; opção de instalar automaticamente.
@@ -46,10 +62,17 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Prompt de sistema reescrito para modelos pequenos; sem citações inventadas; limites honestos.
 
 ### Corrigido
+- A imagem não começa mais por cima de um modelo de chat ainda carregando (vazava para a memória compartilhada, ~25× mais lenta); o modelo de chat volta depois de a placa liberar a memória.
+- A conferência de memória não fica mais parada em silêncio enquanto um modelo carrega.
+- Modelo que precisou subir sem as opções de velocidade não é mais recarregado a cada mensagem.
+- Nova tentativa automática no modo econômico quando a imagem fica sem memória de vídeo.
 - Depois de gerar uma imagem, o modelo de chat volta a ficar carregado logo em seguida (sem espera na próxima mensagem).
 - Pedidos de vídeo com erro de digitação ("videio") ou sem verbo agora são reconhecidos.
 
 ### Alterado
+- Modo sem censura desligado por padrão numa instalação nova (uma escolha salva é mantida).
+- Modo automático e "Instalar automaticamente" ligados por padrão.
+- Licença MIT.
 - Downloads de arquivos com verificação sha256 e retomada.
 - Janela de contexto explícita (padrão 8k).
 

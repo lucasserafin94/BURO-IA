@@ -1,7 +1,7 @@
 {
   "name": "@buro/desktop",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,7 +13,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@buro/shared-types": "0.3.0",
+    "@buro/shared-types": "0.4.0",
     "@tanstack/react-query": "^5.90.0",
     "@tauri-apps/api": "^2.8.0",
     "react": "^19.1.0",

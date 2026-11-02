@@ -1,7 +1,7 @@
 {
   "name": "@buro/mobile",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "main": "expo-router/entry",
   "scripts": {
     "start": "expo start",
@@ -10,9 +10,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@buro/protocol": "0.3.0",
-    "@buro/remote-client": "0.3.0",
-    "@buro/shared-types": "0.3.0",
+    "@buro/protocol": "0.4.0",
+    "@buro/remote-client": "0.4.0",
+    "@buro/shared-types": "0.4.0",
     "@expo/metro-runtime": "~58.0.16",
     "expo": "~58.0.22",
     "expo-audio": "~58.0.11",

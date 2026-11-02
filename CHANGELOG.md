@@ -4,6 +4,8 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-11-02
+
 ### Adicionado
 - Guru: time de modelos (locais e na nuvem) na mesma conversa, com @apelido, coordenador que divide o pedido, imagens em segundo plano e "Só local" por conversa.
 - Atualização automática assinada, pelo GitHub Releases.

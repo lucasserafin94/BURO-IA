@@ -75,6 +75,10 @@ pub enum RemoteMethod {
     ListAuditLog,
     /// Refreshes the signed model catalog.
     UpdateRegistry,
+    /// Whether the Brave Search key is set (never the key itself).
+    SearchKeyStatus,
+    /// Saves (or, with `null`, removes) the Brave Search key on the computer.
+    SetSearchKey,
     // models
     ListInstalledModels,
     GetRecommendations,
@@ -89,6 +93,12 @@ pub enum RemoteMethod {
     /// Answers the "split between GPU and RAM?" card of a request.
     ResolveMemorySplit,
     DeclineMemorySplit,
+    /// Hugging Face: GGUF repositories, a repository's files (with fit for
+    /// this computer), adding one to the personal catalog, removing it.
+    HfSearch,
+    HfRepoFiles,
+    AddHfModel,
+    RemoveCustomModel,
     // conversations
     RenameConversation,
     DeleteConversation,
@@ -129,12 +139,12 @@ impl RemoteMethod {
             GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
             | TranscribeUpload | GetSpeechStatus | GetTtsStatus | SpeakMessage
             | GetContextUsage | ListOutputs => return None,
-            GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry => RemoteScope::Settings,
+            GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry | SearchKeyStatus
+            | SetSearchKey => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
             | ListDownloads | DeleteModel | GetLoadedModels | UnloadModel | PrepareSpeech
-            | GetMemoryStatus | SetModelGpuSplit | ResolveMemorySplit | DeclineMemorySplit => {
-                RemoteScope::Models
-            }
+            | GetMemoryStatus | SetModelGpuSplit | ResolveMemorySplit | DeclineMemorySplit
+            | HfSearch | HfRepoFiles | AddHfModel | RemoveCustomModel => RemoteScope::Models,
             RenameConversation | DeleteConversation | ExportConversation | OpenOutput
             | RevealOutput => RemoteScope::Conversations,
             ListTasks | CreateTask | SetTaskEnabled | DeleteTask | RunTaskNow => RemoteScope::Tasks,
@@ -162,5 +172,10 @@ mod tests {
         assert!(serde_json::from_str::<RemoteMethod>(r#""runShell""#).is_err());
         assert_eq!(RemoteMethod::GetAppInfo.scope(), None);
         assert_eq!(RemoteMethod::DeleteModel.scope(), Some(RemoteScope::Models));
+        assert_eq!(RemoteMethod::AddHfModel.scope(), Some(RemoteScope::Models));
+        assert_eq!(
+            RemoteMethod::SetSearchKey.scope(),
+            Some(RemoteScope::Settings)
+        );
     }
 }

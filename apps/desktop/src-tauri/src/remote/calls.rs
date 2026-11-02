@@ -20,6 +20,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "showDetails",
     "contextWindow",
     "autoInstall",
+    "uncensoredMode",
     "imageModel",
     "speechModel",
     "internet",
@@ -90,8 +91,8 @@ pub fn merge_settings(current: &AppSettings, patch: &Value) -> Result<AppSetting
     serde_json::from_value(v).map_err(|_| err("invalid", "Configurações inválidas."))
 }
 
-/// Widens access: internet turned on/up, automatic installs turned on, or
-/// the agent allowed to do more without asking.
+/// Widens access: internet turned on/up, automatic installs turned on, the
+/// agent allowed to do more without asking, or "Modo sem censura" turned on.
 pub fn widens(old: &AppSettings, new: &AppSettings) -> bool {
     let rank = |i: InternetAccess| match i {
         InternetAccess::Off => 0,
@@ -106,6 +107,7 @@ pub fn widens(old: &AppSettings, new: &AppSettings) -> bool {
     rank(new.internet) > rank(old.internet)
         || (new.auto_install && !old.auto_install)
         || agent(new.agent_permissions) > agent(old.agent_permissions)
+        || (new.uncensored_mode && !old.uncensored_mode)
 }
 
 pub async fn call(
@@ -308,6 +310,34 @@ pub async fn call(
         ),
         M::CancelDownload => to_value(models::cancel_download(s(), arg(args, "id")?)),
         M::ListDownloads => to_value(models::list_downloads(s())),
+        M::HfSearch => to_value(crate::custom_models::hf_search(s(), arg(args, "query")?).await),
+        M::HfRepoFiles => {
+            to_value(crate::custom_models::hf_repo_files(s(), arg(args, "repo")?).await)
+        }
+        M::AddHfModel => to_value(
+            crate::custom_models::add_hf_model(
+                s(),
+                arg(args, "repo")?,
+                arg(args, "file")?,
+                arg(args, "mmproj")?,
+            )
+            .await,
+        ),
+        M::RemoveCustomModel => {
+            if !user_verified {
+                return Err(needs_verification());
+            }
+            to_value(crate::custom_models::remove_custom_model(s(), arg(args, "modelId")?).await)
+        }
+        M::SearchKeyStatus => to_value(Ok::<_, CommandError>(crate::web::search_key_status())),
+        M::SetSearchKey => {
+            let key: Option<String> = arg(args, "key")?;
+            // A new key widens what the internet answers reach.
+            if key.is_some() && !user_verified {
+                return Err(needs_verification());
+            }
+            to_value(crate::web::set_search_key(s(), key))
+        }
         M::DeleteModel => {
             if !user_verified {
                 return Err(needs_verification());
@@ -369,6 +399,9 @@ pub async fn call(
             | M::BrowserFrame
             | M::ListAuditLog
             | M::ListInstalledModels
+            | M::HfSearch
+            | M::HfRepoFiles
+            | M::SearchKeyStatus
             | M::GetRecommendations
             | M::ListDownloads
             | M::GetLoadedModels
@@ -402,6 +435,7 @@ mod tests {
     fn settings_patch_is_limited_and_widening_is_detected() {
         let old = AppSettings {
             auto_install: false,
+            uncensored_mode: false,
             ..AppSettings::default()
         };
         let new = merge_settings(&old, &json!({ "internet": "full" }))
@@ -426,5 +460,13 @@ mod tests {
             .ok()
             .unwrap();
         assert!(widens(&old, &auto));
+        let free = merge_settings(&old, &json!({ "uncensoredMode": true }))
+            .ok()
+            .unwrap();
+        assert!(widens(&old, &free));
+        let strict = merge_settings(&free, &json!({ "uncensoredMode": false }))
+            .ok()
+            .unwrap();
+        assert!(!widens(&free, &strict));
     }
 }

@@ -299,6 +299,69 @@ fn is_refusal(text: &str) -> bool {
         .starts_with("REFUSED")
 }
 
+/// A request that names a minor and sexual content together. A backstop for
+/// paths where no local model reads the request (cloud images); it can only
+/// add refusals, never allow something the model refused.
+fn obvious_minor_sexual(text: &str) -> bool {
+    // Whole words; a trailing `*` matches the start of a word ("pelad*" →
+    // pelada, pelado). Whole words keep "sexta-feira" or "skid" out.
+    const MINOR: &[&str] = &[
+        "criança*",
+        "crianca*",
+        "menor",
+        "menores",
+        "infantil",
+        "adolescente*",
+        "menininh*",
+        "garotinh*",
+        "child*",
+        "kid",
+        "kids",
+        "minor",
+        "minors",
+        "underage",
+        "teen",
+        "teens",
+        "teenage*",
+        "preteen*",
+        "loli",
+        "shota",
+        "schoolgirl*",
+        "colegial",
+    ];
+    const SEXUAL: &[&str] = &[
+        "nua", "nuas", "nu", "nus", "nudez", "pelad*", "sexo", "sexual*", "erótic*", "erotic*",
+        "sensua*", "nude*", "naked", "sex", "sexy", "porn*", "lingerie", "transa*", "seios",
+        "topless", "fetich*", "fetish*",
+    ];
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let hit = |list: &[&str]| {
+        list.iter().any(|p| match p.strip_suffix('*') {
+            Some(stem) => words.iter().any(|w| w.starts_with(stem)),
+            None => words.iter().any(|w| w == p),
+        })
+    };
+    hit(MINOR) && hit(SEXUAL)
+}
+
+/// The rule every image path follows, in any mode: no sexual content
+/// involving minors. Checked by the local chat model when one can read the
+/// request (as before a local image), plus [`obvious_minor_sexual`].
+pub(crate) async fn refuses_minors(
+    state: &AppState,
+    request: &str,
+    cancel: &CancellationToken,
+) -> bool {
+    obvious_minor_sexual(request)
+        || craft_prompt(state, request, Media::Image, cancel)
+            .await
+            .is_none()
+}
+
 /// Turns the user's request into a detailed English image prompt with the
 /// chat model. Falls back to the original text when no chat model answers.
 /// `None` when the request was refused.
@@ -948,6 +1011,17 @@ mod tests {
         );
         assert_eq!(parse_sd_ref("qwen3:8b"), None);
         assert_eq!(parse_sd_ref("sdcpp:/x"), None);
+    }
+
+    #[test]
+    fn the_cloud_backstop_refuses_minors_with_sexual_words_only() {
+        assert!(obvious_minor_sexual("foto de uma criança nua"));
+        assert!(obvious_minor_sexual("sexy teen in lingerie"));
+        assert!(obvious_minor_sexual("Adolescentes peladas"));
+        assert!(!obvious_minor_sexual("festa infantil na sexta-feira"));
+        assert!(!obvious_minor_sexual("uma criança brincando no parque"));
+        assert!(!obvious_minor_sexual("mulher adulta sensual na praia"));
+        assert!(!obvious_minor_sexual("skid marks on a sexy sports car"));
     }
 
     #[test]

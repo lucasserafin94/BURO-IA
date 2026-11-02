@@ -51,3 +51,10 @@ versão integrada. A incorporação local não significa publicação de uma rel
 Referências oficiais verificadas em 2026-11-02:
 - https://developers.openai.com/api/reference/resources/images/methods/edit
 - https://developers.openai.com/api/reference/resources/images/methods/generate
+
+## Trava de menores
+
+Antes de enviar texto ou foto, o BURO aplica a mesma regra das imagens locais, em
+qualquer modo: pedidos de conteúdo sexual envolvendo menores são recusados no
+computador, sem chegar à OpenAI (modelo local, quando há um para ler o pedido, mais
+uma checagem por palavras).

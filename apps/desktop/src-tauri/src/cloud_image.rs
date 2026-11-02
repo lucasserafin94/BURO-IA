@@ -80,6 +80,13 @@ pub async fn run(
             "Anexe a foto original para editar ou usar como referência.",
         ));
     }
+    // Same rule as local images, in any mode: no sexual content involving
+    // minors. Checked before anything (text or photo) leaves the computer.
+    if crate::image::refuses_minors(state, &user.content, &CancellationToken::new()).await {
+        return Err(CommandError::invalid(
+            "O pedido foi recusado: o BURO não cria conteúdo sexual envolvendo menores.",
+        ));
+    }
     let started = std::time::Instant::now();
     let assistant = state.store()?.add_message_with_meta(cid, Role::Assistant, "", MessageStatus::Streaming,
         Some(json!({"type":"image","status":"generating","model":format!("OpenAI · {model}"),"request":user.content})))?;

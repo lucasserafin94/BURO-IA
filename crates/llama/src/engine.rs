@@ -31,6 +31,8 @@ const HF_BASE: &str = "https://huggingface.co";
 const MANIFEST: &str = ".verified";
 const STDERR_LINES: usize = 40;
 const LOAD_TIMEOUT: &str = "o modelo não terminou de carregar em 5 minutos";
+/// Start refused: the file uses tensor types this llama.cpp does not know.
+pub const UNSUPPORTED_FORMAT: &str = "unsupported tensor format";
 /// `--cache-reuse`: smallest chunk of an earlier prompt reused by shifting
 /// the KV cache, so a long conversation is not processed again each turn.
 const CACHE_REUSE: u32 = 256;
@@ -758,7 +760,9 @@ impl LlamaEngine {
         };
         let server = match self.spawn(reference, settings).await {
             Err(RuntimeError::StartFailed(reason))
-                if settings.accelerated() && reason != LOAD_TIMEOUT =>
+                if settings.accelerated()
+                    && reason != LOAD_TIMEOUT
+                    && !reason.starts_with(UNSUPPORTED_FORMAT) =>
             {
                 tracing::warn!(model = %reference, %reason, "llama-server failed with speed options; retrying without them");
                 let safe = settings.conservative();
@@ -795,6 +799,17 @@ impl LlamaEngine {
 
     async fn spawn(&self, reference: &str, settings: LaunchSettings) -> RuntimeResult<Server> {
         let bin = self.binary().ok_or(RuntimeError::NotInstalled)?;
+        // A fork's own quantization: llama.cpp would exit at once with a
+        // generic "model loading error".
+        if let Some(t) = self
+            .gguf_info(reference)
+            .ok()
+            .and_then(|i| i.unknown_tensor_types.first().copied())
+        {
+            return Err(RuntimeError::StartFailed(format!(
+                "{UNSUPPORTED_FORMAT} (tensor type {t})"
+            )));
+        }
         let (dir, man) = self
             .manifest(reference)
             .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;

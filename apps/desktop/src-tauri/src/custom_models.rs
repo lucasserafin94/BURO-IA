@@ -305,6 +305,19 @@ fn check_architecture(state: &AppState, arch: &str) -> CmdResult<()> {
     }
 }
 
+/// Refuses a file quantized with a fork's own format (Ternary/Bonsai and
+/// similar), before the download: the engine could not load it.
+fn check_format(meta: &serde_json::Map<String, serde_json::Value>) -> CmdResult<()> {
+    if buro_llama::gguf::known_file_type(meta) {
+        Ok(())
+    } else {
+        Err(CommandError::invalid(
+            "Este arquivo usa um formato de compressão de uma versão modificada do llama.cpp, que \
+             o motor do BURO não roda. Escolha outro arquivo do mesmo modelo (por exemplo Q4_K_M).",
+        ))
+    }
+}
+
 /// What is known about a model the person added.
 struct NewModel<'a> {
     id: &'a str,
@@ -420,6 +433,7 @@ pub async fn add_hf_model(
         ));
     }
     check_architecture(&state, &arch)?;
+    check_format(&meta)?;
     let quant = quant_of(&file);
     let id = format!("hf-{}", slug(&format!("{repo}-{quant}")));
     let mut hf = json!({ "repo": repo, "file": file, "size": size, "sha256": sha });
@@ -497,6 +511,7 @@ pub async fn import_local_gguf(
         ));
     }
     check_architecture(&state, &arch)?;
+    check_format(&meta)?;
     let file_name = src
         .file_name()
         .and_then(|n| n.to_str())

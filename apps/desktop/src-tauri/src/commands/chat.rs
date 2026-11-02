@@ -835,6 +835,14 @@ fn friendly_error(e: &RuntimeError) -> (String, String) {
             "out_of_memory",
             "O modelo não coube na memória disponível. Feche outros programas ou escolha um modelo menor.".to_string(),
         ),
+        RuntimeError::StartFailed(m) if m.starts_with(buro_llama::UNSUPPORTED_FORMAT) => (
+            "unsupported_model_format",
+            "Este arquivo de modelo usa um formato de compressão de uma versão modificada do llama.cpp, que o motor do BURO não roda. Remova-o em Modelos e instale outro arquivo do mesmo modelo (por exemplo Q4_K_M).".to_string(),
+        ),
+        RuntimeError::StartFailed(m) if m.contains("model loading error") || m.contains("failed to load model") => (
+            "model_load_failed",
+            "O motor não conseguiu abrir o arquivo deste modelo (pode estar incompleto ou num formato que ele não roda). Escolha outro modelo ou instale outro arquivo dele.".to_string(),
+        ),
         RuntimeError::NotRunning | RuntimeError::StartFailed(_) => ("runtime_not_running", "Não foi possível iniciar o motor de IA. Tente de novo; se continuar, reinicie o BURO.".to_string()),
         RuntimeError::ModelNotFound(_) => ("model_not_found", "O modelo selecionado não está instalado.".to_string()),
         RuntimeError::Remote(m) if m.to_ascii_lowercase().contains("memory") => (

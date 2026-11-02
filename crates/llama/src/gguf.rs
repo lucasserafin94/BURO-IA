@@ -22,6 +22,19 @@ pub enum GgufError {
     Invalid(String),
 }
 
+/// Highest ggml tensor type id upstream llama.cpp defines (MXFP4 is 39, a
+/// few more may follow). Forks with their own quantizations use far higher
+/// ids (seen: 143 in a "Ternary Bonsai" PTQ1_0 file), which llama.cpp
+/// refuses with "model loading error".
+pub const MAX_GGML_TYPE: u32 = 63;
+
+/// `general.file_type` ids the same way (`llama_ftype`; 1024 = guessed).
+pub fn known_file_type(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
+    meta.get("general.file_type")
+        .and_then(|v| v.as_u64())
+        .is_none_or(|t| t <= u64::from(MAX_GGML_TYPE) || t == 1024)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GgufInfo {
     pub architecture: String,
@@ -36,6 +49,9 @@ pub struct GgufInfo {
     /// Bytes of Mixture-of-Experts weights in each block, by block index;
     /// empty for dense models. `--n-cpu-moe N` keeps the first N in RAM.
     pub expert_bytes: Vec<u64>,
+    /// Tensor types (ggml ids) the pinned llama.cpp does not know: files
+    /// from forks with their own quantizations, which it cannot load.
+    pub unknown_tensor_types: Vec<u32>,
 }
 
 impl GgufInfo {
@@ -67,7 +83,9 @@ pub fn read_info(path: &Path) -> Result<GgufInfo, GgufError> {
         .and_then(|v| v.as_u64())
         .filter(|a| *a > 0)
         .unwrap_or(32);
-    info.expert_bytes = expert_bytes(&read_tensors(&mut r, alignment, len)?);
+    let (tensors, unknown) = read_tensors(&mut r, alignment, len)?;
+    info.expert_bytes = expert_bytes(&tensors);
+    info.unknown_tensor_types = unknown;
     Ok(info)
 }
 
@@ -88,9 +106,13 @@ pub fn info_from(meta: &serde_json::Map<String, serde_json::Value>) -> GgufInfo 
         kv_bytes_per_token: buro_runtime::kv_bytes_from_info(meta),
         mtp_layers: num("nextn_predict_layers").unwrap_or(0),
         expert_bytes: Vec::new(),
+        unknown_tensor_types: Vec::new(),
         architecture: arch,
     }
 }
+
+/// Tensor names with their byte sizes.
+type Tensors = Vec<(String, u64)>;
 
 /// Tensor names and byte sizes, from the tensor table that follows the
 /// metadata (`r` positioned right after it). Sizes come from the offsets.
@@ -98,7 +120,7 @@ fn read_tensors<R: BufRead + Seek>(
     r: &mut R,
     alignment: u64,
     file_len: u64,
-) -> Result<Vec<(String, u64)>, GgufError> {
+) -> Result<(Tensors, Vec<u32>), GgufError> {
     let table = r.stream_position()?;
     // The tensor count is in the header, after the magic and the version.
     r.seek(std::io::SeekFrom::Start(8))?;
@@ -108,6 +130,7 @@ fn read_tensors<R: BufRead + Seek>(
         return Err(GgufError::Invalid(format!("{count} tensores")));
     }
     let mut tensors = Vec::with_capacity(count as usize);
+    let mut unknown = Vec::new();
     for _ in 0..count {
         let name = read_string(r)?;
         let dims = u32_le(r)?;
@@ -115,14 +138,17 @@ fn read_tensors<R: BufRead + Seek>(
             return Err(GgufError::Invalid(format!("tensor com {dims} dimensões")));
         }
         skip(r, u64::from(dims) * 8)?;
-        let _ty = u32_le(r)?;
+        let ty = u32_le(r)?;
+        if ty > MAX_GGML_TYPE && !unknown.contains(&ty) {
+            unknown.push(ty);
+        }
         tensors.push((name, u64_le(r)?));
     }
     let data_start = r.stream_position()?.next_multiple_of(alignment);
     let data_len = file_len.saturating_sub(data_start);
     let mut ends: Vec<u64> = tensors.iter().map(|(_, o)| *o).collect();
     ends.sort_unstable();
-    Ok(tensors
+    let sized = tensors
         .into_iter()
         .map(|(name, offset)| {
             let next = ends
@@ -131,7 +157,8 @@ fn read_tensors<R: BufRead + Seek>(
                 .unwrap_or(data_len);
             (name, next.saturating_sub(offset))
         })
-        .collect())
+        .collect();
+    Ok((sized, unknown))
 }
 
 /// Bytes of expert tensors (`blk.N.ffn_*_exps.*`) per block.

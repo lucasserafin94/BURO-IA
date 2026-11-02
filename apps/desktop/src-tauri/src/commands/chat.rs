@@ -1726,7 +1726,6 @@ pub async fn orchestrate(
             }
         }
     };
-    crate::memory::keep_only(state, &chosen.model.name).await;
     let stage = |label: String| {
         send(ChatEvent::Progress {
             message_id: assistant.id.clone(),
@@ -1735,15 +1734,27 @@ pub async fn orchestrate(
             total: None,
         })
     };
-    // Load the model as its own visible step: on the first message this is
-    // most of the wait, and the user should not think the answer is stuck.
-    let preload = if chosen.runtime == RuntimeKind::LlamaCpp
-        && !state
-            .llamacpp
-            .is_serving(&chosen.model.name, num_gpu, Some(num_ctx))
-            .await
-    {
-        stage(load_label(chosen.model.size, num_gpu.is_some()));
+    // Load the model as its own visible step: on the first message (or while
+    // it comes back after an image) this is most of the wait, and the user
+    // should not think the answer is stuck. Shown before `keep_only`, which
+    // also waits for a load in progress.
+    let loading = state.llamacpp.loading_model();
+    let needs_load = chosen.runtime == RuntimeKind::LlamaCpp
+        && (loading.is_some()
+            || !state
+                .llamacpp
+                .is_serving(&chosen.model.name, num_gpu, Some(num_ctx))
+                .await);
+    if needs_load {
+        let label = load_label(chosen.model.size, num_gpu.is_some());
+        stage(if loading.as_deref() == Some(chosen.model.name.as_str()) {
+            label.replace(" — só na primeira mensagem", " de volta")
+        } else {
+            label
+        });
+    }
+    crate::memory::keep_only(state, &chosen.model.name).await;
+    let preload = if needs_load {
         adapter
             .load_model_with(&chosen.model.name, num_gpu, Some(num_ctx))
             .await

@@ -408,7 +408,7 @@ fn fits_beside_image(size: u64, vram_total: u64) -> bool {
 
 /// Frees GPU memory held by chat models when the image model would not fit
 /// next to them. Returns the names of the unloaded models.
-async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
+async fn make_room(state: &AppState, needed: u64) -> Vec<(String, u64)> {
     let Some(total) = state
         .cached_hardware()
         .and_then(|h| h.best_gpu().and_then(|g| g.vram_total))
@@ -434,7 +434,7 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
     let mut freed = Vec::new();
     for m in loaded.iter().filter(|m| m.size_vram > 0) {
         match state.llamacpp.unload_model(&m.name).await {
-            Ok(()) => freed.push(m.name.clone()),
+            Ok(()) => freed.push((m.name.clone(), m.size_vram)),
             Err(e) => tracing::warn!(model = %m.name, error = %e, "unload failed"),
         }
     }
@@ -452,13 +452,14 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
 
 /// Reloads, in the background, the chat models `make_room` unloaded, with
 /// the same GPU/RAM split, so the next chat message does not wait for a
-/// cold load. sd-cli has already exited, so its VRAM is free.
-async fn restore_models(state: &AppState, freed: &[String]) {
+/// cold load. sd-cli has already exited, but Windows frees its VRAM a moment
+/// later, so each load first waits for the card.
+async fn restore_models(state: &AppState, freed: &[(String, u64)]) {
     if freed.is_empty() {
         return;
     }
     let mut plan = Vec::new();
-    for name in freed {
+    for (name, vram) in freed {
         let adapter = state.llamacpp.clone();
         let num_ctx = state
             .settings()
@@ -467,12 +468,14 @@ async fn restore_models(state: &AppState, freed: &[String]) {
         plan.push((
             adapter,
             name.clone(),
+            *vram,
             crate::memory::gpu_layers_for(state, name).await,
             num_ctx,
         ));
     }
     tokio::spawn(async move {
-        for (adapter, name, num_gpu, num_ctx) in plan {
+        for (adapter, name, vram, num_gpu, num_ctx) in plan {
+            wait_for_vram(vram).await;
             let started = std::time::Instant::now();
             match adapter.load_model_with(&name, num_gpu, num_ctx).await {
                 Ok(()) => {
@@ -482,6 +485,32 @@ async fn restore_models(state: &AppState, freed: &[String]) {
             }
         }
     });
+}
+
+/// Waits (up to 20 s) until the card has `needed` bytes free again. A model
+/// loaded onto a card still holding the image process's memory spills into
+/// shared memory: minutes to load and to answer. No live reading (not
+/// NVIDIA): no wait.
+async fn wait_for_vram(needed: u64) {
+    const MARGIN: u64 = 512 * 1024 * 1024;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
+            .await
+            .unwrap_or_default();
+        let free: u64 = live.iter().map(|g| g.free).sum();
+        if live.is_empty() || free >= needed + MARGIN || std::time::Instant::now() > deadline {
+            if !live.is_empty() && free < needed + MARGIN {
+                tracing::warn!(
+                    free,
+                    needed,
+                    "VRAM still busy after the image; loading anyway"
+                );
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 fn random_seed() -> i64 {

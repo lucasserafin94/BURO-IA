@@ -761,7 +761,12 @@ impl LlamaEngine {
                 if settings.accelerated() && reason != LOAD_TIMEOUT =>
             {
                 tracing::warn!(model = %reference, %reason, "llama-server failed with speed options; retrying without them");
-                self.spawn(reference, settings.conservative()).await?
+                let safe = settings.conservative();
+                let server = self.spawn(reference, safe).await?;
+                // Remembered, or the next request would not match the
+                // running server and load the model again every message.
+                self.set_tuning(reference, safe.tuning);
+                server
             }
             other => other?,
         };
@@ -912,6 +917,20 @@ impl LlamaEngine {
         } else {
             important
         }
+    }
+
+    /// Model the server runs or is loading, without waiting for a load to
+    /// finish (unlike [`Self::active_model`]).
+    pub fn current_model(&self) -> Option<(String, LaunchSettings)> {
+        self.peek().map(|s| (s.model, s.settings))
+    }
+
+    /// Model being loaded right now, if any (does not wait for the load).
+    pub fn loading_model(&self) -> Option<String> {
+        self.loading
+            .lock()
+            .ok()
+            .and_then(|l| l.as_ref().map(|s| s.model.clone()))
     }
 
     /// Stops a model load in progress (the request waiting on it gets

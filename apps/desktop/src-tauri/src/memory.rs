@@ -305,7 +305,8 @@ pub async fn decide(
     // A server already running this model at this context keeps its
     // choices: free VRAM moves with what it holds, and a restart costs
     // more than it saves.
-    let running = state.llamacpp.active_model().await;
+    // Not `active_model`: it waits for a load in progress (minutes).
+    let running = state.llamacpp.current_model();
     let already_loaded = loaded.iter().any(|m| &m.name == name);
     let same_window = running
         .as_ref()

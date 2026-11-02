@@ -50,6 +50,7 @@ pub fn delete_conversation(state: State<'_, AppState>, id: String) -> CmdResult<
     }
     let store = state.store()?;
     store.delete_conversation(&id)?;
+    state.llamacpp.forget_conversation(&id);
     store.audit("user", "conversation.delete", Some(&id), "allowed", None)?;
     Ok(())
 }

@@ -2011,6 +2011,17 @@ pub async fn orchestrate(
     } else {
         Ok(())
     };
+    // Back to a long conversation: its saved cache comes back from disk
+    // instead of the model reading every message again.
+    if preload.is_ok() && cloud.is_none() && chosen.runtime == RuntimeKind::LlamaCpp {
+        if let Some(n) = state
+            .llamacpp
+            .switch_conversation(&chosen.model.name, &conversation_id)
+            .await
+        {
+            stage(format!("Conversa retomada do disco ({n} tokens já lidos)"));
+        }
+    }
     stage(READING_LABEL.into());
     let mut result = match preload {
         Ok(()) => {
@@ -2165,6 +2176,12 @@ _({})_",
         let mut plan_json = serde_json::to_value(&exec_plan)?;
         if let Some(engine) = &engine {
             plan_json["engine"] = serde_json::json!(engine);
+        }
+        if cloud.is_none() {
+            let total = prompt_tokens.unwrap_or(0) + completion_tokens.unwrap_or(0);
+            state
+                .llamacpp
+                .note_conversation_tokens(u64::try_from(total).unwrap_or(0));
         }
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),

@@ -182,12 +182,67 @@ struct Server {
     api: LlamaCppAdapter,
     weights: u64,
     started: Instant,
+    /// Started with `--slot-save-path` (text models).
+    slots: bool,
 }
 
 impl Server {
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+}
+
+/// The conversation in the server's KV cache and how many tokens it has.
+#[derive(Debug, Clone)]
+struct SlotOwner {
+    file: String,
+    tokens: u64,
+}
+
+/// Shorter conversations are read again faster than a file is written.
+const MIN_SLOT_TOKENS: u64 = 1500;
+/// Disk kept for saved conversations; the oldest files go first.
+const SLOT_DISK_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_SLOT_FILES: usize = 24;
+
+/// Keeps the newest saved conversations within [`SLOT_DISK_BUDGET`] and
+/// [`MAX_SLOT_FILES`]; `keep` (just written) always stays.
+fn evict_slot_files(dir: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "bin"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    for path in slot_files_to_remove(&files, keep) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Which of `files` (newest first) go: past the budget or the count.
+fn slot_files_to_remove<'a>(
+    files: &'a [(std::time::SystemTime, u64, PathBuf)],
+    keep: &str,
+) -> Vec<&'a PathBuf> {
+    let mut used = 0u64;
+    let mut kept = 0usize;
+    let mut out = Vec::new();
+    for (_, len, path) in files {
+        let pinned = path.file_name().is_some_and(|n| n == keep);
+        if pinned || (kept < MAX_SLOT_FILES && used + len <= SLOT_DISK_BUDGET) {
+            used += len;
+            kept += 1;
+        } else {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Clears the "loading" record however the load ends.
@@ -225,6 +280,9 @@ pub struct LlamaEngine {
     /// Set by [`LlamaEngine::abort_loading`]; the load loop stops and kills
     /// the half-loaded server.
     abort_load: std::sync::atomic::AtomicBool,
+    /// Whose conversation the server's KV cache holds now (see
+    /// [`LlamaEngine::switch_conversation`]).
+    slot_owner: std::sync::Mutex<Option<SlotOwner>>,
     /// Name of the GPU to run on (from the hardware profile).
     gpu_hint: std::sync::Mutex<Option<String>>,
     /// Devices reported by `--list-devices`, read once.
@@ -251,6 +309,7 @@ impl LlamaEngine {
             server: tokio::sync::Mutex::new(None),
             loading: std::sync::Mutex::new(None),
             abort_load: std::sync::atomic::AtomicBool::new(false),
+            slot_owner: std::sync::Mutex::new(None),
             gpu_hint: std::sync::Mutex::new(None),
             devices: tokio::sync::OnceCell::new(),
             info: std::sync::Mutex::new(HashMap::new()),
@@ -862,7 +921,7 @@ impl LlamaEngine {
         let hint = self.gpu_hint.lock().ok().and_then(|g| g.clone());
         let devices = self.list_devices(&bin).await;
         let device = pick_device(&devices, hint.as_deref());
-        let args = Self::server_args(
+        let mut args = Self::server_args(
             reference,
             &dir.join(&man.file),
             man.mmproj.as_ref().map(|m| dir.join(m)).as_deref(),
@@ -871,6 +930,15 @@ impl LlamaEngine {
             settings,
             device.as_deref(),
         );
+        // Saved conversations ("já lido"): text models only, like cache reuse.
+        let slots = man.mmproj.is_none() && std::fs::create_dir_all(self.slot_dir()).is_ok();
+        if slots {
+            args.push("--slot-save-path".into());
+            args.push(self.slot_dir().display().to_string());
+        }
+        if let Ok(mut o) = self.slot_owner.lock() {
+            *o = None;
+        }
         let mut cmd = tokio::process::Command::new(&bin);
         cmd.args(&args)
             .stdout(std::process::Stdio::null())
@@ -912,6 +980,7 @@ impl LlamaEngine {
             api,
             weights: man.size,
             started: Instant::now(),
+            slots,
         };
         if let Ok(mut l) = self.loading.lock() {
             *l = Some(Snapshot {
@@ -978,6 +1047,132 @@ impl LlamaEngine {
         }
     }
 
+    fn slot_dir(&self) -> PathBuf {
+        self.root.join("slots")
+    }
+
+    /// File of a conversation's saved KV cache for the running server: the
+    /// model, build and cache settings are in the name, so a file is only
+    /// ever restored into a server that can read it.
+    fn slot_file_name(
+        conversation: &str,
+        model: &str,
+        settings: &LaunchSettings,
+        tag: &str,
+    ) -> Option<String> {
+        if conversation.is_empty()
+            || !conversation
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return None;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in format!(
+            "{model}|{tag}|{}|{:?}",
+            settings.context, settings.tuning.cache
+        )
+        .bytes()
+        {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        Some(format!("{conversation}-{h:016x}.bin"))
+    }
+
+    /// Before a turn of `conversation` on `reference`: when the server's KV
+    /// cache holds another conversation, saves that one (if it was long
+    /// enough to be worth a file) and restores this one's file if there is
+    /// one, so a long conversation is not read again from the start.
+    /// Returns the tokens restored. Never fails the turn: any error just
+    /// means the prompt is processed as usual.
+    pub async fn switch_conversation(&self, reference: &str, conversation: &str) -> Option<u64> {
+        let (api, file) = {
+            let guard = self.server.try_lock().ok()?;
+            let s = guard.as_ref()?;
+            if s.model != reference || !s.slots {
+                return None;
+            }
+            let tag = self.flavor_for(reference).unwrap_or(Flavor::Official).tag();
+            let file = Self::slot_file_name(conversation, &s.model, &s.settings, tag)?;
+            (s.api.clone(), file)
+        };
+        let previous = self.slot_owner.lock().ok()?.clone();
+        if previous.as_ref().is_some_and(|p| p.file == file) {
+            return None;
+        }
+        if let Some(prev) = previous.filter(|p| p.tokens >= MIN_SLOT_TOKENS) {
+            match api.slot_file("save", &prev.file).await {
+                Ok(n) => {
+                    tracing::info!(tokens = n, "saved the previous conversation's cache");
+                    evict_slot_files(&self.slot_dir(), &prev.file);
+                }
+                Err(e) => tracing::info!(error = %e, "could not save the conversation cache"),
+            }
+        }
+        let mut restored = None;
+        if self.slot_dir().join(&file).is_file() {
+            match api.slot_file("restore", &file).await {
+                Ok(n) => {
+                    tracing::info!(tokens = n, "restored a conversation's cache");
+                    restored = Some(n);
+                }
+                Err(e) => {
+                    tracing::info!(error = %e, "stale conversation cache removed");
+                    let _ = std::fs::remove_file(self.slot_dir().join(&file));
+                }
+            }
+        }
+        if let Ok(mut o) = self.slot_owner.lock() {
+            *o = Some(SlotOwner {
+                file,
+                tokens: restored.unwrap_or(0),
+            });
+        }
+        restored
+    }
+
+    /// A deleted conversation: its saved cache files go too.
+    pub fn forget_conversation(&self, conversation: &str) {
+        if conversation.is_empty()
+            || !conversation
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return;
+        }
+        let prefix = format!("{conversation}-");
+        if let Ok(entries) = std::fs::read_dir(self.slot_dir()) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                // Exactly "<id>-<16 hex>.bin": another id that only starts
+                // with this one is left alone.
+                let ours = name
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".bin"))
+                    .is_some_and(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit()));
+                if ours {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        if let Ok(mut o) = self.slot_owner.lock() {
+            if o.as_ref().is_some_and(|x| x.file.starts_with(&prefix)) {
+                *o = None;
+            }
+        }
+    }
+
+    /// After a turn: how many tokens the conversation now has in the cache.
+    pub fn note_conversation_tokens(&self, tokens: u64) {
+        if let Ok(mut o) = self.slot_owner.lock() {
+            if let Some(owner) = o.as_mut() {
+                owner.tokens = tokens;
+            }
+        }
+    }
+
     /// Model the server runs or is loading, without waiting for a load to
     /// finish (unlike [`Self::active_model`]).
     pub fn current_model(&self) -> Option<(String, LaunchSettings)> {
@@ -1005,6 +1200,9 @@ impl LlamaEngine {
 
     /// Stops the server (frees all GPU memory it held).
     pub async fn stop_server(&self) {
+        if let Ok(mut o) = self.slot_owner.lock() {
+            *o = None;
+        }
         if let Some(mut s) = self.server.lock().await.take() {
             let _ = s.child.kill().await;
             tracing::info!(model = %s.model, "stopped llama-server");
@@ -1455,6 +1653,45 @@ mod tests {
         assert_eq!(parse_ref("llamacpp:../x/q4"), None);
         assert_eq!(parse_ref("qwen3:8b"), None);
         assert_eq!(parse_ref("llamacpp:x"), None);
+    }
+
+    #[test]
+    fn saved_conversation_files_are_tied_to_the_server_that_reads_them() {
+        let s = LaunchSettings::basic(None, 8192);
+        let a = LlamaEngine::slot_file_name("c-1", "llamacpp:x/q4", &s, "b1").unwrap();
+        assert!(a.starts_with("c-1-") && a.ends_with(".bin"));
+        // Another model, build or window size: another file.
+        assert_ne!(
+            a,
+            LlamaEngine::slot_file_name("c-1", "llamacpp:y/q4", &s, "b1").unwrap()
+        );
+        assert_ne!(
+            a,
+            LlamaEngine::slot_file_name("c-1", "llamacpp:x/q4", &s, "b2").unwrap()
+        );
+        let wider = LaunchSettings::basic(None, 16384);
+        assert_ne!(
+            a,
+            LlamaEngine::slot_file_name("c-1", "llamacpp:x/q4", &wider, "b1").unwrap()
+        );
+        // Ids that could leave the folder are refused.
+        assert!(LlamaEngine::slot_file_name("../x", "m", &s, "b1").is_none());
+        assert!(LlamaEngine::slot_file_name("", "m", &s, "b1").is_none());
+    }
+
+    #[test]
+    fn saved_conversations_keep_the_newest_within_the_budget() {
+        let t = std::time::SystemTime::UNIX_EPOCH;
+        let gb = 1024 * 1024 * 1024;
+        let files: Vec<_> = (0..4)
+            .map(|i| (t, 2 * gb, PathBuf::from(format!("f{i}.bin"))))
+            .collect();
+        // 4 GB budget: the two newest stay.
+        let gone = slot_files_to_remove(&files, "none");
+        assert_eq!(gone, vec![&files[2].2, &files[3].2]);
+        // The file just written is never removed, even past the budget.
+        let gone = slot_files_to_remove(&files, "f3.bin");
+        assert!(!gone.contains(&&files[3].2));
     }
 
     #[test]

@@ -81,6 +81,30 @@ impl LlamaCppAdapter {
         }
     }
 
+    /// Saves (`save`) or loads (`restore`) the KV cache of the server's only
+    /// slot to a file inside the server's `--slot-save-path`. Returns the
+    /// tokens saved or restored.
+    pub async fn slot_file(&self, action: &str, filename: &str) -> RuntimeResult<u64> {
+        let resp = self
+            .post(&format!("/slots/0?action={action}"))
+            .json(&serde_json::json!({ "filename": filename }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let msg = error_message(&text).unwrap_or(text);
+            return Err(RuntimeError::Remote(format!("{status}: {msg}")));
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+        Ok(v.get("n_saved")
+            .or_else(|| v.get("n_restored"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0))
+    }
+
     async fn post_stream(&self, body: serde_json::Value) -> RuntimeResult<reqwest::Response> {
         let resp = self
             .post("/v1/chat/completions")

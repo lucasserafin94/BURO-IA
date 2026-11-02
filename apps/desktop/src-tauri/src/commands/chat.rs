@@ -1550,8 +1550,11 @@ pub async fn orchestrate(
         &chosen,
         &conversation_id,
         history,
-        estimate_tokens(&system_prompt_for(internet_on, settings.uncensored_mode, &text))
-            + estimate_tokens(&app_guide(&settings, &available))
+        estimate_tokens(&system_prompt_for(
+            internet_on,
+            settings.uncensored_mode,
+            &text,
+        )) + estimate_tokens(&app_guide(&settings, &available))
             + estimate_tokens(&crate::user_memory::prompt_section(state)),
         send,
     )

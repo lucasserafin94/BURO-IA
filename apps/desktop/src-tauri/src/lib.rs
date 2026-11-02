@@ -8,6 +8,7 @@ mod arbiter;
 mod attachments;
 mod browser_panel;
 mod cloud;
+mod cloud_image;
 mod code_outputs;
 mod commands;
 mod custom_models;

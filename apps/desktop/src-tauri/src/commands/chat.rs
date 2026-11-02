@@ -1163,6 +1163,17 @@ pub async fn orchestrate(
     }
 
     // Missing but installable (image model, vision, voice): offer or start
+    if matches!(
+        exec_plan.primary,
+        Capability::ImageGeneration | Capability::ImageEditing
+    ) && settings.cloud.enabled
+        && settings.cloud.image_model.is_some()
+    {
+        return crate::cloud_image::run(state, &conversation_id, user_message, &exec_plan, send)
+            .await;
+    }
+
+    // Missing but installable (image model, vision, voice): offer or start
     // the install and park the request so it runs by itself afterwards.
     if let Some(cap) = exec_plan
         .missing

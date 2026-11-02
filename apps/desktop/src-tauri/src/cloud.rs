@@ -96,7 +96,7 @@ fn key_name(p: CloudProvider) -> String {
 }
 
 /// The provider's key from the OS credential store.
-fn key(p: CloudProvider) -> Option<String> {
+pub(crate) fn key(p: CloudProvider) -> Option<String> {
     crate::secrets::get(&key_name(p))
         .ok()
         .flatten()

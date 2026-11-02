@@ -56,6 +56,7 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
   const cloud = settings.cloud;
   const set = (patch: Partial<AppSettings['cloud']>) => save.mutate({ ...settings, cloud: { ...cloud, ...patch } });
   const [confirming, setConfirming] = useState(false);
+  const [imageModel, setImageModel] = useState(cloud.imageModel ?? '');
 
   return (
     <div className="settings-body">
@@ -93,8 +94,8 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
           <p>
             <b>Antes de ligar:</b> cada mensagem que você mandar para um modelo de nuvem, com o histórico da conversa e
             os anexos, será enviada pela internet ao provedor (OpenRouter, Ollama ou o que você configurar), que cobra
-            da sua conta. O BURO mostra o custo de cada resposta e para quando o limite de gasto é atingido. O modo
-            Automático continua só local, a menos que você permita abaixo.
+            da sua conta. Os limites de gasto abaixo cobrem chat com preço conhecido; imagens têm cobrança separada, não
+            estimada pelo BURO. O modo Automático continua só local, a menos que você permita abaixo.
           </p>
           <div className="remote-actions">
             <button
@@ -114,6 +115,33 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
         </div>
       )}
 
+      <div className="field">
+        <div>
+          <div className="field-label">Geração e edição de imagens · OpenAI</div>
+          <p className="field-help">
+            Opcional: informe um modelo da API de imagens disponível na sua conta. Após salvar, pedidos de imagem usam a
+            OpenAI, enviando a foto anexada como referência. Uma imagem por pedido. A cobrança de imagens não entra nos
+            limites de chat abaixo e não é estimada pelo BURO. Deixe vazio para gerar localmente.
+          </p>
+          <input
+            className="text-input"
+            aria-label="Modelo de imagens OpenAI"
+            value={imageModel}
+            onChange={(e) => setImageModel(e.target.value)}
+            placeholder="Identificador do modelo de imagens"
+          />
+          <button
+            type="button"
+            className="ghost-btn small"
+            onClick={() => set({ imageModel: imageModel.trim() || null })}
+          >
+            Salvar preferência de imagem
+          </button>
+          <p className="field-help">
+            {cloud.imageModel ? `Imagens: OpenAI · ${cloud.imageModel}` : 'Imagens: modelo local'}
+          </p>
+        </div>
+      </div>
       <div className="field">
         <div>
           <div className="field-label">O Automático pode usar a nuvem</div>

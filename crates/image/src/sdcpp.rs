@@ -214,6 +214,9 @@ pub struct GenerateRequest {
     pub init_image: Option<std::path::PathBuf>,
     /// How much of the original is replaced (0 keeps it, 1 ignores it).
     pub strength: Option<f32>,
+    /// Decode the image in tiles: the last step needs far less VRAM (used
+    /// again after running out of video memory).
+    pub low_memory: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -490,6 +493,9 @@ impl SdCppEngine {
         if req.offload_to_cpu {
             args.push("--offload-to-cpu".into());
         }
+        if req.low_memory && !spec.extra_args.iter().any(|a| a == "--vae-tiling") {
+            args.push("--vae-tiling".into());
+        }
         if let Some(d) = &req.device {
             args.push("--backend".into());
             args.push(d.clone());
@@ -744,6 +750,7 @@ mod tests {
             device: None,
             init_image: None,
             strength: None,
+            low_memory: false,
         };
         let args = e
             .build_args(Path::new("/m"), &spec(), &req, Path::new("/out.png"))
@@ -755,6 +762,15 @@ mod tests {
         assert!(joined.contains("-W 1024 -H 768 -s 7"));
         assert!(joined.contains("--sampling-method euler"));
         assert!(joined.ends_with("--offload-to-cpu --clip-on-cpu"));
+        assert!(!joined.contains("--vae-tiling"));
+        let econ = GenerateRequest {
+            low_memory: true,
+            ..req
+        };
+        let args = e
+            .build_args(Path::new("/m"), &spec(), &econ, Path::new("/out.png"))
+            .unwrap();
+        assert_eq!(args.iter().filter(|a| *a == "--vae-tiling").count(), 1);
     }
 
     #[test]
@@ -778,6 +794,7 @@ mod tests {
             device: None,
             init_image: None,
             strength: None,
+            low_memory: false,
         };
         let args = e
             .build_args(Path::new("/m"), &s, &req, Path::new("/out.png"))
@@ -883,6 +900,7 @@ mod tests {
             device: None,
             init_image: Some("in.png".into()),
             strength: Some(0.6),
+            low_memory: false,
         };
         let a = e
             .build_args(

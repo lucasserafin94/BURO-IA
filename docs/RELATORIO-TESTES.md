@@ -216,6 +216,28 @@ Na janela do app (build de release desta branch, pasta de teste `buro-e2e-llama`
 | Casos difíceis (`hard`, 16 pedidos) | Qwen 3.6 35B MoE (especialistas na RAM) | ⚠️ 15/16. O aviso "maior que a placa de vídeo… especialistas de 5 das 40 camadas na memória RAM" aparece uma vez; detalhes: "Ligado: flash attention, memória do contexto em 8 bits e especialistas de 5 camadas na memória RAM." A falha é do modelo: em "arquivo-inexistente" ele responde "não consigo ler arquivos do seu computador" em vez de tentar ler |
 | — primeira rodada da mesma bateria | Qwen 3.6 35B MoE | 🔧 13/16. Começou com "Autorizar tudo" e internet "Total" deixados pelo celular às 16:13: a gravação dos ajustes no início do roteiro não pegou, e "criar-negado" **criou o arquivo** (auditoria: `approved_by_mode`) e "previsao" pesquisou na internet. Não tem relação com o motor; o roteiro agora confere os ajustes depois de recarregar e se recusa a rodar se não estiverem em "Perguntar sempre" e na internet pedida. Repetida, os ajustes ficaram em `off`/`ask` do começo ao fim |
 | `cargo test -p buro-llama --test engine -- --ignored` | Llama 3.2 1B | ✅ instala, responde em streaming, descarrega, com os argumentos novos |
+### Bateria PC + celular (01/11, tarde)
+
+**PC** (modo automático): sem internet 23/23, com internet 4/4, difícil 16/16, depois de corrigir
+três testes que estavam errados (a data esperava "29 de outubro"; "inflação" exigia a palavra
+"preço"; a imagem passava com a palavra "imagem" no texto de erro).
+
+| Achado | Causa | Correção | Reteste |
+|---|---|---|---|
+| Imagem falhou depois de 2 min ("memória insuficiente") | A placa estava dividida com dois emuladores Android e outros apps; o desenho saiu (12 s), a última etapa (VAE) não coube | Uma segunda tentativa no modo econômico (modelo na RAM, VAE em pedaços) | ✅ 14,9 s com a placa livre e 18 s com 20 GB ocupados por outro programa; a falha não se repetiu, então a 2ª tentativa só foi conferida por teste de unidade |
+| Vídeo levou 11 min (antes 104 s) | Mesma disputa pela placa | — | ⚠️ depende do que mais usa a placa |
+
+**Celular** (Redmi A5, pelo BURO de teste):
+
+| Caso | Resultado |
+|---|---|
+| Conta (17 × 23) | ✅ 391 |
+| Imagem | ✅ aparece no celular |
+| Resposta em áudio | ✅ "Resposta em áudio ▶ 0:02" |
+| Criar arquivo / instalar programa | ✅ cartão no celular; as duas ações foram **autorizadas no próprio celular** com biometria/PIN (o computador recusa sem isso), por quem estava com o aparelho. O VLC foi instalado no PC dessa forma |
+| Wi-Fi desligado 20 s no meio da resposta | ✅ a resposta terminou no PC (1.229 caracteres) e apareceu no celular quando o Wi-Fi voltou |
+| App em segundo plano 20 s no meio da resposta | ✅ ao voltar, a resposta estava lá |
+| Texto longo | ⚠️ o teste só conseguiu digitar 657 caracteres (limite do `adb input`, não do app); o modelo contou "100" palavras onde havia 78: contar palavras continua sendo um ponto fraco dos modelos |
 
 ### Ainda a melhorar
 

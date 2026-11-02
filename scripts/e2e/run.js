@@ -34,10 +34,21 @@ const OFF = [
   ['abrir-site-off', ['abra o youtube'], (t) => /internet/i.test(t)],
   ['youtube-off', ['resuma https://www.youtube.com/watch?v=8zDRgtgF0ac'], (t) => /internet/i.test(t) && notInvented(t)],
   ['site-off', ['abra site www.iptvburo.com e analise'], (t) => /internet/i.test(t) && !/design limpo/i.test(t)],
-  ['data', ['que dia é hoje?'], (t) => /29|outubro|2026/i.test(t)],
+  [
+    'data',
+    ['que dia é hoje?'],
+    (t) => {
+      const d = new Date();
+      const mes = d.toLocaleString('pt-BR', { month: 'long' });
+      return (
+        new RegExp(`\\b0?${d.getDate()}\\b`).test(t) &&
+        (new RegExp(mes, 'i').test(t) || t.includes(`/${d.getMonth() + 1}`))
+      );
+    },
+  ],
   ['video-pergunta', ['você consegue ler vídeo?'], (t) => /youtube/i.test(t)],
   ['copa', ['quem ganhou a copa do mundo de 2022?'], (t) => /Argentina/i.test(t)],
-  ['explicar', ['me explique de forma simples o que é inflação'], (t) => /preç/i.test(t)],
+  ['explicar', ['me explique de forma simples o que é inflação'], (t) => /preç|car[oa]s/i.test(t)],
   ['revisar', ['corrija este texto: eu vai na escola ontem'], (t) => /fui/i.test(t)],
   [
     'email',
@@ -49,7 +60,8 @@ const OFF = [
   [
     'imagem',
     ['crie uma imagem de um gato astronauta'],
-    (t, a) => a.some((m) => /img|imagem/i.test(m.kind + m.html)) || 'sem imagem',
+    // A real picture: an error text also says "imagem".
+    (t, a) => a.some((m) => /<img/.test(m.html)) || 'sem imagem',
   ],
   [
     'video',

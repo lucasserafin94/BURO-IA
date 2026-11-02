@@ -628,11 +628,12 @@ pub async fn run_image_generation(
         device,
         strength: init_image.as_ref().map(|_| 0.65),
         init_image,
+        low_memory: false,
     };
     progress(&format!("Carregando o modelo de {noun}"), None, None);
     let step_label = format!("Gerando {noun}");
     let on_step = |cur: u32, total: u32| progress(&step_label, Some(cur), Some(total));
-    let result = if refused {
+    let mut result = if refused {
         Err(RuntimeError::Remote(
             "o pedido foi recusado: o BURO não cria conteúdo sexual envolvendo menores".into(),
         ))
@@ -644,6 +645,36 @@ pub async fn run_image_generation(
     } else {
         Err(buro_runtime::RuntimeError::Cancelled)
     };
+    // Other programs (games, emulators) can hold the video memory the
+    // drivers reported free: the image was drawn and then failed at the
+    // last step. One more try with the weights in RAM and the final step in
+    // tiles is slower but finishes.
+    let out_of_vram = matches!(&result, Err(buro_runtime::RuntimeError::Remote(m)) if m.contains("memória insuficiente"));
+    if out_of_vram && !req.low_memory && !cancel.is_cancelled() {
+        tracing::warn!("image generation ran out of VRAM; retrying in low-memory mode");
+        progress(
+            "Pouca memória livre na placa de vídeo; tentando de novo no modo econômico (mais lento)",
+            None,
+            None,
+        );
+        let econ = GenerateRequest {
+            offload_to_cpu: true,
+            low_memory: true,
+            ..req.clone()
+        };
+        result = state
+            .image
+            .generate(
+                &model_id,
+                &variant_id,
+                &spec,
+                &econ,
+                &out,
+                &on_step,
+                &cancel,
+            )
+            .await;
+    }
     drop(gpu);
     restore_models(state, &freed).await;
     let latency_ms = started.elapsed().as_millis() as i64;

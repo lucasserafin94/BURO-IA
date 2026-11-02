@@ -24,13 +24,15 @@ async function launch({ dataDir = path.join(ROOT, 'data'), env = {} } = {}) {
   const child = spawn(EXE, [], {
     env: {
       ...process.env,
+      RUST_LOG: process.env.RUST_LOG || 'info',
       BURO_DATA_DIR: dataDir,
       ...env,
       // One WebView2 profile per data folder: two runs never share a browser process.
       WEBVIEW2_USER_DATA_FOLDER: `${dataDir}-wv`,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT}`,
     },
-    stdio: 'ignore',
+    // The app's own log, next to its data folder, to explain a slow or failed case.
+    stdio: ['ignore', ...Array(2).fill(require('fs').openSync(`${dataDir}-app.log`, 'a'))],
     detached: false,
   });
   let target;

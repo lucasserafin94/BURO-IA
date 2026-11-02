@@ -22,12 +22,14 @@ import { ConnectionBanner } from '../../components/ConnectionBanner';
 import { Markdown } from '../../components/Markdown';
 import { Composer } from '../../components/Composer';
 import { ModelPicker } from '../../components/ModelPicker';
+import { DownloadsButton } from '../../components/DownloadsButton';
 import { ErrorBanner, QuickSettings, Suggestions, Thinking, Working } from '../../components/ChatExtras';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, ContextUsage } from '@buro/shared-types';
 import {
   AnswerActions,
   AppActionCard,
+  EscalateCard,
   AudioAnswer,
   AnswerFiles,
   Details,
@@ -253,6 +255,7 @@ export default function Chat() {
             {meta ? <FixAction meta={meta} conversationId={id} /> : null}
             {meta && m.role === 'notice' ? <NoticeLinks meta={meta} /> : null}
             {meta ? <AppActionCard meta={meta} /> : null}
+            {meta ? <EscalateCard meta={meta} conversationId={id} /> : null}
             {meta ? <AudioAnswer meta={meta} createdAt={m.createdAt} /> : null}
             {meta ? <Sources meta={meta} /> : null}
             {meta?.type === 'answer' && typeof meta.skill === 'string' ? (
@@ -309,16 +312,19 @@ export default function Chat() {
         options={{
           title: isNew ? 'Nova conversa' : (title ?? 'Conversa'),
           headerRight: isNew
-            ? undefined
+            ? () => <DownloadsButton />
             : () => (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Opções da conversa"
-                  onPress={menu}
-                  hitSlop={12}
-                >
-                  <Text style={{ color: t.text, fontSize: 22, paddingHorizontal: 6 }}>⋯</Text>
-                </Pressable>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <DownloadsButton />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Opções da conversa"
+                    onPress={menu}
+                    hitSlop={12}
+                  >
+                    <Text style={{ color: t.text, fontSize: 22, paddingHorizontal: 6 }}>⋯</Text>
+                  </Pressable>
+                </View>
               ),
         }}
       />

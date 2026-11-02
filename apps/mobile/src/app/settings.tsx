@@ -141,6 +141,17 @@ export default function Settings() {
                 onChange={(v) => void update({ autoInstall: v })}
               />
             </Row>
+            <Row>
+              <Label
+                title="Modo sem censura"
+                detail="Respostas diretas sobre qualquer assunto, sem sermões; imagens e vídeos seguem o pedido. Continua sem inventar fatos. Ligar pede biometria."
+              />
+              <Toggle
+                label="Modo sem censura"
+                value={s.uncensoredMode}
+                onChange={(v) => void update({ uncensoredMode: v })}
+              />
+            </Row>
             <Row last>
               <Label title="Janela de contexto" detail="Maior lembra mais da conversa e usa mais memória de vídeo." />
             </Row>

@@ -20,6 +20,7 @@ const ACTION: Record<string, string> = {
   FilesystemWrite: 'Criar/alterar arquivo',
   FilesystemDelete: 'Apagar (Lixeira)',
   ShellExecute: 'Comando no terminal',
+  SoftwareInstall: 'Instalar programa',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
 };

@@ -8,9 +8,10 @@ import { router } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import * as Speech from 'expo-speech';
 import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
-import type { Execution } from '@buro/shared-types';
+import type { DownloadState, Execution } from '@buro/shared-types';
 import { useRemote } from '../lib/remote';
-import { elapsed } from '../lib/labels';
+import { elapsed, size } from '../lib/labels';
+import { Progress } from './DownloadProgress';
 import { useTheme } from '../lib/theme';
 import { Btn, useAction } from './ui';
 
@@ -182,6 +183,87 @@ export function FixAction({ meta, conversationId }: { meta: Meta; conversationId
   );
 }
 
+/** "Instalar o Qwen3 14B e responder de novo": a stronger model for a
+ * question this one struggled with. The computer may already do it alone
+ * ("Instalar sozinho" + "Autorizar tudo"); here it is always a tap. */
+export function EscalateCard({ meta, conversationId }: { meta: Meta; conversationId: string }) {
+  const t = useTheme();
+  const action = useAction();
+  const call = useRemote((s) => s.call);
+  const sendWith = useRemote((s) => s.sendText);
+  const setChoice = useRemote((s) => s.setModelChoice);
+  const [state, setState] = useState<'idle' | 'installing' | 'done' | 'no'>('idle');
+  const [download, setDownload] = useState<DownloadState | null>(null);
+  const ok = meta.type === 'escalate' && typeof meta.modelRef === 'string' && typeof meta.retry === 'string';
+  const modelRef = String(meta.modelRef ?? '');
+  const answer = () => {
+    setState('done');
+    // The phone's next turns use the stronger model, like the computer's picker.
+    setChoice(modelRef);
+    sendWith(conversationId, String(meta.retry));
+  };
+  // Real download progress; answers again when it finishes.
+  useEffect(() => {
+    if (state !== 'installing') return;
+    const id = setInterval(() => {
+      void call<DownloadState[]>('listDownloads').then(
+        (list) => {
+          const d = list.find((x) => x.modelRef === modelRef) ?? null;
+          setDownload(d);
+          if (d?.status === 'completed') answer();
+          if (d?.status === 'failed' || d?.status === 'cancelled') setState('idle');
+        },
+        () => undefined,
+      );
+    }, 2000);
+    return () => clearInterval(id);
+  }, [state]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!ok) return null;
+  const name = String(meta.modelName ?? modelRef);
+  if (state === 'no') return <Text style={{ color: t.textFaint, fontSize: 12 }}>Ok, continuo com o modelo atual.</Text>;
+  if (state === 'done') return <Text style={{ color: t.ok }}>✓ Respondendo de novo com o {name}.</Text>;
+  const go = async () => {
+    if (meta.installed) return answer();
+    const d = await action.run<DownloadState>(
+      'startModelDownload',
+      { modelRef, modelId: String(meta.modelId ?? '') },
+      '',
+    );
+    if (d && typeof d === 'object') {
+      setDownload(d);
+      setState('installing');
+    }
+  };
+  return (
+    <View style={{ gap: 6, marginTop: 6 }}>
+      {state === 'installing' ? (
+        download ? (
+          <Progress d={download} />
+        ) : (
+          <Text style={{ color: t.textFaint }}>Começando o download…</Text>
+        )
+      ) : (
+        <>
+          <Btn
+            title={
+              meta.installed
+                ? `Responder de novo com o ${name}`
+                : `Instalar o ${name} (${size(Number(meta.downloadSize ?? 0))}) e responder de novo`
+            }
+            disabled={action.busy}
+            onPress={() => void go()}
+          />
+          <Btn title="Agora não" kind="ghost" onPress={() => setState('no')} />
+        </>
+      )}
+      {download?.status === 'failed' ? (
+        <Text style={{ color: t.danger }}>O download falhou: {download.error}</Text>
+      ) : null}
+      {action.error ? <Text style={{ color: t.danger }}>{action.error}</Text> : null}
+    </View>
+  );
+}
+
 export function NoticeLinks({ meta }: { meta: Meta }) {
   if (meta.type === 'task') return <Btn title="Ver tarefas" kind="ghost" onPress={() => router.push('/tasks')} />;
   if (meta.type === 'browser') {
@@ -290,9 +372,16 @@ export function Details({ details }: { details: unknown }) {
     e.completionTokens && e.latencyMs && e.latencyMs > (e.firstTokenMs ?? 0)
       ? e.completionTokens / ((e.latencyMs - (e.firstTokenMs ?? 0)) / 1000)
       : null;
+  // What the engine ran with ("Ligado: flash attention…"), when recorded.
+  const plan = (e as { plan?: unknown }).plan;
+  const engine =
+    plan && typeof plan === 'object' && typeof (plan as { engine?: unknown }).engine === 'string'
+      ? `motor: ${(plan as { engine: string }).engine}`
+      : null;
   const parts = [
     e.model,
     e.runtime,
+    engine,
     e.locality === 'CLOUD' ? 'nuvem' : 'local',
     e.promptTokens != null ? `${e.promptTokens}→${e.completionTokens ?? '?'} tokens` : null,
     tokPerSec ? `${tokPerSec.toFixed(1)} tok/s` : null,

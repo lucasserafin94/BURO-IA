@@ -165,6 +165,16 @@ export function QuickSettings() {
         options={AGENT}
         onPick={(v) => void update({ agentPermissions: v })}
       />
+      {s.uncensoredMode ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Modo sem censura ativo"
+          onPress={() => router.push('/settings')}
+          style={[styles.chip, { borderColor: t.border, backgroundColor: t.bgSunken }]}
+        >
+          <Text style={{ color: t.textSoft, fontSize: 13 }}>✦ sem censura</Text>
+        </Pressable>
+      ) : null}
       {action.error ? <Text style={{ color: t.danger, fontSize: 12, width: '100%' }}>{action.error}</Text> : null}
     </>
   );

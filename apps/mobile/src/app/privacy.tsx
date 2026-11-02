@@ -54,6 +54,7 @@ export default function Privacy() {
               />
             </Row>
           </Section>
+          <SearchKey />
           <Section title="Pesquisa própria (SearXNG)">
             <View style={{ padding: 12, gap: 8 }}>
               <TextInput
@@ -85,6 +86,53 @@ export default function Privacy() {
         </Section>
       ) : null}
     </ScrollView>
+  );
+}
+
+/** "Buscador da web (Brave Search)": the key goes through the encrypted
+ * channel straight to the computer's credential store; never shown again. */
+function SearchKey() {
+  const t = useTheme();
+  const status = useCallData<boolean>('searchKeyStatus');
+  const action = useAction();
+  const [key, setKey] = useState('');
+  const save = async (k: string | null) => {
+    const r = await action.run<boolean>('setSearchKey', { key: k }, 'Confirme para salvar a chave no computador');
+    if (r !== null) {
+      setKey('');
+      status.setData(k !== null);
+    }
+  };
+  return (
+    <Section title="Buscador da web (Brave Search)">
+      <View style={{ padding: 12, gap: 8 }}>
+        <Text style={{ color: t.textSoft, fontSize: 13 }}>
+          Sem ele, a pesquisa usa só a Wikipedia: nada de cotações, notícias ou preços do dia. Crie uma chave grátis em
+          api.search.brave.com e cole aqui; ela fica no cofre de senhas do Windows.
+          {status.data ? ' Ativo: as respostas com internet usam a web inteira.' : ''}
+        </Text>
+        {status.data ? (
+          <Btn title="Remover a chave" kind="ghost" onPress={() => void save(null)} disabled={action.busy} />
+        ) : (
+          <>
+            <TextInput
+              value={key}
+              onChangeText={setKey}
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="Chave da API"
+              placeholderTextColor={t.textFaint}
+              style={[styles.input, { color: t.text, borderColor: t.border }]}
+              accessibilityLabel="Chave da API do Brave Search"
+              maxLength={200}
+            />
+            <Btn title="Salvar" onPress={() => void save(key.trim())} disabled={!key.trim() || action.busy} />
+          </>
+        )}
+        {status.error || action.error ? <Text style={{ color: t.danger }}>{status.error ?? action.error}</Text> : null}
+      </View>
+    </Section>
   );
 }
 

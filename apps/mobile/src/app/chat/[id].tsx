@@ -245,7 +245,7 @@ export default function Chat() {
               </Text>
             ) : null}
             {m.status === 'streaming' && (!body || progress) ? (
-              <Working progress={progress} since={conv.startedAt} />
+              <Working progress={progress} since={conv.startedAt} stages={conv.stages[m.id]} />
             ) : null}
             {asset ? <AssetView asset={asset} /> : null}
             {isInstallMeta(m.meta) ? <InstallCard meta={m.meta} /> : null}

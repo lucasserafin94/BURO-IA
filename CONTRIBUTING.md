@@ -7,10 +7,10 @@
 
 | Ferramenta | Versão |
 |---|---|
-| Rust | stable (1.80+), com `rustfmt` e `clippy` |
+| Rust | stable, MSRV 1.85 (`rust-version` no `Cargo.toml`), com `rustfmt` e `clippy` |
 | Node.js | 20+ (testado com 24 LTS) |
 | Windows | Visual Studio Build Tools 2022 (workload C++) + WebView2 |
-| Linux | `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev` |
+| Linux | `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev` |
 | macOS | Xcode Command Line Tools |
 | Ollama | Opcional para desenvolvimento; necessário para conversar |
 

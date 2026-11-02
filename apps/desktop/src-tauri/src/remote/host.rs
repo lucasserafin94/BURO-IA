@@ -1228,7 +1228,16 @@ async fn remote_turn(
     let app_for_emit = app.clone();
     let cid_for_emit = cid.clone();
     let send = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
-    if let Err(e) = orchestrate(&app, &state, cid.clone(), user_message, model, &send).await {
+    let team_turn = if model.is_none() {
+        crate::guru::run_turn(&app, &state, &cid, user_message.clone(), &send).await
+    } else {
+        None
+    };
+    let result = match team_turn {
+        Some(r) => r,
+        None => orchestrate(&app, &state, cid.clone(), user_message, model, &send).await,
+    };
+    if let Err(e) = result {
         let ev = ChatEvent::Failed {
             code: e.code.into(),
             error: e.message,

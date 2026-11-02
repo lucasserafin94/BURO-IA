@@ -16,6 +16,7 @@ mod custom_models;
 mod dialogs;
 mod error;
 mod escalation;
+mod guru;
 mod image;
 mod longtext;
 mod mcp;
@@ -128,6 +129,8 @@ pub fn run() {
             commands::system::get_runtime_status,
             commands::system::get_app_info,
             updates::check_update,
+            guru::get_team,
+            guru::set_team,
             updates::install_update,
             commands::system::update_registry,
             commands::system::get_settings,

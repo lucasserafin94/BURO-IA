@@ -987,6 +987,14 @@ pub async fn send_message(
         store.set_message_meta(&user_message.id, &meta)?;
         store.get_message(&conversation_id, &user_message.id)?
     };
+    // A conversation with a team (Guru), unless a model was picked by hand.
+    if model.is_none() {
+        if let Some(done) =
+            crate::guru::run_turn(&app, &state, &conversation_id, user_message.clone(), &send).await
+        {
+            return done;
+        }
+    }
     orchestrate(&app, &state, conversation_id, user_message, model, &send).await
 }
 
@@ -1002,6 +1010,40 @@ const INSTALLABLE: [Capability; 6] = [
 
 /// Routes and executes one user message. Used by `send_message` and by
 /// requests resumed after a model finished installing.
+/// How a turn runs when it is one step of a Guru turn (see `crate::guru`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnOptions {
+    /// A plain answer: no skills, images, actions, tasks or memory commands.
+    pub chat_only: bool,
+}
+
+tokio::task_local! {
+    static TURN_OPTIONS: TurnOptions;
+}
+
+/// The options of the turn running on this task (default outside Guru).
+pub fn turn_options() -> TurnOptions {
+    TURN_OPTIONS.try_with(|o| *o).unwrap_or_default()
+}
+
+/// [`orchestrate`] with [`TurnOptions`].
+pub async fn orchestrate_with(
+    options: TurnOptions,
+    app: &tauri::AppHandle,
+    state: &AppState,
+    conversation_id: String,
+    user_message: Message,
+    model: Option<String>,
+    emit: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<()> {
+    TURN_OPTIONS
+        .scope(
+            options,
+            orchestrate(app, state, conversation_id, user_message, model, emit),
+        )
+        .await
+}
+
 pub async fn orchestrate(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -1021,7 +1063,14 @@ pub async fn orchestrate(
     // A WhatsApp contact other than the owner: plain conversation only (no
     // agent, skills, tasks, memory, settings, internet or the owner's data).
     let guest = crate::whatsapp::is_guest(state, &conversation_id);
-    let history = state.store()?.list_messages(&conversation_id)?;
+    let mut history = state.store()?.list_messages(&conversation_id)?;
+    // A Guru turn hands a model its part of the request: the model reads
+    // that part in place of the person's message (which stays as written).
+    if let Some(m) = history.iter_mut().find(|m| m.id == user_message.id) {
+        if m.content != user_message.content {
+            m.content = user_message.content.clone();
+        }
+    }
     let files = crate::attachments::load_for_message(state, &user_message.id)?;
     let kinds: Vec<AttachmentKind> = files.iter().filter_map(|f| f.kind.router_kind()).collect();
 
@@ -1030,12 +1079,25 @@ pub async fn orchestrate(
     let mut installed = state.installed_models().await;
     // Cloud models join only when on, with the internet on and a key, and
     // only the one the person chose (or the curated ones, when
-    // "Automático" may use the cloud).
-    installed.extend(crate::cloud::chat_candidates(
-        state,
-        &settings,
-        model.as_deref(),
-    ));
+    // "Automático" may use the cloud). Never in a "só local" conversation.
+    let local_only = state.store()?.local_only(&conversation_id)?;
+    if local_only && model.as_deref().is_some_and(buro_runtime::is_cloud_ref) {
+        let m = state.store()?.add_message(
+            &conversation_id,
+            Role::Notice,
+            "Esta conversa está marcada como **só local**: nada dela vai para modelos na nuvem. \n             Escolha um modelo deste computador ou desmarque \"Só local\" no time da conversa.",
+            MessageStatus::Complete,
+        )?;
+        send(ChatEvent::Notice { message: m });
+        return Ok(());
+    }
+    if !local_only {
+        installed.extend(crate::cloud::chat_candidates(
+            state,
+            &settings,
+            model.as_deref(),
+        ));
+    }
     let mut available = state.available_capabilities(&installed);
     let internet_on = settings.internet != crate::settings::InternetAccess::Off;
     if internet_on && !guest {
@@ -1045,7 +1107,7 @@ pub async fn orchestrate(
     // as a normal conversation turn.
     // Tasks and reminders ("me lembre amanhã às 9h…") are created by
     // rules, with no model involved.
-    if files.is_empty() && !guest {
+    if files.is_empty() && !guest && !turn_options().chat_only {
         if let Some(notice) = crate::tasks::handle_chat(state, &conversation_id, &text)? {
             send(ChatEvent::Notice { message: notice });
             return Ok(());
@@ -1087,7 +1149,7 @@ pub async fn orchestrate(
             return Ok(());
         }
     }
-    let memory_cmd = if guest {
+    let memory_cmd = if guest || turn_options().chat_only {
         None
     } else {
         crate::user_memory::parse(&text)
@@ -1205,14 +1267,15 @@ pub async fn orchestrate(
     });
     // Skills are chosen by rules before anything else: they are the
     // reliable path, whatever model is installed.
-    let skill = if memory_cmd.is_some() || guest {
+    let skill = if memory_cmd.is_some() || guest || turn_options().chat_only {
         None
     } else {
         buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
     };
     if memory_cmd.is_some() || skill.is_some() || guest {
         exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
-    } else if buro_capability_router::needs_arbitration(&text, &kinds) {
+    } else if !turn_options().chat_only && buro_capability_router::needs_arbitration(&text, &kinds)
+    {
         // The rules said "conversation" but the wording suggests an action:
         // let the loaded model decide from a closed list.
         if let Some(intent) = crate::arbiter::arbitrate(state, &settings, &text, &installed).await {
@@ -1250,6 +1313,12 @@ pub async fn orchestrate(
             }
             crate::mcp::McpRoute::None => {}
         }
+    }
+    // A Guru turn (one model of the team answering its part, or the
+    // coordinator closing) is always a plain answer: the routing for images
+    // and actions already happened for the whole request.
+    if turn_options().chat_only {
+        exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
     }
     tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, skill = ?skill.as_ref().map(|s| &s.skill.id), "routed message");
 
@@ -1314,6 +1383,7 @@ pub async fn orchestrate(
         exec_plan.primary,
         Capability::ImageGeneration | Capability::ImageEditing
     ) && settings.cloud.enabled
+        && !local_only
         && settings.cloud.image_model.is_some()
     {
         return crate::cloud_image::run(state, &conversation_id, user_message, &exec_plan, send)

@@ -216,6 +216,16 @@ impl Puller for ImagePuller {
     }
 }
 
+tokio::task_local! {
+    static IMAGE_MODEL: String;
+}
+
+/// Runs `fut` with `model` as the image model: a Guru team member names
+/// its own instead of the preferred one.
+pub async fn with_image_model<F: std::future::Future>(model: String, fut: F) -> F::Output {
+    IMAGE_MODEL.scope(model, fut).await
+}
+
 /// Picks the installed image model: the user's preference when installed,
 /// otherwise the best hardware fit.
 fn choose_model(state: &AppState, media: Media) -> Option<String> {
@@ -227,6 +237,11 @@ fn choose_model(state: &AppState, media: Media) -> Option<String> {
         .collect();
     if installed.is_empty() {
         return None;
+    }
+    if let Ok(m) = IMAGE_MODEL.try_with(|m| m.clone()) {
+        if installed.contains(&m) {
+            return Some(m);
+        }
     }
     if media == Media::Image {
         if let Ok(s) = state.settings() {

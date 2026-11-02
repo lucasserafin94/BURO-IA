@@ -99,6 +99,16 @@ pub struct Conversation {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One model of a conversation's team (Guru): `` in a message sends
+/// the turn to it; `role` is `coordinator` or `member`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMember {
+    pub alias: String,
+    pub model: String,
+    pub role: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Execution {
@@ -390,6 +400,64 @@ impl Store {
         )?;
         let rows = st.query_map([pattern], Self::row_conversation)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ------------------------------------------------------------ team (Guru)
+
+    /// The models of a conversation's team, in their order (empty: no team).
+    pub fn team(&self, conversation_id: &str) -> StoreResult<Vec<TeamMember>> {
+        let mut st = self.conn.prepare(
+            "SELECT alias, model, role FROM conversation_team
+             WHERE conversation_id = ?1 ORDER BY position",
+        )?;
+        let rows = st.query_map([conversation_id], |r| {
+            Ok(TeamMember {
+                alias: r.get(0)?,
+                model: r.get(1)?,
+                role: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Replaces the team (validated by the caller).
+    pub fn set_team(&self, conversation_id: &str, members: &[TeamMember]) -> StoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM conversation_team WHERE conversation_id = ?1",
+            [conversation_id],
+        )?;
+        for (i, m) in members.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO conversation_team (conversation_id, alias, model, role, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![conversation_id, m.alias, m.model, m.role, i as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// "Só local": nothing of this conversation goes to a cloud model.
+    pub fn local_only(&self, conversation_id: &str) -> StoreResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT local_only FROM conversation_flags WHERE conversation_id = ?1",
+                [conversation_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v != 0))
+    }
+
+    pub fn set_local_only(&self, conversation_id: &str, on: bool) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO conversation_flags (conversation_id, local_only) VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET local_only = excluded.local_only",
+            params![conversation_id, i64::from(on)],
+        )?;
+        Ok(())
     }
 
     pub fn rename_conversation(&self, id: &str, title: &str) -> StoreResult<()> {
@@ -1365,6 +1433,38 @@ mod tests {
             Some("qwen3:8b")
         );
         assert_eq!(s.last_model_for_runtime("llamacpp").unwrap(), None);
+    }
+
+    #[test]
+    fn team_and_local_only_live_and_die_with_the_conversation() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        assert!(s.team(&c.id).unwrap().is_empty());
+        assert!(!s.local_only(&c.id).unwrap());
+        let team = vec![
+            TeamMember {
+                alias: "guru".into(),
+                model: "cloud:openrouter/x".into(),
+                role: "coordinator".into(),
+            },
+            TeamMember {
+                alias: "qwen".into(),
+                model: "llamacpp:qwen/q4".into(),
+                role: "member".into(),
+            },
+        ];
+        s.set_team(&c.id, &team).unwrap();
+        assert_eq!(s.team(&c.id).unwrap(), team);
+        s.set_team(&c.id, &team[1..]).unwrap();
+        assert_eq!(s.team(&c.id).unwrap(), team[1..].to_vec());
+        s.set_local_only(&c.id, true).unwrap();
+        assert!(s.local_only(&c.id).unwrap());
+        s.set_local_only(&c.id, false).unwrap();
+        assert!(!s.local_only(&c.id).unwrap());
+        s.set_local_only(&c.id, true).unwrap();
+        s.delete_conversation(&c.id).unwrap();
+        assert!(s.team(&c.id).unwrap().is_empty());
+        assert!(!s.local_only(&c.id).unwrap());
     }
 
     #[test]

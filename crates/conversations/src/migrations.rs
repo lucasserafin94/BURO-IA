@@ -180,4 +180,19 @@ pub const MIGRATIONS: &[&str] = &[
     CREATE INDEX idx_cloud_usage_day ON cloud_usage(created_at);
     CREATE INDEX idx_cloud_usage_conversation ON cloud_usage(conversation_id);
     "#,
+    // 8 — Guru (F13): a team of models per conversation, and "só local"
+    r#"
+    CREATE TABLE conversation_team (
+        conversation_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        alias            TEXT NOT NULL,
+        model            TEXT NOT NULL,
+        role             TEXT NOT NULL,
+        position         INTEGER NOT NULL,
+        PRIMARY KEY (conversation_id, alias)
+    );
+    CREATE TABLE conversation_flags (
+        conversation_id  TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        local_only       INTEGER NOT NULL DEFAULT 0
+    );
+    "#,
 ];

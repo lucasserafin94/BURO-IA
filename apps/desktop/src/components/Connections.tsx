@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { RemoteStatus, TelegramStatus } from '@buro/shared-types';
+import type { RemoteStatus, TelegramStatus, WhatsAppScope, WhatsAppStatus } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { Icon } from './Icon';
 
@@ -378,6 +378,250 @@ function RemoteCard() {
   );
 }
 
+const waKey = ['whatsapp-status'] as const;
+
+const WA_SCOPES: { scope: WhatsAppScope; label: string; help: string }[] = [
+  {
+    scope: 'selfOnly',
+    label: 'Só comigo (recomendado)',
+    help: 'O BURO responde apenas na conversa “Mensagem para você”, do seu próprio número.',
+  },
+  {
+    scope: 'allowlist',
+    label: 'Comigo e os números da lista',
+    help: 'Além de você, só os números que você adicionar abaixo.',
+  },
+  {
+    scope: 'allContacts',
+    label: 'Qualquer conversa individual',
+    help: 'Qualquer pessoa que mandar mensagem para este número recebe resposta do BURO.',
+  },
+];
+
+const plus = (n: string | null) => (n ? `+${n}` : '');
+
+function WhatsAppCard() {
+  const qc = useQueryClient();
+  const status = useQuery({
+    queryKey: waKey,
+    queryFn: api.whatsappStatus,
+    // While waiting for the QR scan, watch closely.
+    refetchInterval: (q) => {
+      const p = q.state.data?.phase;
+      return p === 'qr' || p === 'starting' ? 1500 : q.state.data?.enabled ? 5000 : 15000;
+    },
+  });
+  const [number, setNumber] = useState('');
+  const [name, setName] = useState('');
+  const [confirmForget, setConfirmForget] = useState(false);
+  const set = (s: WhatsAppStatus) => qc.setQueryData(waKey, s);
+  const toggle = useMutation({ mutationFn: api.whatsappSetEnabled, onSuccess: set });
+  const scope = useMutation({ mutationFn: api.whatsappSetScope, onSuccess: set });
+  const add = useMutation({
+    mutationFn: (c: { number: string; name: string }) => api.whatsappAddContact(c.number, c.name),
+    onSuccess: (s) => (set(s), setNumber(''), setName('')),
+  });
+  const remove = useMutation({ mutationFn: api.whatsappRemoveContact, onSuccess: set });
+  const forget = useMutation({
+    mutationFn: api.whatsappForget,
+    onSuccess: (s) => (set(s), setConfirmForget(false)),
+  });
+  const s = status.data;
+  const err = toggle.error ?? scope.error ?? add.error ?? remove.error ?? forget.error ?? status.error;
+  const linked = s?.hasSession ?? false;
+  const pairing = !linked && (s?.phase === 'starting' || s?.phase === 'qr');
+
+  const line = !s
+    ? ''
+    : s.phase === 'connected'
+      ? `Conectado como ${plus(s.account)}`
+      : s.phase === 'qr'
+        ? 'Escaneie o QR com o celular'
+        : s.phase === 'starting'
+          ? 'Conectando…'
+          : s.phase === 'reconnecting'
+            ? 'Reconectando…'
+            : linked
+              ? `Pausado (${plus(s.account)})`
+              : 'Converse com o BURO pela conversa “Mensagem para você”.';
+
+  return (
+    <div className="connector-card">
+      <div className="connector-head">
+        <div>
+          <div className="connector-title">
+            WhatsApp <span className="badge warn">Não oficial</span>
+          </div>
+          <div className="muted small">{line}</div>
+        </div>
+        {s && linked && (
+          <label className="toggle-inline">
+            <input
+              type="checkbox"
+              checked={s.enabled}
+              onChange={(e) => toggle.mutate(e.target.checked)}
+              aria-label="Ativar WhatsApp"
+            />
+            Ativo
+          </label>
+        )}
+      </div>
+
+      <div className="notice-card">
+        <b>Método não oficial.</b> O BURO entra no seu WhatsApp como um aparelho conectado, do mesmo jeito que o
+        WhatsApp Web. O WhatsApp não autoriza programas de terceiros e pode restringir ou banir a conta. Se puder, use
+        um número dedicado ao BURO.
+      </div>
+
+      {s && !linked && !pairing && (
+        <>
+          <ol className="connector-steps">
+            <li>Clique em Conectar: o BURO mostra um QR code.</li>
+            <li>
+              No celular, abra o WhatsApp → <b>Configurações</b> → <b>Aparelhos conectados</b> →{' '}
+              <b>Conectar um aparelho</b> e aponte para o QR.
+            </li>
+            <li>
+              Mande uma mensagem para você mesmo (conversa <b>“Mensagem para você”</b>) e o BURO responde.
+            </li>
+          </ol>
+          <button
+            type="button"
+            className="primary-btn small"
+            onClick={() => toggle.mutate(true)}
+            disabled={toggle.isPending}
+          >
+            Conectar
+          </button>
+        </>
+      )}
+
+      {s && pairing && (
+        <div className="pairing-code">
+          {s.qr.length > 0 ? (
+            <>
+              <QrCode rows={s.qr} />
+              <div className="muted small">
+                WhatsApp → Configurações → Aparelhos conectados → Conectar um aparelho. O código muda sozinho
+                {s.qrSecondsLeft != null ? ` (este vale mais ${s.qrSecondsLeft} s)` : ''}.
+              </div>
+            </>
+          ) : (
+            <div className="muted small">Preparando o QR code…</div>
+          )}
+          <button type="button" className="ghost-btn small" onClick={() => toggle.mutate(false)}>
+            Cancelar
+          </button>
+        </div>
+      )}
+
+      {s && linked && (
+        <>
+          <h3 className="sub">Quem o BURO responde</h3>
+          {WA_SCOPES.map((o) => (
+            <label key={o.scope} className="toggle-inline">
+              <input
+                type="radio"
+                name="whatsapp-scope"
+                checked={s.scope === o.scope}
+                onChange={() => scope.mutate(o.scope)}
+              />
+              <span>
+                {o.label}
+                <span className="muted small"> — {o.help}</span>
+              </span>
+            </label>
+          ))}
+          {s.scope !== 'selfOnly' && (
+            <p className="field-help">
+              Outros contatos recebem só respostas de conversa: com eles o BURO não mexe no computador, não usa a
+              internet, não cria lembretes e não vê sua memória nem seus arquivos. Grupos nunca são respondidos.
+            </p>
+          )}
+
+          {s.scope === 'allowlist' && (
+            <>
+              <h3 className="sub">Números liberados</h3>
+              {s.allowed.length === 0 ? (
+                <div className="muted small">Nenhum ainda.</div>
+              ) : (
+                <ul className="memory-list">
+                  {s.allowed.map((a) => (
+                    <li key={a.number}>
+                      <span>{a.name || plus(a.number)}</span>
+                      <span className="muted small">{plus(a.number)}</span>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Remover ${a.name || a.number}`}
+                        onClick={() => remove.mutate(a.number)}
+                      >
+                        <Icon name="x" size={14} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <form
+                className="memory-add"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  add.mutate({ number, name });
+                }}
+              >
+                <input
+                  value={number}
+                  inputMode="tel"
+                  placeholder="+55 11 91234-5678"
+                  onChange={(e) => setNumber(e.target.value)}
+                  aria-label="Número do WhatsApp com código do país"
+                />
+                <input
+                  value={name}
+                  placeholder="Nome (opcional)"
+                  onChange={(e) => setName(e.target.value)}
+                  aria-label="Nome do contato"
+                />
+                <button type="submit" className="primary-btn small" disabled={!number.trim() || add.isPending}>
+                  Adicionar
+                </button>
+              </form>
+            </>
+          )}
+
+          <p className="field-help">
+            Escreva para você mesmo no WhatsApp. As respostas começam com <code>[BURO]</code>; <code>/parar</code>{' '}
+            interrompe. Ações no computador pedem autorização aqui no PC ou no app BURO do celular, nunca pelo WhatsApp.
+            As chaves da sessão ficam só neste computador.
+          </p>
+          {confirmForget ? (
+            <div className="remote-actions">
+              <span className="small">Desconectar o aparelho e apagar a sessão deste computador?</span>
+              <button
+                type="button"
+                className="ghost-btn small danger"
+                onClick={() => forget.mutate()}
+                disabled={forget.isPending}
+              >
+                {forget.isPending ? 'Apagando…' : 'Sim, apagar'}
+              </button>
+              <button type="button" className="ghost-btn small" onClick={() => setConfirmForget(false)}>
+                Cancelar
+              </button>
+            </div>
+          ) : (
+            <button type="button" className="ghost-btn small danger" onClick={() => setConfirmForget(true)}>
+              Desconectar e apagar a sessão
+            </button>
+          )}
+        </>
+      )}
+      {s?.lastError && <div className="error-text">{s.lastError}</div>}
+      {err && <div className="error-text">{errorMessage(err)}</div>}
+    </div>
+  );
+}
+
 export function ConnectionsSettings() {
   return (
     <div className="settings-body">
@@ -387,13 +631,7 @@ export function ConnectionsSettings() {
       </p>
       <RemoteCard />
       <TelegramCard />
-      <div className="connector-card muted-card">
-        <div className="connector-title">WhatsApp</div>
-        <p className="field-help">
-          Não disponível. A API oficial exige um servidor público recebendo conexões da Meta e uma conta empresarial, e
-          as alternativas não oficiais violam os termos do WhatsApp e podem bloquear seu número. Use o Telegram.
-        </p>
-      </div>
+      <WhatsAppCard />
       <div className="connector-card muted-card">
         <span className="badge muted-badge">Ainda não implementado</span>
         <div className="connector-title">Discord</div>

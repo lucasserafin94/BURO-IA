@@ -10,7 +10,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 |---|---|---|
 | Monorepo (Cargo workspace + npm workspaces) | ✅ | 12 crates + app |
 | Tauri 2 + React 19 + TS strict + Vite 7 | ✅ | |
-| SQLite com migrations | ✅ | 6 migrations (inclui tarefas e o event log do celular) |
+| SQLite com migrations | ✅ | rusqlite 0.39 (mesmo SQLite do conector WhatsApp). 6 migrations (inclui tarefas e o event log do celular) |
 | Logging estruturado (`tracing`, JSON) | ✅ | |
 | IPC tipado | ✅ | `shared-types` espelhado à mão |
 | CI e release workflows | 🟡 | Escritos, **nunca executados** (push ao GitHub pendente) |
@@ -92,7 +92,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Tarefas e lembretes | ✅ | Criados por regras no chat ou na tela Tarefas ("me lembre amanhã às 9h…", "todo dia às 8h…", "a cada 2 horas…", "dias úteis"); agendador com notificação, mensagem na conversa e Telegram. Pedidos agendados passam pelo fluxo normal. O BURO precisa estar aberto |
 | App BURO no celular | 🟡 | Chat, agente, aprovações, voz, arquivos e as funções do PC com permissões; ver "App no celular" abaixo |
 | Telegram | ✅ código / ⏳ validação | Token no cofre de senhas do sistema; só conexões de saída; pareamento por código de 6 dígitos (10 min); aprovações do agente por botões; imagens/vídeos como mídia. Não testado com um bot real (precisa do token do usuário) |
-| WhatsApp | ❌ não planejado como está | API oficial exige servidor público e conta empresarial; alternativas violam os termos |
+| WhatsApp (não oficial) | ✅ código / ⏳ validação | Aparelho conectado por QR (`whatsapp-rust` 0.7 dentro do BURO: sem sidecar, sem download, só saída). Desligado por padrão; responde ao self-chat ("Mensagem para você"); a pessoa escolhe ampliar para uma lista de números ou qualquer conversa individual; grupos nunca. Respostas com `[BURO]`; outros contatos rodam como convidados (só conversa); aprovações no PC/celular. Sessão em `<dados>/whatsapp`, "Desconectar e apagar a sessão". Aviso de método não oficial na tela. Ver `docs/whatsapp.md`. Não testado com um número real |
 | Discord | ⏳ | |
 | Navegador do BURO (DevTools) | ✅ | Janela visível do Edge/Chrome com perfil próprio, porta de controle só em 127.0.0.1. Ler (texto + elementos numerados), clicar e digitar de verdade, rolar, voltar. Validado em página real e no YouTube |
 | Painel Navegador | ✅ código | Visão ao vivo da janela, barra de endereço, cliques e digitação do usuário; abre sozinho quando o agente ou uma skill usa o navegador |
@@ -149,7 +149,7 @@ não fazem inferência nem executam nada. Desenho em `docs/remote/PROPOSAL.md`.
 | Painel: Ambiente, Contexto, Saídas | Ambiente (modelo e internet atuais, VRAM ao vivo por placa, discos, driver, "Detectar novamente"), Saídas (por conversa, "Mostrar na pasta" no PC, arquivo apagado indicado); Contexto no menu da conversa | ✅ hardware, motores, GPU/RAM, contexto, galeria com as imagens |
 | Navegador do BURO (ver, tocar, digitar, voltar) | Tela Navegador (ao vivo) com Enter, Apagar, Tab, Esc e setas, com escopo próprio | ✅ quadro e bloqueio por escopo |
 | Configurações: Geral, Modelos, Tarefas, Skills, Memória, Agente, Áudio, Privacidade, Avançado | As mesmas seções, na mesma ordem. Modelos: instalados (usar, apagar), **catálogo completo** por categoria com busca, nota para este PC, instalar com velocidade/tempo e cancelar, e **Hugging Face** (busca, curados sem censura, arquivos com "cabe na placa", visão opcional, instalar). Importar .gguf do PC só no computador (abre o seletor de arquivos dele). Modo sem censura e chave do Brave Search (ligar/salvar pedem biometria). Contexto até 128k. Tarefas com execuções, falhas e atualização a cada 15 s. Skills por categoria. Registro do agente com as mesmas palavras do PC | ✅ métodos e telas |
-| Conexões (Telegram, celulares) | Só no computador, de propósito: o celular não gerencia acessos | — |
+| Conexões (Telegram, WhatsApp, celulares) | Só no computador, de propósito: o celular não gerencia acessos | — |
 
 **Testado de verdade (Windows 11, RTX 5090 Laptop, 2026-10-31):**
 

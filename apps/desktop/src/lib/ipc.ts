@@ -31,6 +31,8 @@ import type {
   AuditEntry,
   Memory,
   TelegramStatus,
+  WhatsAppScope,
+  WhatsAppStatus,
   RemoteStatus,
   TtsStatus,
   BrowserFrame,
@@ -141,6 +143,13 @@ export const api = {
   telegramDisconnect: () => invoke<TelegramStatus>('telegram_disconnect'),
   telegramStartPairing: () => invoke<TelegramStatus>('telegram_start_pairing'),
   telegramRemoveChat: (chatId: number) => invoke<TelegramStatus>('telegram_remove_chat', { chatId }),
+  whatsappStatus: () => invoke<WhatsAppStatus>('whatsapp_status'),
+  whatsappSetEnabled: (enabled: boolean) => invoke<WhatsAppStatus>('whatsapp_set_enabled', { enabled }),
+  whatsappForget: () => invoke<WhatsAppStatus>('whatsapp_forget'),
+  whatsappSetScope: (scope: WhatsAppScope) => invoke<WhatsAppStatus>('whatsapp_set_scope', { scope }),
+  whatsappAddContact: (number: string, name: string) =>
+    invoke<WhatsAppStatus>('whatsapp_add_contact', { number, name }),
+  whatsappRemoveContact: (number: string) => invoke<WhatsAppStatus>('whatsapp_remove_contact', { number }),
   remoteStatus: () => invoke<RemoteStatus>('remote_status'),
   remoteConfigure: (enabled: boolean, relayUrl: string) =>
     invoke<RemoteStatus>('remote_configure', { enabled, relayUrl }),

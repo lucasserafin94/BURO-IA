@@ -600,7 +600,7 @@ pub struct RemoteStatus {
     pub last_error: Option<String>,
 }
 
-fn qr_rows(text: &str) -> Vec<String> {
+pub(crate) fn qr_rows(text: &str) -> Vec<String> {
     let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else {
         return Vec::new();
     };

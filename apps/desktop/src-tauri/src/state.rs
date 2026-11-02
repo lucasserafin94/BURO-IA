@@ -49,6 +49,8 @@ pub struct AppState {
     /// Approval cards waiting for the user's answer, by approval id.
     pub approvals: crate::agent::PendingApprovals,
     pub telegram: crate::telegram::TelegramRuntime,
+    /// WhatsApp linked-device connector.
+    pub whatsapp: crate::whatsapp::WhatsAppRuntime,
     /// Phone app access through the BURO Relay.
     pub remote: crate::remote::RemoteRuntime,
     /// The BURO browser window (agent tools, skills and the panel).
@@ -139,6 +141,7 @@ impl AppState {
             permissions: Mutex::new(default_permissions()),
             approvals: Default::default(),
             telegram: Default::default(),
+            whatsapp: Default::default(),
             remote: crate::remote::RemoteRuntime::new(),
             browser,
             dropped: crate::attachments::PendingDrop::default(),

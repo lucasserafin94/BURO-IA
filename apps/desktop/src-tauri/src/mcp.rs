@@ -1,0 +1,932 @@
+//! MCP servers in the app: the signed catalog, the person's servers
+//! (Configurações → Ferramentas), their permissions and the tools they add
+//! to the agent. Starting, stopping and calling go through `buro-mcp`;
+//! tokens live in the system vault; every tool call goes through the
+//! PermissionsEngine like BURO's own tools.
+
+use crate::error::{CmdResult, CommandError};
+use crate::settings::InternetAccess;
+use crate::state::AppState;
+use buro_mcp::config::apply_permissions;
+use buro_mcp::tool::classify_tools;
+use buro_mcp::{
+    Catalog, Launch, McpHost, McpStore, ParamKind, ServerConfig, ServerState, ServerStatus,
+    StartOptions, ToolPolicy, ToolRisk,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager, State};
+use tokio_util::sync::CancellationToken;
+
+pub struct McpRuntime {
+    pub host: Arc<McpHost>,
+    store: McpStore,
+    servers: Mutex<Vec<ServerConfig>>,
+    catalog: Result<Catalog, String>,
+}
+
+impl McpRuntime {
+    pub fn new(data_dir: &std::path::Path) -> Self {
+        let root = data_dir.join("mcp");
+        let store = McpStore::new(root.join("servers.json"));
+        let servers = store.load().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read MCP servers");
+            Vec::new()
+        });
+        let catalog = Catalog::bundled().map_err(|e| {
+            tracing::error!(error = %e, "MCP catalog refused");
+            e.to_string()
+        });
+        Self {
+            host: Arc::new(McpHost::new(root)),
+            store,
+            servers: Mutex::new(servers),
+            catalog,
+        }
+    }
+
+    pub fn servers(&self) -> Vec<ServerConfig> {
+        self.servers.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    fn get(&self, id: &str) -> CmdResult<ServerConfig> {
+        self.servers()
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| CommandError::invalid("Servidor não encontrado."))
+    }
+
+    /// Changes one server, saves, and applies the permissions.
+    fn update(
+        &self,
+        state: &AppState,
+        id: &str,
+        f: impl FnOnce(&mut ServerConfig) -> CmdResult<()>,
+    ) -> CmdResult<()> {
+        let mut all = self
+            .servers
+            .lock()
+            .map_err(|_| CommandError::internal("mcp lock poisoned"))?;
+        let s = all
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| CommandError::invalid("Servidor não encontrado."))?;
+        f(s)?;
+        self.store.save(&all).map_err(mcp_err)?;
+        let snapshot = all.clone();
+        drop(all);
+        apply_to_engine(state, &snapshot);
+        Ok(())
+    }
+
+    fn curated(&self, cfg: &ServerConfig) -> BTreeMap<String, ToolRisk> {
+        match (&self.catalog, &cfg.catalog_id) {
+            (Ok(c), Some(id)) => c.get(id).map(|e| e.tool_risk.clone()).unwrap_or_default(),
+            _ => BTreeMap::new(),
+        }
+    }
+}
+
+fn mcp_err(e: buro_mcp::McpError) -> CommandError {
+    CommandError::new("mcp", e.to_string())
+}
+
+/// Applies every server's choices to the PermissionsEngine.
+pub fn apply_to_engine(state: &AppState, servers: &[ServerConfig]) {
+    if let Ok(mut p) = state.permissions.lock() {
+        apply_permissions(&mut p, servers);
+    }
+}
+
+fn secret_name(server: &str, key: &str) -> String {
+    format!("mcp:{server}:{key}")
+}
+
+fn read_secrets(cfg: &ServerConfig) -> HashMap<String, String> {
+    cfg.secrets
+        .iter()
+        .filter_map(|s| {
+            crate::secrets::get(&secret_name(&cfg.id, &s.key))
+                .ok()
+                .flatten()
+                .map(|v| (s.key.clone(), v))
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ views
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCatalogItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub publisher: String,
+    pub homepage: String,
+    pub source: String,
+    pub needs_internet: bool,
+    pub needs_token: bool,
+    pub added: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSecretView {
+    pub key: String,
+    pub label: String,
+    pub help_url: String,
+    pub set: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpParamView {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolView {
+    pub name: String,
+    pub description: String,
+    pub risk: ToolRisk,
+    pub policy: ToolPolicy,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub from_catalog: bool,
+    pub source: String,
+    pub needs_internet: bool,
+    pub enabled: bool,
+    pub allow_reads: bool,
+    pub installed: bool,
+    pub status: ServerStatus,
+    pub params: Vec<McpParamView>,
+    pub secrets: Vec<McpSecretView>,
+    pub tools: Vec<McpToolView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOverview {
+    pub catalog: Vec<McpCatalogItem>,
+    pub catalog_error: Option<String>,
+    pub servers: Vec<McpServerView>,
+}
+
+fn view(rt: &McpRuntime, cfg: &ServerConfig) -> McpServerView {
+    McpServerView {
+        id: cfg.id.clone(),
+        name: cfg.name.clone(),
+        description: cfg.description.clone(),
+        from_catalog: cfg.catalog_id.is_some(),
+        source: cfg.launch.describe(),
+        needs_internet: cfg.needs_internet,
+        enabled: cfg.enabled,
+        allow_reads: cfg.allow_reads,
+        installed: rt.host.is_installed(cfg),
+        status: rt.host.status(&cfg.id),
+        params: cfg
+            .params
+            .iter()
+            .map(|p| McpParamView {
+                key: p.key.clone(),
+                label: p.label.clone(),
+                value: cfg.values.get(&p.key).cloned().unwrap_or_default(),
+            })
+            .collect(),
+        secrets: cfg
+            .secrets
+            .iter()
+            .map(|s| McpSecretView {
+                key: s.key.clone(),
+                label: s.label.clone(),
+                help_url: s.help_url.clone(),
+                set: crate::secrets::get(&secret_name(&cfg.id, &s.key))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| !v.is_empty()),
+            })
+            .collect(),
+        tools: cfg
+            .tools
+            .iter()
+            .map(|(name, t)| McpToolView {
+                name: name.clone(),
+                description: t.description.clone(),
+                risk: t.risk,
+                policy: t.policy,
+            })
+            .collect(),
+    }
+}
+
+pub fn overview(state: &AppState) -> McpOverview {
+    let rt = &state.mcp;
+    let servers = rt.servers();
+    let (catalog, catalog_error) = match &rt.catalog {
+        Ok(c) => (
+            c.servers
+                .iter()
+                .map(|e| McpCatalogItem {
+                    id: e.id.clone(),
+                    name: e.name.clone(),
+                    description: e.description.clone(),
+                    publisher: e.publisher.clone(),
+                    homepage: e.homepage.clone(),
+                    source: e.launch.describe(),
+                    needs_internet: e.needs_internet,
+                    needs_token: !e.secrets.is_empty(),
+                    added: servers
+                        .iter()
+                        .any(|s| s.catalog_id.as_deref() == Some(&e.id)),
+                })
+                .collect(),
+            None,
+        ),
+        Err(e) => (Vec::new(), Some(e.clone())),
+    };
+    McpOverview {
+        catalog,
+        catalog_error,
+        servers: servers.iter().map(|s| view(rt, s)).collect(),
+    }
+}
+
+// --------------------------------------------------------------- lifecycle
+
+/// Installs if needed, starts, and records the server's tools.
+pub async fn start_server(state: &AppState, id: &str) -> CmdResult<()> {
+    let rt = &state.mcp;
+    let cfg = rt.get(id)?;
+    if !cfg.enabled {
+        return Ok(());
+    }
+    rt.host
+        .install(&cfg, &CancellationToken::new())
+        .await
+        .map_err(mcp_err)?;
+    let internet_on = state.settings()?.internet != InternetAccess::Off;
+    let defs = rt
+        .host
+        .start(
+            &cfg,
+            StartOptions {
+                secrets: read_secrets(&cfg),
+                internet_on,
+            },
+        )
+        .await
+        .map_err(mcp_err)?;
+    let found = classify_tools(&defs, &rt.curated(&cfg));
+    rt.update(state, id, |s| {
+        s.update_tools(found);
+        Ok(())
+    })?;
+    let _ = state.store().map(|st| {
+        st.audit(
+            "user",
+            "mcp.start",
+            Some(&format!("mcp:{id}")),
+            "allowed",
+            None,
+        )
+    });
+    Ok(())
+}
+
+fn spawn_start(app: &AppHandle, id: String) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        if let Err(e) = start_server(&state, &id).await {
+            tracing::warn!(server = %id, error = %e.message, "MCP server did not start");
+        }
+    });
+}
+
+/// Whether an enabled server can start now: its tokens are saved and, if
+/// it needs the internet, the internet is on.
+fn can_start(s: &ServerConfig, internet_on: bool) -> bool {
+    s.enabled
+        && (internet_on || !s.needs_internet)
+        && s.secrets.iter().all(|x| {
+            x.label.contains("opcional")
+                || crate::secrets::get(&secret_name(&s.id, &x.key))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| !v.is_empty())
+        })
+}
+
+/// At launch: starts (installing first if needed: the person added them)
+/// the enabled servers that can run now.
+pub fn start_enabled(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    apply_to_engine(&state, &state.mcp.servers());
+    let internet_on = state
+        .settings()
+        .map(|s| s.internet != InternetAccess::Off)
+        .unwrap_or(false);
+    for s in state.mcp.servers() {
+        if can_start(&s, internet_on) {
+            spawn_start(app, s.id.clone());
+        }
+    }
+}
+
+/// Before an agent run: starts enabled servers that stopped or could not
+/// run before (the internet was turned on since). Failures are left in the
+/// server status; the request goes on without them.
+async fn ensure_running(state: &AppState) {
+    let internet_on = state
+        .settings()
+        .map(|s| s.internet != InternetAccess::Off)
+        .unwrap_or(false);
+    for s in state.mcp.servers() {
+        let st = state.mcp.host.status(&s.id).state;
+        let idle = matches!(st, ServerState::Stopped)
+            || (st == ServerState::Running && !state.mcp.host.is_running(&s.id).await);
+        if idle && state.mcp.host.is_installed(&s) && can_start(&s, internet_on) {
+            if let Err(e) = start_server(state, &s.id).await {
+                tracing::warn!(server = %s.id, error = %e.message, "MCP server did not start");
+            }
+        }
+    }
+}
+
+/// Words that point a request at a server: its catalog keywords, its name
+/// and the name of the folder or file chosen for it ("projetos", "loja").
+fn server_words(s: &ServerConfig) -> Vec<String> {
+    let mut kw = s.keywords.clone();
+    kw.push(s.name.clone());
+    for v in s.values.values() {
+        if let Some(stem) = std::path::Path::new(v).file_stem() {
+            let stem = stem.to_string_lossy().to_string();
+            if stem.chars().count() >= 4 {
+                kw.push(stem);
+            }
+        }
+    }
+    kw
+}
+
+/// Tools of the running servers for the agent, plus each server's words
+/// for choosing tools ("mcp:<id>" → keywords).
+pub async fn agent_tools(
+    state: &AppState,
+) -> (Vec<buro_mcp::McpTool>, HashMap<String, Vec<String>>) {
+    ensure_running(state).await;
+    let mut tools = Vec::new();
+    let mut words = HashMap::new();
+    for s in state.mcp.servers().into_iter().filter(|s| s.enabled) {
+        let Some(defs) = state.mcp.host.tools(&s.id).await else {
+            continue;
+        };
+        tools.extend(buro_mcp::tools_for(&state.mcp.host, &s, &defs));
+        let kw = server_words(&s);
+        words.insert(format!("mcp:{}", s.id), kw);
+    }
+    (tools, words)
+}
+
+/// For the agent's prompt: the connected servers and the folder or file
+/// chosen for each, so small models use the right paths.
+pub fn prompt_section(state: &AppState) -> String {
+    let lines: Vec<String> = state
+        .mcp
+        .servers()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            let chosen: Vec<String> = s
+                .params
+                .iter()
+                .filter_map(|p| {
+                    // Forward slashes: Windows accepts them, and small
+                    // models copy `C:\t…` into JSON, where `\t` is a tab.
+                    s.values
+                        .get(&p.key)
+                        .map(|v| format!("{}: {}", p.label.to_lowercase(), v.replace('\\', "/")))
+                })
+                .collect();
+            let prefix = buro_mcp::tool::exposed_name(&s.id, "");
+            if chosen.is_empty() {
+                format!("- {} (ferramentas {prefix}*)", s.name)
+            } else {
+                format!(
+                    "- {} (ferramentas {prefix}*); {}. Use caminhos completos dentro dele.",
+                    s.name,
+                    chosen.join("; ")
+                )
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nServidores MCP conectados pelo usuário:\n{}\nPara pedidos sobre eles, use as \
+         ferramentas deles (não fs_* nem shell_run). Use os nomes reais (tabelas, arquivos) que \
+         as ferramentas mostrarem; se não souber, liste primeiro. Em SQL, escreva textos entre \
+         aspas simples ('São Paulo'), nunca aspas duplas.",
+        lines.join("\n")
+    )
+}
+
+/// What a request needs from the MCP servers, decided by rules before
+/// routing.
+pub enum McpRoute {
+    /// Nothing points at a server.
+    None,
+    /// The request is about an enabled server: the agent handles it.
+    Agent,
+    /// It is about a server that needs the internet, which is off.
+    NeedsInternet(String),
+}
+
+pub fn route(state: &AppState, text: &str) -> McpRoute {
+    let internet_on = state
+        .settings()
+        .map(|s| s.internet != InternetAccess::Off)
+        .unwrap_or(false);
+    let mut blocked = None;
+    for s in state.mcp.servers().into_iter().filter(|s| s.enabled) {
+        let kw = server_words(&s);
+        let group = format!("mcp:{}", s.id);
+        let c = [buro_capability_router::tools::ToolCandidate {
+            name: "",
+            description: "",
+            group: &group,
+            keywords: &kw,
+        }];
+        if buro_capability_router::tools::points_at(text, &c) {
+            if s.needs_internet && !internet_on {
+                blocked = Some(s.name.clone());
+            } else {
+                return McpRoute::Agent;
+            }
+        }
+    }
+    blocked.map_or(McpRoute::None, McpRoute::NeedsInternet)
+}
+
+// ------------------------------------------------------------- commands
+
+#[tauri::command]
+pub fn mcp_overview(state: State<'_, AppState>) -> CmdResult<McpOverview> {
+    Ok(overview(&state))
+}
+
+/// Adds a server from the catalog. Folders and files it needs are chosen
+/// in the system dialog; then it is installed and started in the
+/// background (the screen follows the status).
+#[tauri::command]
+pub async fn mcp_add_catalog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    catalog_id: String,
+) -> CmdResult<McpOverview> {
+    let entry = match &state.mcp.catalog {
+        Ok(c) => c
+            .get(&catalog_id)
+            .cloned()
+            .ok_or_else(|| CommandError::invalid("Servidor fora do catálogo."))?,
+        Err(e) => return Err(CommandError::new("mcp", e.clone())),
+    };
+    if state.mcp.servers().iter().any(|s| s.id == entry.id) {
+        return Err(CommandError::invalid("Este servidor já foi adicionado."));
+    }
+    let mut values = BTreeMap::new();
+    for p in &entry.params {
+        let Some(path) = pick(&app, p.kind, &p.extensions).await? else {
+            return Ok(overview(&state));
+        };
+        values.insert(p.key.clone(), path);
+    }
+    let cfg = ServerConfig::from_catalog(&entry, values);
+    cfg.validate().map_err(mcp_err)?;
+    add(&state, cfg.clone())?;
+    // A server waiting for a token starts after the token is saved.
+    if entry.secrets.is_empty() {
+        spawn_start(&app, cfg.id);
+    }
+    Ok(overview(&state))
+}
+
+async fn pick(
+    app: &AppHandle,
+    kind: ParamKind,
+    extensions: &[String],
+) -> CmdResult<Option<String>> {
+    let path = match kind {
+        ParamKind::Folder => crate::dialogs::pick_folder(app).await?,
+        ParamKind::File => {
+            let ext: Vec<&str> = extensions.iter().map(String::as_str).collect();
+            crate::dialogs::pick_file(app, "Arquivo", &ext).await?
+        }
+    };
+    Ok(path.map(|p| p.display().to_string()))
+}
+
+fn add(state: &AppState, cfg: ServerConfig) -> CmdResult<()> {
+    let mut all = state
+        .mcp
+        .servers
+        .lock()
+        .map_err(|_| CommandError::internal("mcp lock poisoned"))?;
+    if all.iter().any(|s| s.id == cfg.id) {
+        return Err(CommandError::invalid(
+            "Já existe um servidor com esse nome.",
+        ));
+    }
+    all.push(cfg);
+    state.mcp.store.save(&all).map_err(mcp_err)?;
+    let snapshot = all.clone();
+    drop(all);
+    apply_to_engine(state, &snapshot);
+    Ok(())
+}
+
+/// A server added by hand ("para quem sabe o que está fazendo").
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualServer {
+    pub name: String,
+    /// `npm`, `pypi`, `http` or `exe`.
+    pub kind: String,
+    #[serde(default)]
+    pub package: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub bin: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    /// Bearer token (HTTP) or env variable name that receives a token.
+    #[serde(default)]
+    pub token_env: String,
+}
+
+fn slug(name: &str) -> String {
+    let s: String = buro_capability_router::normalize(name)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let s = s
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let mut s: String = s.chars().take(20).collect();
+    while s.ends_with('-') {
+        s.pop();
+    }
+    if s.is_empty() {
+        "servidor".into()
+    } else {
+        s
+    }
+}
+
+#[tauri::command]
+pub async fn mcp_add_manual(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server: ManualServer,
+) -> CmdResult<McpOverview> {
+    let name = server.name.trim().to_string();
+    let mut id = slug(&name);
+    let existing = state.mcp.servers();
+    let mut n = 2;
+    while existing.iter().any(|s| s.id == id)
+        || state
+            .mcp
+            .catalog
+            .as_ref()
+            .is_ok_and(|c| c.get(&id).is_some())
+    {
+        id = format!("{}-{n}", slug(&name));
+        n += 1;
+    }
+    let args: Vec<String> = server
+        .args
+        .iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    if args.iter().any(|a| a.contains('{')) {
+        return Err(CommandError::invalid(
+            "Os argumentos não podem ter chaves { }.",
+        ));
+    }
+    let launch = match server.kind.as_str() {
+        "npm" => Launch::Npm {
+            package: server.package.trim().into(),
+            version: server.version.trim().into(),
+            bin: if server.bin.trim().is_empty() {
+                server
+                    .package
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            } else {
+                server.bin.trim().into()
+            },
+            args,
+        },
+        "pypi" => Launch::Pypi {
+            package: server.package.trim().into(),
+            version: server.version.trim().into(),
+            bin: if server.bin.trim().is_empty() {
+                server.package.trim().into()
+            } else {
+                server.bin.trim().into()
+            },
+            args,
+            python: "3.12".into(),
+            // Dependencies as they are today, every time it is installed.
+            exclude_newer: chrono::Utc::now().format("%Y-%m-%dT00:00:00Z").to_string(),
+        },
+        "http" => Launch::Http {
+            url: server.url.trim().into(),
+        },
+        "exe" => {
+            let Some(path) = crate::dialogs::pick_file(&app, "Programa", &[]).await? else {
+                return Ok(overview(&state));
+            };
+            Launch::Exe {
+                path: path.display().to_string(),
+                args,
+            }
+        }
+        _ => return Err(CommandError::invalid("Tipo de servidor inválido.")),
+    };
+    let needs_internet = launch.is_http();
+    let token_env = server.token_env.trim();
+    let secrets = if launch.is_http() {
+        vec![buro_mcp::SecretSpec {
+            key: "token".into(),
+            label: "Token de acesso (opcional)".into(),
+            help_url: String::new(),
+            target: buro_mcp::SecretTarget::Bearer,
+        }]
+    } else if !token_env.is_empty() {
+        if !token_env
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return Err(CommandError::invalid(
+                "O nome da variável do token deve ter só letras maiúsculas, números e _.",
+            ));
+        }
+        vec![buro_mcp::SecretSpec {
+            key: "token".into(),
+            label: format!("Token ({token_env})"),
+            help_url: String::new(),
+            target: buro_mcp::SecretTarget::Env {
+                name: token_env.into(),
+            },
+        }]
+    } else {
+        Vec::new()
+    };
+    let cfg = ServerConfig {
+        id: id.clone(),
+        name,
+        description: "Adicionado manualmente".into(),
+        catalog_id: None,
+        launch,
+        params: Vec::new(),
+        values: BTreeMap::new(),
+        secrets,
+        // Manual servers: the internet only when they are remote. A local
+        // server that reaches the internet on its own is the person's call.
+        needs_internet,
+        keywords: Vec::new(),
+        enabled: true,
+        allow_reads: false,
+        tools: BTreeMap::new(),
+    };
+    cfg.validate().map_err(mcp_err)?;
+    add(&state, cfg)?;
+    let _ = state.store().map(|st| {
+        st.audit(
+            "user",
+            "mcp.add_manual",
+            Some(&format!("mcp:{id}")),
+            "allowed",
+            None,
+        )
+    });
+    if needs_internet || server.token_env.trim().is_empty() {
+        spawn_start(&app, id);
+    }
+    Ok(overview(&state))
+}
+
+/// Starts (installs first if needed) in the background.
+#[tauri::command]
+pub fn mcp_start(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<McpOverview> {
+    state.mcp.get(&id)?;
+    spawn_start(&app, id);
+    Ok(overview(&state))
+}
+
+#[tauri::command]
+pub async fn mcp_stop(state: State<'_, AppState>, id: String) -> CmdResult<McpOverview> {
+    state.mcp.host.stop(&id).await;
+    Ok(overview(&state))
+}
+
+#[tauri::command]
+pub async fn mcp_set_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> CmdResult<McpOverview> {
+    state.mcp.update(&state, &id, |s| {
+        s.enabled = enabled;
+        Ok(())
+    })?;
+    if enabled {
+        spawn_start(&app, id);
+    } else {
+        state.mcp.host.stop(&id).await;
+    }
+    Ok(overview(&state))
+}
+
+/// "Liberar leituras": tools that only read run without asking.
+#[tauri::command]
+pub fn mcp_set_allow_reads(
+    state: State<'_, AppState>,
+    id: String,
+    allow: bool,
+) -> CmdResult<McpOverview> {
+    state.mcp.update(&state, &id, |s| {
+        s.allow_reads = allow;
+        Ok(())
+    })?;
+    let _ = state.store().map(|st| {
+        st.audit(
+            "user",
+            "mcp.allow_reads",
+            Some(&format!("mcp:{id}")),
+            if allow { "allowed" } else { "revoked" },
+            None,
+        )
+    });
+    Ok(overview(&state))
+}
+
+#[tauri::command]
+pub fn mcp_set_tool_policy(
+    state: State<'_, AppState>,
+    id: String,
+    tool: String,
+    policy: ToolPolicy,
+) -> CmdResult<McpOverview> {
+    state.mcp.update(&state, &id, |s| {
+        s.set_policy(&tool, policy).map_err(mcp_err)
+    })?;
+    let _ = state.store().map(|st| {
+        st.audit(
+            "user",
+            "mcp.tool_policy",
+            Some(&format!("mcp:{id}/{tool}")),
+            match policy {
+                ToolPolicy::Ask => "ask",
+                ToolPolicy::Allow => "allowed",
+                ToolPolicy::Off => "blocked",
+            },
+            None,
+        )
+    });
+    Ok(overview(&state))
+}
+
+/// Saves a token in the system vault and (re)starts the server.
+#[tauri::command]
+pub fn mcp_set_secret(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    key: String,
+    value: String,
+) -> CmdResult<McpOverview> {
+    let cfg = state.mcp.get(&id)?;
+    if !cfg.secrets.iter().any(|s| s.key == key) {
+        return Err(CommandError::invalid("Campo desconhecido."));
+    }
+    let value = value.trim();
+    if value.is_empty() || value.len() > 4096 || value.chars().any(char::is_control) {
+        return Err(CommandError::invalid("Token inválido."));
+    }
+    crate::secrets::set(&secret_name(&id, &key), value)?;
+    if cfg.enabled {
+        spawn_start(&app, id);
+    }
+    Ok(overview(&state))
+}
+
+#[tauri::command]
+pub async fn mcp_remove(state: State<'_, AppState>, id: String) -> CmdResult<McpOverview> {
+    let cfg = state.mcp.get(&id)?;
+    state.mcp.host.uninstall(&id).await.map_err(mcp_err)?;
+    for s in &cfg.secrets {
+        let _ = crate::secrets::delete(&secret_name(&id, &s.key));
+    }
+    {
+        let mut all = state
+            .mcp
+            .servers
+            .lock()
+            .map_err(|_| CommandError::internal("mcp lock poisoned"))?;
+        all.retain(|s| s.id != id);
+        state.mcp.store.save(&all).map_err(mcp_err)?;
+        let snapshot = all.clone();
+        drop(all);
+        apply_to_engine(&state, &snapshot);
+    }
+    let _ = state.store().map(|st| {
+        st.audit(
+            "user",
+            "mcp.remove",
+            Some(&format!("mcp:{id}")),
+            "allowed",
+            None,
+        )
+    });
+    Ok(overview(&state))
+}
+
+// ------------------------------------------------------------- phone
+
+/// What the phone shows: the servers and whether they are connected.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub state: ServerState,
+    pub message: Option<String>,
+    pub needs_internet: bool,
+    pub tools: Vec<McpToolView>,
+}
+
+pub fn summaries(state: &AppState) -> Vec<McpServerSummary> {
+    state
+        .mcp
+        .servers()
+        .into_iter()
+        .map(|s| {
+            let st = state.mcp.host.status(&s.id);
+            McpServerSummary {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                description: s.description.clone(),
+                enabled: s.enabled,
+                state: st.state,
+                message: st.message,
+                needs_internet: s.needs_internet,
+                tools: view(&state.mcp, &s).tools,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Meu Servidor Ótimo!"), "meu-servidor-otimo");
+        assert_eq!(slug("!!!"), "servidor");
+        assert!(slug(&"a".repeat(80)).len() <= 20);
+        assert!(buro_mcp::config::valid_id(&slug(
+            "Banco de dados (empresa) 2"
+        )));
+    }
+}

@@ -2,7 +2,17 @@ import { create } from 'zustand';
 import type { DownloadState, StagedAttachment, AgentEvent, AgentStep, ApprovalRequest } from '@buro/shared-types';
 
 export type SettingsSection =
-  'general' | 'models' | 'memory' | 'skills' | 'tasks' | 'agents' | 'connections' | 'audio' | 'privacy' | 'advanced';
+  | 'general'
+  | 'models'
+  | 'memory'
+  | 'skills'
+  | 'tools'
+  | 'tasks'
+  | 'agents'
+  | 'connections'
+  | 'audio'
+  | 'privacy'
+  | 'advanced';
 
 const PANEL_KEY = 'buro.panelOpen';
 const SIDEBAR_KEY = 'buro.sidebarOpen';
@@ -202,6 +212,8 @@ export const useChat = create<ChatStore>((set) => ({
               target: e.target,
               summary: e.summary,
               canAllowConversation: e.canAllowConversation,
+              origin: e.origin,
+              afterInjection: e.afterInjection,
             },
           };
           break;

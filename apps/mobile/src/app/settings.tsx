@@ -21,6 +21,7 @@ const PAGES = [
   { href: '/models', title: 'Modelos', detail: 'Instalar, remover, recomendados' },
   { href: '/tasks', title: 'Tarefas', detail: 'Lembretes e tarefas agendadas' },
   { href: '/skills', title: 'Skills', detail: 'Ativar, criar e apagar' },
+  { href: '/tools', title: 'Ferramentas (MCP)', detail: 'Servidores conectados no computador' },
   { href: '/memory', title: 'Memória', detail: 'O que o BURO lembra' },
   { href: '/agent', title: 'Agente', detail: 'O que faz sem perguntar e o registro' },
   { href: '/audio', title: 'Áudio', detail: 'Voz no computador e leitura em voz alta' },

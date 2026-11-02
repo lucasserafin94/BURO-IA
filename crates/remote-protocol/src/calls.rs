@@ -69,6 +69,9 @@ pub enum RemoteMethod {
     ListOutputs,
     /// Installs voice recognition on the computer (first voice message).
     PrepareSpeech,
+    /// MCP servers connected on the computer and their tools (read only:
+    /// servers are added and allowed on the computer).
+    ListMcpServers,
     // settings
     GetSettings,
     UpdateSettings,
@@ -143,7 +146,7 @@ impl RemoteMethod {
         Some(match self {
             GetPermissions | SetPushToken | GetAppInfo | GetHardwareProfile | GetRuntimeStatus
             | TranscribeUpload | GetSpeechStatus | GetTtsStatus | SpeakMessage
-            | GetContextUsage | ListOutputs => return None,
+            | GetContextUsage | ListOutputs | ListMcpServers => return None,
             GetSettings | UpdateSettings | ListAuditLog | UpdateRegistry | SearchKeyStatus
             | SetSearchKey => RemoteScope::Settings,
             ListInstalledModels | GetRecommendations | StartModelDownload | CancelDownload
@@ -190,5 +193,11 @@ mod tests {
             RemoteMethod::UndoCompaction.scope(),
             Some(RemoteScope::Conversations)
         );
+        // Read only, always allowed: servers are managed on the computer.
+        assert_eq!(
+            serde_json::to_string(&RemoteMethod::ListMcpServers).unwrap(),
+            r#""listMcpServers""#
+        );
+        assert_eq!(RemoteMethod::ListMcpServers.scope(), None);
     }
 }

@@ -112,7 +112,8 @@ async function send(app, text) {
 }
 
 /// Messages after the last user message, once the chat stops changing.
-async function waitAnswer(app, { timeout = 240000, settle = 4000 } = {}) {
+/// With `untilCard`, also returns as soon as an approval card waits for an answer.
+async function waitAnswer(app, { timeout = 240000, settle = 4000, untilCard = false } = {}) {
   const started = Date.now();
   let last = '';
   let stableSince = Date.now();
@@ -122,9 +123,13 @@ async function waitAnswer(app, { timeout = 240000, settle = 4000 } = {}) {
       const all = [...document.querySelectorAll('.msg')];
       let i = all.map(m => m.classList.contains('user')).lastIndexOf(true);
       const after = all.slice(i + 1).map(m => ({ kind: [...m.classList].filter(c => c !== 'msg').join(' '), text: m.innerText.trim() }));
+      const card = !!document.querySelector('.approval-card button:not([disabled])');
       const busy = [...document.querySelectorAll('.thinking-toggle')].some(b => /Pensando/.test(b.innerText)) || !!document.querySelector('.streaming, [data-generating="true"], .stop-button, button[aria-label="Parar"]');
-      return JSON.stringify({ after, busy });
+      return JSON.stringify({ after, busy, card });
     })()`);
+    // A card waiting for an answer ends the wait at once (the step's timer
+    // keeps the screen changing every second while it waits).
+    if (untilCard && JSON.parse(snap).card) return { ...JSON.parse(snap), ms: Date.now() - started };
     if (snap !== last) {
       last = snap;
       stableSince = Date.now();

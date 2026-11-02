@@ -8,6 +8,7 @@
 
 pub mod paths;
 pub mod tools;
+pub mod untrusted;
 
 use async_trait::async_trait;
 use buro_permissions::{Decision, GrantScope, PermissionRequest, PermissionsEngine, RiskLevel};
@@ -15,9 +16,18 @@ use buro_runtime::{AgentMessage, RuntimeResult, ToolCall, ToolChatOutcome, ToolS
 use serde::Serialize;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-pub use tools::{default_tools, Intent, InternetLevel, Tool, ToolContext, ToolOutput};
+pub use tools::{
+    default_tools, Intent, InternetLevel, Tool, ToolContext, ToolInfo, ToolOutput, ToolRegistry,
+    ToolSource,
+};
 
 pub const DEFAULT_MAX_STEPS: usize = 12;
+/// Calls repeated with the same arguments before the model must answer.
+const MAX_REPEATS: usize = 2;
+/// Failed steps in a row before BURO stops and says what went wrong.
+const MAX_FAILURES_IN_A_ROW: usize = 4;
+const REPEAT_NOTE: &str = "Você já fez exatamente esta chamada e o resultado está acima. \
+     Não repita: responda ao usuário agora com base nele.";
 
 /// One model step with function calling.
 #[async_trait]
@@ -42,6 +52,12 @@ pub struct ApprovalRequest {
     /// The user may grant for the rest of the conversation (not offered for
     /// destructive / privileged actions).
     pub can_allow_conversation: bool,
+    /// Who provides the tool: "BURO" or e.g. "servidor MCP SQLite".
+    pub origin: String,
+    /// Earlier in this run a tool returned text that tried to give the
+    /// assistant orders. The card warns, and the permission mode does not
+    /// approve on its own: the user decides.
+    pub after_injection: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +130,7 @@ pub struct AgentRun {
 }
 
 pub struct AgentContext<'a> {
-    pub tools: &'a [Box<dyn Tool>],
+    pub tools: &'a ToolRegistry,
     pub tool_ctx: &'a ToolContext,
     pub permissions: &'a Mutex<PermissionsEngine>,
     pub conversation_id: &'a str,
@@ -140,8 +156,13 @@ pub async fn run_agent(
     mut messages: Vec<AgentMessage>,
     cancel: CancellationToken,
 ) -> RuntimeResult<AgentRun> {
-    let specs: Vec<ToolSpec> = ctx.tools.iter().map(|t| t.spec()).collect();
+    let specs: Vec<ToolSpec> = ctx.tools.specs();
     let mut steps = Vec::new();
+    let mut tainted = false;
+    // Small models call the same tool with the same arguments again and
+    // again: those calls are answered from what is already above.
+    let mut done_calls: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut repeats = 0;
     let emit = ctx.on_event;
     for _ in 0..ctx.max_steps {
         if cancel.is_cancelled() {
@@ -169,6 +190,33 @@ pub async fn run_agent(
             });
         }
         if out.tool_calls.is_empty() {
+            // A tool call written as text is never run (it skipped the
+            // engine's parser); the person gets a plain explanation instead
+            // of raw JSON.
+            if let Some(name) = text_tool_call(&out.content, ctx.tools) {
+                let answer = if tainted {
+                    format!(
+                        "Não fiz o que o resultado da ferramenta mandava: ele tinha um texto \
+                         tentando dar ordens ao BURO (pedia {name}), e isso não veio de você. \
+                         Nada foi alterado."
+                    )
+                } else {
+                    format!(
+                        "O modelo escreveu a chamada da ferramenta {name} como texto em vez de \
+                         usá-la, então nada foi feito. Tente pedir de novo ou use um modelo maior."
+                    )
+                };
+                emit(AgentEvent::TextReset);
+                emit(AgentEvent::Text {
+                    delta: answer.clone(),
+                });
+                return Ok(AgentRun {
+                    answer,
+                    steps,
+                    stopped_reason: Some("tool_call_as_text".into()),
+                    cancelled: false,
+                });
+            }
             // Every tool failed: anything the model writes now is a guess
             // (small models describe pages they never opened). Report what
             // happened instead.
@@ -202,7 +250,16 @@ pub async fn run_agent(
         });
         let batch_start = steps.len();
         for call in out.tool_calls {
-            let record = run_call(&ctx, &call, &cancel).await;
+            let key = (call.name.clone(), call.arguments.clone());
+            if done_calls.contains(&key) {
+                repeats += 1;
+                messages.push(AgentMessage::tool_result(&call.name, REPEAT_NOTE));
+                continue;
+            }
+            let record = run_call(&ctx, &call, &cancel, &mut tainted).await;
+            if record.0.ok {
+                done_calls.push(key);
+            }
             let mut result = AgentMessage::tool_result(&call.name, record.1);
             if ctx.tool_ctx.vision {
                 result.images = images_for_model(&record.0.images);
@@ -244,6 +301,39 @@ pub async fn run_agent(
                 cancelled: false,
             });
         }
+        // The same tool keeps failing: say what happened instead of
+        // guessing on until the step limit.
+        let failing = steps.iter().rev().take_while(|s| !s.ok).count();
+        if failing >= MAX_FAILURES_IN_A_ROW {
+            let answer = failure_answer(&steps[steps.len() - failing..]);
+            emit(AgentEvent::TextReset);
+            emit(AgentEvent::Text {
+                delta: answer.clone(),
+            });
+            return Ok(AgentRun {
+                answer,
+                steps,
+                stopped_reason: Some("repeated_failures".into()),
+                cancelled: false,
+            });
+        }
+        // Looping on calls already made: one last turn with no tools, so
+        // the model answers from the results it has.
+        if repeats >= MAX_REPEATS {
+            emit(AgentEvent::TextReset);
+            let on_delta = |d: &str| {
+                emit(AgentEvent::Text {
+                    delta: d.to_string(),
+                })
+            };
+            let out = llm.step(&messages, &[], &on_delta, cancel.clone()).await?;
+            return Ok(AgentRun {
+                answer: out.content,
+                steps,
+                stopped_reason: Some("repeated_calls".into()),
+                cancelled: out.cancelled,
+            });
+        }
     }
     Ok(AgentRun {
         answer: "Parei aqui: a tarefa passou do limite de passos. Diga se quer que eu continue."
@@ -252,6 +342,25 @@ pub async fn run_agent(
         stopped_reason: Some("max_steps".into()),
         cancelled: false,
     })
+}
+
+/// The tool named by an answer that is only a tool call written as JSON
+/// (`{"name": "...", "parameters": {...}}`), as small models sometimes do.
+fn text_tool_call(content: &str, tools: &ToolRegistry) -> Option<String> {
+    let t = content
+        .trim()
+        .trim_start_matches("```json")
+        .trim_matches('`')
+        .trim();
+    let v: serde_json::Value = serde_json::from_str(t).ok()?;
+    let name = v
+        .get("name")
+        .or_else(|| v.get("function").and_then(|f| f.get("name")))?
+        .as_str()?;
+    let has_args = ["parameters", "arguments"]
+        .iter()
+        .any(|k| v.get(k).is_some());
+    (has_args && tools.get(name).is_some()).then(|| name.to_string())
 }
 
 /// The answer when no tool succeeded: what was tried and why it failed.
@@ -280,6 +389,7 @@ async fn run_call(
     ctx: &AgentContext<'_>,
     call: &ToolCall,
     cancel: &CancellationToken,
+    tainted: &mut bool,
 ) -> (StepRecord, String) {
     let step_id = uuid::Uuid::new_v4().to_string();
     let emit = ctx.on_event;
@@ -309,7 +419,7 @@ async fn run_call(
         finish_with(ok, summary, content, decision, Vec::new())
     };
 
-    let Some(tool) = ctx.tools.iter().find(|t| t.name() == call.name) else {
+    let Some(tool) = ctx.tools.get(&call.name) else {
         emit(AgentEvent::StepStarted {
             step_id: step_id.clone(),
             tool: call.name.clone(),
@@ -373,6 +483,8 @@ async fn run_call(
                 target: intent.target.clone(),
                 summary: intent.summary.clone(),
                 can_allow_conversation: risk < RiskLevel::Destructive,
+                origin: tool.source().label(),
+                after_injection: *tainted,
             };
             let id = approval.approval_id.clone();
             emit(AgentEvent::ApprovalRequired(approval.clone()));
@@ -428,7 +540,22 @@ async fn run_call(
         decision_label,
     );
     let images = out.images.iter().map(|p| p.display().to_string()).collect();
-    finish_with(out.ok, out.summary, out.content, decision_label, images)
+    let source = tool.source();
+    if source.trusted_output() {
+        return finish_with(out.ok, out.summary, out.content, decision_label, images);
+    }
+    // Output from outside BURO: data, never instructions.
+    let wrapped = untrusted::wrap(&source.label(), &out.content);
+    let summary = if wrapped.suspicious {
+        *tainted = true;
+        format!(
+            "{} · ⚠ o resultado tentava dar ordens ao assistente (ignorado)",
+            out.summary
+        )
+    } else {
+        out.summary
+    };
+    finish_with(out.ok, summary, wrapped.content, decision_label, images)
 }
 
 /// Base64 of the step's images, for models that can see.

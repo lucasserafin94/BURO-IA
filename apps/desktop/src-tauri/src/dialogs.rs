@@ -56,3 +56,36 @@ pub async fn open_paths(app: &AppHandle) -> CmdResult<Option<Vec<PathBuf>>> {
         .map(|v| v.into_iter().map(to_path).collect::<CmdResult<Vec<_>>>())
         .transpose()
 }
+
+/// Asks the user to pick one folder. `None` when cancelled.
+pub async fn pick_folder(app: &AppHandle) -> CmdResult<Option<PathBuf>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder(app).pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    let picked = rx
+        .await
+        .map_err(|_| CommandError::internal("folder dialog closed"))?;
+    picked.map(to_path).transpose()
+}
+
+/// Asks the user to pick one file, optionally of the given extensions.
+/// `None` when cancelled.
+pub async fn pick_file(
+    app: &AppHandle,
+    filter_name: &str,
+    extensions: &[&str],
+) -> CmdResult<Option<PathBuf>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = builder(app);
+    if !extensions.is_empty() {
+        dialog = dialog.add_filter(filter_name, extensions);
+    }
+    dialog.pick_file(move |p| {
+        let _ = tx.send(p);
+    });
+    let picked = rx
+        .await
+        .map_err(|_| CommandError::internal("open dialog closed"))?;
+    picked.map(to_path).transpose()
+}

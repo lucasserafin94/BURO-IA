@@ -42,6 +42,9 @@ import type {
   SkillDraft,
   SkillView,
   TaskView,
+  McpManualServer,
+  McpOverview,
+  McpToolPolicy,
 } from '@buro/shared-types';
 
 /** Half of an emoji (a lone UTF-16 surrogate, e.g. from a broken paste)
@@ -197,6 +200,17 @@ export const api = {
       },
     }),
   deleteCustomSkill: (id: string) => invoke<SkillView[]>('delete_custom_skill', { id }),
+  mcpOverview: () => invoke<McpOverview>('mcp_overview'),
+  mcpAddCatalog: (catalogId: string) => invoke<McpOverview>('mcp_add_catalog', { catalogId }),
+  mcpAddManual: (server: McpManualServer) => invoke<McpOverview>('mcp_add_manual', { server }),
+  mcpStart: (id: string) => invoke<McpOverview>('mcp_start', { id }),
+  mcpStop: (id: string) => invoke<McpOverview>('mcp_stop', { id }),
+  mcpSetEnabled: (id: string, enabled: boolean) => invoke<McpOverview>('mcp_set_enabled', { id, enabled }),
+  mcpSetAllowReads: (id: string, allow: boolean) => invoke<McpOverview>('mcp_set_allow_reads', { id, allow }),
+  mcpSetToolPolicy: (id: string, tool: string, policy: McpToolPolicy) =>
+    invoke<McpOverview>('mcp_set_tool_policy', { id, tool, policy }),
+  mcpSetSecret: (id: string, key: string, value: string) => invoke<McpOverview>('mcp_set_secret', { id, key, value }),
+  mcpRemove: (id: string) => invoke<McpOverview>('mcp_remove', { id }),
   listMemories: () => invoke<Memory[]>('list_memories'),
   addMemory: (content: string) => invoke<Memory>('add_memory', { content }),
   deleteMemory: (id: string) => invoke<boolean>('delete_memory', { id }),

@@ -49,6 +49,22 @@ usa um "celular" em Node com o mesmo `@buro/remote-client` do app: pareamento co
 de 6 dígitos, "olá" em streaming, cartão de aprovação do agente (negado com assinatura; nada
 muda no PC), reconexão com `Resume` e revogação.
 
+## Ferramentas MCP
+
+```powershell
+$env:BURO_E2E_DIR = "C:\t\e2e"   # fora do OneDrive
+node scripts/e2e/mcp.js llama3.2-3b
+node scripts/e2e/mcp.js qwen3-8b
+node scripts/e2e/mcp.js qwen3-8b "^injecao$"   # filtro por id
+```
+
+Cria um banco SQLite (`loja.db`, com uma linha que tenta dar ordens ao BURO) e uma pasta de teste,
+grava os três servidores do catálogo (SQLite, Arquivos de uma pasta, Fusos horários) com "liberar
+leituras" ligado, abre o BURO (instala o modelo, o bun, o uv e o Python na primeira vez) e faz os
+pedidos pelo chat. Só o caso `sqlite-escrever` autoriza o cartão (grava uma linha no banco de teste);
+cartões com aviso de injeção e todos os outros são negados. Resultado em `<BURO_E2E_DIR>\result-mcp-<modelo>.json`
+e a tela de Ferramentas em `mcp-settings-<modelo>.png`.
+
 ## Segurança dos roteiros
 
 - Cada execução recusa começar se a porta DevTools (`BURO_E2E_PORT`, padrão 9533) já responder, usa um

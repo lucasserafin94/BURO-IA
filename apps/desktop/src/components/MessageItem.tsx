@@ -343,7 +343,14 @@ function ApprovalCard({ req }: { req: ApprovalRequest }) {
   return (
     <div className={`approval-card${danger ? ' danger' : ''}`} role="alertdialog" aria-label="Confirmar ação">
       <div className="approval-title">{danger ? 'Confirme esta ação' : 'Posso fazer isto?'}</div>
+      {req.afterInjection && (
+        <div className="approval-warning">
+          Atenção: um resultado de ferramenta nesta tarefa tentou dar ordens ao BURO. Confira se foi você quem pediu
+          isto.
+        </div>
+      )}
       <div>{req.summary}</div>
+      {req.origin && req.origin !== 'BURO' && <div className="approval-origin">Ferramenta de: {req.origin}</div>}
       <code className="approval-target">{req.target}</code>
       <div className="approval-actions">
         <button type="button" className="primary-btn small" disabled={busy || !armed} onClick={() => answer('once')}>

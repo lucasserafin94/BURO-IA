@@ -2615,6 +2615,14 @@ body {
   word-break: break-all;
   white-space: pre-wrap;
 }
+.approval-warning {
+  color: var(--danger, #c0392b);
+  font-size: 13px;
+}
+.approval-origin {
+  font-size: 12px;
+  opacity: 0.75;
+}
 .approval-actions {
   display: flex;
   gap: 8px;
@@ -3062,4 +3070,58 @@ svg.flip {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+/* ------------------------------------------------------------ MCP servers */
+.mcp-server {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+  margin-bottom: 10px;
+  list-style: none;
+}
+.mcp-server-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.mcp-secret {
+  display: grid;
+  gap: 6px;
+  max-width: 520px;
+}
+.mcp-tools {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 6px;
+}
+.mcp-tool {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+}
+.badge.risk-read {
+  opacity: 0.8;
+}
+.badge.risk-write {
+  color: var(--warning, #b7791f);
+}
+.badge.risk-destructive,
+.badge.danger-badge {
+  color: var(--danger, #c0392b);
+}
+.badge.ok-badge {
+  color: var(--ok, #2f855a);
+}
+.toggle-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 13px;
 }

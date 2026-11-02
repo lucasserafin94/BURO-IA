@@ -1196,6 +1196,36 @@ pub async fn orchestrate(
             }
         }
     }
+    // A request about a connected MCP server ("quantas tabelas tem o
+    // banco?") is work for the agent, even when it reads like a question.
+    if skill.is_none()
+        && memory_cmd.is_none()
+        && matches!(
+            exec_plan.intent,
+            Intent::Conversation | Intent::Coding | Intent::Reasoning | Intent::CurrentInformation
+        )
+    {
+        match crate::mcp::route(state, &text) {
+            crate::mcp::McpRoute::Agent => {
+                exec_plan = buro_capability_router::plan_intent(Intent::ComputerTask, &available);
+            }
+            crate::mcp::McpRoute::NeedsInternet(name) => {
+                let m = state.store()?.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    &format!(
+                        "O servidor **{name}** usa a internet, que está desligada no BURO. \
+                         Ligue a internet no botão do globo (ou em **Configurações → \
+                         Privacidade**) e peça de novo."
+                    ),
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+                return Ok(());
+            }
+            crate::mcp::McpRoute::None => {}
+        }
+    }
     tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, skill = ?skill.as_ref().map(|s| &s.skill.id), "routed message");
 
     if let Some(sk) = &skill {

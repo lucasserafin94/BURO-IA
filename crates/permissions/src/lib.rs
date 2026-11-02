@@ -40,6 +40,16 @@ pub enum Permission {
     Privileged,
     #[serde(rename = "payments")]
     Payments,
+    /// An external (MCP) tool that only reads.
+    #[serde(rename = "mcp.read")]
+    McpRead,
+    /// An external (MCP) tool that creates or changes something.
+    #[serde(rename = "mcp.write")]
+    McpWrite,
+    /// An external (MCP) tool that deletes, overwrites or acts outside the
+    /// computer in a way that cannot be undone.
+    #[serde(rename = "mcp.destructive")]
+    McpDestructive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -56,12 +66,12 @@ impl Permission {
     pub fn risk(self) -> RiskLevel {
         use Permission::*;
         match self {
-            FilesystemRead | NetworkLocal => RiskLevel::ReadOnly,
+            FilesystemRead | NetworkLocal | McpRead => RiskLevel::ReadOnly,
             BrowserNavigate | NetworkInternet => RiskLevel::SafeAction,
-            FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera => {
+            FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera | McpWrite => {
                 RiskLevel::Write
             }
-            FilesystemDelete | ShellExecute => RiskLevel::Destructive,
+            FilesystemDelete | ShellExecute | McpDestructive => RiskLevel::Destructive,
             SoftwareInstall | Privileged | Payments => RiskLevel::Privileged,
         }
     }
@@ -122,6 +132,9 @@ pub struct PermissionsEngine {
     denied: HashSet<Permission>,
     /// Categories the user explicitly unblocked (e.g. privileged actions).
     unblocked: HashSet<Permission>,
+    /// Standing rules for one target (e.g. one MCP tool), set by the user
+    /// in settings: `true` = allowed without asking, `false` = blocked.
+    targets: HashMap<(Permission, String), bool>,
 }
 
 impl PermissionsEngine {
@@ -137,7 +150,11 @@ impl PermissionsEngine {
         if p.blocked_by_default() && !self.unblocked.contains(&p) {
             return Decision::Deny;
         }
-        if self.once.contains(&(p, req.target.clone())) {
+        let key = (p, req.target.clone());
+        if self.targets.get(&key) == Some(&false) {
+            return Decision::Deny;
+        }
+        if self.once.contains(&key) {
             return Decision::Allow;
         }
         // Destructive / privileged actions are confirmed every time, even
@@ -145,7 +162,7 @@ impl PermissionsEngine {
         if p.risk() >= RiskLevel::Destructive {
             return Decision::Ask;
         }
-        if self.always.contains(&p) {
+        if self.always.contains(&p) || self.targets.get(&key) == Some(&true) {
             return Decision::Allow;
         }
         if let Some(cid) = &req.conversation_id {
@@ -205,6 +222,28 @@ impl PermissionsEngine {
 
     pub fn unblock(&mut self, p: Permission) {
         self.unblocked.insert(p);
+    }
+
+    /// Lets one target run without asking. Refused for anything that may
+    /// not be "always allowed" (deleting, privileged…): those keep asking
+    /// every time, so nothing destructive is ever released in bulk.
+    pub fn allow_target(&mut self, p: Permission, target: &str) -> Result<(), GrantError> {
+        if !p.allows_always() {
+            return Err(GrantError::AlwaysNotAllowed(p));
+        }
+        self.targets.insert((p, target.to_string()), true);
+        Ok(())
+    }
+
+    /// Blocks one target in every mode.
+    pub fn block_target(&mut self, p: Permission, target: &str) {
+        self.targets.insert((p, target.to_string()), false);
+    }
+
+    /// Drops the standing rules whose target starts with `prefix` (before
+    /// the settings that own them are applied again).
+    pub fn clear_targets(&mut self, prefix: &str) {
+        self.targets.retain(|(_, t), _| !t.starts_with(prefix));
     }
 }
 
@@ -307,11 +346,44 @@ mod tests {
     }
 
     #[test]
+    fn target_rules() {
+        let mut e = PermissionsEngine::new();
+        let read = req(Permission::McpRead, "mcp:sqlite/read_query");
+        assert_eq!(e.evaluate(&read), Decision::Ask);
+        e.allow_target(Permission::McpRead, "mcp:sqlite/read_query")
+            .unwrap();
+        assert_eq!(e.evaluate(&read), Decision::Allow);
+        // Another tool of the same kind still asks.
+        assert_eq!(
+            e.evaluate(&req(Permission::McpRead, "mcp:sqlite/list_tables")),
+            Decision::Ask
+        );
+        // Destructive tools can never be released.
+        assert_eq!(
+            e.allow_target(Permission::McpDestructive, "mcp:sqlite/write_query"),
+            Err(GrantError::AlwaysNotAllowed(Permission::McpDestructive))
+        );
+        e.block_target(Permission::McpWrite, "mcp:sqlite/create_table");
+        let create = req(Permission::McpWrite, "mcp:sqlite/create_table");
+        assert_eq!(e.evaluate(&create), Decision::Deny);
+        // A user approval on the card does not override a blocked tool.
+        e.grant(&create, GrantScope::Once).unwrap();
+        assert_eq!(e.evaluate(&create), Decision::Deny);
+        e.clear_targets("mcp:");
+        assert_eq!(e.evaluate(&read), Decision::Ask);
+        assert_eq!(e.evaluate(&create), Decision::Allow);
+    }
+
+    #[test]
     fn risk_levels() {
         assert_eq!(Permission::FilesystemRead.risk(), RiskLevel::ReadOnly);
         assert_eq!(Permission::FilesystemWrite.risk(), RiskLevel::Write);
         assert_eq!(Permission::FilesystemDelete.risk(), RiskLevel::Destructive);
         assert_eq!(Permission::SoftwareInstall.risk(), RiskLevel::Privileged);
         assert!(!Permission::ShellExecute.allows_always());
+        assert_eq!(Permission::McpRead.risk(), RiskLevel::ReadOnly);
+        assert_eq!(Permission::McpWrite.risk(), RiskLevel::Write);
+        assert_eq!(Permission::McpDestructive.risk(), RiskLevel::Destructive);
+        assert!(!Permission::McpDestructive.allows_always());
     }
 }

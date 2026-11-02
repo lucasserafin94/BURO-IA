@@ -33,6 +33,7 @@ export const RemoteMethod = z.enum([
   'getContextUsage',
   'listOutputs',
   'prepareSpeech',
+  'listMcpServers',
   'getSettings',
   'updateSettings',
   'listAuditLog',
@@ -208,6 +209,10 @@ const bodies = {
     risk: RiskLevel,
     summary: z.string().default(''),
     canAllowConversation: z.boolean().default(false),
+    /** Who provides the tool: "BURO" or e.g. "servidor MCP SQLite". */
+    origin: z.string().default(''),
+    /** A tool result earlier in this request tried to give the assistant orders. */
+    afterInjection: z.boolean().default(false),
     expiresAt: ts,
   }),
   AssetCreated: z.object({

@@ -30,6 +30,7 @@ buro-skills = { path = "crates/skills" }
 buro-tasks = { path = "crates/tasks" }
 buro-remote-protocol = { path = "crates/remote-protocol" }
 buro-remote-crypto = { path = "crates/remote-crypto" }
+buro-mcp = { path = "crates/mcp" }
 
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }

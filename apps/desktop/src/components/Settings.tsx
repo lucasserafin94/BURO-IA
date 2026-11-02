@@ -10,6 +10,7 @@ import { Icon } from './Icon';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
 import { SkillsSettings } from './SkillsSettings';
+import { McpSettings } from './McpSettings';
 import { TasksSettings } from './TasksSettings';
 import { HuggingFaceBrowser } from './HuggingFace';
 
@@ -18,6 +19,7 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'models', label: 'Modelos' },
   { id: 'tasks', label: 'Tarefas' },
   { id: 'skills', label: 'Skills' },
+  { id: 'tools', label: 'Ferramentas (MCP)' },
   { id: 'memory', label: 'Memória' },
   { id: 'agents', label: 'Agente' },
   { id: 'connections', label: 'Conexões' },
@@ -653,6 +655,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           {section === 'models' && <Models />}
           {section === 'tasks' && <TasksSettings />}
           {section === 'skills' && <SkillsSettings />}
+          {section === 'tools' && <McpSettings />}
           {section === 'memory' && <MemorySettings />}
           {section === 'agents' && <AgentSettings />}
           {section === 'connections' && <ConnectionsSettings />}

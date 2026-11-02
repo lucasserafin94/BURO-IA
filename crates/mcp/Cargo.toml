@@ -1,0 +1,47 @@
+[package]
+name = "buro-mcp"
+description = "MCP host: signed server catalog, portable runtimes (bun/uv), stdio servers in a job object, HTTP servers, tools for the agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+buro-agent.workspace = true
+buro-model-manager.workspace = true
+buro-model-registry.workspace = true
+buro-permissions.workspace = true
+buro-runtime.workspace = true
+rmcp = { version = "3.8", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+process-wrap = { version = "10", default-features = false, features = [
+    "tokio1",
+    "job-object",
+    "kill-on-drop",
+    "creation-flags",
+    "process-group",
+] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+minisign.workspace = true
+rmcp = { version = "3.8", default-features = false, features = ["server", "transport-async-rw"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Threading"] }

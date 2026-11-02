@@ -51,7 +51,7 @@ elevados) e executados como processos filhos sem janela.
 - Atualizador assinado (Tauri updater + chaves de assinatura) — Fase 5.
 - Chave de assinatura do catálogo ainda não configurada: atualização remota do catálogo desligada (ver "Catálogo remoto assinado").
 - Assinatura de código dos instaladores (Authenticode / Apple notarization) — Fase 5.
-- Proteções contra prompt injection em ferramentas e navegador — chegam com essas ferramentas (Fase 3).
+- Prompt injection: resultados de ferramentas externas (MCP, web) são marcados, limpos e sinalizados (ver "Ferramentas e servidores MCP"); não há filtro de conteúdo semântico.
 - Integração com o keychain do SO — entra junto com o primeiro segredo (conectores, Fase 4).
 
 ## Fase 2 — novos controles
@@ -123,6 +123,64 @@ só é aceito com assinatura **minisign** (Ed25519) da chave pública embutida n
 
 Os testes geram chaves efêmeras em memória (crate `minisign`, só em dev-dependencies);
 nenhuma chave, pública ou secreta, de teste fica no repositório.
+
+## Ferramentas e servidores MCP (`crates/mcp`)
+
+Um servidor MCP é código de terceiros que o agente pode acionar. Controles:
+
+- **Mesmo caminho das ferramentas do BURO.** Cada ferramenta de servidor entra no
+  `ToolRegistry` do agente, declara uma permissão pela classe de risco
+  (`mcp.read`/`mcp.write`/`mcp.destructive`) e o alvo `mcp:<servidor>/<ferramenta>`, e passa pelo
+  PermissionsEngine, pelos modos Perguntar sempre / Autorizar edições / Autorizar tudo e pelo
+  cartão de aprovação (também no celular, assinado). Auditoria igual.
+- **Classe de risco não vem só do servidor.** O catálogo traz a classe de cada ferramenta
+  conhecida; para as outras vale o mais cauteloso entre as dicas do servidor
+  (`readOnlyHint`/`destructiveHint`) e o nome (`delete_*`, `drop`, `merge`, `execute`…).
+  Sem dica e sem nome claro = destrutiva.
+- **Permissões por servidor e por ferramenta.** Padrão: perguntar. "Liberar leituras" vale
+  só para ferramentas `read` daquele servidor; uma ferramenta que não apaga pode ser liberada
+  sozinha; ferramenta destrutiva nunca é liberada (o engine recusa `allow_target` para risco
+  ≥ destrutivo). Ferramenta desligada não é oferecida ao modelo e é bloqueada se chamada.
+- **Resultado é dado não confiável.** Vai ao modelo entre marcadores que ele não consegue
+  fechar (`<<<`/`>>>` são trocados dentro do texto), sem tokens de template de chat
+  (`<|im_start|>`, `[INST]`, `<tool_call>`…) nem caracteres de controle. Texto que tenta dar
+  ordens ao assistente é sinalizado no passo e, até o fim daquele pedido, **nenhuma ação é
+  aprovada só pelo modo**: o cartão aparece com aviso, no PC e no celular. Testes:
+  `crates/agent/src/tests.rs` (`injection_from_mcp_result_cannot_delete`) e
+  `crates/mcp/tests/mcp_agent.rs` (servidor real pelo protocolo cujo resultado manda apagar).
+- **Processos stdio presos ao BURO.** Sem janela, ambiente limpo (só uma allowlist de
+  variáveis do sistema, nenhum segredo de outros programas) e, no Windows, um Job Object com
+  "kill on close" criado com o processo suspenso (sem corrida): o servidor e o que ele abrir
+  morrem com o BURO, mesmo num `taskkill /F`.
+- **Runtimes portáteis fixados.** `bun` 1.4.3 e `uv` 0.13.1 são baixados por HTTPS com
+  tamanho e sha256 fixados no código para a pasta do BURO. O Python vem pelo `uv` para a mesma
+  pasta (`UV_PYTHON_PREFERENCE=only-managed`, sem registro do Windows, sem PATH). Scripts de
+  instalação de dependências npm não rodam (padrão do bun).
+- **Versões fixadas.** Pacote e versão exatos; pacotes PyPI também fixam a data mais nova de
+  dependência (`excludeNewer`), então o `uv` resolve as mesmas versões sempre. Servidores
+  manuais exigem versão exata; os PyPI ficam com a data do dia em que foram adicionados.
+- **HTTP só com internet ligada**, só `https://` (ou loopback), token Bearer lido do cofre do
+  sistema na hora de conectar. Servidores stdio que falam com a internet (Notion) também são
+  marcados `needsInternet` e não iniciam com a internet desligada.
+- **Tokens no cofre do sistema** (`mcp:<servidor>:<campo>`), nunca em `servers.json`, nunca no
+  log; removidos junto com o servidor. A saída de erro dos servidores fica só em memória (as
+  últimas linhas, para a mensagem de erro).
+- **Caminhos só pelo diálogo nativo.** A pasta/arquivo de um servidor do catálogo e o
+  programa de um servidor manual vêm do diálogo do sistema aberto pelo backend.
+
+### Catálogo MCP assinado
+
+`registry/mcp-servers.json` vai embutido no binário com `registry/mcp-servers.json.minisig`,
+e é verificado contra `CATALOG_PUBLIC_KEY` (`crates/mcp/src/catalog.rs`) ao abrir; catálogo
+alterado ou de outra chave é recusado e a tela mostra o erro. A chave secreta **não** está no
+repositório: foi gerada em `%USERPROFILE%\.buro-keys\mcp-catalog.key` (máquina do mantenedor).
+Para mudar o catálogo: editar o JSON e assinar de novo com
+`cargo run -p buro-mcp --example sign_catalog -- <arquivo-da-chave>`. Para trocar de chave:
+`--generate` com um arquivo novo e colar a chave pública em `CATALOG_PUBLIC_KEY`.
+`.gitattributes` mantém os dois arquivos byte a byte (sem conversão de fim de linha).
+
+**Pendente:** OAuth com navegador (hoje os servidores HTTP usam token pessoal colado nas
+Configurações); atualização remota do catálogo MCP (hoje só o embutido).
 
 ## App no celular (BURO Remote)
 

@@ -15,6 +15,7 @@ Princípio: **defense-in-depth, local-first, nada silencioso.**
 | Downloads de modelos | Arquivo adulterado / disco cheio | HTTPS, tamanho e sha256 fixados no catálogo (ou na tabela de releases) e conferidos antes de usar; retomada via `Range`; checagem de espaço antes de iniciar; origem registrada no audit log |
 | Exportação | Path traversal | O diálogo nativo é aberto pelo backend; o caminho escolhido ainda precisa ser absoluto, sem `..` e com a extensão do formato |
 | Banco local | Vazamento de segredos | Nenhum segredo no SQLite. Segredos futuros vão para o keychain do SO |
+| Conversas salvas do motor | Texto da conversa no disco fora do banco | O cache KV salvo para retomar conversas (`<dados>/llama/slots`) fica na pasta de dados do app, com nome validado (só o id da conversa e um hash); até 4 GB; apagar a conversa apaga o arquivo |
 | Agentes (Fase 3) | Ações destrutivas pedidas pelo LLM | `PermissionsEngine` (abaixo) |
 
 ## PermissionsEngine

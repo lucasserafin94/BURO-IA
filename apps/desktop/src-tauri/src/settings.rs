@@ -80,6 +80,8 @@ pub enum Theme {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CloudSettings {
+    /// Explicit opt-in to OpenAI image generation/editing; None keeps images local.
+    pub image_model: Option<String>,
     /// Master switch. Turning it on means the person read that the
     /// conversation leaves the computer for the chosen provider.
     pub enabled: bool,
@@ -102,6 +104,7 @@ pub const MAX_LIMIT_CENTS: u32 = 100_000;
 impl Default for CloudSettings {
     fn default() -> Self {
         Self {
+            image_model: None,
             enabled: false,
             use_in_auto: false,
             daily_limit_cents: 100,
@@ -202,6 +205,11 @@ impl AppSettings {
             }
         }
         let c = &self.cloud;
+        if c.image_model.as_ref().is_some_and(|s| {
+            s.trim().is_empty() || s.len() > 200 || s.chars().any(char::is_control)
+        }) {
+            return Err("Identificador do modelo de imagem inválido.".into());
+        }
         if c.daily_limit_cents > MAX_LIMIT_CENTS || c.conversation_limit_cents > MAX_LIMIT_CENTS {
             return Err("O limite de gasto vai até US$ 1.000.".into());
         }

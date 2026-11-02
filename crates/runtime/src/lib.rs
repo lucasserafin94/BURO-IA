@@ -9,6 +9,7 @@
 mod adapter;
 mod cloud;
 mod cloud_catalog;
+mod cloud_images;
 mod cloud_native;
 mod cloud_usage;
 mod controls;
@@ -26,6 +27,7 @@ pub use cloud_catalog::{
     apply_curated, apply_known, curated_families, known_models, size_label, tokens_label, usd,
     CloudModelCard, CuratedNotes, KnownModel, Modalities, ModelRole, Tier,
 };
+pub use cloud_images::OpenAiImages;
 pub use cloud_usage::{ProviderUsage, UsageBar, UsageUnit};
 pub use controls::{effort_from_template, Effort, EffortControl, ModelControlSpec};
 pub use llamacpp::{image_mime, openai_messages, LlamaCppAdapter};

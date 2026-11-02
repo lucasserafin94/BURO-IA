@@ -11,7 +11,8 @@ async-trait.workspace = true
 buro-core.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

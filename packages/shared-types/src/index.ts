@@ -235,6 +235,8 @@ export interface AppSettings {
 }
 
 export interface CloudSettings {
+  /** OpenAI image model; null/absent keeps image generation local. */
+  imageModel?: string | null;
   enabled: boolean;
   /** "Automático" may answer with a cloud model when no local model can. */
   useInAuto: boolean;

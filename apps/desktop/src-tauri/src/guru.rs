@@ -641,8 +641,16 @@ async fn team_turn(
     }
 
     let Some(coordinator) = team.iter().find(|m| m.role == COORDINATOR) else {
-        return orchestrate_with(plain, app, state, cid.to_string(), user_message.clone(), None, emit)
-            .await;
+        return orchestrate_with(
+            plain,
+            app,
+            state,
+            cid.to_string(),
+            user_message.clone(),
+            None,
+            emit,
+        )
+        .await;
     };
     // A team of one, or nobody to delegate to: the coordinator answers.
     if team.len() == 1 {

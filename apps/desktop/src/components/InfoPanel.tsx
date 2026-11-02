@@ -319,7 +319,7 @@ function Context() {
           conversationId={activeId}
           titled={many}
           busy={compact.isPending && (compact.variables === null || compact.variables === u.member)}
-          result={results[u.member]}
+          result={results[u.member] ?? results.main}
           onCompact={() => compact.mutate(u.member)}
         />
       ))}

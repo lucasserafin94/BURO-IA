@@ -3303,3 +3303,102 @@ svg.flip {
   font-size: 13px;
   max-width: calc(100vw - 32px);
 }
+
+/* ------------------------------------------------------------ team (Guru) */
+.team-btn {
+  position: relative;
+}
+.team-menu {
+  width: min(440px, calc(100vw - 32px));
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+}
+.team-head {
+  display: grid;
+  gap: 4px;
+}
+.team-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.team-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.team-row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.team-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.team-alias {
+  display: inline-flex;
+  align-items: center;
+  font-weight: 600;
+  color: var(--accent-strong);
+}
+.team-alias input {
+  width: 9ch;
+  border: none;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  padding: 0 0 0 1px;
+}
+.team-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+  font-size: 13px;
+}
+.team-local {
+  font-size: 13px;
+}
+.team-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.mention-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 10px 0;
+}
+.mention-chip {
+  border: 1px solid var(--border);
+  background: var(--bg-sunken);
+  color: var(--accent-strong);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.mention-chip:hover {
+  border-color: var(--accent);
+}
+.msg-author {
+  font-size: 12px;
+  color: var(--text-faint);
+  margin-bottom: 2px;
+}
+.msg-author strong {
+  color: var(--accent-strong);
+  font-weight: 600;
+}

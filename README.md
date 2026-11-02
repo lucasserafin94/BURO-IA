@@ -43,6 +43,7 @@ As versões para macOS e Linux são geradas pelo mesmo processo, mas ainda não 
 - **Ferramentas MCP**: conecte servidores MCP; cada ação passa pelas permissões do BURO.
 - **Compactar contexto**: resume as mensagens antigas quando a conversa fica longa (automático
   ou pelo botão), com desfazer.
+- **Guru, um time de modelos na conversa**: junte modelos locais e da nuvem, fale com cada um por `@apelido` ou deixe o coordenador dividir o pedido; imagens ficam prontas em segundo plano e "Só local" mantém a conversa fora da nuvem.
 - **Celular e WhatsApp**: o app do celular espelha o BURO do computador; o WhatsApp conecta por
   QR como aparelho vinculado (método não oficial, desligado por padrão).
 - Histórico local em SQLite, busca, renomear/excluir e exportação para Markdown, JSON e HTML.

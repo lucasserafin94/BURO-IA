@@ -1,7 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { ChatEvent, Message } from '@buro/shared-types';
 import { api, errorMessage } from './ipc';
-import { useChat, useUi } from '../store/ui';
+import { useChat, useJobs, useUi } from '../store/ui';
 
 export const qk = {
   conversations: (q = '') => ['conversations', q] as const,
@@ -111,5 +111,41 @@ export async function sendChat(
     await qc.invalidateQueries({ queryKey: ['context'] });
     await qc.invalidateQueries({ queryKey: ['loaded-models'] });
     await qc.invalidateQueries({ queryKey: ['memory'] });
+  }
+}
+
+/**
+ * Applies an event of a team's background job (Guru): it has its own
+ * progress and never touches the reply being written in the conversation.
+ */
+export function applyJobEvent(qc: QueryClient, conversationId: string, e: ChatEvent) {
+  const jobs = useJobs.getState();
+  const key = qk.messages(conversationId);
+  switch (e.event) {
+    case 'started':
+      jobs.start(e.data.assistantMessageId, e.data.model, e.data.runtime);
+      void qc.invalidateQueries({ queryKey: key });
+      break;
+    case 'progress':
+      jobs.progress(e.data.messageId, e.data.label, e.data.current, e.data.total);
+      break;
+    case 'notice':
+      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      break;
+    case 'finished':
+      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      jobs.end(e.data.message.id);
+      void qc.invalidateQueries({ queryKey: ['outputs'] });
+      break;
+    case 'failed':
+      if (e.data.message) {
+        const m = e.data.message;
+        qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, m));
+        jobs.end(m.id);
+      }
+      void qc.invalidateQueries({ queryKey: key });
+      break;
+    default:
+      break;
   }
 }

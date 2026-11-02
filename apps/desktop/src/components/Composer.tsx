@@ -142,6 +142,8 @@ interface Props {
   conversationKey?: string | null;
   /** The chosen model's effort, fast mode and usage, under the message box. */
   controls?: ReactNode;
+  /** Team aliases (Guru): chips that put `@alias` in the message. */
+  mentions?: string[];
 }
 
 /** Pasted text longer than this becomes a "texto-colado.txt" attachment. */
@@ -166,6 +168,7 @@ export function Composer({
   onPermissionsChange,
   conversationKey,
   controls,
+  mentions,
 }: Props) {
   const [text, setText] = useState('');
   // Sent while an answer is still coming: it waits here and goes out by itself
@@ -359,6 +362,21 @@ export function Composer({
           </button>
           <MicButton voice={voice} disabled={disabled} />
         </div>
+        {mentions && mentions.length > 0 && (
+          <div className="mention-chips" aria-label="Falar com um modelo do time">
+            {mentions.map((a) => (
+              <button
+                key={a}
+                type="button"
+                className="mention-chip"
+                onClick={() => setText((t) => (t.includes(`@${a}`) ? t : `@${a} ${t}`))}
+                title={`Mandar esta mensagem só para @${a}`}
+              >
+                @{a}
+              </button>
+            ))}
+          </div>
+        )}
         {controls && <div className="composer-models">{controls}</div>}
         {busy ? (
           <button type="button" className="send-btn stop" onClick={onStop} aria-label="Parar geração">

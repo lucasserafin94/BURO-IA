@@ -383,6 +383,8 @@ interface Props {
   showDetails: boolean;
   /** Stream state of the conversation (for progress of long jobs). */
   stream?: StreamState;
+  /** Guru: which model of the team wrote this ("@qwen · Qwen3 8B · local"). */
+  author?: string;
 }
 
 function Thinking({ text, open }: { text: string; open: boolean }) {
@@ -532,7 +534,7 @@ function hostOf(url: string): string {
   }
 }
 
-export function MessageItem({ message, liveText, streaming, showDetails, stream }: Props) {
+export function MessageItem({ message, liveText, streaming, showDetails, stream, author }: Props) {
   const meta = message.meta;
   if (meta?.type === 'memorySplit') {
     return <MemorySplitCard message={message} meta={meta} />;
@@ -591,6 +593,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
   const { thinking, answer, thinkingOpen } = splitThinking(content);
   return (
     <div className="msg assistant">
+      {author && <div className="msg-author">{author}</div>}
       {streaming && stream ? (
         <AgentSteps steps={stream.steps} />
       ) : (

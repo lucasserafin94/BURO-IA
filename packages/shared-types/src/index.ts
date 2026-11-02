@@ -583,7 +583,51 @@ export type MessageMeta =
       autoInstall: boolean;
       installRef?: string;
       modelName?: string;
+    }
+  | {
+      /** Guru: the coordinator handed a part of the request to a team member. */
+      type: 'delegation';
+      from: string;
+      to: string;
+      task: string;
+    }
+  | {
+      /** Guru: background work of a team member (an image). */
+      type: 'teamJob';
+      alias: string;
+      ok?: boolean;
+      status?: 'running';
     };
+
+// ---------------------------------------------------------------- team (Guru)
+
+export interface TeamMember {
+  alias: string;
+  model: string;
+  role: 'coordinator' | 'member';
+}
+
+export type TeamKind = 'chat' | 'image';
+
+export interface TeamMemberView extends TeamMember {
+  displayName: string;
+  cloud: boolean;
+  kind: TeamKind;
+}
+
+export interface TeamCandidate {
+  model: string;
+  displayName: string;
+  cloud: boolean;
+  kind: TeamKind;
+  suggestedAlias: string;
+}
+
+export interface TeamView {
+  members: TeamMemberView[];
+  localOnly: boolean;
+  candidates: TeamCandidate[];
+}
 
 // ---------------------------------------------------------------- updates
 

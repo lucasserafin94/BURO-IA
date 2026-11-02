@@ -2,8 +2,8 @@ import { useEffect } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { listen } from '@tauri-apps/api/event';
 import type { ChatEventEnvelope, DownloadState, Theme } from '@buro/shared-types';
-import { api, CHAT_EVENT, DOWNLOAD_EVENT, errorMessage } from './lib/ipc';
-import { applyBackgroundEvent, qk } from './lib/chat';
+import { api, CHAT_EVENT, DOWNLOAD_EVENT, errorMessage, JOB_EVENT } from './lib/ipc';
+import { applyBackgroundEvent, applyJobEvent, qk } from './lib/chat';
 import { useDownloads, useUi } from './store/ui';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
@@ -67,6 +67,25 @@ function useBackgroundChatEvents() {
   }, [qc]);
 }
 
+/** Background work of a team (Guru), on its own channel. */
+function useJobEvents() {
+  const qc = useQueryClient();
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<ChatEventEnvelope>(JOB_EVENT, (e) => {
+      applyJobEvent(qc, e.payload.conversationId, e.payload.event);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [qc]);
+}
+
 export function App() {
   const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const settingsOpen = useUi((s) => s.settingsOpen);
@@ -76,6 +95,7 @@ export function App() {
   useTheme(settings.data?.theme);
   useDownloadEvents();
   useBackgroundChatEvents();
+  useJobEvents();
 
   if (settings.isLoading) {
     return (

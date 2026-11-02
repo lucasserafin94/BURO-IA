@@ -199,24 +199,47 @@ pub async fn view(
     model: Option<&str>,
 ) -> CmdResult<ModelControlsView> {
     let settings = state.settings()?;
-    let Some(model) = resolve(state, &settings, model).await else {
-        return Ok(ModelControlsView { models: Vec::new() });
+    // A conversation with a team (Guru) and no model picked by hand: one
+    // row per chat model of the team.
+    let team: Vec<String> = match (conversation_id, model) {
+        (Some(c), None) => state
+            .store()?
+            .team(c)?
+            .into_iter()
+            .map(|m| m.model)
+            .filter(|m| {
+                state
+                    .capabilities_of(m)
+                    .contains(&buro_core::Capability::Chat)
+            })
+            .collect(),
+        _ => Vec::new(),
     };
-    let spec = spec_for(state, &model).await;
-    let choice = match conversation_id {
-        Some(c) => choice_for(state, c, &model).await,
-        None => None,
+    let models = if team.is_empty() {
+        match resolve(state, &settings, model).await {
+            Some(m) => vec![m],
+            None => Vec::new(),
+        }
+    } else {
+        team
     };
-    Ok(ModelControlsView {
-        models: vec![ModelControlsEntry {
+    let mut entries = Vec::with_capacity(models.len());
+    for model in models {
+        let spec = spec_for(state, &model).await;
+        let choice = match conversation_id {
+            Some(c) => choice_for(state, c, &model).await,
+            None => None,
+        };
+        entries.push(ModelControlsEntry {
             display_name: display_name(state, &model),
             cloud: is_cloud_ref(&model),
             effort: choice.as_ref().and_then(|c| c.effort),
             fast: choice.is_some_and(|c| c.fast),
             spec,
             model,
-        }],
-    })
+        });
+    }
+    Ok(ModelControlsView { models: entries })
 }
 
 #[tauri::command]

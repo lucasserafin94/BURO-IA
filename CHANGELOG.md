@@ -4,6 +4,12 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+### Adicionado
+- Guru: time de modelos (locais e na nuvem) na mesma conversa, com @apelido, coordenador que divide o pedido, imagens em segundo plano e "Só local" por conversa.
+- Atualização automática assinada, pelo GitHub Releases.
+- Modelo pronto ao abrir: o último modelo local já carrega em segundo plano.
+- Conversa retomada sem reler: o cache de conversas longas é salvo e restaurado ao voltar.
+
 ## [0.3.0] — 2026-11-02
 
 Primeira versão pública.

@@ -6,11 +6,12 @@ import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
-import { useChat, useComposerFiles, useUi } from '../store/ui';
+import { useChat, useComposerFiles, useJobs, useUi } from '../store/ui';
 import { Composer } from './Composer';
 import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
 import { MessageItem } from './MessageItem';
+import { TeamMenu, useTeam } from './TeamMenu';
 import { Icon, Logo } from './Icon';
 
 const SUGGESTIONS = [
@@ -64,6 +65,7 @@ export function ChatView() {
   const openSettings = useUi((s) => s.openSettings);
   const stream = useChat((s) => (activeId ? s.streams[activeId] : undefined));
   const clearError = useChat((s) => s.clearError);
+  const jobs = useJobs((s) => s.jobs);
   const modelOverride = useUi((s) => s.modelOverride);
   const setModelOverride = useUi((s) => s.setModelOverride);
   const panelOpen = useUi((s) => s.panelOpen);
@@ -85,6 +87,13 @@ export function ChatView() {
     enabled: !!activeId,
   });
   const conversation = conversations.find((c) => c.id === activeId);
+  // Guru: the team of this conversation, its @aliases and who wrote what.
+  const team = useTeam(conversation ? (activeId ?? null) : null);
+  const hasTeam = !!team && team.members.length > 0;
+  const authorOf = (model: string | null | undefined) => {
+    const m = model ? team?.members.find((x) => x.model === model) : undefined;
+    return m ? `@${m.alias} · ${m.displayName} · ${m.cloud ? '☁ nuvem' : 'local'}` : undefined;
+  };
 
   const create = useMutation({ mutationFn: api.createConversation });
 
@@ -180,6 +189,7 @@ export function ChatView() {
             </span>
           )}
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
+          {activeId && conversation && <TeamMenu conversationId={activeId} />}
           <DownloadsMenu />
           <button
             type="button"
@@ -222,6 +232,7 @@ export function ChatView() {
           <div className="messages">
             {rendered.map((m) => {
               const live = stream?.assistantId === m.id;
+              const job = jobs[m.id];
               return (
                 <MessageItem
                   key={m.id}
@@ -229,7 +240,8 @@ export function ChatView() {
                   liveText={live ? stream.text : undefined}
                   streaming={live}
                   showDetails={showDetails}
-                  stream={stream}
+                  stream={job ?? stream}
+                  author={hasTeam ? authorOf(m.execution?.model) : undefined}
                 />
               );
             })}
@@ -259,6 +271,7 @@ export function ChatView() {
                 streaming
                 showDetails={false}
                 stream={stream}
+                author={hasTeam ? authorOf(stream.model) : undefined}
               />
             )}
             {stream?.error && (
@@ -290,6 +303,7 @@ export function ChatView() {
           onStop={stop}
           conversationKey={activeId}
           controls={<ModelControlsBar conversationId={activeId} model={modelOverride} />}
+          mentions={team?.members.map((m) => m.alias)}
           internet={settings?.internet ?? 'off'}
           onInternetChange={(internet) => {
             if (settings)

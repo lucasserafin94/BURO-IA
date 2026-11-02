@@ -999,10 +999,20 @@ pub async fn compact_now(
     model: Option<&str>,
     member: Option<&str>,
 ) -> CmdResult<Vec<CompactResult>> {
-    if member.is_some_and(|m| m != MAIN_MEMBER) {
-        return Err(CommandError::invalid("Modelo da conversa desconhecido."));
-    }
     state.store()?.get_conversation(conversation_id)?;
+    // In a team (Guru) each model is listed by name; the summary is the
+    // conversation's, written by the model the person clicked.
+    let team_model = match member.filter(|m| *m != MAIN_MEMBER) {
+        Some(m) => {
+            let team = state.store()?.team(conversation_id)?;
+            if !team.iter().any(|t| t.model == m) {
+                return Err(CommandError::invalid("Modelo da conversa desconhecido."));
+            }
+            Some(m)
+        }
+        None => None,
+    };
+    let model = team_model.or(model);
     let settings = state.settings()?;
     let installed = state.installed_models().await;
     let chosen = resolve_model(state, Capability::Chat, &settings, model, &installed)
@@ -1178,11 +1188,42 @@ pub async fn get_conversation_context(
     conversation_id: Option<String>,
     model: Option<String>,
 ) -> CmdResult<ConversationContext> {
-    Ok(ConversationContext {
-        members: vec![
-            crate::commands::chat::get_context_usage(state, conversation_id, model).await?,
-        ],
-    })
+    // A team (Guru) with no model picked by hand: one entry per chat model,
+    // each with its own window. The compacted summary is the conversation's
+    // and every model reads it.
+    let team: Vec<String> = match (&conversation_id, &model) {
+        (Some(c), None) => state
+            .store()?
+            .team(c)?
+            .into_iter()
+            .map(|m| m.model)
+            .filter(|m| {
+                state
+                    .capabilities_of(m)
+                    .contains(&buro_core::Capability::Chat)
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if team.is_empty() {
+        return Ok(ConversationContext {
+            members: vec![
+                crate::commands::chat::get_context_usage(state, conversation_id, model).await?,
+            ],
+        });
+    }
+    let mut members = Vec::with_capacity(team.len());
+    for m in team {
+        let mut usage = crate::commands::chat::get_context_usage(
+            state.clone(),
+            conversation_id.clone(),
+            Some(m.clone()),
+        )
+        .await?;
+        usage.member = m;
+        members.push(usage);
+    }
+    Ok(ConversationContext { members })
 }
 
 #[cfg(test)]

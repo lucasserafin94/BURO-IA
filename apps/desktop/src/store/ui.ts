@@ -282,3 +282,34 @@ export const useComposerFiles = create<ComposerFiles>((set) => ({
   remove: (id) => set((s) => ({ files: s.files.filter((f) => f.id !== id) })),
   clear: () => set({ files: [] }),
 }));
+
+// ------------------------------------------------------------ team jobs (Guru)
+
+/**
+ * Background work of a team member (an image), shown in its own message
+ * while the chat goes on. Keyed by the assistant message of the job.
+ */
+interface JobsStore {
+  jobs: Record<string, StreamState>;
+  start: (assistantId: string, model: string, runtime: string) => void;
+  progress: (assistantId: string, label: string, current: number | null, total: number | null) => void;
+  end: (assistantId: string) => void;
+}
+
+export const useJobs = create<JobsStore>((set) => ({
+  jobs: {},
+  start: (assistantId, model, runtime) =>
+    set((s) => ({
+      jobs: {
+        ...s.jobs,
+        [assistantId]: { ...empty, assistantId, model, runtime, media: 'image', startedAt: Date.now() },
+      },
+    })),
+  progress: (assistantId, label, current, total) =>
+    set((s) => {
+      const cur = s.jobs[assistantId];
+      if (!cur) return s;
+      return { jobs: { ...s.jobs, [assistantId]: { ...cur, progress: label ? { label, current, total } : null } } };
+    }),
+  end: (assistantId) => set((s) => ({ jobs: without(s.jobs, assistantId) })),
+}));

@@ -321,6 +321,18 @@ async fn craft_prompt(
     };
     let (num_ctx, num_gpu) =
         crate::commands::chat::aux_options(state, &settings, &model.model.name).await;
+    // Loading a big chat model just to write the prompt takes minutes, and
+    // `make_room` unloads it right after: use the request as it is.
+    if model.runtime == RuntimeKind::LlamaCpp
+        && !state
+            .llamacpp
+            .is_serving(&model.model.name, num_gpu, num_ctx)
+            .await
+        && !shares_card(state, model.model.size)
+    {
+        tracing::info!("chat model not loaded and too big to share the card; raw image prompt");
+        return fallback;
+    }
     let mut req = ChatRequest {
         model: model.model.name.clone(),
         messages: vec![
@@ -381,6 +393,19 @@ async fn craft_prompt(
     }
 }
 
+/// Whether a chat model of `size` bytes can stay on the card next to an
+/// image model (same 60% rule as [`make_room`]). Unknown card: assume yes.
+fn shares_card(state: &AppState, size: u64) -> bool {
+    state
+        .cached_hardware()
+        .and_then(|h| h.best_gpu().and_then(|g| g.vram_total))
+        .is_none_or(|total| fits_beside_image(size, total))
+}
+
+fn fits_beside_image(size: u64, vram_total: u64) -> bool {
+    size <= vram_total / 100 * 60
+}
+
 /// Frees GPU memory held by chat models when the image model would not fit
 /// next to them. Returns the names of the unloaded models.
 async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
@@ -397,9 +422,14 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<String> {
     // with Gemma 12B (9 GB) loaded the image model spilled 1.7 GB into
     // shared memory and ran ~25× slower (7 min stuck at step 1 of 8). The
     // chat model is reloaded in the background right after.
-    let small = used + needed <= total / 100 * 60;
+    let small = fits_beside_image(used + needed, total);
     if used == 0 || small {
         return Vec::new();
+    }
+    // A chat model still loading would keep filling the card under the
+    // image model: stop the load (its chat request gets "cancelled").
+    if state.llamacpp.abort_loading() {
+        tracing::info!("stopped a chat model load to make room for the image model");
     }
     let mut freed = Vec::new();
     for m in loaded.iter().filter(|m| m.size_vram > 0) {
@@ -783,6 +813,13 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_chat_models_up_to_60_percent_of_the_card_stay_beside_an_image() {
+        let gb = 1_000_000_000;
+        assert!(fits_beside_image(9 * gb, 24 * gb));
+        assert!(!fits_beside_image(22 * gb, 24 * gb));
+    }
     use buro_hardware::{CpuInfo, GpuInfo, GpuVendor, OsFamily, OsInfo};
 
     fn profile(gpus: Vec<GpuInfo>) -> HardwareProfile {

@@ -62,6 +62,26 @@ pub fn estimate_tokens(s: &str) -> u32 {
 
 /// Context window actually requested from the runtime: the user's setting,
 /// capped by what the model supports.
+/// Stage shown while the model is read from disk into memory: on the first
+/// message (or after a switch) this is most of the wait, not the answer.
+fn load_label(size: u64, uses_ram: bool) -> String {
+    let gb = size as f64 / 1e9;
+    let place = if uses_ram {
+        "na placa de vídeo e na RAM"
+    } else {
+        "na memória"
+    };
+    if gb >= 0.1 {
+        format!("Carregando o modelo ({gb:.1} GB) {place} — só na primeira mensagem")
+    } else {
+        format!("Carregando o modelo {place} — só na primeira mensagem")
+    }
+    .replace('.', ",")
+}
+
+/// Stage between the model being ready and its first word.
+const READING_LABEL: &str = "Lendo a conversa";
+
 pub fn effective_context(settings: &AppSettings, model_max: Option<u32>) -> u32 {
     let wanted = settings.context_window.max(MIN_CONTEXT);
     model_max.map_or(wanted, |m| wanted.min(m.max(MIN_CONTEXT)))
@@ -1674,7 +1694,16 @@ pub async fn orchestrate(
     let checked_at = std::sync::atomic::AtomicUsize::new(0);
     let on_delta = |t: &str| {
         if let Ok(mut ft) = first_token.lock() {
-            ft.get_or_insert_with(|| started.elapsed());
+            if ft.is_none() {
+                *ft = Some(started.elapsed());
+                // First word: the loading / reading stage is over.
+                send(ChatEvent::Progress {
+                    message_id: assistant.id.clone(),
+                    label: String::new(),
+                    current: None,
+                    total: None,
+                });
+            }
         }
         send(ChatEvent::Delta {
             text: t.to_string(),
@@ -1698,9 +1727,44 @@ pub async fn orchestrate(
         }
     };
     crate::memory::keep_only(state, &chosen.model.name).await;
-    let mut result = adapter
-        .chat_stream(request.clone(), &on_delta, token.clone())
-        .await;
+    let stage = |label: String| {
+        send(ChatEvent::Progress {
+            message_id: assistant.id.clone(),
+            label,
+            current: None,
+            total: None,
+        })
+    };
+    // Load the model as its own visible step: on the first message this is
+    // most of the wait, and the user should not think the answer is stuck.
+    let preload = if chosen.runtime == RuntimeKind::LlamaCpp
+        && !state
+            .llamacpp
+            .is_serving(&chosen.model.name, num_gpu, Some(num_ctx))
+            .await
+    {
+        stage(load_label(chosen.model.size, num_gpu.is_some()));
+        adapter
+            .load_model_with(&chosen.model.name, num_gpu, Some(num_ctx))
+            .await
+    } else {
+        Ok(())
+    };
+    stage(READING_LABEL.into());
+    let mut result = match preload {
+        Ok(()) => {
+            adapter
+                .chat_stream(request.clone(), &on_delta, token.clone())
+                .await
+        }
+        // An image request stopped this load to free the card.
+        Err(RuntimeError::Cancelled) if !token.is_cancelled() => Err(RuntimeError::Remote(
+            "o carregamento do modelo foi interrompido para liberar a placa de vídeo para uma \
+             imagem; envie a mensagem de novo quando a imagem ficar pronta"
+                .into(),
+        )),
+        Err(e) => Err(e),
+    };
     // Runtime failure recovery: if the server went away before answering,
     // restart once and retry. Not after part of the answer was shown: a retry
     // would print it again from the start.
@@ -2262,6 +2326,18 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn load_stage_says_size_and_where_the_model_goes() {
+        assert_eq!(
+            load_label(58_100_000_000, true),
+            "Carregando o modelo (58,1 GB) na placa de vídeo e na RAM — só na primeira mensagem"
+        );
+        assert_eq!(
+            load_label(0, false),
+            "Carregando o modelo na memória — só na primeira mensagem"
+        );
+    }
 
     #[test]
     fn uncensored_drops_lectures_but_keeps_honesty_rules() {

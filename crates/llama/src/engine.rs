@@ -186,6 +186,18 @@ impl Server {
     }
 }
 
+/// Clears the "loading" record however the load ends.
+struct ClearOnDrop<'a>(&'a std::sync::Mutex<Option<Snapshot>>);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut l) = self.0.lock() {
+            *l = None;
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Snapshot {
     model: String,
     settings: LaunchSettings,
@@ -202,6 +214,12 @@ pub struct LlamaEngine {
     hf_base: String,
     gh_base: String,
     server: tokio::sync::Mutex<Option<Server>>,
+    /// The server being started, while `server` is locked for the load
+    /// (minutes for a big model): status and memory checks must still see it.
+    loading: std::sync::Mutex<Option<Snapshot>>,
+    /// Set by [`LlamaEngine::abort_loading`]; the load loop stops and kills
+    /// the half-loaded server.
+    abort_load: std::sync::atomic::AtomicBool,
     /// Name of the GPU to run on (from the hardware profile).
     gpu_hint: std::sync::Mutex<Option<String>>,
     /// Devices reported by `--list-devices`, read once.
@@ -225,6 +243,8 @@ impl LlamaEngine {
             hf_base: HF_BASE.into(),
             gh_base: GITHUB_DOWNLOAD.into(),
             server: tokio::sync::Mutex::new(None),
+            loading: std::sync::Mutex::new(None),
+            abort_load: std::sync::atomic::AtomicBool::new(false),
             gpu_hint: std::sync::Mutex::new(None),
             devices: tokio::sync::OnceCell::new(),
             info: std::sync::Mutex::new(HashMap::new()),
@@ -750,6 +770,24 @@ impl LlamaEngine {
         Ok(api)
     }
 
+    /// Whether [`Self::ensure_server`] with these arguments would reuse the
+    /// running server, i.e. no model has to be loaded into memory first.
+    /// False while a load is in progress (does not wait for it).
+    pub async fn is_serving(
+        &self,
+        reference: &str,
+        gpu_layers: Option<u32>,
+        context: Option<u32>,
+    ) -> bool {
+        let tuning = self.tuning_for(reference);
+        let Ok(mut guard) = self.server.try_lock() else {
+            return false;
+        };
+        guard.as_mut().is_some_and(|s| {
+            s.model == reference && s.settings.serves(gpu_layers, context, tuning) && s.alive()
+        })
+    }
+
     async fn spawn(&self, reference: &str, settings: LaunchSettings) -> RuntimeResult<Server> {
         let bin = self.binary().ok_or(RuntimeError::NotInstalled)?;
         let (dir, man) = self
@@ -811,8 +849,28 @@ impl LlamaEngine {
             weights: man.size,
             started: Instant::now(),
         };
+        if let Ok(mut l) = self.loading.lock() {
+            *l = Some(Snapshot {
+                model: server.model.clone(),
+                settings,
+                weights: server.weights,
+                endpoint: server.api.endpoint().to_string(),
+                pid: server.child.id(),
+            });
+        }
+        let _loading = ClearOnDrop(&self.loading);
+        self.abort_load
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
+            if self
+                .abort_load
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = server.child.kill().await;
+                tracing::info!(model = %reference, "llama-server load aborted");
+                return Err(RuntimeError::Cancelled);
+            }
             if !server.alive() {
                 return Err(RuntimeError::StartFailed(self.failure_reason()));
             }
@@ -856,6 +914,17 @@ impl LlamaEngine {
         }
     }
 
+    /// Stops a model load in progress (the request waiting on it gets
+    /// [`RuntimeError::Cancelled`]). Returns whether one was running.
+    pub fn abort_loading(&self) -> bool {
+        let loading = self.loading.lock().map(|l| l.is_some()).unwrap_or(false);
+        if loading {
+            self.abort_load
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        loading
+    }
+
     /// Stops the server (frees all GPU memory it held).
     pub async fn stop_server(&self) {
         if let Some(mut s) = self.server.lock().await.take() {
@@ -871,8 +940,11 @@ impl LlamaEngine {
 
     /// The running server, without waiting: while a model is loading the
     /// lock is held for up to minutes, and status queries must not hang.
+    /// A model still loading is reported too: it is already taking memory.
     fn peek(&self) -> Option<Snapshot> {
-        let mut g = self.server.try_lock().ok()?;
+        let Ok(mut g) = self.server.try_lock() else {
+            return self.loading.lock().ok().and_then(|l| l.clone());
+        };
         let s = g.as_mut()?;
         s.alive().then(|| Snapshot {
             model: s.model.clone(),

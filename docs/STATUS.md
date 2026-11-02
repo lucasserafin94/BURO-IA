@@ -1,6 +1,6 @@
 # STATUS
 
-Última atualização: 2026-11-01 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2 · F1 (Ferramentas e MCP).
+Última atualização: 2026-11-02 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2 · F1 (Ferramentas e MCP), F5, F12 (nuvem), compactação, celular e WhatsApp integrados no main (testes automáticos ok; teste do app integrado pendente).
 
 Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ problema conhecido
 

@@ -571,6 +571,17 @@ fn spawn_image(
     });
 }
 
+/// Whether the person pressed "Parar" during the last step: its answer was
+/// kept as cancelled. The rest of the team's turn does not run then.
+fn stopped(state: &AppState, conversation_id: &str) -> bool {
+    state
+        .store()
+        .ok()
+        .and_then(|s| s.list_messages(conversation_id).ok())
+        .and_then(|list| list.into_iter().rev().find(|m| m.role == Role::Assistant))
+        .is_some_and(|m| m.status == MessageStatus::Cancelled)
+}
+
 /// A turn of a conversation that has a team. `None` when it has none (the
 /// caller runs the usual single-model turn).
 pub async fn run_turn(
@@ -636,6 +647,9 @@ async fn team_turn(
                 &emit_kept,
             )
             .await?;
+            if stopped(state, cid) {
+                return Ok(());
+            }
         }
         return Ok(());
     }
@@ -739,6 +753,9 @@ async fn team_turn(
             &emit_kept,
         )
         .await?;
+        if stopped(state, cid) {
+            return Ok(());
+        }
         text_parts.push(format!("@{}", member.alias));
     }
     // Images start once the local text parts are done: one GPU would make

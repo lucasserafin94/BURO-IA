@@ -49,6 +49,19 @@ usa um "celular" em Node com o mesmo `@buro/remote-client` do app: pareamento co
 de 6 dígitos, "olá" em streaming, cartão de aprovação do agente (negado com assinatura; nada
 muda no PC), reconexão com `Resume` e revogação.
 
+## Interface integrada sem inferência
+
+`integrated-ui.js` abre um perfil novo, verifica a preferência de imagens OpenAI
+pela interface, salva um modelo fictício e confere a persistência após recarregar.
+A nuvem permanece desligada; não usa chave, não gera imagens nem baixa modelos.
+
+```powershell
+$env:BURO_E2E_EXE = (Resolve-Path target/debug/buro-desktop.exe).Path
+$env:BURO_E2E_DIR = Join-Path $env:TEMP ("buro-ui-" + [guid]::NewGuid().ToString('N'))
+$env:BURO_E2E_PORT = '9558'
+node scripts/e2e/integrated-ui.js
+```
+
 ## Ferramentas MCP
 
 ```powershell

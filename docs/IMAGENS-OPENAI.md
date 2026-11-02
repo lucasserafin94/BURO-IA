@@ -1,7 +1,7 @@
 # Imagens OpenAI no BURO
 
-Implementação na branch `codex/cloud-images`, construída sobre a integração de
-provedores `claude/nuvem-9be3fc`. A main não recebe alterações automaticamente.
+Implementação da branch `codex/cloud-images`, incorporada à main local em
+2026-11-02, sobre a integração de provedores da versão 0.3.0.
 
 ## Como usar
 
@@ -45,8 +45,8 @@ O backend valida dimensões antes de salvar o resultado, e registra a execução
 como CLOUD com identificação do modelo. Nenhuma chave real foi usada.
 
 Ainda não foi feita geração real ou avaliação de semelhança facial nesta entrega.
-Não foi produzido nem instalado outro instalador. A integração na main depende
-da incorporação da base de provedores e desta branch.
+Consulte o relatório da entrega para o instalador de teste e as verificações da
+versão integrada. A incorporação local não significa publicação de uma release.
 
 Referências oficiais verificadas em 2026-11-02:
 - https://developers.openai.com/api/reference/resources/images/methods/edit

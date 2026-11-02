@@ -42,6 +42,70 @@ fn answer(text: &str) -> ToolChatOutcome {
 }
 
 struct Fixed(ApprovalAnswer, StdMutex<u32>);
+
+#[tokio::test]
+async fn denial_stops_remaining_actions_in_the_same_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.txt");
+    std::fs::write(&first, "a").unwrap();
+    std::fs::write(&second, "b").unwrap();
+    let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
+    let mut batch = call("fs_delete", json!({"path": first}));
+    batch.tool_calls.push(ToolCall {
+        name: "fs_delete".into(),
+        arguments: json!({"path": second}),
+    });
+    let (result, _) = run(vec![batch], &deny, &ctx(dir.path()), &engine()).await;
+    assert_eq!(result.steps.len(), 1);
+    assert_eq!(*deny.1.lock().unwrap(), 1);
+    assert!(first.exists() && second.exists());
+    assert_eq!(result.stopped_reason.as_deref(), Some("denied_by_user"));
+}
+
+struct CancelBeforeTools;
+#[async_trait]
+impl Llm for CancelBeforeTools {
+    async fn step(
+        &self,
+        _: &[AgentMessage],
+        _: &[ToolSpec],
+        _: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        cancel.cancel();
+        Ok(call("fs_read", json!({"path":"never.txt"})))
+    }
+}
+
+#[tokio::test]
+async fn cancel_after_model_reply_does_not_start_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = default_tools();
+    let tc = ctx(dir.path());
+    let perms = engine();
+    let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
+    let result = run_agent(
+        &CancelBeforeTools,
+        AgentContext {
+            tools: &tools,
+            tool_ctx: &tc,
+            permissions: &perms,
+            conversation_id: "cancel",
+            approver: &deny,
+            on_event: &|_| {},
+            on_audit: &|_, _, _| {},
+            max_steps: 1,
+        },
+        vec![AgentMessage::new("user", "Leia")],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(result.cancelled);
+    assert!(result.steps.is_empty());
+    assert!(result.stopped_reason.is_none());
+}
 #[async_trait]
 impl Approver for Fixed {
     async fn approve(&self, _r: ApprovalRequest) -> ApprovalAnswer {

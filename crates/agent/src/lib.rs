@@ -181,7 +181,7 @@ pub async fn run_agent(
         let out = llm
             .step(&messages, &specs, &on_delta, cancel.clone())
             .await?;
-        if out.cancelled {
+        if out.cancelled || cancel.is_cancelled() {
             return Ok(AgentRun {
                 answer: out.content,
                 steps,
@@ -250,6 +250,9 @@ pub async fn run_agent(
         });
         let batch_start = steps.len();
         for call in out.tool_calls {
+            if cancel.is_cancelled() {
+                break;
+            }
             let key = (call.name.clone(), call.arguments.clone());
             if done_calls.contains(&key) {
                 repeats += 1;
@@ -265,7 +268,19 @@ pub async fn run_agent(
                 result.images = images_for_model(&record.0.images);
             }
             messages.push(result);
+            let denied = record.0.decision == "denied_by_user";
             steps.push(record.0);
+            if denied || cancel.is_cancelled() {
+                break;
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(AgentRun {
+                answer: String::new(),
+                steps,
+                stopped_reason: None,
+                cancelled: true,
+            });
         }
         // The user said no: stop here. Small models otherwise look for
         // another way to do the same thing ("vamos apagar um por um").

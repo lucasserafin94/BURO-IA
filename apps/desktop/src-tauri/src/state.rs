@@ -40,6 +40,8 @@ pub struct AppState {
     pub installed_tx: tokio::sync::mpsc::UnboundedSender<String>,
     /// Files picked in the composer, not yet bound to a message.
     pub staged: Mutex<HashMap<String, crate::attachments::StagedAttachment>>,
+    /// Last native file drop, claimable once by the UI.
+    pub dropped: crate::attachments::PendingDrop,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -86,6 +88,7 @@ impl AppState {
             downloads: DownloadManager::new(),
             generations: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
+            dropped: crate::attachments::PendingDrop::default(),
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))

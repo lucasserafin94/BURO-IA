@@ -348,9 +348,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
   const loaded = useQuery({ queryKey: qk.loaded, queryFn: api.getLoadedModels, refetchInterval: 5000 });
   const info = useQuery({ queryKey: qk.appInfo, queryFn: api.getAppInfo });
   const hw = useQuery({ queryKey: qk.hardware, queryFn: () => api.getHardwareProfile(false) });
-  const [url, setUrl] = useState(settings.registryUrl ?? '');
   const [msg, setMsg] = useState<string | null>(null);
-  useEffect(() => setUrl(settings.registryUrl ?? ''), [settings.registryUrl]);
 
   const start = useMutation({
     mutationFn: api.startRuntime,
@@ -362,10 +360,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
     onSuccess: (h) => qc.setQueryData(qk.hardware, h),
   });
   const updateRegistry = useMutation({
-    mutationFn: async () => {
-      await api.updateSettings({ ...settings, registryUrl: url.trim() || null });
-      return api.updateRegistry();
-    },
+    mutationFn: api.updateRegistry,
     onSuccess: (changed) => {
       setMsg(changed ? 'Catálogo atualizado.' : 'O catálogo já está na versão mais recente.');
       void qc.invalidateQueries({ queryKey: qk.appInfo });
@@ -432,23 +427,25 @@ function Advanced({ settings }: { settings: AppSettings }) {
           {info.data.registryModels} modelos · {info.data.registryUpdatedAt}
         </div>
       )}
-      <div className="field">
-        <input
-          className="text-input"
-          placeholder="https://… (URL do catálogo remoto, opcional)"
-          value={url}
-          onChange={(e) => setUrl(e.target.value)}
-          aria-label="URL do catálogo"
-        />
-        <button
-          type="button"
-          className="ghost-btn small"
-          disabled={!url.trim() || updateRegistry.isPending}
-          onClick={() => updateRegistry.mutate()}
-        >
-          Verificar atualização
-        </button>
-      </div>
+      {info.data?.registryRemoteEnabled ? (
+        <div className="field">
+          <div className="field-help">Atualizações vêm só do catálogo oficial assinado.</div>
+          <button
+            type="button"
+            className="ghost-btn small"
+            disabled={updateRegistry.isPending}
+            onClick={() => updateRegistry.mutate()}
+          >
+            Verificar atualização
+          </button>
+        </div>
+      ) : (
+        info.data && (
+          <div className="muted small">
+            Atualização online do catálogo desativada nesta versão; o BURO usa o catálogo embutido.
+          </div>
+        )
+      )}
       <div className="field">
         <div>
           <div className="field-label">Quando um modelo não couber na placa de vídeo</div>

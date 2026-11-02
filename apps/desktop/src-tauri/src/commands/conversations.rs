@@ -87,27 +87,36 @@ pub fn validate_export_path(path: &Path, format: ExportFormat) -> CmdResult<()> 
     Ok(())
 }
 
+/// Exports a conversation to a file the user picks in the native save
+/// dialog (opened here; the UI never supplies a path). Returns `false` when
+/// the user cancels.
 #[tauri::command]
-pub fn export_conversation(
+pub async fn export_conversation(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     format: ExportFormat,
-    path: String,
-) -> CmdResult<()> {
-    let path = Path::new(&path);
-    validate_export_path(path, format)?;
+) -> CmdResult<bool> {
     let (conv, messages) = {
         let store = state.store()?;
         (store.get_conversation(&id)?, store.list_messages(&id)?)
     };
+    let ext = format.extension();
+    let title: String = conv.title.chars().take(60).collect();
+    let name = format!("{}.{ext}", crate::attachments::sanitize_name(&title));
+    let filter = ext.to_ascii_uppercase();
+    let Some(path) = crate::dialogs::save_path(&app, &name, &filter, &[ext]).await? else {
+        return Ok(false);
+    };
+    validate_export_path(&path, format)?;
     let content = render_export(&conv, &messages, format)?;
-    std::fs::write(path, content)?;
-    let kind = format!("export.{}", format.extension());
+    tokio::fs::write(&path, content).await?;
+    let kind = format!("export.{ext}");
     state
         .store()?
         .add_asset(&id, None, &kind, &path.display().to_string())?;
     tracing::info!(conversation = %id, ?format, "conversation exported");
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

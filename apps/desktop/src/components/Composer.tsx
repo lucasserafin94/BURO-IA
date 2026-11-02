@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { InternetAccess } from '@buro/shared-types';
 import { Icon } from './Icon';
 import { MicButton, Waveform, useVoice } from './MicButton';
-import { open } from '@tauri-apps/plugin-dialog';
 import { api, errorMessage } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
 import { useComposerFiles } from '../store/ui';
@@ -88,10 +87,8 @@ export function Composer({ busy, disabled, placeholder, onSend, onStop, internet
   const pickFiles = async () => {
     setFileError(null);
     try {
-      const picked = await open({ multiple: true, directory: false });
-      if (!picked) return;
-      const paths = Array.isArray(picked) ? picked : [picked];
-      if (paths.length) addFiles(await api.attachFiles(paths));
+      const staged = await api.pickAttachments();
+      if (staged.length) addFiles(staged);
     } catch (e) {
       setFileError(errorMessage(e));
     }

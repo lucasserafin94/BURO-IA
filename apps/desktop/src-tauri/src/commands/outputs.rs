@@ -112,11 +112,59 @@ pub fn get_asset_data(state: State<'_, AppState>, id: String) -> CmdResult<Strin
     ))
 }
 
-/// Copies an asset to a location the user picked in the save dialog.
+/// Copies an asset to a location the user picks in the native save dialog
+/// (opened here, so the UI never supplies a path). The copy keeps the
+/// original extension. Returns `false` when the user cancels.
 #[tauri::command]
-pub fn save_asset_copy(state: State<'_, AppState>, id: String, dest: String) -> CmdResult<()> {
+pub async fn save_asset_copy(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    suggested_name: Option<String>,
+) -> CmdResult<bool> {
     let src = existing_path(&state, &id)?;
-    let dest = Path::new(&dest);
+    let src_path = Path::new(&src);
+    let ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| CommandError::invalid("Arquivo sem extensão."))?;
+    let name = suggested_copy_name(suggested_name.as_deref(), src_path, &ext);
+    let Some(dest) =
+        crate::dialogs::save_path(&app, &name, &ext.to_ascii_uppercase(), &[&ext]).await?
+    else {
+        return Ok(false);
+    };
+    check_copy_destination(&dest, &ext)?;
+    tokio::fs::copy(&src, &dest).await?;
+    tracing::info!(asset = %id, "asset saved by user");
+    Ok(true)
+}
+
+/// Sanitized file name for the save dialog, always with `ext`.
+fn suggested_copy_name(suggested: Option<&str>, src: &Path, ext: &str) -> String {
+    let base = suggested
+        .map(crate::attachments::sanitize_name)
+        .unwrap_or_else(|| {
+            crate::attachments::sanitize_name(
+                &src.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            )
+        });
+    let p = Path::new(&base);
+    let same_ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if same_ext {
+        base
+    } else {
+        format!("{base}.{ext}")
+    }
+}
+
+fn check_copy_destination(dest: &Path, ext: &str) -> CmdResult<()> {
     if !dest.is_absolute()
         || dest
             .components()
@@ -124,14 +172,45 @@ pub fn save_asset_copy(state: State<'_, AppState>, id: String, dest: String) -> 
     {
         return Err(CommandError::invalid("Destino inválido."));
     }
-    let src_ext = Path::new(&src).extension().map(|e| e.to_ascii_lowercase());
-    let dest_ext = dest.extension().map(|e| e.to_ascii_lowercase());
-    if src_ext != dest_ext {
+    let same_ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if !same_ext {
         return Err(CommandError::invalid(
             "Mantenha a mesma extensão do arquivo original.",
         ));
     }
-    std::fs::copy(&src, dest)?;
-    tracing::info!(asset = %id, "asset saved by user");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_name_keeps_original_extension() {
+        let src = Path::new("/data/out/a.png");
+        assert_eq!(
+            suggested_copy_name(Some("foto.png"), src, "png"),
+            "foto.png"
+        );
+        assert_eq!(
+            suggested_copy_name(Some("foto.bat"), src, "png"),
+            "foto.bat.png"
+        );
+        assert_eq!(
+            suggested_copy_name(Some("../../x"), src, "png"),
+            "_.._x.png"
+        );
+        assert_eq!(suggested_copy_name(None, src, "png"), "a.png");
+    }
+
+    #[test]
+    fn copy_destination_must_match_extension() {
+        let base = if cfg!(windows) { "C:\\x\\" } else { "/x/" };
+        assert!(check_copy_destination(Path::new(&format!("{base}a.png")), "png").is_ok());
+        assert!(check_copy_destination(Path::new(&format!("{base}a.bat")), "png").is_err());
+        assert!(check_copy_destination(Path::new("a.png"), "png").is_err());
+    }
 }

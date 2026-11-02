@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { save } from '@tauri-apps/plugin-dialog';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
@@ -36,25 +35,14 @@ function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: 
   );
 }
 
-function ExportMenu({ conversationId, title }: { conversationId: string; title: string }) {
+function ExportMenu({ conversationId }: { conversationId: string }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const doExport = async (format: ExportFormat) => {
     setOpen(false);
-    const ext = format === 'markdown' ? 'md' : format;
-    const safe =
-      title
-        .replace(/[\\/:*?"<>|]+/g, ' ')
-        .trim()
-        .slice(0, 60) || 'conversa';
     try {
-      const path = await save({
-        defaultPath: `${safe}.${ext}`,
-        filters: [{ name: format.toUpperCase(), extensions: [ext] }],
-      });
-      if (!path) return;
-      await api.exportConversation(conversationId, format, path);
+      if (!(await api.exportConversation(conversationId, format))) return;
       setStatus('Exportado');
       void qc.invalidateQueries({ queryKey: qk.outputs(conversationId) });
     } catch (e) {
@@ -133,31 +121,37 @@ export function ChatView() {
   const addFiles = useComposerFiles((st) => st.add);
   const [dragging, setDragging] = useState(false);
 
-  // Drag & drop files from the OS onto the chat.
+  // Drag & drop files from the OS onto the chat. The webview event only
+  // drives the hint; the backend records the dropped paths from the native
+  // event and the UI just claims them (it never sends paths).
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | undefined;
+    const unlisteners: (() => void)[] = [];
+    const keep = (fn: () => void) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    };
     void getCurrentWebview()
       .onDragDropEvent((e) => {
         if (e.payload.type === 'over' || e.payload.type === 'enter') setDragging(true);
-        else if (e.payload.type === 'leave') setDragging(false);
-        else if (e.payload.type === 'drop') {
-          setDragging(false);
-          if (e.payload.paths.length)
-            void api
-              .attachFiles(e.payload.paths)
-              .then(addFiles)
-              .catch(() => {});
-        }
+        else setDragging(false);
       })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
+      .then(keep)
+      .catch(() => {});
+    void api
+      .onFilesDropped(() => {
+        void api
+          .attachDroppedFiles()
+          .then((staged) => {
+            if (staged.length) addFiles(staged);
+          })
+          .catch(() => {});
       })
+      .then(keep)
       .catch(() => {});
     return () => {
       disposed = true;
-      unlisten?.();
+      unlisteners.forEach((fn) => fn());
     };
   }, [addFiles]);
 
@@ -176,9 +170,7 @@ export function ChatView() {
         <div className="chat-title">{conversation?.title ?? 'Nova conversa'}</div>
         <div className="chat-head-actions">
           <ModelPicker value={modelOverride} onChange={setModelOverride} />
-          {activeId && rendered.length > 0 && conversation && (
-            <ExportMenu conversationId={activeId} title={conversation.title} />
-          )}
+          {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
           <button
             type="button"
             className={`icon-btn${panelOpen ? ' active' : ''}`}

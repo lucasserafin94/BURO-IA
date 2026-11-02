@@ -1,7 +1,6 @@
 import { memo, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { save } from '@tauri-apps/plugin-dialog';
 import { Icon } from './Icon';
 import { api, errorMessage } from '../lib/ipc';
 
@@ -29,8 +28,9 @@ const EXT: Record<string, string> = {
   bash: 'sh',
   sh: 'sh',
   shell: 'sh',
-  powershell: 'ps1',
-  ps1: 'ps1',
+  // Windows script types are saved as plain text (backend allowlist).
+  powershell: 'txt',
+  ps1: 'txt',
   html: 'html',
   css: 'css',
   json: 'json',
@@ -77,12 +77,8 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const download = async () => {
     const ext = EXT[lang.toLowerCase()] ?? 'txt';
     try {
-      const path = await save({
-        defaultPath: ext === 'Dockerfile' ? 'Dockerfile' : `codigo.${ext}`,
-        filters: [{ name: lang || 'Texto', extensions: [ext === 'Dockerfile' ? '*' : ext] }],
-      });
-      if (!path) return;
-      await api.saveTextFile(path, textOf(children).replace(/\n$/, ''));
+      const name = ext === 'Dockerfile' ? 'Dockerfile' : `codigo.${ext}`;
+      if (!(await api.saveTextFile(name, textOf(children).replace(/\n$/, '')))) return;
       setSaved('Salvo');
     } catch (e) {
       setSaved(errorMessage(e));

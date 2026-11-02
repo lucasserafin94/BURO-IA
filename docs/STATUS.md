@@ -45,7 +45,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Voz (whisper.cpp) com instalação no primeiro clique | ✅ | Validado em máquina real: 1,9 s para 5 s de áudio (Whisper Small, CPU) |
 | Anexos (texto, código, PDF, imagem, áudio) | ✅ | Arrastar e soltar; PDF via `pdf-extract` |
 | Visão (imagem anexada → modelo com visão) | ✅ | Sem modelo de visão → cartão "Instalar e continuar" |
-| Botão "Baixar" em blocos de código | ✅ | Recusa executáveis |
+| Botão "Baixar" em blocos de código | ✅ | Diálogo no backend; só extensões de texto (allowlist) |
 | Edição de imagem | ⏳ | Roteada, ainda não executada |
 | Texto para voz (TTS) | ⏳ | |
 | Busca COMMUNITY no Hugging Face | ⏳ | |
@@ -72,13 +72,23 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Keychain do SO | ⏳ (ainda não há segredos) |
 | Updater assinado, assinatura de código | ⏳ |
 
+## Segurança (correções críticas, 2026-10-29)
+
+| Item | Estado | Notas |
+|---|---|---|
+| Caminhos de arquivo só via diálogo nativo do backend | ✅ | Sem `dialog:*` nas capabilities; arrastar e soltar pelo evento nativo |
+| Allowlist de extensões ao salvar código | ✅ | |
+| Limite de tamanho de anexo durante a cópia | ✅ | |
+| Catálogo remoto assinado (minisign) | 🟡 | Verificação pronta e testada; **chave e URL oficiais não configuradas**, então a atualização remota está desligada (fail-closed) |
+| Allowlist de `extraArgs` do sd-cli | ✅ | No registry e de novo no `sd-cli` |
+
 ## Testes (2026-10-29, Windows 11 x64)
 
 | Suite | Resultado |
 |---|---|
-| `cargo test --workspace --lib --tests` | 134 passaram, 1 ignorado |
+| `cargo test --workspace` | 154 passaram, 1 ignorado (Linux, 2026-10-29) |
 | `cargo clippy -D warnings`, `cargo fmt --check` | ok |
-| Vitest | 16 passaram |
+| Vitest | 23 passaram |
 | ESLint, tsc, Prettier | ok |
 | Real: pesquisa Wikipedia | ok |
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |
@@ -95,3 +105,4 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 - A estimativa de contexto não usa o tokenizer de cada modelo.
 - O classificador de intenção é por regras; frases ambíguas caem no chat.
 - Instaladores sem assinatura (SmartScreen avisa).
+- Atualização remota do catálogo desligada até o mantenedor configurar a chave minisign e a URL oficial (`docs/security.md`).

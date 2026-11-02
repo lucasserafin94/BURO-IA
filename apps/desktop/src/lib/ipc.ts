@@ -2,6 +2,7 @@
 // so every backend call has a single, typed definition.
 
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import type {
   AppInfo,
   AppSettings,
@@ -65,8 +66,8 @@ export const api = {
   renameConversation: (id: string, title: string) => invoke<null>('rename_conversation', { id, title }),
   deleteConversation: (id: string) => invoke<null>('delete_conversation', { id }),
   getMessages: (id: string) => invoke<Message[]>('get_messages', { id }),
-  exportConversation: (id: string, format: ExportFormat, path: string) =>
-    invoke<null>('export_conversation', { id, format, path }),
+  /** Opens the native save dialog in the backend. `false` = cancelled. */
+  exportConversation: (id: string, format: ExportFormat) => invoke<boolean>('export_conversation', { id, format }),
 
   // chat
   sendMessage: (
@@ -82,9 +83,16 @@ export const api = {
   },
 
   // files
-  attachFiles: (paths: string[]) => invoke<StagedAttachment[]>('attach_files', { paths }),
+  /** Opens the native file picker in the backend and stages the picked files. */
+  pickAttachments: () => invoke<StagedAttachment[]>('pick_attachments'),
+  /** Stages the files of the last native drop (paths never leave the backend). */
+  attachDroppedFiles: () => invoke<StagedAttachment[]>('attach_dropped_files'),
+  /** Fires after the backend recorded a native file drop. */
+  onFilesDropped: (cb: () => void) => listen<number>('buro://files-dropped', () => cb()),
   removeAttachment: (id: string) => invoke<null>('remove_attachment', { id }),
-  saveTextFile: (path: string, content: string) => invoke<null>('save_text_file', { path, content }),
+  /** Opens the native save dialog in the backend. `false` = cancelled. */
+  saveTextFile: (suggestedName: string, content: string) =>
+    invoke<boolean>('save_text_file', { suggestedName, content }),
   stopGeneration: (conversationId: string) => invoke<boolean>('stop_generation', { conversationId }),
   getContextUsage: (conversationId: string | null, model: string | null) =>
     invoke<ContextUsage>('get_context_usage', { conversationId, model }),
@@ -94,7 +102,9 @@ export const api = {
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
   getAssetData: (id: string) => invoke<string>('get_asset_data', { id }),
-  saveAssetCopy: (id: string, dest: string) => invoke<null>('save_asset_copy', { id, dest }),
+  /** Opens the native save dialog in the backend. `false` = cancelled. */
+  saveAssetCopy: (id: string, suggestedName: string | null) =>
+    invoke<boolean>('save_asset_copy', { id, suggestedName }),
 
   // memory connector
   getMemoryStatus: () => invoke<MemoryStatus>('get_memory_status'),

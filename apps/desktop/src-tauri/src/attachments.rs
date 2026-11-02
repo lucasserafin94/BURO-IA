@@ -8,6 +8,8 @@ use crate::state::AppState;
 use buro_capability_router::AttachmentKind;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::State;
 
 const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
@@ -148,67 +150,166 @@ pub struct StagedAttachment {
     pub mime: Option<String>,
 }
 
-/// Copies picked / dropped files into BURO's attachment store.
+/// How long paths from a native drop stay claimable by the UI.
+const DROP_TTL: Duration = Duration::from_secs(60);
+
+/// Paths the user dropped on the window, recorded from the native Tauri
+/// drop event (never from the webview).
+#[derive(Debug, Default)]
+pub struct PendingDrop {
+    inner: Mutex<Option<(Instant, Vec<PathBuf>)>>,
+}
+
+impl PendingDrop {
+    pub fn record(&self, paths: Vec<PathBuf>) {
+        if let Ok(mut g) = self.inner.lock() {
+            *g = Some((Instant::now(), paths));
+        }
+    }
+
+    /// Takes the last drop once; stale drops are discarded.
+    pub fn take(&self) -> Vec<PathBuf> {
+        let taken = self.inner.lock().ok().and_then(|mut g| g.take());
+        match taken {
+            Some((at, paths)) if at.elapsed() <= DROP_TTL => paths,
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Event sent to the UI after a native drop was recorded.
+pub const FILES_DROPPED_EVENT: &str = "buro://files-dropped";
+
+/// Called from the native webview drop handler.
+pub fn on_native_drop(app: &tauri::AppHandle, paths: &[PathBuf]) {
+    use tauri::{Emitter, Manager};
+    if paths.is_empty() {
+        return;
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        state.dropped.record(paths.to_vec());
+        let _ = app.emit(FILES_DROPPED_EVENT, paths.len());
+    }
+}
+
+/// Opens the native file picker and stages the chosen files.
 #[tauri::command]
-pub fn attach_files(
+pub async fn pick_attachments(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
-    paths: Vec<String>,
 ) -> CmdResult<Vec<StagedAttachment>> {
+    let Some(paths) = crate::dialogs::open_paths(&app).await? else {
+        return Ok(Vec::new());
+    };
+    stage_all(&state, paths)
+}
+
+/// Stages the files of the last native drop. The webview cannot name
+/// paths; it can only claim what the user actually dropped.
+#[tauri::command]
+pub fn attach_dropped_files(state: State<'_, AppState>) -> CmdResult<Vec<StagedAttachment>> {
+    let paths = state.dropped.take();
+    stage_all(&state, paths)
+}
+
+fn stage_all(state: &AppState, paths: Vec<PathBuf>) -> CmdResult<Vec<StagedAttachment>> {
     if paths.len() > MAX_FILES {
         return Err(CommandError::invalid(format!(
             "Envie no máximo {MAX_FILES} arquivos por vez."
         )));
     }
+    let root = state.paths.data_dir.join("attachments");
     let mut out = Vec::new();
-    for raw in paths {
-        let src = PathBuf::from(&raw);
-        if !src.is_absolute() || !src.is_file() {
-            return Err(CommandError::invalid(format!(
-                "Arquivo não encontrado: {raw}"
-            )));
-        }
-        let size = std::fs::metadata(&src)?.len();
-        if size > MAX_FILE_BYTES {
-            return Err(CommandError::invalid(format!(
-                "{} é grande demais (máximo 50 MB).",
-                src.file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default()
-            )));
-        }
-        let name = sanitize_name(
-            &src.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        );
-        let (kind, _, mime) = classify(&src);
-        let id = uuid::Uuid::new_v4().to_string();
-        let dir = state.paths.data_dir.join("attachments").join(&id);
-        std::fs::create_dir_all(&dir)?;
-        let dest = dir.join(&name);
-        std::fs::copy(&src, &dest)?;
-        let staged = StagedAttachment {
-            id: id.clone(),
-            name,
-            kind,
-            size,
-            path: dest,
-            mime: mime.map(String::from),
+    for src in paths {
+        let staged = match stage_file(&root, &src) {
+            Ok(s) => s,
+            Err(e) => {
+                // Do not leave half of a batch staged.
+                for s in &out {
+                    discard(s);
+                }
+                return Err(e);
+            }
         };
-        if let Ok(mut s) = state.staged.lock() {
-            s.insert(id, staged.clone());
-        }
         out.push(staged);
     }
+    if let Ok(mut s) = state.staged.lock() {
+        for a in &out {
+            s.insert(a.id.clone(), a.clone());
+        }
+    }
     Ok(out)
+}
+
+fn discard(a: &StagedAttachment) {
+    if let Some(dir) = a.path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn display_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Copies one file into `root/<uuid>/<name>`. The size limit is enforced
+/// while copying (not only from metadata), so a file that grows between
+/// the check and the copy cannot exceed it.
+pub fn stage_file(root: &Path, src: &Path) -> CmdResult<StagedAttachment> {
+    use std::io::Read;
+    let not_found =
+        || CommandError::invalid(format!("Arquivo não encontrado: {}", display_name(src)));
+    if !src.is_absolute() {
+        return Err(not_found());
+    }
+    let file = std::fs::File::open(src).map_err(|_| not_found())?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_found());
+    }
+    let too_big = || {
+        CommandError::invalid(format!(
+            "{} é grande demais (máximo 50 MB).",
+            display_name(src)
+        ))
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(too_big());
+    }
+    let name = sanitize_name(&display_name(src));
+    let (kind, _, mime) = classify(src);
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = root.join(&id);
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(&name);
+    let copied = std::fs::File::create(&dest)
+        .and_then(|mut out| std::io::copy(&mut file.take(MAX_FILE_BYTES + 1), &mut out));
+    let size = match copied {
+        Ok(n) if n <= MAX_FILE_BYTES => n,
+        Ok(_) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(too_big());
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e.into());
+        }
+    };
+    Ok(StagedAttachment {
+        id,
+        name,
+        kind,
+        size,
+        path: dest,
+        mime: mime.map(String::from),
+    })
 }
 
 #[tauri::command]
 pub fn remove_attachment(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     if let Some(a) = state.staged.lock().ok().and_then(|mut s| s.remove(&id)) {
-        if let Some(dir) = a.path.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        discard(&a);
     }
     Ok(())
 }
@@ -302,35 +403,80 @@ pub fn image_base64(p: &Prepared) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// Writes text the user chose to save (e.g. a code block) to a path picked
-/// in the native save dialog.
-#[tauri::command]
-pub fn save_text_file(path: String, content: String) -> CmdResult<()> {
-    let p = Path::new(&path);
+/// Extensions `save_text_file` may write: plain text, data and source
+/// code. Anything else (including Windows script types such as `.bat`,
+/// `.cmd`, `.ps1`, `.vbs`, `.hta`, `.reg`) is refused.
+pub const TEXT_SAVE_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "log", "csv", "tsv", "json", "jsonl", "xml", "yaml", "yml", "toml",
+    "ini", "cfg", "conf", "srt", "html", "htm", "css", "scss", "js", "mjs", "cjs", "ts", "tsx",
+    "jsx", "py", "rs", "go", "java", "kt", "c", "h", "cpp", "cc", "hpp", "cs", "rb", "php",
+    "swift", "sql", "sh", "bash", "lua", "r", "dart", "vue", "svelte", "tex", "diff", "patch",
+];
+
+/// Extension-less file names `save_text_file` may write.
+pub const TEXT_SAVE_NAMES: &[&str] = &["dockerfile", "makefile"];
+
+const MAX_SAVE_BYTES: usize = 10 * 1024 * 1024;
+
+fn lower_ext(p: &Path) -> Option<String> {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+/// True when `name` (file name only) is an allowed text file name.
+pub fn is_allowed_text_name(name: &Path) -> bool {
+    match lower_ext(name) {
+        Some(ext) => TEXT_SAVE_EXTENSIONS.contains(&ext.as_str()),
+        None => name
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| TEXT_SAVE_NAMES.contains(&n.to_ascii_lowercase().as_str())),
+    }
+}
+
+/// Validates the destination picked in the save dialog.
+pub fn check_text_destination(p: &Path) -> CmdResult<()> {
     if !p.is_absolute()
         || p.components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(CommandError::invalid("Destino inválido."));
     }
-    let ext = p
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if matches!(
-        ext.as_str(),
-        "exe" | "dll" | "msi" | "scr" | "com" | "lnk" | "sys"
-    ) {
+    if !is_allowed_text_name(p) {
         return Err(CommandError::invalid(
-            "Por segurança, o BURO não salva arquivos executáveis.",
+            "Por segurança, o BURO só salva arquivos de texto ou código (ex.: .txt, .md, .json, .py).",
         ));
     }
-    if content.len() > 10 * 1024 * 1024 {
+    Ok(())
+}
+
+/// Writes text the user chose to save (e.g. a code block). The backend opens
+/// the native save dialog; the UI only suggests a file name. Returns `false`
+/// when the user cancels.
+#[tauri::command]
+pub async fn save_text_file(
+    app: tauri::AppHandle,
+    suggested_name: String,
+    content: String,
+) -> CmdResult<bool> {
+    if content.len() > MAX_SAVE_BYTES {
         return Err(CommandError::invalid("Conteúdo grande demais."));
     }
-    std::fs::write(p, content)?;
-    Ok(())
+    let name = sanitize_name(&suggested_name);
+    if !is_allowed_text_name(Path::new(&name)) {
+        return Err(CommandError::invalid(
+            "Por segurança, o BURO só salva arquivos de texto ou código (ex.: .txt, .md, .json, .py).",
+        ));
+    }
+    let ext = lower_ext(Path::new(&name));
+    let exts: Vec<&str> = ext.as_deref().into_iter().collect();
+    let Some(dest) = crate::dialogs::save_path(&app, &name, "Texto", &exts).await? else {
+        return Ok(false);
+    };
+    check_text_destination(&dest)?;
+    tokio::fs::write(&dest, content).await?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -359,11 +505,89 @@ mod tests {
         assert_eq!(sanitize_name("a<b>c|d.txt"), "a_b_c_d.txt");
     }
 
-    #[test]
-    fn refuses_executables() {
+    fn abs(name: &str) -> PathBuf {
         let base = if cfg!(windows) { "C:\\x\\" } else { "/x/" };
-        assert!(save_text_file(format!("{base}virus.exe"), "x".into()).is_err());
-        assert!(save_text_file("relative.py".into(), "x".into()).is_err());
+        PathBuf::from(format!("{base}{name}"))
+    }
+
+    #[test]
+    fn text_destination_uses_allowlist() {
+        for ok in [
+            "a.txt",
+            "notas.MD",
+            "dados.json",
+            "t.csv",
+            "p.html",
+            "m.py",
+            "Dockerfile",
+        ] {
+            assert!(check_text_destination(&abs(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "virus.exe",
+            "a.bat",
+            "a.cmd",
+            "a.ps1",
+            "a.vbs",
+            "a.hta",
+            "a.reg",
+            "a.lnk",
+            "a.scr",
+            "a.dll",
+            "a.msi",
+            "a.jar",
+            "a.wsf",
+            "semextensao",
+        ] {
+            assert!(check_text_destination(&abs(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn text_destination_rejects_relative_and_parent_paths() {
+        assert!(check_text_destination(Path::new("relative.py")).is_err());
+        let mut up = abs("pasta");
+        up.push("..");
+        up.push("a.txt");
+        assert!(check_text_destination(&up).is_err());
+    }
+
+    #[test]
+    fn stages_a_copy_and_rejects_bad_sources() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("nota.txt");
+        std::fs::write(&src, "conteúdo").unwrap();
+        let a = stage_file(root.path(), &src).unwrap();
+        assert_eq!(a.kind, FileKind::Text);
+        assert_eq!(a.size, "conteúdo".len() as u64);
+        assert!(a.path.starts_with(root.path()));
+        assert_eq!(std::fs::read_to_string(&a.path).unwrap(), "conteúdo");
+        // Relative paths, directories and missing files are refused.
+        assert!(stage_file(root.path(), Path::new("nota.txt")).is_err());
+        assert!(stage_file(root.path(), src_dir.path()).is_err());
+        assert!(stage_file(root.path(), &src_dir.path().join("nao-existe.txt")).is_err());
+    }
+
+    #[test]
+    fn staging_refuses_oversized_files() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let src = src_dir.path().join("grande.bin");
+        let f = std::fs::File::create(&src).unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        assert!(stage_file(root.path(), &src).is_err());
+        // Nothing is left behind in the attachment store.
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn pending_drop_is_taken_once() {
+        let d = PendingDrop::default();
+        assert!(d.take().is_empty());
+        d.record(vec![abs("a.txt")]);
+        assert_eq!(d.take(), vec![abs("a.txt")]);
+        assert!(d.take().is_empty());
     }
 
     #[tokio::test]

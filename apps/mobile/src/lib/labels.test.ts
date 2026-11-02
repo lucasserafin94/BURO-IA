@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { elapsed } from './labels';
+import { contextReport, elapsed } from './labels';
 
 describe('elapsed', () => {
   it('shows seconds, then minutes, then hours', () => {
@@ -7,5 +7,58 @@ describe('elapsed', () => {
     expect(elapsed(60)).toBe('1 min');
     expect(elapsed(130)).toBe('2 min 10 s');
     expect(elapsed(3900)).toBe('1 h 5 min');
+  });
+});
+
+describe('contextReport', () => {
+  const base = {
+    model: 'llama3.2:3b',
+    modelName: 'Llama 3.2 3B',
+    runtime: 'llamaCpp' as const,
+    contextWindow: 8192,
+    modelMaxContext: 131072,
+    systemTokens: 800,
+    messageTokens: 1500,
+    reservedTokens: 1024,
+    freeTokens: 3668,
+    messagesIncluded: 4,
+    messagesTotal: 40,
+    lastMeasuredPromptTokens: null,
+    estimated: true,
+    member: 'main',
+    summaryTokens: 0,
+    compaction: null,
+    uncompactedTokens: 2300,
+    autoCompactAt: 6553,
+    autoPaused: false,
+    canCompact: true,
+  };
+  it('says when the automatic compaction starts', () => {
+    expect(contextReport(base)).toContain('Compacta sozinho acima de 6.553 tokens');
+  });
+  it('shows what is compacted, before and after', () => {
+    const r = contextReport({
+      ...base,
+      summaryTokens: 1200,
+      uncompactedTokens: 9800,
+      compaction: {
+        id: 'c',
+        conversationId: 'x',
+        member: 'main',
+        model: 'llama3.2:3b',
+        throughMessageId: 'm',
+        messageCount: 36,
+        summary: 'resumo',
+        tokensBefore: 7000,
+        tokensAfter: 1200,
+        automatic: true,
+        noticeMessageId: null,
+        createdAt: '2026-11-01T00:00:00Z',
+        undoneAt: null,
+      },
+    });
+    expect(r).toContain('36 mensagens antigas compactadas (automático)');
+    expect(r).toContain('Resumo das mensagens antigas: 1.200');
+    expect(r).toContain('Sem compactar: 9.800');
   });
 });

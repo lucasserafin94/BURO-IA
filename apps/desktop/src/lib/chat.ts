@@ -15,6 +15,7 @@ export const qk = {
   loaded: ['loaded-models'] as const,
   memory: ['memory'] as const,
   context: (id: string, model: string | null) => ['context', id, model] as const,
+  contextMembers: (id: string, model: string | null) => ['context', 'members', id, model] as const,
   outputs: (id: string) => ['outputs', id] as const,
 };
 
@@ -62,6 +63,9 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
     case 'notice':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
       if (e.data.message.meta?.type === 'browser') useUi.getState().setBrowserOpen(true);
+      if (e.data.message.meta?.type === 'compaction' && e.data.message.meta.status !== 'running') {
+        void qc.invalidateQueries({ queryKey: ['context'] });
+      }
       break;
     case 'finished':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));

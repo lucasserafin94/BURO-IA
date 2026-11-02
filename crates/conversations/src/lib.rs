@@ -5,9 +5,11 @@
 //! settings, hardware profiles and the audit log. Secrets never go here;
 //! they belong in the OS credential store.
 
+mod compaction;
 mod export;
 mod migrations;
 
+pub use compaction::{Compaction, MAIN_MEMBER};
 pub use export::{export_conversation, ExportFormat};
 
 use chrono::{DateTime, Utc};

@@ -266,19 +266,25 @@ pub async fn run(
     let home = home_dir();
     // Same window as chat, so switching between the two never reloads.
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
+    let compacted = crate::compaction::for_prompt(state, conversation_id, history);
     let system = system_prompt(&home, settings.internet, settings.uncensored_mode)
-        + &crate::user_memory::prompt_section(state);
+        + &crate::user_memory::prompt_section(state)
+        + &compacted.section;
     let budget = num_ctx
         .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
     let mut messages = vec![AgentMessage::new("system", system)];
-    messages.extend(build_history(&history, budget).into_iter().map(|m| {
-        let role = match m.role {
-            ChatRole::System => "system",
-            ChatRole::User => "user",
-            ChatRole::Assistant => "assistant",
-        };
-        AgentMessage::new(role, m.content)
-    }));
+    messages.extend(
+        build_history(&compacted.recent, budget)
+            .into_iter()
+            .map(|m| {
+                let role = match m.role {
+                    ChatRole::System => "system",
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                AgentMessage::new(role, m.content)
+            }),
+    );
 
     // Internet on means the user already allowed searching (and, with full
     // access, reading pages) in this app.

@@ -80,6 +80,49 @@ Legenda: ✅ funciona · 🔧 quebrou, foi corrigido e retestado · ⚠️ funci
 | Cartão de aprovação no celular | ✅ | Aparece com o caminho exato |
 | ⏳ Wi-Fi caindo no meio da resposta | ⏳ | Não testado: o celular estava em uso |
 
+## Compactar contexto (noite de 01/11)
+
+Roteiro `scripts/e2e/compact.js` na janela real (build de teste, pasta de dados própria
+`C:\t\e2e\compact`, internet desligada, modelo fixo, janela de **8k**). Uma conversa planta 5
+fatos e decisões no começo (endereço "Rua das Acácias, 742", dia 14 de março, R$ 38.400,00,
+Beatriz Okamoto, Rápido Sul "porque tem seguro", planilha `inventario-lumen.xlsx` do Rodrigo,
+fornecedor de internet em aberto), enche a janela com textos longos "só para registro" até o
+BURO compactar sozinho, e então pergunta sobre o começo. Depois: "compacte a conversa" no chat,
+"Desfazer" na linha da conversa e "Compactar agora" no painel, e as 5 perguntas de novo.
+
+Os resultados abaixo são de antes da última correção (junção com o resumo anterior, ver a tabela
+seguinte). Falta repetir as duas rodadas com ela:
+`node scripts/e2e/compact.js qwen3-8b 8192` e `node scripts/e2e/compact.js llama3.2-3b 8192`
+(com `BURO_E2E_EXE` apontando para o build e `BURO_E2E_PORT` livre).
+
+| Modelo | Automática | Lembrou depois da automática | Chat, desfazer, botão | Lembrou depois do botão |
+|---|---|---|---|---|
+| Llama 3.2 3B | no 8º texto, a 80%: 18 mensagens, ≈2.849 → ≈326 tokens, ~45 s | ✅ 5/5 | ✅ 22 mensagens; desfazer volta à anterior e pausa a automática; o botão religa | ✅ 5/5 |
+| Qwen3 8B | no 8º texto: 18 mensagens, ≈2.954 → ≈486 tokens, ~1 min 50 s | ✅ 5/5 | ✅ igual | ✅ 5/5 |
+
+Cada linha "Contexto compactado: N mensagens resumidas" apareceu na conversa com "Ver resumo",
+"Desfazer" e os tokens antes e depois; o painel mostrou o resumo como faixa própria e o uso sem
+compactar e agora (por exemplo 6.006 → 2.509 tokens).
+
+| O que quebrou | Resultado | Correção |
+|---|---|---|
+| O 3B perdeu o nome do arquivo `inventario-lumen.xlsx` no resumo (4/5) | 🔧 | A cópia literal pegava só caminhos com pasta; nomes de arquivo soltos agora entram em "Detalhes exatos citados" |
+| O 3B copiou no resumo o código sem importância das próprias respostas | 🔧 | Instrução: só o código que o usuário pediu ou vai usar; a cópia literal de código vale só para as mensagens do usuário |
+| Na recompactação, o 3B repetiu a entrada ("Mensagens a resumir: …") depois do resumo (1.410 tokens em vez de ~350) | 🔧 | O texto depois dessas marcas é cortado |
+| Com o resumo no prompt, o 3B respondia "Não tenho informações… mas o endereço é…" | 🔧 | O resumo entra como "O que já foi dito nesta conversa", com a ordem de responder direto |
+| Na recompactação, o Qwen3 8B jogou fora o resumo anterior inteiro e resumiu só os textos novos. As perguntas acertaram porque as respostas ainda estavam entre as mensagens recentes | 🔧 ⏳ | O resumo anterior não é mais reescrito pelo modelo: fica literal, e o novo trecho vem depois. Só quando os dois passam do dobro do tamanho-alvo eles são fundidos, e as linhas com dados que a fusão perder voltam copiadas. O roteiro agora confere os fatos dentro de cada resumo (`missingInSummary`). **Ainda não retestado na janela real** (a rodada foi interrompida) |
+| O Qwen3 8B pôs ofertas do próprio BURO ("criar um checklist") em "Pedidos em aberto" | ⚠️ | A instrução "só o que o usuário pediu" não bastou para o Qwen3 8B. Os pedidos reais continuam lá; sobram itens a mais |
+
+Achados fora da compactação (anotados, não corrigidos aqui):
+- Com o Qwen3 8B como árbitro, "só para você saber, sem abrir nada: a planilha se chama
+  inventario-lumen.xlsx" virou tarefa do agente, que procurou o arquivo no PC (só leitura).
+  Com um caminho completo (`C:\…\inventario.xlsx`) o mesmo aconteceu também com o 3B.
+- Numa pasta de dados nova, a tela de boas-vindas salva a sua própria cópia dos ajustes e
+  desfez o "modelo fixo" do roteiro (o roteiro agora reaplica e confere).
+- O app do celular não foi testado num aparelho: o botão "Compactar agora" e a linha de
+  compactação têm testes de unidade e de tipos (`apps/mobile`), e os métodos `compactContext` /
+  `undoCompaction` passam pelo mesmo código da janela.
+
 ## Fechamentos do BURO de teste
 
 O BURO de teste fechou algumas vezes sem erro registrado. Uma foi o instalador (ele fecha todo

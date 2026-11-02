@@ -479,6 +479,31 @@ pub fn clock_answer<Tz: chrono::TimeZone>(
     }
 }
 
+/// What the model reads of one message: user and assistant text, without
+/// reasoning. Notices, failed answers and chat commands ("compacte a
+/// conversa") are left out.
+pub fn prompt_content(m: &Message) -> Option<(ChatRole, String)> {
+    let role = match m.role {
+        Role::User => ChatRole::User,
+        Role::Assistant => ChatRole::Assistant,
+        _ => return None,
+    };
+    if m.role == Role::Assistant && m.status == MessageStatus::Error {
+        return None;
+    }
+    if m.meta.as_ref().and_then(|v| v.get("type")?.as_str())
+        == Some(crate::compaction::COMMAND_META)
+    {
+        return None;
+    }
+    let content = if role == ChatRole::Assistant {
+        strip_thinking(&m.content)
+    } else {
+        m.content.clone()
+    };
+    (!content.is_empty()).then_some((role, content))
+}
+
 /// Builds the prompt history: newest messages that fit `token_budget`, with
 /// reasoning blocks removed, in chronological order. The newest message is
 /// always included.
@@ -486,22 +511,9 @@ pub fn build_history(messages: &[Message], token_budget: u32) -> Vec<ChatMessage
     let mut picked = Vec::new();
     let mut used = 0u32;
     for m in messages.iter().rev() {
-        let role = match m.role {
-            Role::User => ChatRole::User,
-            Role::Assistant => ChatRole::Assistant,
-            _ => continue,
-        };
-        if m.role == Role::Assistant && m.status == MessageStatus::Error {
+        let Some((role, content)) = prompt_content(m) else {
             continue;
-        }
-        let content = if role == ChatRole::Assistant {
-            strip_thinking(&m.content)
-        } else {
-            m.content.clone()
         };
-        if content.is_empty() {
-            continue;
-        }
         used += estimate_tokens(&content);
         if used > token_budget && !picked.is_empty() {
             break;
@@ -641,6 +653,21 @@ pub struct ContextUsage {
     /// Prompt tokens the runtime reported for the last answer.
     pub last_measured_prompt_tokens: Option<i64>,
     pub estimated: bool,
+    /// Which model of the conversation this is (`main` today; one per model
+    /// of a team later).
+    pub member: String,
+    /// Tokens of the summary that stands in for the compacted messages.
+    pub summary_tokens: u32,
+    /// The active compaction, if any.
+    pub compaction: Option<buro_conversations::Compaction>,
+    /// The prompt without compaction (instructions + every message).
+    pub uncompacted_tokens: u32,
+    /// Automatic compaction starts above this many prompt tokens.
+    pub auto_compact_at: u32,
+    /// The person undid a compaction: automatic waits for a manual one.
+    pub auto_paused: bool,
+    /// There are old messages "Compactar agora" can summarize.
+    pub can_compact: bool,
 }
 
 /// Breaks down how the next request would fill the context window. Uses the
@@ -669,8 +696,27 @@ pub async fn get_context_usage(
         Some(id) => state.store()?.list_messages(id)?,
         None => Vec::new(),
     };
-    let budget = window.saturating_sub(system_tokens + ANSWER_RESERVE);
-    let history = build_history(&messages, budget);
+    let all_tokens: u32 = build_history(&messages, u32::MAX)
+        .iter()
+        .map(|m| estimate_tokens(&m.content))
+        .sum();
+    let (view, auto_paused) = match &conversation_id {
+        Some(id) => {
+            let store = state.store()?;
+            (
+                crate::compaction::view(&store, id, messages.clone()),
+                crate::compaction::auto_paused(&store, id),
+            )
+        }
+        None => (crate::compaction::view_none(messages.clone()), false),
+    };
+    let summary_tokens = if view.section.is_empty() {
+        0
+    } else {
+        estimate_tokens(&view.section)
+    };
+    let budget = window.saturating_sub(system_tokens + summary_tokens + ANSWER_RESERVE);
+    let history = build_history(&view.recent, budget);
     let message_tokens: u32 = history.iter().map(|m| estimate_tokens(&m.content)).sum();
     let reserved_tokens = ANSWER_RESERVE.min(window);
     let total_eligible = messages
@@ -698,11 +744,19 @@ pub async fn get_context_usage(
         system_tokens,
         message_tokens,
         reserved_tokens,
-        free_tokens: window.saturating_sub(system_tokens + message_tokens + reserved_tokens),
+        free_tokens: window
+            .saturating_sub(system_tokens + summary_tokens + message_tokens + reserved_tokens),
         messages_included: history.len(),
         messages_total: total_eligible,
         last_measured_prompt_tokens,
         estimated: true,
+        member: buro_conversations::MAIN_MEMBER.to_string(),
+        summary_tokens,
+        can_compact: crate::compaction::can_compact(&view.recent, window),
+        compaction: view.compaction,
+        uncompacted_tokens: system_tokens + all_tokens,
+        auto_compact_at: window * crate::compaction::AUTO_AT_PERCENT / 100,
+        auto_paused,
     })
 }
 
@@ -970,6 +1024,17 @@ pub async fn orchestrate(
         if let Some(notice) = crate::tasks::handle_chat(state, &conversation_id, &text)? {
             send(ChatEvent::Notice { message: notice });
             return Ok(());
+        }
+        // "Compacte a conversa": old messages become a summary now.
+        if crate::compaction::is_compact_request(&text) {
+            return crate::compaction::from_chat(
+                state,
+                &conversation_id,
+                &user_message,
+                model.as_deref(),
+                send,
+            )
+            .await;
         }
         // "Ative a internet", "aumente o contexto": BURO changes its own
         // settings, after the person confirms on the card.
@@ -1385,6 +1450,20 @@ pub async fn orchestrate(
         return Ok(());
     };
 
+    // Near the end of the window, the old messages become a summary first.
+    let compacted = crate::compaction::before_request(
+        state,
+        &settings,
+        &chosen,
+        &conversation_id,
+        history,
+        estimate_tokens(&system_prompt_for(internet_on, settings.uncensored_mode, &text))
+            + estimate_tokens(&app_guide(&settings, &available))
+            + estimate_tokens(&crate::user_memory::prompt_section(state)),
+        send,
+    )
+    .await;
+
     // 4. Assistant placeholder + generation token.
     let assistant = state.store()?.add_message(
         &conversation_id,
@@ -1477,6 +1556,7 @@ pub async fn orchestrate(
     if !guest {
         system.push_str(&crate::user_memory::prompt_section(state));
     }
+    system.push_str(&compacted.section);
     // Tell the model what is happening in the background (installs and
     // requests waiting for them) so it can answer naturally about it.
     let activity = state.background_activity();
@@ -1650,7 +1730,7 @@ pub async fn orchestrate(
         role: ChatRole::System,
         content: system,
     }];
-    let mut hist = build_history(&history, budget);
+    let mut hist = build_history(&compacted.recent, budget);
     // A message larger than the window (a pasted report, a log) is read in
     // parts and condensed into faithful notes, instead of the engine
     // refusing it with "context exceeded".

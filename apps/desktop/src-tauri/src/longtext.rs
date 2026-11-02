@@ -231,14 +231,14 @@ async fn condense_once(
     status: &(dyn Fn(String) + Send + Sync),
     cancel: &CancellationToken,
 ) -> String {
-    let (num_ctx, num_gpu) = aux_options(state, settings, &model.model.name).await;
+    let (num_ctx, _) = aux_options(state, settings, &model.model.name).await;
     let window = num_ctx.unwrap_or(4096);
     // Room for instructions and the notes the model writes.
     let part_tokens = window.saturating_sub(900).max(800) / 10 * 6;
     let parts = split_parts(text, (f64::from(part_tokens) * CHARS_PER_TOKEN) as usize);
-    let Ok(adapter) = state.adapter(model.runtime) else {
+    if state.adapter(model.runtime).is_err() {
         return text.to_string();
-    };
+    }
     let total = parts.len();
     let mut notes = Vec::with_capacity(total);
     for (i, part) in parts.iter().enumerate() {
@@ -250,52 +250,72 @@ async fn condense_once(
         } else {
             format!("Organizando as anotações ({}/{total})", i + 1)
         });
-        let mut req = ChatRequest {
-            model: model.model.name.clone(),
-            messages: vec![
-                ChatMessage {
-                    role: ChatRole::System,
-                    content: "Você faz anotações de um trecho de um texto longo para outra etapa. \
-                              Escreva tópicos curtos com os fatos, nomes, números, passos e \
-                              argumentos do trecho. Sem introdução, sem opinião, no idioma do texto."
-                        .into(),
-                },
-                ChatMessage {
-                    role: ChatRole::User,
-                    content: format!(
-                        "Pedido do usuário (para saber o que importa): {goal}\n\nTrecho {}/{total}:\n{part}",
-                        i + 1
-                    ),
-                },
-            ],
-            temperature: Some(0.2),
-            num_ctx,
-            think: Some(false),
-            images: Vec::new(),
-            num_gpu,
-        };
-        let run = |r: ChatRequest| {
-            let adapter = adapter.clone();
-            let cancel = cancel.clone();
-            async move {
-                tokio::time::timeout(PART_TIMEOUT, adapter.chat_stream(r, &|_| {}, cancel)).await
-            }
-        };
-        let mut out = run(req.clone()).await;
-        if matches!(&out, Ok(Err(RuntimeError::Remote(m))) if m.contains("think")) {
-            req.think = None;
-            out = run(req).await;
-        }
-        match out {
-            Ok(Ok(o)) if !strip_thinking(&o.content).is_empty() => {
-                notes.push(strip_thinking(&o.content))
-            }
-            // A part that fails keeps its beginning instead of vanishing.
-            _ => notes.push(part.chars().take(600).collect()),
-        }
+        let note = ask(
+            state,
+            settings,
+            model,
+            "Você faz anotações de um trecho de um texto longo para outra etapa. \
+             Escreva tópicos curtos com os fatos, nomes, números, passos e \
+             argumentos do trecho. Sem introdução, sem opinião, no idioma do texto.",
+            &format!(
+                "Pedido do usuário (para saber o que importa): {goal}\n\nTrecho {}/{total}:\n{part}",
+                i + 1
+            ),
+            cancel,
+        )
+        .await;
+        // A part that fails keeps its beginning instead of vanishing.
+        notes.push(note.unwrap_or_else(|| part.chars().take(600).collect()));
     }
     status(String::new());
     notes.join("\n")
+}
+
+/// One helper call to the loaded model (same window as the chat, so it
+/// does not reload): `system` + `user` → the answer without reasoning.
+/// `None` when it fails, times out or comes back empty.
+pub async fn ask(
+    state: &AppState,
+    settings: &AppSettings,
+    model: &RuntimeModel,
+    system: &str,
+    user: &str,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let (num_ctx, num_gpu) = aux_options(state, settings, &model.model.name).await;
+    let adapter = state.adapter(model.runtime).ok()?;
+    let mut req = ChatRequest {
+        model: model.model.name.clone(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: system.to_string(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: user.to_string(),
+            },
+        ],
+        temperature: Some(0.2),
+        num_ctx,
+        think: Some(false),
+        images: Vec::new(),
+        num_gpu,
+    };
+    let run = |r: ChatRequest| {
+        let adapter = adapter.clone();
+        let cancel = cancel.clone();
+        async move { tokio::time::timeout(PART_TIMEOUT, adapter.chat_stream(r, &|_| {}, cancel)).await }
+    };
+    let mut out = run(req.clone()).await;
+    if matches!(&out, Ok(Err(RuntimeError::Remote(m))) if m.contains("think")) {
+        req.think = None;
+        out = run(req).await;
+    }
+    match out {
+        Ok(Ok(o)) => Some(strip_thinking(&o.content)).filter(|t| !t.trim().is_empty()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

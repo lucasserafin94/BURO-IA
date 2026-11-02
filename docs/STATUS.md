@@ -32,9 +32,10 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Ollama | ❌ removido | Saiu do produto em 2026-10-31: o app não detecta, não inicia nem instala o Ollama. O `OllamaAdapter` ainda existe em `crates/runtime`, sem nenhum caminho do app até ele |
 | Chat com streaming, raciocínio recolhível, parar | ✅ | |
 | Conversas, busca, exportação, histórico | ✅ | |
-| Painel lateral (Ambiente, Contexto, Memória, Saídas) | ✅ | Contexto é estimado (≈3,5 caracteres/token) e mostra o medido pelo motor |
+| Painel lateral (Ambiente, Contexto, Memória, Saídas) | ✅ | Contexto é estimado (≈3,5 caracteres/token) e mostra o medido pelo motor, o resumo das mensagens compactadas e "Compactar agora" |
 | Etapas antes da resposta | ✅ código | "Carregando o modelo (58,1 GB) na placa de vídeo e na RAM — só na primeira mensagem" → "Lendo a conversa" → resposta; etapas concluídas ficam listadas com o tempo de cada uma; o painel Memória mostra o modelo enquanto carrega. Não testado no app real |
 | Janela de contexto explícita (`num_ctx`) | ✅ | Padrão 8k, limitada ao máximo do modelo |
+| Compactar contexto | ✅ | As mensagens antigas viram um resumo fiel feito pelo modelo da conversa (decisões, fatos, nomes, números, arquivos, código, pedidos em aberto) e as recentes ficam inteiras; o resumo entra no prompt no lugar delas (`context_compactions`, migration 6). Automático acima de 80% da janela, antes de mandar ao modelo; histórico grande demais é resumido em partes (8k, 3B). Caminhos, links, código curto e frases do usuário com números que o modelo deixou de fora são copiados literalmente. Manual: "Compactar agora" na seção Contexto do painel e "compacte a conversa" no chat (por regras). As mensagens nunca são apagadas: a linha "Contexto compactado: N mensagens resumidas" tem "Ver resumo" e "Desfazer" (depois de desfazer, a automática espera uma manual). O painel mostra o que está compactado e o uso antes e depois. Estado por modelo da conversa (lista, para o Guru); hoje um modelo. No celular: o mesmo botão no uso do contexto e a mesma linha |
 
 ## Fase 2 — Multimodal
 
@@ -235,6 +236,7 @@ uma resposta (visto nos testes); o celular mostra a falha.
 - ⚠️ macOS: não há binário oficial do whisper.cpp; é usado um `whisper-cli` no PATH (`brew install whisper-cpp`).
 - Transcrição na CPU (build oficial sem GPU); suficiente para ditado, lenta para áudios muito longos.
 - A estimativa de contexto não usa o tokenizer de cada modelo.
+- Compactar contexto: a decisão automática usa a mesma estimativa (sem tokenizer); o resumo de um modelo de 3B pode perder nuances (os dados exatos são copiados, o raciocínio não). A compactação automática não roda nos pedidos ao agente (ferramentas); ele usa o resumo que já existir.
 - O árbitro de intenção depende do modelo de chat instalado; sem ele, valem só as regras.
 - Recuperação: gerações e cartões interrompidos por travamento são fechados ao abrir; panics vão para o log; o motor de IA é reiniciado se cair (na mensagem seguinte; uma nova tentativa automática se cair antes de responder).
 - ⚠️ Motor embutido: no Linux/macOS não há Job Object; se o BURO travar, o `llama-server` pode continuar rodando até ser fechado (no encerramento normal ele é parado). Builds de Linux/macOS e Vulkan em placas AMD/Intel ainda não foram testados em máquina real (só a seleção, por testes).

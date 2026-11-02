@@ -36,6 +36,39 @@ describe('applyEvent', () => {
     expect(s.messages.map((m) => m.content)).toEqual(['olá', 'Oi! Tudo bem?']);
   });
 
+  it('a compaction running before the answer keeps the pending text', () => {
+    let s = { ...emptyConversation(), busy: true, outgoing: [{ clientTurnId: 'ct', text: 'e agora?', at: head.ts }] };
+    const line = (status: string, automatic: boolean) => ({
+      ...msg('n', 'notice', 'Compactando o contexto…'),
+      meta: { type: 'compaction', status, automatic, progress: 'Resumindo em partes (1/3)' },
+    });
+    s = applyEvent(s, ev(1, { type: 'TurnCompleted', payload: { message: line('running', true) } })).state;
+    expect(s.outgoing).toHaveLength(1);
+    expect(s.busy).toBe(true);
+    // The finished automatic line is not the answer either.
+    s = applyEvent(s, ev(2, { type: 'TurnCompleted', payload: { message: line('active', true) } })).state;
+    expect(s.outgoing).toHaveLength(1);
+    expect(s.busy).toBe(true);
+    expect(s.messages).toHaveLength(1);
+  });
+
+  it('"compacte a conversa" is answered by the finished line', () => {
+    let s = { ...emptyConversation(), busy: true, outgoing: [{ clientTurnId: 'ct', text: 'compacte', at: head.ts }] };
+    const line = (status: string) => ({
+      ...msg('n', 'notice', 'Contexto compactado'),
+      meta: { type: 'compaction', status, automatic: false },
+    });
+    s = applyEvent(s, ev(1, { type: 'TurnCompleted', payload: { message: line('running') } })).state;
+    expect(s.busy).toBe(true);
+    s = applyEvent(s, ev(2, { type: 'TurnCompleted', payload: { message: line('active') } })).state;
+    expect(s.busy).toBe(false);
+    expect(s.outgoing).toEqual([]);
+    // Undoing it later does not touch a new pending text.
+    s = { ...s, busy: true, outgoing: [{ clientTurnId: 'c2', text: 'oi', at: head.ts }] };
+    s = applyEvent(s, ev(3, { type: 'TurnCompleted', payload: { message: line('undone') } })).state;
+    expect(s.outgoing).toHaveLength(1);
+  });
+
   it('drops duplicates and reports gaps', () => {
     let s = emptyConversation();
     s = applyEvent(s, ev(5, { type: 'MessageDelta', payload: { messageId: 'a', text: 'x' } })).state;

@@ -452,6 +452,60 @@ function Details({ message }: { message: Message }) {
   );
 }
 
+/** The "Contexto compactado" line: progress while it runs, then the summary and undo. */
+function CompactionLine({
+  conversationId,
+  meta,
+}: {
+  conversationId: string;
+  meta: Extract<MessageMeta, { type: 'compaction' }>;
+}) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (meta.status === 'running') {
+    return <Activity label={meta.progress || 'Resumindo as mensagens antigas'} since={null} />;
+  }
+  if (!meta.summary || !meta.compactionId) return null;
+  const id = meta.compactionId;
+  const undo = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.undoCompaction(conversationId, id);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+      void qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+      void qc.invalidateQueries({ queryKey: ['context'] });
+    }
+  };
+  return (
+    <div className="compaction-line">
+      <div className="compaction-actions">
+        <button type="button" className="ip-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+          {open ? 'Esconder resumo' : 'Ver resumo'}
+        </button>
+        {meta.status === 'active' && (
+          <button type="button" className="ip-link" disabled={busy} onClick={() => void undo()}>
+            {busy ? 'Desfazendo…' : 'Desfazer'}
+          </button>
+        )}
+        {meta.status === 'superseded' && <span className="muted">Substituído por uma compactação mais nova.</span>}
+        {meta.tokensBefore !== undefined && meta.tokensAfter !== undefined && (
+          <span className="muted">
+            ≈{meta.tokensBefore.toLocaleString('pt-BR')} → ≈{meta.tokensAfter.toLocaleString('pt-BR')} tokens
+          </span>
+        )}
+      </div>
+      {error && <div className="error-text">{error}</div>}
+      {open && <pre className="compaction-summary">{meta.summary}</pre>}
+    </div>
+  );
+}
+
 function hostOf(url: string): string {
   try {
     return new URL(url).hostname.replace(/^www\./, '');
@@ -500,6 +554,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
             <EscalateCard messageId={message.id} conversationId={message.conversationId} meta={meta} />
           )}
           {meta?.type === 'audio' && <AudioMessage assetId={meta.assetId} autoplay={meta.autoplay} />}
+          {meta?.type === 'compaction' && <CompactionLine conversationId={message.conversationId} meta={meta} />}
           {meta?.type === 'task' && (
             <button type="button" className="ghost-btn small" onClick={() => useUi.getState().openSettings('tasks')}>
               <Icon name="bolt" size={13} /> Ver tarefas

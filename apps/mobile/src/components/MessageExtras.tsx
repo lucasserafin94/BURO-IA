@@ -272,6 +272,48 @@ export function NoticeLinks({ meta }: { meta: Meta }) {
   return null;
 }
 
+/** The "Contexto compactado" line: progress, then "Ver resumo" and "Desfazer". */
+export function CompactionLine({ meta, conversationId }: { meta: Meta; conversationId: string }) {
+  const t = useTheme();
+  const action = useAction();
+  const [open, setOpen] = useState(false);
+  if (meta.type !== 'compaction') return null;
+  if (meta.status === 'running') {
+    return (
+      <Text style={{ color: t.textSoft, fontSize: 13 }}>
+        {typeof meta.progress === 'string' && meta.progress ? meta.progress : 'Resumindo as mensagens antigas'}…
+      </Text>
+    );
+  }
+  const summary = typeof meta.summary === 'string' ? meta.summary : '';
+  const id = typeof meta.compactionId === 'string' ? meta.compactionId : '';
+  if (!summary || !id) return null;
+  return (
+    <View style={{ gap: 6, marginTop: 4 }}>
+      <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+        <Btn title={open ? 'Esconder resumo' : 'Ver resumo'} kind="ghost" onPress={() => setOpen((v) => !v)} />
+        {meta.status === 'active' ? (
+          <Btn
+            title={action.busy ? 'Desfazendo…' : 'Desfazer'}
+            kind="ghost"
+            disabled={action.busy}
+            onPress={() => void action.run('undoCompaction', { conversationId, compactionId: id }, '')}
+          />
+        ) : null}
+      </View>
+      {meta.status === 'superseded' ? (
+        <Text style={{ color: t.textFaint, fontSize: 12 }}>Substituído por uma compactação mais nova.</Text>
+      ) : null}
+      {action.error ? <Text style={{ color: t.danger }}>{action.error}</Text> : null}
+      {open ? (
+        <Text style={{ color: t.text, fontSize: 13, lineHeight: 19 }} selectable>
+          {summary}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 /** Copy, read aloud (this phone's voice) and share an answer. */
 /** Copy, read aloud and share an answer. "Ouvir" uses the computer's
  * natural voice when it is installed; otherwise this phone's voice. */

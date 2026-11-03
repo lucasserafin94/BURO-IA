@@ -429,6 +429,7 @@ async fn craft_prompt(
         images: Vec::new(),
         num_gpu,
         effort: None,
+        sampling: Default::default(),
     };
     let run = |r: ChatRequest| {
         let adapter = adapter.clone();

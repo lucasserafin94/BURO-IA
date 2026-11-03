@@ -151,17 +151,36 @@ pub fn plan_memory(
     num_ctx: u32,
     budget: u64,
     expert_bytes: &[u64],
+    projector: u64,
 ) -> MemoryPlan {
     let with = |cache| base + context_bytes(kv_per_token, num_ctx, cache);
+    let roomy = |vram: u64| budget > 0 && vram + BIG_BATCH_ROOM <= budget;
     let f16 = with(KvCacheType::F16);
     if budget == 0 || f16 <= budget {
         return MemoryPlan {
             tuning: Tuning {
                 // The bigger compute buffer needs real room; never on CPU.
-                big_batch: budget > 0 && f16 + BIG_BATCH_ROOM <= budget,
+                big_batch: roomy(f16),
+                whole_on_gpu: budget > 0,
                 ..Tuning::default()
             },
             vram: f16,
+            total: f16,
+        };
+    }
+    // The vision projector goes first: only reading a picture gets slower
+    // (Qwen 3.6 35B MoE: 111 → 141 tok/s with it in RAM).
+    let projector = projector.min(f16);
+    if projector > 0 && f16 - projector <= budget {
+        let vram = f16 - projector;
+        return MemoryPlan {
+            tuning: Tuning {
+                projector_on_cpu: true,
+                whole_on_gpu: true,
+                big_batch: roomy(vram),
+                ..Tuning::default()
+            },
+            vram,
             total: f16,
         };
     }
@@ -169,17 +188,21 @@ pub fn plan_memory(
     let mut plan = MemoryPlan {
         tuning: Tuning {
             cache: KvCacheType::Q8_0,
-            cpu_moe_layers: None,
-            big_batch: false,
+            projector_on_cpu: projector > 0,
+            ..Tuning::default()
         },
-        vram: q8,
+        vram: q8 - projector,
         total: q8,
     };
-    if q8 <= budget || !expert_bytes.iter().any(|b| *b > 0) {
+    if plan.vram <= budget {
+        plan.tuning.whole_on_gpu = true;
+        return plan;
+    }
+    if !expert_bytes.iter().any(|b| *b > 0) {
         return plan;
     }
     // Experts in RAM need staging buffers on the GPU too.
-    let overflow = q8 - budget + MOE_MARGIN;
+    let overflow = plan.vram - budget + MOE_MARGIN;
     let (mut moved, mut layers) = (0u64, 0u32);
     for b in expert_bytes {
         if moved >= overflow {
@@ -189,7 +212,7 @@ pub fn plan_memory(
         layers += 1;
     }
     plan.tuning.cpu_moe_layers = Some(layers);
-    plan.vram = q8.saturating_sub(moved);
+    plan.vram = plan.vram.saturating_sub(moved);
     plan
 }
 
@@ -311,6 +334,7 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
         num_ctx,
         budget,
         if chosen.is_some() { &[] } else { experts },
+        state.llamacpp.projector_bytes(name),
     );
     let split = match chosen {
         Some(pct) => Some(layers.map(|l| layers_for(pct, l))),
@@ -361,6 +385,7 @@ pub async fn decide(
         num_ctx,
         budget,
         if chosen.is_some() { &[] } else { experts },
+        state.llamacpp.projector_bytes(name),
     );
     // A server already running this model at this context keeps its
     // choices: free VRAM moves with what it holds, and a restart costs
@@ -750,29 +775,65 @@ mod tests {
 
     #[test]
     fn a_model_that_fits_keeps_the_f16_cache() {
-        let plan = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[]);
+        let plan = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[], 0);
         // Room to spare: the bigger batch reads long prompts faster.
         assert_eq!(
             plan.tuning,
             Tuning {
                 big_batch: true,
+                whole_on_gpu: true,
                 ..Tuning::default()
             }
         );
         // Just fits: no bigger buffers.
-        let tight = plan_memory(7 * GB, Some(KV_8B), 8192, 7 * GB + KV_8B * 4096 + GB, &[]);
-        assert_eq!(tight.tuning, Tuning::default());
+        let tight = plan_memory(
+            7 * GB,
+            Some(KV_8B),
+            8192,
+            7 * GB + KV_8B * 4096 + GB,
+            &[],
+            0,
+        );
+        assert!(!tight.tuning.big_batch && tight.tuning.whole_on_gpu);
         assert_eq!(plan.vram, 7 * GB + KV_8B * 4096);
         assert_eq!(plan.total, plan.vram);
         // No GPU: nothing to tune.
-        let cpu = plan_memory(7 * GB, Some(KV_8B), 131_072, 0, &[GB; 4]);
+        let cpu = plan_memory(7 * GB, Some(KV_8B), 131_072, 0, &[GB; 4], 0);
         assert_eq!(cpu.tuning, Tuning::default());
+    }
+
+    #[test]
+    fn the_vision_projector_leaves_the_gpu_first() {
+        let proj = GB;
+        // 21.5 GB of model + projector, 21 GB free: the projector goes to RAM
+        // and the rest stays whole on the GPU, cache still f16.
+        let plan = plan_memory(
+            21 * GB + GB / 2,
+            Some(20_480),
+            4096,
+            21 * GB,
+            &[GB; 40],
+            proj,
+        );
+        assert!(plan.tuning.projector_on_cpu && plan.tuning.whole_on_gpu);
+        assert_eq!(plan.tuning.cache, KvCacheType::F16);
+        assert_eq!(plan.tuning.cpu_moe_layers, None);
+        assert_eq!(plan.vram, 21 * GB + GB / 2 - proj);
+        assert_eq!(plan.total, 21 * GB + GB / 2);
+        // Without a projector the same model needs the other steps.
+        let none = plan_memory(21 * GB + GB / 2, Some(20_480), 4096, 21 * GB, &[GB; 40], 0);
+        assert!(!none.tuning.projector_on_cpu);
+        assert_eq!(none.tuning.cache, KvCacheType::Q8_0);
+        // Still too big: projector in RAM and experts too.
+        let big = plan_memory(30 * GB, Some(20_480), 4096, 21 * GB, &[GB; 40], proj);
+        assert!(big.tuning.projector_on_cpu && !big.tuning.whole_on_gpu);
+        assert!(big.tuning.cpu_moe_layers.is_some());
     }
 
     #[test]
     fn a_long_context_that_does_not_fit_in_f16_uses_q8() {
         // 128k tokens: 18.9 GB of f16 cache, 10 GB in q8_0.
-        let plan = plan_memory(7 * GB, Some(KV_8B), 131_072, 22 * GB, &[]);
+        let plan = plan_memory(7 * GB, Some(KV_8B), 131_072, 22 * GB, &[], 0);
         assert_eq!(plan.tuning.cache, KvCacheType::Q8_0);
         assert_eq!(plan.tuning.cpu_moe_layers, None);
         let q8 = 7 * GB + 78_336 * (131_072 - 4096);
@@ -780,7 +841,7 @@ mod tests {
         assert!(plan.vram <= 22 * GB);
         // A dense model that still does not fit stays q8 and is split by
         // layers later.
-        let big = plan_memory(30 * GB, Some(KV_8B), 8192, 22 * GB, &[]);
+        let big = plan_memory(30 * GB, Some(KV_8B), 8192, 22 * GB, &[], 0);
         assert_eq!(big.tuning.cache, KvCacheType::Q8_0);
         assert_eq!(big.tuning.cpu_moe_layers, None);
         assert!(big.vram > 22 * GB);
@@ -792,7 +853,7 @@ mod tests {
         // 22.61 GB, 40 layers of 0.47 GB of experts, 20 KiB of cache/token.
         let base = files_estimate(22_605_428_416, Some(20_480), false);
         let budget = 23_870_000_000 - LIVE_VRAM_RESERVE;
-        let plan = plan_memory(base, Some(20_480), 8192, budget, &[469_762_048; 40]);
+        let plan = plan_memory(base, Some(20_480), 8192, budget, &[469_762_048; 40], 0);
         assert_eq!(plan.tuning.cache, KvCacheType::Q8_0);
         // 3 layers: 90.6 tok/s; the catalog estimate gave 15 (55.8 tok/s).
         assert_eq!(plan.tuning.cpu_moe_layers, Some(3));
@@ -808,7 +869,7 @@ mod tests {
     fn a_moe_model_larger_than_the_gpu_keeps_some_experts_in_ram() {
         // 40 layers with 0.5 GB of experts each; 28.7 GB needed, 22 GB free.
         let experts = [GB / 2; 40];
-        let plan = plan_memory(28_700_000_000, Some(20_480), 8192, 22 * GB, &experts);
+        let plan = plan_memory(28_700_000_000, Some(20_480), 8192, 22 * GB, &experts, 0);
         assert_eq!(plan.tuning.cache, KvCacheType::Q8_0);
         let q8 = 28_700_000_000 + 10_880 * 4096;
         // 6.74 GB over + 0.54 GB margin: 15 layers (7.5 GB).
@@ -817,13 +878,13 @@ mod tests {
         assert_eq!(plan.vram, q8 - 15 * GB / 2);
         assert!(plan.vram + MOE_MARGIN <= 22 * GB);
         // Fewer layers when more VRAM is free; none move if it fits.
-        let roomy = plan_memory(28_700_000_000, Some(20_480), 8192, 27 * GB, &experts);
+        let roomy = plan_memory(28_700_000_000, Some(20_480), 8192, 27 * GB, &experts, 0);
         assert_eq!(roomy.tuning.cpu_moe_layers, Some(5));
-        let fits = plan_memory(20 * GB, Some(20_480), 8192, 22 * GB, &experts);
+        let fits = plan_memory(20 * GB, Some(20_480), 8192, 22 * GB, &experts, 0);
         assert_eq!(fits.tuning.cpu_moe_layers, None);
         assert_eq!(fits.tuning.cache, KvCacheType::F16);
         // Even all the experts are not enough: all of them move.
-        let huge = plan_memory(80 * GB, Some(20_480), 8192, 22 * GB, &experts);
+        let huge = plan_memory(80 * GB, Some(20_480), 8192, 22 * GB, &experts, 0);
         assert_eq!(huge.tuning.cpu_moe_layers, Some(40));
         assert!(huge.vram > 22 * GB);
     }

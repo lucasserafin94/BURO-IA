@@ -305,6 +305,27 @@ Teste: `cargo test -p buro-llama --test real_api_server real_bench -- --ignored`
 - Uma medição feita com outro programa (Bionic, com o motor do LM Studio) usando 20 GB da placa dava o
   BURO 7–17% atrás: os números acima são com a placa livre.
 
+### BURO × LM Studio no mesmo PC (03/11)
+
+Mesmos arquivos GGUF (links físicos na pasta de modelos do LM Studio, motor llama.cpp 2.68.0 CUDA 12
+dele), mesmos pedidos, contexto de 8k, `--gpu max` no LM Studio, cada um sozinho na placa, mediana
+de 3 rodadas. Teste: `cargo test -p buro-llama --test real_api_server real_bench_vs_lmstudio -- --ignored`.
+
+| Modelo | Geração (tok/s) BURO × LM Studio | Leitura de 3 mil tokens | Carregar |
+|---|---|---|---|
+| Qwen3 4B | **150,2 × 139,9 (+7%)** | 6.699 × 7.236 | **2,2 s × 3,4 s** |
+| Gemma 3 12B | **60,5 × 54,8 (+10%)** | **2.736 × 2.315 (+18%)** | 7,0 s × 5,6 s |
+| Qwen 3.8 27B (MTP nos dois) | **54,7 × 46,3 (+18%)** | 1.242 × 1.222 | 12,0 s × 9,4 s |
+| Qwen 3.6 35B MoE | **124,4 × 117,4 (+6%)** | 4.114 × 4.124 | **11,4 s × 12,3 s** |
+
+- O que a medição corrigiu: no MoE o BURO fazia **46,8 tok/s** contra 119,4. Causa: o projetor de visão
+  (0,9 GB) ia sempre para a placa e o modelo não cabia; e o carregamento direto (sem `mmap`) piorava
+  quando parte do modelo vai para a RAM. Agora o plano de memória tira primeiro o projetor da placa
+  (`--no-mmproj-offload`; a visão continua funcionando, só lê a foto mais devagar) e só carrega direto
+  quando o modelo cabe inteiro. No MoE o BURO ganhou **com a visão disponível**; no LM Studio o modelo
+  rodou sem projetor.
+- Ruído de ±10% entre rodadas neste notebook: diferenças menores que isso contam como empate.
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela

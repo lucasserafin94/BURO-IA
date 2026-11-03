@@ -420,6 +420,7 @@ async fn ask(
         images: Vec::new(),
         num_gpu: None,
         effort: None,
+        sampling: Default::default(),
     };
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(90),

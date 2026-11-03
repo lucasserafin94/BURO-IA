@@ -3443,3 +3443,17 @@ svg.flip {
   margin-top: 10px;
   font-size: 13px;
 }
+
+/* Ajustes por modelo */
+.presets select {
+  margin: 4px 0 8px;
+}
+.presets textarea {
+  width: 100%;
+  resize: vertical;
+}
+.presets-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}

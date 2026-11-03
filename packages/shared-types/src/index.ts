@@ -952,6 +952,23 @@ export interface PairedChat {
   pairedAt: string;
 }
 
+/** Generation settings beyond the temperature (null = engine default). */
+export interface Sampling {
+  topP: number | null;
+  topK: number | null;
+  minP: number | null;
+  repeatPenalty: number | null;
+  maxTokens: number | null;
+  seed: number | null;
+}
+
+/** "Ajustes" of a local model (Configurações → Modelos). */
+export interface ModelPreset {
+  temperature: number | null;
+  sampling: Sampling;
+  instructions: string | null;
+}
+
 /** "Servidor local": BURO's models for other apps (OpenAI/Ollama API). */
 export interface ApiServerStatus {
   enabled: boolean;

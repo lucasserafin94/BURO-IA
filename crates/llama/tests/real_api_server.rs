@@ -199,6 +199,26 @@ async fn real_clients_use_buro_models() {
     let _ = engine.unload_model(&model).await;
 }
 
+/// What the app's memory plan picks for this PC (`plan_memory`), given in
+/// `BURO_BENCH_BIG_BATCH` (fits with room) and `BURO_BENCH_PROJ_CPU`
+/// (fits once the vision projector is in RAM).
+fn plan_like_the_app(engine: &LlamaEngine, id: &str, reference: &str) {
+    let listed = |var: &str| std::env::var(var).is_ok_and(|v| v.split(',').any(|m| m == id));
+    let (big, proj) = (
+        listed("BURO_BENCH_BIG_BATCH"),
+        listed("BURO_BENCH_PROJ_CPU"),
+    );
+    engine.set_tuning(
+        reference,
+        buro_llama::Tuning {
+            big_batch: big,
+            projector_on_cpu: proj,
+            whole_on_gpu: big || proj,
+            ..Default::default()
+        },
+    );
+}
+
 /// Median of a few runs.
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
@@ -237,16 +257,7 @@ async fn real_bench_vs_ollama() {
         let (id, om) = pair.split_once('=').unwrap();
         let reference = format!("llamacpp:{id}");
         let engine = engine_with(&reference).await;
-        // What the app's memory plan picks when the model fits with room.
-        if std::env::var("BURO_BENCH_BIG_BATCH").is_ok_and(|v| v.split(',').any(|m| m == id)) {
-            engine.set_tuning(
-                &reference,
-                buro_llama::Tuning {
-                    big_batch: true,
-                    ..Default::default()
-                },
-            );
-        }
+        plan_like_the_app(&engine, id, &reference);
         let listener = buro_api_server::bind(0).await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let stop = CancellationToken::new();
@@ -506,4 +517,161 @@ async fn real_embeddings_next_to_chat() {
         "the chat model was not replaced"
     );
     let _ = engine.unload_if_idle(std::time::Duration::ZERO).await;
+}
+
+/// Same GGUF files in BURO and in LM Studio (hard links in LM Studio's
+/// models folder), same prompts, same context. Pairs in
+/// `BURO_BENCH_LMS_MODELS`: `qwen3-4b/q4_k_m=qwen3-4b,…` (LM Studio's model
+/// key). `BURO_BENCH_LMS_MTP` lists the keys loaded with its MTP on.
+/// Needs `lms server start` (port 1234) and `lms` at `BURO_BENCH_LMS`.
+#[tokio::test]
+#[ignore = "needs LM Studio with the same models; minutes per model"]
+async fn real_bench_vs_lmstudio() {
+    if std::env::var("BURO_LLAMA_IT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let pairs = std::env::var("BURO_BENCH_LMS_MODELS").unwrap_or_default();
+    let lms = std::env::var("BURO_BENCH_LMS").unwrap_or_else(|_| "lms".into());
+    let mtp_keys = std::env::var("BURO_BENCH_LMS_MTP").unwrap_or_default();
+    let runs: usize = std::env::var("BURO_BENCH_RUNS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(3);
+    const CTX: u32 = 8192;
+    let http = reqwest::Client::new();
+    let write = "Escreva um texto de 400 palavras sobre a história do Brasil.";
+    let read = format!("{}\n\nResuma o texto acima em uma frase.", long_text(2200));
+    let mut table = Vec::new();
+    for pair in pairs.split(',').filter(|p| !p.is_empty()) {
+        let (id, key) = pair.split_once('=').unwrap();
+        let reference = format!("llamacpp:{id}");
+        let engine = engine_with(&reference).await;
+        plan_like_the_app(&engine, id, &reference);
+        let listener = buro_api_server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        tokio::spawn(buro_api_server::serve(
+            listener,
+            Arc::new(EngineBackend(engine.clone(), CTX)),
+            Config::default(),
+            stop.clone(),
+        ));
+        let ask = |model: &str, content: &str, max: u32| {
+            json!({ "model": model, "temperature": 0, "max_tokens": max, "seed": 1,
+                    "messages": [{ "role": "user", "content": format!("{content} /no_think") }] })
+        };
+        let t0 = Instant::now();
+        let _: Value = http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&ask(id, "oi", 1))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let buro_load = t0.elapsed().as_secs_f64();
+        let (mut bg, mut bp) = (Vec::new(), Vec::new());
+        for k in 0..runs {
+            let r: Value = http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&ask(id, write, 400))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            bg.push(r["timings"]["predicted_per_second"].as_f64().unwrap_or(0.0));
+            let r: Value = http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&ask(id, &format!("{k} {read}"), 16))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            bp.push(r["timings"]["prompt_per_second"].as_f64().unwrap_or(0.0));
+        }
+        stop.cancel();
+        let _ = engine.unload_model(&reference).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        // LM Studio: load through its CLI, then its REST API with stats.
+        let mut load = tokio::process::Command::new(&lms);
+        load.args([
+            "load",
+            key,
+            "--context-length",
+            &CTX.to_string(),
+            "--gpu",
+            "max",
+            "--identifier",
+            "burobench",
+            "-y",
+        ]);
+        if mtp_keys.split(',').any(|m| m == key) {
+            load.arg("--speculative-draft-mtp");
+        }
+        let t0 = Instant::now();
+        let out = load.output().await.unwrap();
+        let lms_load = t0.elapsed().as_secs_f64();
+        if !out.status.success() {
+            println!(
+                "{key}: LM Studio não carregou: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            continue;
+        }
+        let url = "http://127.0.0.1:1234/api/v0/chat/completions";
+        let _: Value = http
+            .post(url)
+            .json(&ask("burobench", "oi", 1))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (mut lg, mut lp) = (Vec::new(), Vec::new());
+        for k in 0..runs {
+            let r: Value = http
+                .post(url)
+                .json(&ask("burobench", write, 400))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            lg.push(r["stats"]["tokens_per_second"].as_f64().unwrap_or(0.0));
+            let r: Value = http
+                .post(url)
+                .json(&ask("burobench", &format!("{k} {read}"), 16))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let n = r["usage"]["prompt_tokens"].as_f64().unwrap_or(0.0);
+            let t = r["stats"]["time_to_first_token"].as_f64().unwrap_or(0.0);
+            lp.push(if t > 0.0 { n / t } else { 0.0 });
+        }
+        let _ = tokio::process::Command::new(&lms)
+            .args(["unload", "burobench"])
+            .output()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let (g, og, p, op) = (median(bg), median(lg), median(bp), median(lp));
+        let row = format!(
+            "{id:<26} geração BURO {g:>6.1} | LM Studio {og:>6.1} tok/s ({:+.0}%) || leitura BURO {p:>7.0} | LM Studio {op:>7.0} tok/s ({:+.0}%) || carregar BURO {buro_load:.1}s | LM Studio {lms_load:.1}s",
+            (g / og - 1.0) * 100.0,
+            (p / op - 1.0) * 100.0
+        );
+        println!("{row}");
+        table.push(row);
+    }
+    println!("\n{}", table.join("\n"));
 }

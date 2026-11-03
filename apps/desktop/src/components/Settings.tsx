@@ -10,6 +10,7 @@ import { Icon } from './Icon';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
 import { ApiServerSettings } from './ApiServer';
+import { ModelPresets } from './ModelPresets';
 import { SkillsSettings } from './SkillsSettings';
 import { McpSettings } from './McpSettings';
 import { TasksSettings } from './TasksSettings';
@@ -327,7 +328,7 @@ function Discover() {
 }
 
 function Models() {
-  const [tab, setTab] = useState<'installed' | 'discover'>('installed');
+  const [tab, setTab] = useState<'installed' | 'discover' | 'presets'>('installed');
   return (
     <div className="settings-body">
       <h2>Modelos de IA</h2>
@@ -350,8 +351,19 @@ function Models() {
         >
           Descobrir
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'presets'}
+          className={tab === 'presets' ? 'active' : ''}
+          onClick={() => setTab('presets')}
+        >
+          Ajustes
+        </button>
       </div>
-      {tab === 'installed' ? <InstalledList /> : <Discover />}
+      {tab === 'installed' && <InstalledList />}
+      {tab === 'discover' && <Discover />}
+      {tab === 'presets' && <ModelPresets />}
     </div>
   );
 }

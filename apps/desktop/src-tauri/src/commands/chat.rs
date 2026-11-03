@@ -1902,6 +1902,17 @@ pub async fn orchestrate(
         .as_ref()
         .map(|r| r.context.clone())
         .unwrap_or_default();
+    // The person's "Ajustes" for this model (Configurações → Modelos).
+    let preset = crate::model_presets::preset_for(state, &chosen.model.name);
+    let system = match preset.instructions.as_deref() {
+        Some(extra) => format!(
+            "{system}
+
+Instruções do usuário para este modelo (siga-as):
+{extra}"
+        ),
+        None => system,
+    };
     let budget = num_ctx.saturating_sub(
         estimate_tokens(&system)
             + estimate_tokens(&web_context)
@@ -1966,7 +1977,7 @@ pub async fn orchestrate(
     let request = ChatRequest {
         model: chosen.model.name.clone(),
         messages,
-        temperature: None,
+        temperature: preset.temperature,
         num_ctx: Some(num_ctx),
         think: None,
         images,
@@ -1976,6 +1987,7 @@ pub async fn orchestrate(
         effort: crate::model_controls::choice_for(state, &conversation_id, &chosen.model.name)
             .await
             .and_then(|c| c.effort),
+        sampling: preset.sampling.clone(),
     };
 
     // 5. Stream, persisting partial output periodically so a crash loses

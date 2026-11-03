@@ -153,6 +153,25 @@ pub struct ChatRequest {
     /// default). `Off`/`On` override `think`.
     #[serde(default)]
     pub effort: Option<crate::Effort>,
+    /// Sampling the person set for the model (Configurações → Modelos →
+    /// Ajustes); empty keeps the engine defaults.
+    #[serde(default)]
+    pub sampling: Sampling,
+}
+
+/// Generation settings beyond the temperature, like LM Studio's per-model
+/// configuration. `None` keeps the engine default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Sampling {
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    /// Longest answer, in tokens.
+    pub max_tokens: Option<u32>,
+    /// Same seed and settings, same answer.
+    pub seed: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

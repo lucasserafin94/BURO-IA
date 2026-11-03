@@ -97,6 +97,11 @@ pub struct Tuning {
     /// faster (Gemma 3 12B: 2843 → 3035 tok/s), at the cost of a bigger
     /// compute buffer, so only when the model fits with room to spare.
     pub big_batch: bool,
+    /// `--no-mmproj-offload`: the vision projector stays in RAM so the
+    /// model itself fits on the GPU (reading a picture gets slower).
+    pub projector_on_cpu: bool,
+    /// The plan puts the whole model on the GPU (enables the direct load).
+    pub whole_on_gpu: bool,
 }
 
 /// How a server was started; a request with other settings restarts it.
@@ -178,6 +183,9 @@ impl LaunchSettings {
         }
         if self.direct_load {
             on.push("carregamento direto do arquivo".into());
+        }
+        if self.tuning.projector_on_cpu {
+            on.push("leitor de imagens na CPU".into());
         }
         if let Some(n) = self.tuning.cpu_moe_layers.filter(|n| *n > 0) {
             on.push(format!(
@@ -425,6 +433,14 @@ impl LlamaEngine {
 
     /// What the GGUF header says about an installed model (layers, KV
     /// cost, MoE experts, MTP head).
+    /// Size of the model's vision projector file (0 without one).
+    pub fn projector_bytes(&self, reference: &str) -> u64 {
+        self.manifest(reference)
+            .and_then(|(dir, m)| m.mmproj.map(|f| dir.join(f)))
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len())
+    }
+
     pub fn model_info(&self, reference: &str) -> RuntimeResult<GgufInfo> {
         self.gguf_info(reference)
     }
@@ -893,6 +909,9 @@ impl LlamaEngine {
         if let Some(mm) = mmproj {
             a.push("--mmproj".into());
             a.push(mm.display().to_string());
+            if settings.tuning.projector_on_cpu {
+                a.push("--no-mmproj-offload".into());
+            }
         }
         if let Some(n) = settings.gpu_layers {
             a.push("-ngl".into());
@@ -945,10 +964,9 @@ impl LlamaEngine {
             tuning,
             flash_attention: true,
             mtp,
-            direct_load: cfg!(windows)
-                && cuda
-                && gpu_layers.is_none()
-                && tuning.cpu_moe_layers.unwrap_or(0) == 0,
+            // Only when the plan fits the whole model: with layers spilling
+            // to RAM it was slower (Qwen 3.6 35B: 46.8 tok/s against 137).
+            direct_load: cfg!(windows) && cuda && gpu_layers.is_none() && tuning.whole_on_gpu,
         };
         let server = match self.spawn(reference, settings).await {
             Err(RuntimeError::StartFailed(reason))
@@ -1989,6 +2007,26 @@ mod tests {
         assert!(joined.contains("--api-key k"));
         assert!(joined.contains("-c 8192 -np 1"));
         assert!(joined.contains("--mmproj mm.gguf"));
+        assert!(!joined.contains("--no-mmproj-offload"));
+        let cpu = LaunchSettings {
+            tuning: Tuning {
+                projector_on_cpu: true,
+                ..Tuning::default()
+            },
+            ..LaunchSettings::basic(None, 8192)
+        };
+        let with = LlamaEngine::server_args(
+            "llamacpp:x/q4",
+            Path::new("m.gguf"),
+            Some(Path::new("mm.gguf")),
+            5000,
+            "k",
+            cpu,
+            None,
+        );
+        assert!(with
+            .join(" ")
+            .contains("--mmproj mm.gguf --no-mmproj-offload"));
         assert!(joined.contains("-ngl 20"));
         assert!(joined.contains("--device Vulkan0"));
         // Multimodal: llama-server would turn cache reuse off anyway.
@@ -2033,6 +2071,7 @@ mod tests {
                 cache: KvCacheType::Q8_0,
                 cpu_moe_layers: Some(12),
                 big_batch: false,
+                ..Tuning::default()
             },
             flash_attention: true,
             mtp: true,
@@ -2079,6 +2118,7 @@ mod tests {
                 cache: KvCacheType::Q8_0,
                 cpu_moe_layers: Some(4),
                 big_batch: false,
+                ..Tuning::default()
             },
             flash_attention: true,
             mtp: true,
@@ -2111,6 +2151,7 @@ mod tests {
                 cache: KvCacheType::Q8_0,
                 cpu_moe_layers: Some(1),
                 big_batch: false,
+                ..Tuning::default()
             },
             mtp: true,
             ..fa

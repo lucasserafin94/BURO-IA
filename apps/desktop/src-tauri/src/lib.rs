@@ -23,6 +23,7 @@ mod longtext;
 mod mcp;
 mod memory;
 mod model_controls;
+mod model_presets;
 mod preload;
 mod remote;
 mod resume;
@@ -171,6 +172,8 @@ pub fn run() {
             attachments::attach_pasted_text,
             web::search_key_status,
             api_server::api_server_status,
+            model_presets::get_model_preset,
+            model_presets::set_model_preset,
             api_server::set_api_server,
             api_server::new_api_server_key,
             web::set_search_key,

@@ -49,6 +49,7 @@ fn chat(model: &str, text: &str) -> ChatRequest {
         images: Vec::new(),
         num_gpu: None,
         effort: None,
+        sampling: Default::default(),
     }
 }
 

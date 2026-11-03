@@ -20,12 +20,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use futures_util::StreamExt;
-use ollama::{Kind, StreamTranslator};
+use ollama::{Kind, StreamTranslator, Target};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Version reported on `/api/version`: the Ollama API level implemented.
@@ -76,6 +76,11 @@ pub trait Backend: Send + Sync {
     async fn models(&self) -> Vec<ModelInfo>;
     /// Loads `id` (one of [`Backend::models`]) with BURO's settings.
     async fn load(&self, id: &str) -> Result<Upstream, BackendError>;
+    /// Frees `id` (chat or embedding) if it is loaded and no answer is in
+    /// progress (`keep_alive: 0`, `ollama stop`). Never loads anything.
+    async fn unload(&self, _id: &str) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// One request served (for the audit log; never the content).
     fn record(&self, _route: &str, _model: &str, _ok: bool) {}
 }
@@ -139,19 +144,48 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/api/embeddings", post(ollama_embeddings_legacy))
         .route("/v1/embeddings", post(openai_embeddings))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(axum::middleware::from_fn(cors))
         .with_state(ctx)
 }
 
 // ------------------------------------------------------------ guard
 
-fn is_local_host(host: &str) -> bool {
+/// The name part of a `Host` (or origin authority), without the port.
+fn host_name(host: &str) -> String {
     let h = host.trim().to_ascii_lowercase();
-    let name = if let Some(rest) = h.strip_prefix('[') {
+    if let Some(rest) = h.strip_prefix('[') {
         rest.split(']').next().unwrap_or("").to_string()
+    } else if h.matches(':').count() > 1 {
+        // A bare IPv6 address, no port.
+        h
     } else {
         h.rsplit_once(':').map_or(h.clone(), |(n, _)| n.to_string())
-    };
-    matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1")
+    }
+}
+
+fn is_local_host(host: &str) -> bool {
+    matches!(host_name(host).as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// `Host` values a request may carry. Wider than [`is_local_host`]:
+/// containers reach the PC as `host.docker.internal` (Open WebUI in
+/// Docker). `.internal` and `.localhost` names cannot be registered on the
+/// internet, so DNS rebinding cannot use them. Origins stay strict.
+fn host_allowed(host: &str) -> bool {
+    if is_local_host(host) {
+        return true;
+    }
+    let name = host_name(host);
+    if name.ends_with(".localhost") || name.ends_with(".internal") {
+        return true;
+    }
+    match name.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 /// Origins that are not web sites: local pages and desktop/editor apps.
@@ -170,10 +204,12 @@ fn origin_allowed(origin: &str) -> bool {
     matches!(scheme, "http" | "https") && is_local_host(rest.split('/').next().unwrap_or(""))
 }
 
-fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> {
+/// Host and Origin only: what a CORS preflight, which never carries the
+/// key, must pass.
+fn check_place(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
     let text = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok());
     if let Some(host) = text(header::HOST) {
-        if !is_local_host(host) {
+        if !host_allowed(host) {
             return Err((StatusCode::FORBIDDEN, "endereço não local recusado".into()));
         }
     }
@@ -185,6 +221,12 @@ fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> 
             ));
         }
     }
+    Ok(())
+}
+
+fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> {
+    check_place(headers)?;
+    let text = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok());
     if let Some(key) = &cfg.api_key {
         let sent = text(header::AUTHORIZATION)
             .and_then(|a| a.strip_prefix("Bearer "))
@@ -197,6 +239,57 @@ fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> 
         }
     }
     Ok(())
+}
+
+/// Headers a preflight may ask for when it does not list its own: the
+/// OpenAI JS SDK sends `X-Stainless-*` from the browser.
+const CORS_HEADERS: &str = "authorization, content-type, accept, user-agent, x-requested-with, \
+x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, \
+x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, \
+x-stainless-timeout, x-stainless-async";
+
+/// CORS for the origins [`origin_allowed`] lets in (Obsidian, Tauri and
+/// VS Code webviews, local pages): without it their browsers drop every
+/// answer, and the `OPTIONS` preflight would get 405 from the routes.
+/// Refused origins never get CORS headers.
+async fn cors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .filter(|o| o.to_str().is_ok_and(origin_allowed))
+        .cloned();
+    let mut resp = if req.method() == axum::http::Method::OPTIONS {
+        match check_place(req.headers()) {
+            Err((s, m)) => return (s, m).into_response(),
+            Ok(()) => {
+                let asked = req
+                    .headers()
+                    .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+                    .cloned()
+                    .unwrap_or(HeaderValue::from_static(CORS_HEADERS));
+                let mut r = StatusCode::NO_CONTENT.into_response();
+                let h = r.headers_mut();
+                h.insert(
+                    header::ACCESS_CONTROL_ALLOW_METHODS,
+                    HeaderValue::from_static("GET, HEAD, POST, DELETE, OPTIONS"),
+                );
+                h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, asked);
+                h.insert(
+                    header::ACCESS_CONTROL_MAX_AGE,
+                    HeaderValue::from_static("600"),
+                );
+                r
+            }
+        }
+    } else {
+        next.run(req).await
+    };
+    if let Some(o) = origin {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        h.append(header::VARY, HeaderValue::from_static("origin"));
+    }
+    resp
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -226,6 +319,23 @@ fn error(style: Style, status: StatusCode, message: &str) -> Response {
 fn parse(body: &Bytes) -> Result<Value, (StatusCode, String)> {
     serde_json::from_slice(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("JSON inválido: {e}")))
+}
+
+/// The installed id `requested` names, of any kind, without loading it.
+async fn resolve_any(ctx: &Ctx, requested: &str) -> Result<String, (StatusCode, String)> {
+    let ids: Vec<String> = ctx
+        .backend
+        .models()
+        .await
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    names::resolve(requested, &ids).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("o modelo \"{requested}\" não está instalado no BURO"),
+        )
+    })
 }
 
 /// Resolves and loads the requested model, of the kind the route needs.
@@ -495,6 +605,7 @@ fn ndjson_line(v: &Value) -> Bytes {
 }
 
 async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: Kind) -> Response {
+    let started = Instant::now();
     if let Err((s, m)) = check(&headers, &ctx.cfg) {
         return error(Style::Ollama, s, &m);
     }
@@ -514,36 +625,69 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
         Kind::Chat => "/api/chat",
         Kind::Generate => "/api/generate",
     };
+    if t.load_only && t.unload {
+        // Checked before `open`, which would load the model it was asked
+        // to free (and could push out the one BURO's chat is using).
+        let id = match resolve_any(&ctx, &t.model).await {
+            Ok(id) => id,
+            Err((s, m)) => return error(Style::Ollama, s, &m),
+        };
+        let freed = ctx.backend.unload(&id).await;
+        ctx.backend.record(route, &id, freed.is_ok());
+        if let Err(e) = freed {
+            return error(
+                Style::Ollama,
+                StatusCode::SERVICE_UNAVAILABLE,
+                &e.to_string(),
+            );
+        }
+        let mut s = StreamTranslator::new(kind, &t.model).timed(started, Duration::ZERO);
+        let mut last = s.finish().pop().unwrap_or_default();
+        last["done_reason"] = json!("unload");
+        return axum::Json(last).into_response();
+    }
     let (id, up) = match open(&ctx, &t.model, false).await {
         Ok(x) => x,
         Err((s, m)) => return error(Style::Ollama, s, &m),
     };
+    let loaded_in = started.elapsed();
+    let model = t.model.clone();
+    let translator = move || StreamTranslator::new(kind, model).timed(started, loaded_in);
     if t.load_only {
-        let mut s = StreamTranslator::new(kind, &t.model);
-        let mut last = s.finish().pop().unwrap_or_default();
+        let mut last = translator().finish().pop().unwrap_or_default();
         last["done_reason"] = json!("load");
         return axum::Json(last).into_response();
     }
-    let resp = match send(&ctx, &up, "/v1/chat/completions", t.body).await {
+    let resp = match send(&ctx, &up, t.target.path(), t.body).await {
         Ok(r) => r,
         Err((s, m)) => {
             ctx.backend.record(route, &id, false);
+            // llama-server refuses /infill for models without FIM tokens.
+            let m = if t.target == Target::Infill
+                && (s.is_client_error() || s == StatusCode::NOT_IMPLEMENTED)
+            {
+                format!(
+                    "o modelo \"{}\" não suporta inserção (suffix): {m}",
+                    t.model
+                )
+            } else {
+                m
+            };
             return error(Style::Ollama, s, &m);
         }
     };
     ctx.backend.record(route, &id, true);
     if !t.stream {
         return match resp.json::<Value>().await {
-            Ok(v) => axum::Json(ollama::whole_response(kind, &t.model, &v)).into_response(),
+            Ok(v) => axum::Json(ollama::whole_with(translator(), &v)).into_response(),
             Err(e) => error(Style::Ollama, StatusCode::BAD_GATEWAY, &e.to_string()),
         };
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    let model = t.model.clone();
     let hold = up.hold.clone();
     tokio::spawn(async move {
         let _in_use = hold;
-        let mut tr = StreamTranslator::new(kind, model);
+        let mut tr = translator();
         let mut bytes = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
         // Stops when the client goes away (send fails): dropping the
@@ -744,6 +888,35 @@ mod tests {
             "http://localhost.evil.com",
             "chrome-extension://x",
         ] {
+            assert!(!origin_allowed(o), "{o}");
+        }
+    }
+
+    #[test]
+    fn containers_and_loopback_names_pass_the_host_check_only() {
+        for h in [
+            "host.docker.internal:11434",
+            "gateway.docker.internal",
+            "buro.localhost:11434",
+            "127.0.0.2:11434",
+            "[::ffff:127.0.0.1]:11434",
+            "::1",
+            "localhost:11434",
+        ] {
+            assert!(host_allowed(h), "{h}");
+        }
+        for h in [
+            "evil.com",
+            "127.0.0.1.evil.com:11434",
+            "internal.evil.com",
+            "localhost.evil.com",
+            "192.168.0.5:11434",
+            "[::2]:1",
+        ] {
+            assert!(!host_allowed(h), "{h}");
+        }
+        // A web page cannot pass as one of those names.
+        for o in ["http://host.docker.internal", "http://x.localhost:3000"] {
             assert!(!origin_allowed(o), "{o}");
         }
     }

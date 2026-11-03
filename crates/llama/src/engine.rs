@@ -192,6 +192,16 @@ impl Server {
     }
 }
 
+struct EmbedServer {
+    child: tokio::process::Child,
+    model: String,
+    api: LlamaCppAdapter,
+}
+
+/// Most tokens per embedding input (the model's own limit when smaller):
+/// a whole input must fit in one batch.
+const EMBED_CONTEXT: u32 = 8192;
+
 /// Who is using the server. llama-server cannot tell: its `/slots` answers
 /// only after the running generation ends.
 struct Usage {
@@ -305,6 +315,9 @@ pub struct LlamaEngine {
     gh_base: String,
     prism_base: String,
     server: tokio::sync::Mutex<Option<Server>>,
+    /// A second, small server for embeddings (`--embeddings`), so search in
+    /// documents does not take the chat model off the GPU.
+    embed_server: tokio::sync::Mutex<Option<EmbedServer>>,
     /// The server being started, while `server` is locked for the load
     /// (minutes for a big model): status and memory checks must still see it.
     loading: std::sync::Mutex<Option<Snapshot>>,
@@ -340,6 +353,7 @@ impl LlamaEngine {
             gh_base: GITHUB_DOWNLOAD.into(),
             prism_base: PRISM_DOWNLOAD.into(),
             server: tokio::sync::Mutex::new(None),
+            embed_server: tokio::sync::Mutex::new(None),
             loading: std::sync::Mutex::new(None),
             abort_load: std::sync::atomic::AtomicBool::new(false),
             slot_owner: std::sync::Mutex::new(None),
@@ -1267,9 +1281,14 @@ impl LlamaEngine {
         if self.usage.busy() || self.idle_for() < idle {
             return None;
         }
+        let embed = self.stop_embedding_server().await;
         let (api, model) = {
-            let g = self.server.try_lock().ok()?;
-            let s = g.as_ref()?;
+            let Ok(g) = self.server.try_lock() else {
+                return embed;
+            };
+            let Some(s) = g.as_ref() else {
+                return embed;
+            };
             (s.api.clone(), s.model.clone())
         };
         let owner = self.slot_owner.lock().ok().and_then(|o| o.clone());
@@ -1301,6 +1320,124 @@ impl LlamaEngine {
         }
         tracing::info!(%model, idle_secs = idle.as_secs(), "freed the GPU after the model sat idle");
         Some(model)
+    }
+
+    /// A server answering `/v1/embeddings` for `reference` (an embedding
+    /// model), started when needed next to the chat server.
+    pub async fn ensure_embedding_server(&self, reference: &str) -> RuntimeResult<LlamaCppAdapter> {
+        self.touch();
+        let mut guard = self.embed_server.lock().await;
+        if let Some(s) = guard.as_mut() {
+            if s.model == reference && matches!(s.child.try_wait(), Ok(None)) {
+                return Ok(s.api.clone());
+            }
+        }
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill().await;
+        }
+        let flavor = self
+            .flavor_for(reference)
+            .ok_or_else(|| RuntimeError::StartFailed(UNSUPPORTED_FORMAT.to_string()))?;
+        let bin = self.binary_for(flavor).ok_or(RuntimeError::NotInstalled)?;
+        let (dir, man) = self
+            .manifest(reference)
+            .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
+        let port = free_port()?;
+        let key = uuid::Uuid::new_v4().simple().to_string();
+        let hint = self.gpu_hint.lock().ok().and_then(|g| g.clone());
+        let device = pick_device(&self.list_devices(&bin).await, hint.as_deref());
+        let context = self
+            .gguf_info(reference)
+            .ok()
+            .and_then(|i| i.context_length)
+            .map_or(EMBED_CONTEXT, |c| c.clamp(256, EMBED_CONTEXT));
+        let mut args = Self::embedding_args(reference, &dir.join(&man.file), port, &key, context);
+        if let Some(d) = device {
+            args.push("--device".into());
+            args.push(d);
+        }
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        hidden(&mut cmd, &bin);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| RuntimeError::StartFailed(e.to_string()))?;
+        #[cfg(windows)]
+        if let (Some(job), Some(handle)) = (&self.job, child.raw_handle()) {
+            if let Err(e) = job.assign_process(handle as isize) {
+                tracing::warn!(error = %e, "embedding server not tied to BURO's lifetime");
+            }
+        }
+        tracing::info!(model = %reference, port, "starting embedding server");
+        let api = LlamaCppAdapter::new(format!("http://127.0.0.1:{port}")).with_api_key(key);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return Err(RuntimeError::StartFailed(
+                    "o modelo de embeddings não iniciou".into(),
+                ));
+            }
+            if api.is_ready().await {
+                break;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill().await;
+                return Err(RuntimeError::StartFailed(
+                    "o modelo de embeddings demorou demais para carregar".into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        *guard = Some(EmbedServer {
+            child,
+            model: reference.to_string(),
+            api: api.clone(),
+        });
+        Ok(api)
+    }
+
+    /// Arguments of the embedding server (exposed for tests).
+    pub fn embedding_args(
+        reference: &str,
+        model: &Path,
+        port: u16,
+        api_key: &str,
+        context: u32,
+    ) -> Vec<String> {
+        [
+            "-m",
+            &model.display().to_string(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--api-key",
+            api_key,
+            "-a",
+            reference,
+            "--embeddings",
+            "-c",
+            &context.to_string(),
+            // A whole input goes in one batch.
+            "-b",
+            &context.to_string(),
+            "-ub",
+            &context.to_string(),
+            "-np",
+            "1",
+            "--no-webui",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    async fn stop_embedding_server(&self) -> Option<String> {
+        let mut s = self.embed_server.lock().await.take()?;
+        let _ = s.child.kill().await;
+        Some(s.model)
     }
 
     pub async fn stop_server(&self) {

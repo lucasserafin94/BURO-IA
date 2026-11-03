@@ -45,6 +45,8 @@ pub struct ModelInfo {
     pub context_length: u32,
     pub vision: bool,
     pub tools: bool,
+    /// An embedding model (`/v1/embeddings`, `/api/embed`), not a chat one.
+    pub embedding: bool,
     /// RFC 3339 time the model was installed, when known.
     pub modified_at: Option<String>,
 }
@@ -133,9 +135,9 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/api/delete", axum::routing::delete(not_here))
         .route("/api/create", post(not_here))
         .route("/api/copy", post(not_here))
-        .route("/api/embed", post(no_embeddings))
-        .route("/api/embeddings", post(no_embeddings))
-        .route("/v1/embeddings", post(no_embeddings))
+        .route("/api/embed", post(ollama_embed))
+        .route("/api/embeddings", post(ollama_embeddings_legacy))
+        .route("/v1/embeddings", post(openai_embeddings))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(ctx)
 }
@@ -226,15 +228,33 @@ fn parse(body: &Bytes) -> Result<Value, (StatusCode, String)> {
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("JSON inválido: {e}")))
 }
 
-/// Resolves and loads the requested model.
-async fn open(ctx: &Ctx, requested: &str) -> Result<(String, Upstream), (StatusCode, String)> {
-    let ids: Vec<String> = ctx
-        .backend
-        .models()
-        .await
-        .into_iter()
-        .map(|m| m.id)
+/// Resolves and loads the requested model, of the kind the route needs.
+async fn open(
+    ctx: &Ctx,
+    requested: &str,
+    embedding: bool,
+) -> Result<(String, Upstream), (StatusCode, String)> {
+    let models = ctx.backend.models().await;
+    let ids: Vec<String> = models
+        .iter()
+        .filter(|m| m.embedding == embedding)
+        .map(|m| m.id.clone())
         .collect();
+    let others: Vec<String> = models
+        .iter()
+        .filter(|m| m.embedding != embedding)
+        .map(|m| m.id.clone())
+        .collect();
+    if names::resolve(requested, &ids).is_none() && names::resolve(requested, &others).is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            if embedding {
+                format!("\"{requested}\" é um modelo de conversa; para embeddings use um modelo de embeddings (ex.: nomic-embed-text)")
+            } else {
+                format!("\"{requested}\" é um modelo de embeddings e não conversa; use-o em /v1/embeddings ou /api/embed")
+            },
+        ));
+    }
     let id = names::resolve(requested, &ids).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -370,7 +390,11 @@ async fn show(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
             &format!("o modelo \"{requested}\" não está instalado no BURO"),
         );
     };
-    let mut caps = vec!["completion"];
+    let mut caps = vec![if m.embedding {
+        "embedding"
+    } else {
+        "completion"
+    }];
     if m.tools {
         caps.push("tools");
     }
@@ -429,7 +453,7 @@ async fn openai_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, path: 
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let (id, up) = match open(&ctx, &requested).await {
+    let (id, up) = match open(&ctx, &requested, false).await {
         Ok(x) => x,
         Err((s, m)) => return error(Style::OpenAi, s, &m),
     };
@@ -490,7 +514,7 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
         Kind::Chat => "/api/chat",
         Kind::Generate => "/api/generate",
     };
-    let (id, up) = match open(&ctx, &t.model).await {
+    let (id, up) = match open(&ctx, &t.model, false).await {
         Ok(x) => x,
         Err((s, m)) => return error(Style::Ollama, s, &m),
     };
@@ -582,15 +606,104 @@ async fn not_here(State(ctx): Shared, headers: HeaderMap) -> Response {
     )
 }
 
-async fn no_embeddings(State(ctx): Shared, headers: HeaderMap) -> Response {
+/// Embeddings of `inputs` from llama-server's OpenAI-style endpoint.
+async fn embed(
+    ctx: &Ctx,
+    requested: &str,
+    inputs: Value,
+    route: &str,
+) -> Result<(Value, String), (StatusCode, String)> {
+    let (id, up) = open(ctx, requested, true).await?;
+    let resp = send(ctx, &up, "/v1/embeddings", json!({ "input": inputs })).await;
+    ctx.backend.record(route, &id, resp.is_ok());
+    let v: Value = resp?
+        .json()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok((v, id))
+}
+
+async fn openai_embeddings(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
     if let Err((s, m)) = check(&headers, &ctx.cfg) {
         return error(Style::OpenAi, s, &m);
     }
-    error(
-        Style::OpenAi,
-        StatusCode::NOT_IMPLEMENTED,
-        "embeddings ainda não implementados na API do BURO",
-    )
+    let req = match parse(&body) {
+        Ok(v) => v,
+        Err((s, m)) => return error(Style::OpenAi, s, &m),
+    };
+    let model = req.get("model").and_then(Value::as_str).unwrap_or("");
+    let input = req.get("input").cloned().unwrap_or(Value::Null);
+    match embed(&ctx, model, input, "/v1/embeddings").await {
+        Ok((mut v, id)) => {
+            v["model"] = json!(id);
+            axum::Json(v).into_response()
+        }
+        Err((s, m)) => error(Style::OpenAi, s, &m),
+    }
+}
+
+fn vectors(v: &Value) -> Vec<Value> {
+    let mut data = v
+        .get("data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    data.sort_by_key(|d| d.get("index").and_then(Value::as_u64).unwrap_or(0));
+    data.into_iter()
+        .map(|d| d.get("embedding").cloned().unwrap_or_default())
+        .collect()
+}
+
+/// Ollama's `/api/embed`: `input` is a text or a list of texts.
+async fn ollama_embed(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err((s, m)) = check(&headers, &ctx.cfg) {
+        return error(Style::Ollama, s, &m);
+    }
+    let req = match parse(&body) {
+        Ok(v) => v,
+        Err((s, m)) => return error(Style::Ollama, s, &m),
+    };
+    let model = req
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let input = req.get("input").cloned().unwrap_or(Value::Null);
+    let started = std::time::Instant::now();
+    match embed(&ctx, &model, input, "/api/embed").await {
+        Ok((v, _)) => axum::Json(json!({
+            "model": model,
+            "embeddings": vectors(&v),
+            "total_duration": started.elapsed().as_nanos() as u64,
+            "prompt_eval_count": v.pointer("/usage/prompt_tokens").cloned().unwrap_or(json!(0)),
+        }))
+        .into_response(),
+        Err((s, m)) => error(Style::Ollama, s, &m),
+    }
+}
+
+/// The older `/api/embeddings`: one `prompt`, one `embedding`.
+async fn ollama_embeddings_legacy(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err((s, m)) = check(&headers, &ctx.cfg) {
+        return error(Style::Ollama, s, &m);
+    }
+    let req = match parse(&body) {
+        Ok(v) => v,
+        Err((s, m)) => return error(Style::Ollama, s, &m),
+    };
+    let model = req
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let prompt = req.get("prompt").cloned().unwrap_or(json!(""));
+    match embed(&ctx, &model, prompt, "/api/embeddings").await {
+        Ok((v, _)) => axum::Json(json!({
+            "embedding": vectors(&v).into_iter().next().unwrap_or_default(),
+        }))
+        .into_response(),
+        Err((s, m)) => error(Style::Ollama, s, &m),
+    }
 }
 
 #[cfg(test)]

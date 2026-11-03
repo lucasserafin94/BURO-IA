@@ -17,17 +17,32 @@ struct Fake {
 #[async_trait]
 impl Backend for Fake {
     async fn models(&self) -> Vec<ModelInfo> {
-        vec![ModelInfo {
-            id: "gemma3-12b/q4_k_m".into(),
-            size: 7_300_000_000,
-            family: "gemma3".into(),
-            quantization: "Q4_K_M".into(),
-            parameter_size: "12B".into(),
-            context_length: 131_072,
-            vision: true,
-            tools: false,
-            modified_at: None,
-        }]
+        vec![
+            ModelInfo {
+                id: "gemma3-12b/q4_k_m".into(),
+                size: 7_300_000_000,
+                family: "gemma3".into(),
+                quantization: "Q4_K_M".into(),
+                parameter_size: "12B".into(),
+                context_length: 131_072,
+                vision: true,
+                tools: false,
+                embedding: false,
+                modified_at: None,
+            },
+            ModelInfo {
+                id: "nomic-embed-text/f16".into(),
+                size: 274_290_560,
+                family: "nomic-embed".into(),
+                quantization: "F16".into(),
+                parameter_size: "137M".into(),
+                context_length: 8192,
+                vision: false,
+                tools: false,
+                embedding: true,
+                modified_at: None,
+            },
+        ]
     }
     async fn load(&self, id: &str) -> Result<Upstream, BackendError> {
         self.loaded.lock().unwrap().push(id.to_string());
@@ -238,4 +253,90 @@ async fn web_pages_unknown_models_and_missing_keys_are_refused() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn embeddings_in_both_formats_and_wrong_kinds_explained() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .and(body_partial_json(
+            json!({ "model": "llamacpp:nomic-embed-text/f16" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [
+                { "object": "embedding", "index": 1, "embedding": [0.3, 0.4] },
+                { "object": "embedding", "index": 0, "embedding": [0.1, 0.2] }
+            ],
+            "usage": { "prompt_tokens": 6, "total_tokens": 6 }
+        })))
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        let http = http.clone();
+        let url = format!("{base}{path}");
+        async move { http.post(url).json(&body).send().await.unwrap() }
+    };
+
+    let o: Value = post(
+        "/v1/embeddings",
+        json!({ "model": "nomic-embed-text", "input": ["a", "b"] }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(o["data"].as_array().unwrap().len(), 2);
+    assert_eq!(o["model"], "nomic-embed-text/f16");
+
+    let e: Value = post(
+        "/api/embed",
+        json!({ "model": "nomic-embed-text:latest", "input": ["a", "b"] }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    // In input order, whatever order the engine answered in.
+    assert_eq!(e["embeddings"], json!([[0.1, 0.2], [0.3, 0.4]]));
+    assert_eq!(e["prompt_eval_count"], 6);
+
+    let l: Value = post(
+        "/api/embeddings",
+        json!({ "model": "nomic-embed-text", "prompt": "a" }),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(l["embedding"], json!([0.1, 0.2]));
+
+    // A chat model asked for embeddings, and the other way around.
+    let r = post("/api/embed", json!({ "model": "gemma3-12b", "input": "a" })).await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("modelo de conversa"));
+    let r = post(
+        "/api/chat",
+        json!({ "model": "nomic-embed-text", "messages": [] }),
+    )
+    .await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("embeddings"));
+
+    let show: Value = post("/api/show", json!({ "model": "nomic-embed-text" }))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(show["capabilities"], json!(["embedding"]));
+    assert_eq!(
+        fake.loaded.lock().unwrap().as_slice(),
+        [
+            "nomic-embed-text/f16",
+            "nomic-embed-text/f16",
+            "nomic-embed-text/f16"
+        ]
+    );
 }

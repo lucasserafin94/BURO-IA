@@ -52,8 +52,10 @@ export function ApiServerSettings() {
     if (s) setPort(String(s.port));
   }, [s?.port]); // eslint-disable-line react-hooks/exhaustive-deps
   const err = save.error ?? rotate.error ?? status.error;
-  const ids = (models.data ?? [])
-    .filter((m) => m.runtime === 'llamaCpp' && m.capabilities.includes('CHAT'))
+  const local = (models.data ?? []).filter((m) => m.runtime === 'llamaCpp');
+  const ids = local.filter((m) => m.capabilities.includes('CHAT')).map((m) => m.name.replace(/^llamacpp:/, ''));
+  const embeds = local
+    .filter((m) => m.capabilities.includes('EMBEDDINGS'))
     .map((m) => m.name.replace(/^llamacpp:/, ''));
   const base = s?.url ?? `http://127.0.0.1:${s?.port ?? 11434}`;
   const sample = ids[0] ?? 'gemma3-12b/q4_k_m';
@@ -174,8 +176,27 @@ export function ApiServerSettings() {
           ))}
         </ul>
       )}
+      <h3 className="sub">Embeddings (busca em documentos e no código)</h3>
+      {embeds.length === 0 ? (
+        <div className="muted small">
+          Nenhum modelo de embeddings instalado. Instale em Configurações → Modelos → Embeddings (API); para português,
+          o Nomic Embed Text v2 (multilíngue).
+        </div>
+      ) : (
+        <ul className="api-models">
+          {embeds.map((id) => (
+            <li key={id}>
+              <code>{id}</code>
+            </li>
+          ))}
+        </ul>
+      )}
       <p className="field-help">
-        Ainda não implementado pela API: instalar ou apagar modelos (use Descobrir → Modelos) e embeddings.
+        Rodam num motor separado e pequeno: o modelo de conversa continua carregado. OpenAI: <code>/v1/embeddings</code>
+        ; Ollama: <code>/api/embed</code>.
+      </p>
+      <p className="field-help">
+        Ainda não implementado pela API: instalar ou apagar modelos (use Configurações → Modelos).
       </p>
       {err && <div className="error-text">{errorMessage(err)}</div>}
     </div>

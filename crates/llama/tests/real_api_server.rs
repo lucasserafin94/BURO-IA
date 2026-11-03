@@ -36,6 +36,7 @@ impl Backend for EngineBackend {
                     context_length: 4096,
                     vision: false,
                     tools: true,
+                    embedding: id.contains("embed"),
                     modified_at: None,
                     size: m.size,
                     id,
@@ -45,11 +46,12 @@ impl Backend for EngineBackend {
     }
     async fn load(&self, id: &str) -> Result<Upstream, BackendError> {
         let reference = format!("llamacpp:{id}");
-        let api = self
-            .0
-            .ensure_server(&reference, None, Some(self.1))
-            .await
-            .map_err(|e| BackendError::Unavailable(e.to_string()))?;
+        let api = if id.contains("embed") {
+            self.0.ensure_embedding_server(&reference).await
+        } else {
+            self.0.ensure_server(&reference, None, Some(self.1)).await
+        }
+        .map_err(|e| BackendError::Unavailable(e.to_string()))?;
         Ok(Upstream {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),
@@ -425,4 +427,73 @@ async fn real_idle_unload_waits_for_answers() {
         .unwrap();
     assert!(engine.server_pid().await.is_some());
     let _ = engine.unload_model(&model).await;
+}
+
+fn cosine(a: &Value, b: &Value) -> f64 {
+    let (a, b) = (a.as_array().unwrap(), b.as_array().unwrap());
+    let dot: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| x.as_f64().unwrap() * y.as_f64().unwrap())
+        .sum();
+    let n = |v: &Vec<Value>| {
+        v.iter()
+            .map(|x| x.as_f64().unwrap().powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    dot / (n(a) * n(b))
+}
+
+/// Embeddings from their own server, while the chat model stays loaded.
+#[tokio::test]
+#[ignore = "downloads the embedding model (274 MB) when missing"]
+async fn real_embeddings_next_to_chat() {
+    if std::env::var("BURO_LLAMA_IT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let chat = "llamacpp:llama3.2-1b/q8_0";
+    let emb = std::env::var("BURO_LLAMA_IT_EMBED")
+        .unwrap_or_else(|_| "llamacpp:nomic-embed-text-v2-moe/q8_0".into());
+    let emb = emb.as_str();
+    let engine = engine_with(chat).await;
+    let engine2 = engine_with(emb).await;
+    drop(engine2);
+    engine.ensure_server(chat, None, Some(4096)).await.unwrap();
+    let chat_pid = engine.server_pid().await;
+    let listener = buro_api_server::bind(0).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(buro_api_server::serve(
+        listener,
+        Arc::new(EngineBackend(engine.clone(), 4096)),
+        Config::default(),
+        CancellationToken::new(),
+    ));
+    let started = Instant::now();
+    let v: Value = reqwest::Client::new()
+        .post(format!("{base}/api/embed"))
+        .json(&json!({ "model": emb.trim_start_matches("llamacpp:"), "input": ["search_query: gato", "search_query: cachorro", "search_query: carro"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let e = v["embeddings"].as_array().unwrap_or_else(|| panic!("{v}"));
+    let (gc, gk) = (cosine(&e[0], &e[1]), cosine(&e[0], &e[2]));
+    println!(
+        "/api/embed: {} vetores de {} números em {:.1}s; gato~cachorro {gc:.3}, gato~carro {gk:.3}",
+        e.len(),
+        e[0].as_array().unwrap().len(),
+        started.elapsed().as_secs_f32()
+    );
+    assert_eq!(e.len(), 3);
+    assert_eq!(e[0].as_array().unwrap().len(), 768);
+    assert!(gc > gk, "gato should be closer to cachorro");
+    assert_eq!(
+        engine.server_pid().await,
+        chat_pid,
+        "the chat model was not replaced"
+    );
+    let _ = engine.unload_if_idle(std::time::Duration::ZERO).await;
 }

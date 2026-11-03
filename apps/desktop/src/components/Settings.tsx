@@ -44,6 +44,7 @@ const CATEGORIES: { cap: Capability; label: string }[] = [
   { cap: 'SPEECH_TO_TEXT', label: 'Transcrição' },
   { cap: 'TEXT_TO_SPEECH', label: 'Voz' },
   { cap: 'VIDEO_GENERATION', label: 'Vídeo' },
+  { cap: 'EMBEDDINGS', label: 'Embeddings (API)' },
 ];
 
 function useSettingsMutation() {

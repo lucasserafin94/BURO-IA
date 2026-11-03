@@ -101,7 +101,8 @@ impl Backend for BuroBackend {
             .filter(|m| m.runtime == RuntimeKind::LlamaCpp)
             .filter_map(|m| {
                 let caps = state.capabilities_of(&m.model.name);
-                if !caps.contains(&Capability::Chat) {
+                let embedding = caps.contains(&Capability::Embeddings);
+                if !embedding && !caps.contains(&Capability::Chat) {
                     return None;
                 }
                 let id = m.model.name.strip_prefix(PREFIX)?.to_string();
@@ -118,6 +119,7 @@ impl Backend for BuroBackend {
                         .unwrap_or(settings.context_window),
                     vision: caps.contains(&Capability::Vision),
                     tools: caps.contains(&Capability::Tools),
+                    embedding,
                     size: m.model.size,
                     modified_at: installed_at(&state, &id),
                     id,
@@ -145,14 +147,20 @@ impl Backend for BuroBackend {
             &settings,
             state.model_max_context(&reference),
         );
+        let embedding = state
+            .capabilities_of(&reference)
+            .contains(&Capability::Embeddings);
         let gpu = crate::memory::gpu_layers_for(&state, &reference).await;
-        let api = state
-            .llamacpp
-            .ensure_server(&reference, gpu, Some(context))
-            .await
-            .map_err(|e| {
-                BackendError::Unavailable(format!("não foi possível carregar {id}: {e}"))
-            })?;
+        let api = if embedding {
+            // Its own small server: the chat model stays loaded.
+            state.llamacpp.ensure_embedding_server(&reference).await
+        } else {
+            state
+                .llamacpp
+                .ensure_server(&reference, gpu, Some(context))
+                .await
+        }
+        .map_err(|e| BackendError::Unavailable(format!("não foi possível carregar {id}: {e}")))?;
         Ok(Upstream {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),

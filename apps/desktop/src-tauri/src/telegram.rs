@@ -10,6 +10,8 @@ use buro_agent::{AgentEvent, ApprovalAnswer};
 use buro_conversations::{MessageStatus, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
@@ -47,6 +49,22 @@ pub struct TelegramRuntime {
     worker: std::sync::Mutex<Option<CancellationToken>>,
     pairing: std::sync::Mutex<Option<(String, Instant)>>,
     last_error: std::sync::Mutex<Option<String>>,
+    /// One turn at a time per chat: messages sent in a burst used to run
+    /// together and cancel each other ("A resposta foi interrompida.").
+    turns: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl TelegramRuntime {
+    fn turn_lock(&self, chat_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns.entry(chat_id).or_default().clone()
+    }
+}
+
+/// Telegram keeps undelivered updates for 24 h: what was sent while the PC
+/// was off arrives all at once on start.
+fn is_stale(date: i64, now: i64) -> bool {
+    date > 0 && now.saturating_sub(date) > crate::whatsapp::MAX_AGE.as_secs() as i64
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,6 +103,9 @@ pub struct TgMessage {
     pub from: Option<User>,
     pub text: Option<String>,
     pub caption: Option<String>,
+    /// Unix time; 0 for an inaccessible message in a callback.
+    #[serde(default)]
+    pub date: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -426,12 +447,14 @@ async fn poll_loop(app: AppHandle, bot: Bot, cancel: CancellationToken) {
             Ok(list) => {
                 set_error(&state, None);
                 backoff = Duration::from_secs(2);
+                // Chats already told, in this batch, that old messages were skipped.
+                let mut told_stale = HashSet::new();
                 for u in list {
                     offset = offset.max(u.update_id + 1);
                     if let Some(q) = u.callback_query {
                         handle_callback(&app, &bot, q).await;
                     } else if let Some(m) = u.message {
-                        handle_message(&app, &bot, m).await;
+                        handle_message(&app, &bot, m, &mut told_stale).await;
                     }
                 }
             }
@@ -454,7 +477,7 @@ async fn poll_loop(app: AppHandle, bot: Bot, cancel: CancellationToken) {
     tracing::info!("telegram connector stopped");
 }
 
-async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage) {
+async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage, told_stale: &mut HashSet<i64>) {
     let state = app.state::<AppState>();
     let Ok(cfg) = config(&state) else { return };
     let chat_id = m.chat.id;
@@ -526,6 +549,20 @@ async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage) {
         return;
     };
 
+    if is_stale(m.date, chrono::Utc::now().timestamp()) {
+        if told_stale.insert(chat_id) {
+            let _ = bot
+                .send_text(
+                    chat_id,
+                    "Recebi mensagens enviadas com o computador desligado e não vou executá-las. \
+                     Mande de novo o que ainda precisa.",
+                    None,
+                )
+                .await;
+        }
+        return;
+    }
+
     let text = text.trim().to_string();
     if text.is_empty() {
         let _ = bot
@@ -559,10 +596,41 @@ async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage) {
     let app = app.clone();
     let bot = bot.clone();
     // Each message runs on its own task so the poller keeps reading
-    // (approval buttons must be handled while the agent waits).
+    // (approval buttons must be handled while the agent waits), but a chat
+    // answers its messages in order.
+    let turn = state.telegram.turn_lock(chat_id);
     tauri::async_runtime::spawn(async move {
+        let _turn = turn.lock().await;
         answer(app, bot, paired, truncate_chars(&text, MAX_INPUT_CHARS)).await;
     });
+}
+
+/// Chat connectors cannot edit a sent message. A compaction line is
+/// re-emitted at every step (and the previous one as "superseded"), so each
+/// re-emission used to arrive as a new message: send "running" once per
+/// line, the final state, and never the replaced one.
+#[derive(Default)]
+pub(crate) struct NoticeFilter {
+    running: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl NoticeFilter {
+    pub(crate) fn should_send(&self, message: &buro_conversations::Message) -> bool {
+        let meta = message.meta.as_ref();
+        let field = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_str);
+        if field("type") != Some("compaction") {
+            return true;
+        }
+        match field("status") {
+            Some("running") => self
+                .running
+                .lock()
+                .map(|mut r| r.insert(message.id.clone()))
+                .unwrap_or(false),
+            Some("superseded") => false,
+            _ => true,
+        }
+    }
 }
 
 /// Outgoing items, sent in order by one task.
@@ -700,13 +768,16 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
 
     let app_for_emit = app.clone();
     let cid = conversation_id.clone();
+    let notices = NoticeFilter::default();
     let send = move |ev: ChatEvent| {
         // Mirror everything to the desktop window.
         crate::image::emit_global(&app_for_emit, &cid, ev.clone());
         let state = app_for_emit.state::<AppState>();
         match ev {
             ChatEvent::Notice { message } => {
-                let _ = tx.send(Outgoing::Text(message.content));
+                if notices.should_send(&message) {
+                    let _ = tx.send(Outgoing::Text(message.content));
+                }
             }
             ChatEvent::Agent {
                 event: AgentEvent::ApprovalRequired(a),
@@ -1009,11 +1080,53 @@ mod tests {
     #[test]
     fn updates_parse() {
         let u: Update = serde_json::from_str(
-            r#"{"update_id":7,"message":{"message_id":1,"chat":{"id":42,"type":"private","first_name":"Lu"},"from":{"first_name":"Lu"},"text":"oi"}}"#,
+            r#"{"update_id":7,"message":{"message_id":1,"chat":{"id":42,"type":"private","first_name":"Lu"},"from":{"first_name":"Lu"},"date":1700000000,"text":"oi"}}"#,
         )
         .unwrap();
         let m = u.message.unwrap();
         assert_eq!(m.chat.id, 42);
+        assert_eq!(m.date, 1_700_000_000);
         assert_eq!(chat_name(&m), "Lu");
+    }
+
+    #[test]
+    fn messages_from_while_the_pc_was_off_are_stale() {
+        let now = 1_700_000_000;
+        assert!(!is_stale(now - 60, now));
+        assert!(is_stale(now - 3 * 3600, now));
+        // No date (inaccessible message): never dropped for age.
+        assert!(!is_stale(0, now));
+    }
+
+    fn notice(id: &str, meta: Option<Value>) -> buro_conversations::Message {
+        buro_conversations::Message {
+            id: id.into(),
+            conversation_id: "c".into(),
+            role: Role::Notice,
+            content: "x".into(),
+            status: MessageStatus::Complete,
+            created_at: chrono::Utc::now(),
+            execution: None,
+            meta,
+        }
+    }
+
+    #[test]
+    fn a_compaction_line_reaches_the_chat_once_running_and_once_done() {
+        let f = NoticeFilter::default();
+        let running = || Some(json!({ "type": "compaction", "status": "running" }));
+        assert!(f.should_send(&notice("n1", running())));
+        assert!(!f.should_send(&notice("n1", running())), "progress step");
+        assert!(f.should_send(&notice(
+            "n1",
+            Some(json!({ "type": "compaction", "status": "active" }))
+        )));
+        assert!(!f.should_send(&notice(
+            "old",
+            Some(json!({ "type": "compaction", "status": "superseded" }))
+        )));
+        assert!(f.should_send(&notice("n2", running())), "a new compaction");
+        assert!(f.should_send(&notice("t", None)));
+        assert!(f.should_send(&notice("t", None)), "other notices always go");
     }
 }

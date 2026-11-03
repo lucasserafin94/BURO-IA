@@ -1021,7 +1021,7 @@ impl Tool for BrowserOpen {
     fn spec(&self) -> ToolSpec {
         spec(
             "browser_open",
-            "Abre um endereço no navegador do BURO (janela visível no computador do usuário) e devolve o texto \
+            "Abre um endereço no navegador do BURO (o usuário acompanha no painel Navegador do app) e devolve o texto \
              da página com os elementos numerados para clicar ou digitar. Use para qualquer site.",
             json!({"type":"object","properties":{"url":{"type":"string","description":"endereço completo, ex.: https://www.youtube.com"}},"required":["url"]}),
         )

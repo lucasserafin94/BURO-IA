@@ -184,7 +184,22 @@ export function BrowserPanel() {
         ) : frame ? (
           <span title={frame.url}>{frame.title || frame.url}</span>
         ) : (
-          <span>Janela própria, separada do seu navegador e dos seus logins.</span>
+          <span>Navegador do BURO, separado do seu navegador e dos seus logins.</span>
+        )}
+        {frame && (
+          <button
+            type="button"
+            className="ghost-btn small"
+            disabled={busy}
+            title={
+              frame.windowed
+                ? 'Volta a mostrar só aqui, sem janela separada'
+                : 'Abre a mesma página numa janela própria (para uma verificação ou um login)'
+            }
+            onClick={() => void run(api.browserWindow(!frame.windowed))}
+          >
+            {frame.windowed ? 'Só no painel' : 'Abrir em janela'}
+          </button>
         )}
         {frame && (
           <button
@@ -192,7 +207,7 @@ export function BrowserPanel() {
             className="ghost-btn small"
             onClick={() => void api.browserClose().then(() => apply(null))}
           >
-            Fechar janela
+            Fechar navegador
           </button>
         )}
       </div>

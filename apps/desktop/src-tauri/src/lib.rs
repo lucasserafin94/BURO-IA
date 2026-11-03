@@ -226,6 +226,7 @@ pub fn run() {
             browser_panel::browser_input,
             browser_panel::browser_nav,
             browser_panel::browser_close,
+            browser_panel::browser_window,
             tasks::list_tasks,
             tasks::create_task,
             tasks::set_task_enabled,

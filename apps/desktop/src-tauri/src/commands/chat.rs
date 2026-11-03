@@ -1365,7 +1365,7 @@ pub async fn orchestrate(
             let (content, meta) = match crate::skills::open_site(state, &text).await {
                 Ok(url) => (
                     format!(
-                        "Abri **{}** no navegador do BURO. Ele aparece numa janela própria e no painel **Navegador**; peça o que quiser fazer nele.",
+                        "Abri **{}** no navegador do BURO, no painel **Navegador** ao lado; peça o que quiser fazer nele.",
                         crate::skills::host(&url)
                     ),
                     Some(serde_json::json!({ "type": "browser", "url": url })),

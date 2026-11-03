@@ -1063,6 +1063,8 @@ export interface BrowserFrame {
   height: number;
   url: string;
   title: string;
+  /** Shown in a window of its own too ("Abrir em janela"). */
+  windowed: boolean;
 }
 
 export interface SkillView {

@@ -15,13 +15,15 @@ pub struct BrowserFrame {
     pub height: u32,
     pub url: String,
     pub title: String,
+    /// Shown in a window of its own too ("Abrir em janela").
+    pub windowed: bool,
 }
 
 fn err(e: buro_browser::BrowserError) -> CommandError {
     CommandError::new("browser", e.to_string())
 }
 
-fn to_frame(f: buro_browser::Frame) -> BrowserFrame {
+fn to_frame(f: buro_browser::Frame, windowed: bool) -> BrowserFrame {
     use base64::Engine;
     BrowserFrame {
         data_url: format!(
@@ -32,6 +34,7 @@ fn to_frame(f: buro_browser::Frame) -> BrowserFrame {
         height: f.height,
         url: f.url,
         title: f.title,
+        windowed,
     }
 }
 
@@ -41,7 +44,7 @@ pub async fn browser_frame(state: State<'_, AppState>) -> CmdResult<Option<Brows
     // Without waiting: a skill may be using the window for a while.
     match state.browser.frame_now().await {
         None => Ok(None),
-        Some(Ok(f)) => Ok(Some(to_frame(f))),
+        Some(Ok(f)) => Ok(Some(to_frame(f, state.browser.windowed()))),
         Some(Err(e)) => Err(err(e)),
     }
 }
@@ -169,6 +172,17 @@ pub async fn browser_nav(
     if let Some(Err(e)) = r {
         return Err(err(e));
     }
+    browser_frame(state).await
+}
+
+/// Moves the BURO browser into a window of its own (a CAPTCHA, a login that
+/// needs a real window) or back into the panel only.
+#[tauri::command]
+pub async fn browser_window(
+    state: State<'_, AppState>,
+    on: bool,
+) -> CmdResult<Option<BrowserFrame>> {
+    state.browser.set_windowed(on).await.map_err(err)?;
     browser_frame(state).await
 }
 

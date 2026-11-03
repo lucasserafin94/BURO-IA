@@ -217,6 +217,8 @@ export const api = {
   browserNav: (action: 'back' | 'forward' | 'reload' | 'up' | 'down') =>
     invoke<BrowserFrame | null>('browser_nav', { action }),
   browserClose: () => invoke<null>('browser_close'),
+  /** Moves the browser into a window of its own (true) or back into the panel. */
+  browserWindow: (on: boolean) => invoke<BrowserFrame | null>('browser_window', { on }),
   listTasks: () => invoke<TaskView[]>('list_tasks'),
   createTask: (text: string) => invoke<TaskView>('create_task', { text }),
   setTaskEnabled: (id: string, enabled: boolean) => invoke<TaskView[]>('set_task_enabled', { id, enabled }),

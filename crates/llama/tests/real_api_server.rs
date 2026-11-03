@@ -16,7 +16,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-struct EngineBackend(Arc<LlamaEngine>);
+/// BURO's engine with a fixed context window.
+struct EngineBackend(Arc<LlamaEngine>, u32);
 
 #[async_trait]
 impl Backend for EngineBackend {
@@ -46,13 +47,14 @@ impl Backend for EngineBackend {
         let reference = format!("llamacpp:{id}");
         let api = self
             .0
-            .ensure_server(&reference, None, Some(4096))
+            .ensure_server(&reference, None, Some(self.1))
             .await
             .map_err(|e| BackendError::Unavailable(e.to_string()))?;
         Ok(Upstream {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),
             model: reference,
+            hold: Some(Arc::new(self.0.hold())),
         })
     }
 }
@@ -96,7 +98,7 @@ async fn real_clients_use_buro_models() {
     let base = format!("http://{addr}");
     tokio::spawn(buro_api_server::serve(
         listener,
-        Arc::new(EngineBackend(engine.clone())),
+        Arc::new(EngineBackend(engine.clone(), 4096)),
         Config::default(),
         CancellationToken::new(),
     ));
@@ -192,5 +194,235 @@ async fn real_clients_use_buro_models() {
         }
         Err(e) => println!("ollama not installed ({e}); skipped the real client"),
     }
+    let _ = engine.unload_model(&model).await;
+}
+
+/// Median of a few runs.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// About `words` words of plain Portuguese text (prompt reading speed).
+fn long_text(words: usize) -> String {
+    let s = "O relatório trimestral mostra que as vendas da filial norte cresceram enquanto os custos de logística subiram por causa do frete. ";
+    s.repeat(words / 22 + 1)
+}
+
+/// Same GGUF file in BURO and in Ollama, same prompts, same context, each
+/// engine alone on the GPU. Pairs in `BURO_BENCH_MODELS`:
+/// `qwen3-4b/q4_k_m=burobench-qwen3-4b,…` (the Ollama models are created
+/// from BURO's files with `ollama create … -f` and `FROM <file>.gguf`).
+#[tokio::test]
+#[ignore = "needs Ollama running with the same models; minutes per model"]
+async fn real_bench_vs_ollama() {
+    if std::env::var("BURO_LLAMA_IT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let pairs = std::env::var("BURO_BENCH_MODELS").unwrap_or_default();
+    let ollama =
+        std::env::var("BURO_BENCH_OLLAMA").unwrap_or_else(|_| "http://127.0.0.1:11434".into());
+    let runs: usize = std::env::var("BURO_BENCH_RUNS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(3);
+    const CTX: u32 = 8192;
+    let http = reqwest::Client::new();
+    let write = "Escreva um texto de 400 palavras sobre a história do Brasil.";
+    let read = format!("{}\n\nResuma o texto acima em uma frase.", long_text(2200));
+    let mut table = Vec::new();
+    for pair in pairs.split(',').filter(|p| !p.is_empty()) {
+        let (id, om) = pair.split_once('=').unwrap();
+        let reference = format!("llamacpp:{id}");
+        let engine = engine_with(&reference).await;
+        let listener = buro_api_server::bind(0).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let stop = CancellationToken::new();
+        tokio::spawn(buro_api_server::serve(
+            listener,
+            Arc::new(EngineBackend(engine.clone(), CTX)),
+            Config::default(),
+            stop.clone(),
+        ));
+
+        // BURO: load time, then the timings llama-server reports.
+        let t0 = Instant::now();
+        let ask = |content: &str, max: u32| {
+            json!({ "model": id, "temperature": 0, "max_tokens": max, "seed": 1,
+                    "messages": [{ "role": "user", "content": format!("{content} /no_think") }],
+                    "chat_template_kwargs": { "enable_thinking": false } })
+        };
+        let _: Value = http
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&ask("oi", 1))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let buro_load = t0.elapsed().as_secs_f64();
+        let (mut bg, mut bp) = (Vec::new(), Vec::new());
+        for _ in 0..runs {
+            let r: Value = http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&ask(write, 400))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            bg.push(r["timings"]["predicted_per_second"].as_f64().unwrap_or(0.0));
+            // A new long prompt each time (no cache reuse between runs).
+            let r: Value = http
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&ask(&format!("{} {}", bp.len(), read), 16))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            bp.push(r["timings"]["prompt_per_second"].as_f64().unwrap_or(0.0));
+        }
+        stop.cancel();
+        let _ = engine.unload_model(&reference).await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        // Ollama: same requests through its own API and counters.
+        let oask = |content: &str, max: i64| {
+            json!({ "model": om, "stream": false, "think": false,
+                    "options": { "temperature": 0, "num_predict": max, "num_ctx": CTX, "seed": 1 },
+                    "messages": [{ "role": "user", "content": format!("{content} /no_think") }] })
+        };
+        let t0 = Instant::now();
+        let first: Value = http
+            .post(format!("{ollama}/api/chat"))
+            .json(&oask("oi", 1))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ollama_load = t0.elapsed().as_secs_f64();
+        if first.get("error").is_some() {
+            println!("{id}: Ollama recusou: {first}");
+            continue;
+        }
+        let rate = |v: &Value, n: &str, d: &str| {
+            let n = v[n].as_f64().unwrap_or(0.0);
+            let d = v[d].as_f64().unwrap_or(0.0) / 1e9;
+            if d > 0.0 {
+                n / d
+            } else {
+                0.0
+            }
+        };
+        let (mut og, mut op) = (Vec::new(), Vec::new());
+        for _ in 0..runs {
+            let r: Value = http
+                .post(format!("{ollama}/api/chat"))
+                .json(&oask(write, 400))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            og.push(rate(&r, "eval_count", "eval_duration"));
+            let r: Value = http
+                .post(format!("{ollama}/api/chat"))
+                .json(&oask(&format!("{} {}", op.len(), read), 16))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            op.push(rate(&r, "prompt_eval_count", "prompt_eval_duration"));
+        }
+        let _ = http
+            .post(format!("{ollama}/api/generate"))
+            .json(&json!({ "model": om, "keep_alive": 0 }))
+            .send()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let row = format!(
+            "{id:<26} geração BURO {:>6.1} tok/s | Ollama {:>6.1} tok/s ({:+.0}%) || leitura BURO {:>7.0} | Ollama {:>7.0} tok/s ({:+.0}%) || carregar BURO {:.1}s | Ollama {:.1}s",
+            median(bg.clone()), median(og.clone()), (median(bg.clone()) / median(og.clone()) - 1.0) * 100.0,
+            median(bp.clone()), median(op.clone()), (median(bp.clone()) / median(op.clone()) - 1.0) * 100.0,
+            buro_load, ollama_load
+        );
+        println!("{row}");
+        table.push(row);
+    }
+    println!("\n{}", table.join("\n"));
+}
+
+/// The GPU is freed only when nothing is generating.
+#[tokio::test]
+#[ignore = "runs a real model"]
+async fn real_idle_unload_waits_for_answers() {
+    if std::env::var("BURO_LLAMA_IT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let model = std::env::var("BURO_LLAMA_IT_IDLE_MODEL")
+        .unwrap_or_else(|_| "llamacpp:llama3.2-1b/q8_0".into());
+    let engine = engine_with(&model).await;
+    let listener = buro_api_server::bind(0).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(buro_api_server::serve(
+        listener,
+        Arc::new(EngineBackend(engine.clone(), 4096)),
+        Config::default(),
+        CancellationToken::new(),
+    ));
+    let zero = std::time::Duration::ZERO;
+    let id = model.trim_start_matches("llamacpp:").to_string();
+    // A long answer going to another app keeps the model.
+    let long = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({ "model": id, "max_tokens": 600, "temperature": 0, "messages": [{ "role": "user", "content": "Conte de 1 a 300 por extenso." }] }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(
+        engine.unload_if_idle(zero).await,
+        None,
+        "unloaded while answering"
+    );
+    assert!(engine.server_pid().await.is_some());
+    let done = long.await.unwrap();
+    assert!(
+        done["usage"]["completion_tokens"].as_u64().unwrap() > 50,
+        "{done}"
+    );
+    // Recently used: kept for the configured time.
+    assert_eq!(
+        engine
+            .unload_if_idle(std::time::Duration::from_secs(600))
+            .await,
+        None
+    );
+    // Idle and quiet: freed.
+    assert_eq!(
+        engine.unload_if_idle(zero).await.as_deref(),
+        Some(model.as_str())
+    );
+    assert!(engine.server_pid().await.is_none());
+    // And it comes back on the next request.
+    engine
+        .ensure_server(&model, None, Some(4096))
+        .await
+        .unwrap();
+    assert!(engine.server_pid().await.is_some());
     let _ = engine.unload_model(&model).await;
 }

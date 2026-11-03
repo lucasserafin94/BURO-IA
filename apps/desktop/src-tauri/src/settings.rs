@@ -144,6 +144,10 @@ pub struct AppSettings {
     /// Loads the chat model in the background when the app opens (only when
     /// it fits without asking), so the first message does not wait.
     pub preload_model: bool,
+    /// Frees the GPU after this many minutes without any request (the
+    /// conversation is saved and goes on when the next message comes); 0
+    /// keeps the model loaded.
+    pub free_gpu_after_minutes: u32,
     /// Preferred image model install reference (`sdcpp:<model>/<variant>`).
     pub image_model: Option<String>,
     /// Preferred speech model install reference (`whisper:<model>/<variant>`).
@@ -182,6 +186,7 @@ impl Default for AppSettings {
             uncensored_mode: false,
             check_updates: true,
             preload_model: true,
+            free_gpu_after_minutes: 15,
             image_model: None,
             speech_model: None,
             internet: InternetAccess::Off,
@@ -198,6 +203,9 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
+        if self.free_gpu_after_minutes > 24 * 60 {
+            return Err("Libere a placa de vídeo em até 24 horas (ou nunca).".into());
+        }
         if !CONTEXT_WINDOW_RANGE.contains(&self.context_window) {
             return Err("A janela de contexto deve ficar entre 2.048 e 131.072 tokens.".into());
         }

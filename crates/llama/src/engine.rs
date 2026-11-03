@@ -192,6 +192,37 @@ impl Server {
     }
 }
 
+/// Who is using the server. llama-server cannot tell: its `/slots` answers
+/// only after the running generation ends.
+struct Usage {
+    last: std::sync::Mutex<Instant>,
+    in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl Usage {
+    fn touch(&self) {
+        if let Ok(mut t) = self.last.lock() {
+            *t = Instant::now();
+        }
+    }
+    fn busy(&self) -> bool {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+/// Keeps the model loaded while a request uses it (an answer streaming to
+/// the chat or to another app); dropping it counts as the last use.
+pub struct InUse(Arc<Usage>);
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.touch();
+    }
+}
+
 /// The conversation in the server's KV cache and how many tokens it has.
 #[derive(Debug, Clone)]
 struct SlotOwner {
@@ -291,6 +322,8 @@ pub struct LlamaEngine {
     /// Memory choices per model (see [`Tuning`]).
     tuning: std::sync::Mutex<HashMap<String, Tuning>>,
     stderr_tail: Arc<std::sync::Mutex<VecDeque<String>>>,
+    /// Requests in flight and the last one (see [`LlamaEngine::unload_if_idle`]).
+    usage: Arc<Usage>,
     /// Windows job object that kills `llama-server` when BURO exits for any
     /// reason (crash, Task Manager): the handle closes with the process.
     #[cfg(windows)]
@@ -315,6 +348,10 @@ impl LlamaEngine {
             info: std::sync::Mutex::new(HashMap::new()),
             tuning: std::sync::Mutex::new(HashMap::new()),
             stderr_tail: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            usage: Arc::new(Usage {
+                last: std::sync::Mutex::new(Instant::now()),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
+            }),
             #[cfg(windows)]
             job: kill_on_close_job(),
         }
@@ -834,6 +871,7 @@ impl LlamaEngine {
         gpu_layers: Option<u32>,
         context: Option<u32>,
     ) -> RuntimeResult<LlamaCppAdapter> {
+        self.touch();
         let tuning = self.tuning_for(reference);
         let mut guard = self.server.lock().await;
         if let Some(s) = guard.as_mut() {
@@ -1199,6 +1237,72 @@ impl LlamaEngine {
     }
 
     /// Stops the server (frees all GPU memory it held).
+    fn touch(&self) {
+        self.usage.touch();
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.usage
+            .last
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or_default()
+    }
+
+    /// Marks the server as in use until the returned guard is dropped.
+    pub fn hold(&self) -> InUse {
+        self.usage
+            .in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.touch();
+        InUse(self.usage.clone())
+    }
+
+    /// Frees the GPU when nothing asked for the model for `idle` and no
+    /// request holds it ([`LlamaEngine::hold`]; an answer streaming to
+    /// another app counts). The
+    /// conversation in its cache is saved first, so the next message goes on
+    /// from where it was. Returns the model unloaded.
+    pub async fn unload_if_idle(&self, idle: Duration) -> Option<String> {
+        if self.usage.busy() || self.idle_for() < idle {
+            return None;
+        }
+        let (api, model) = {
+            let g = self.server.try_lock().ok()?;
+            let s = g.as_ref()?;
+            (s.api.clone(), s.model.clone())
+        };
+        let owner = self.slot_owner.lock().ok().and_then(|o| o.clone());
+        if let Some(prev) = owner.filter(|p| p.tokens >= MIN_SLOT_TOKENS) {
+            match api.slot_file("save", &prev.file).await {
+                Ok(n) => {
+                    tracing::info!(
+                        tokens = n,
+                        "saved the conversation cache before freeing the GPU"
+                    );
+                    evict_slot_files(&self.slot_dir(), &prev.file);
+                }
+                Err(e) => tracing::info!(error = %e, "could not save the conversation cache"),
+            }
+        }
+        // A request that came in meanwhile keeps the model.
+        let mut guard = self.server.lock().await;
+        if self.usage.busy()
+            || self.idle_for() < idle
+            || guard.as_ref().is_none_or(|s| s.model != model)
+        {
+            return None;
+        }
+        if let Ok(mut o) = self.slot_owner.lock() {
+            *o = None;
+        }
+        if let Some(mut s) = guard.take() {
+            let _ = s.child.kill().await;
+        }
+        tracing::info!(%model, idle_secs = idle.as_secs(), "freed the GPU after the model sat idle");
+        Some(model)
+    }
+
     pub async fn stop_server(&self) {
         if let Ok(mut o) = self.slot_owner.lock() {
             *o = None;
@@ -1251,6 +1355,7 @@ impl LlamaEngine {
         F: Fn(LlamaCppAdapter) -> Fut,
         Fut: std::future::Future<Output = RuntimeResult<T>>,
     {
+        let _in_use = self.hold();
         let api = self.ensure_server(model, gpu_layers, context).await?;
         match f(api).await {
             Err(RuntimeError::NotRunning) => {

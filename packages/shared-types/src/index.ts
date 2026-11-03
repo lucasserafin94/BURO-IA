@@ -223,6 +223,8 @@ export interface AppSettings {
   checkUpdates: boolean;
   /** Loads the chat model in the background when the app opens (only when it fits without asking). */
   preloadModel: boolean;
+  /** Frees the GPU after this many idle minutes (0 = never). */
+  freeGpuAfterMinutes: number;
   imageModel: string | null;
   speechModel: string | null;
   internet: InternetAccess;

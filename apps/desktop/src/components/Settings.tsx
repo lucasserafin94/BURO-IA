@@ -131,6 +131,26 @@ function General({ settings }: { settings: AppSettings }) {
       </div>
       <div className="field">
         <div>
+          <div className="field-label">Liberar a placa de vídeo quando parado</div>
+          <div className="field-help">
+            Depois desse tempo sem nenhum pedido, o modelo sai da placa de vídeo e ela fica livre para jogos e outros
+            programas. A conversa é guardada: a próxima mensagem recarrega o modelo e continua de onde parou.
+          </div>
+        </div>
+        <select
+          value={settings.freeGpuAfterMinutes}
+          onChange={(e) => set({ freeGpuAfterMinutes: Number(e.target.value) })}
+          aria-label="Liberar a placa de vídeo quando parado"
+        >
+          <option value={5}>5 minutos</option>
+          <option value={15}>15 minutos</option>
+          <option value={30}>30 minutos</option>
+          <option value={60}>1 hora</option>
+          <option value={0}>Nunca</option>
+        </select>
+      </div>
+      <div className="field">
+        <div>
           <div className="field-label">Modo sem censura</div>
           <div className="field-help">
             Respostas diretas sobre qualquer assunto, sem sermões; imagens e vídeos seguem o pedido como foi feito; e o

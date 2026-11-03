@@ -157,6 +157,7 @@ impl Backend for BuroBackend {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),
             model: reference,
+            hold: Some(Arc::new(state.llamacpp.hold())),
         })
     }
 

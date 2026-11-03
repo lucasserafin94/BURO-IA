@@ -35,6 +35,7 @@ impl Backend for Fake {
             endpoint: self.upstream.clone(),
             api_key: Some("k-upstream".into()),
             model: format!("llamacpp:{id}"),
+            hold: None,
         })
     }
 }

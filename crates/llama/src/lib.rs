@@ -16,8 +16,8 @@ mod puller;
 pub mod release;
 
 pub use engine::{
-    parse_devices, parse_ref, pick_device, LaunchSettings, LlamaEngine, Tuning, DEFAULT_CONTEXT,
-    UNSUPPORTED_FORMAT,
+    parse_devices, parse_ref, pick_device, InUse, LaunchSettings, LlamaEngine, Tuning,
+    DEFAULT_CONTEXT, UNSUPPORTED_FORMAT,
 };
 pub use puller::LlamaPuller;
 pub use release::{select_package, Flavor, LlamaBackend, Package, LLAMA_CPP_TAG};

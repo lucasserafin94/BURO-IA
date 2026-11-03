@@ -56,6 +56,9 @@ pub struct Upstream {
     pub api_key: Option<String>,
     /// Name to put in `model` for the upstream server.
     pub model: String,
+    /// Kept until the answer has been sent: the model is not unloaded
+    /// while a client is still reading it.
+    pub hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -443,7 +446,12 @@ async fn openai_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, path: 
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
         .unwrap_or(HeaderValue::from_static("application/json"));
-    let mut out = Response::new(Body::from_stream(resp.bytes_stream()));
+    let hold = up.hold.clone();
+    let body = resp.bytes_stream().map(move |chunk| {
+        let _in_use = &hold;
+        chunk
+    });
+    let mut out = Response::new(Body::from_stream(body));
     out.headers_mut().insert(header::CONTENT_TYPE, content_type);
     out
 }
@@ -508,7 +516,9 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let model = t.model.clone();
+    let hold = up.hold.clone();
     tokio::spawn(async move {
+        let _in_use = hold;
         let mut tr = StreamTranslator::new(kind, model);
         let mut bytes = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();

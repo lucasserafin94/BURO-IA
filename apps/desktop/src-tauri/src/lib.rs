@@ -124,6 +124,7 @@ pub fn run() {
             app.manage(updates::PendingUpdate::default());
             updates::check_at_launch(app.handle());
             preload::at_launch(app.handle());
+            preload::free_gpu_when_idle(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

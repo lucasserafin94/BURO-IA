@@ -1,13 +1,14 @@
 //! Intent arbiter: when the rules classify a message as plain conversation
 //! but it looks like it could be an action (typos, paraphrases), the loaded
-//! chat model picks the intent from a closed list. Same `num_ctx`/GPU split
-//! as chat, so it never forces a model reload. Fails open to conversation.
+//! chat model picks the intent from a closed list: the model the answer will
+//! use, only while it is already loaded with the chat's `num_ctx`/GPU split,
+//! so it never forces a model reload. Fails open to conversation.
 
 use crate::commands::chat::{resolve_model, strip_thinking};
 use crate::settings::AppSettings;
 use crate::state::{AppState, RuntimeModel};
 use buro_capability_router::Intent;
-use buro_core::Capability;
+use buro_core::{Capability, RuntimeKind};
 use buro_runtime::{ChatMessage, ChatRequest, ChatRole, RuntimeError};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -52,18 +53,39 @@ pub fn parse_label(reply: &str) -> Option<Intent> {
     })
 }
 
-/// Asks the chat model which intent the message has. `None` when no model
-/// answers in time or the answer is not a known label.
+/// Whether the arbiter may ask `runtime` now. A local model that is not
+/// loaded (or still loading) would be loaded just to classify, and the
+/// timeout would drop that load half way.
+fn ready(runtime: RuntimeKind, loading: bool, serving: bool) -> bool {
+    runtime != RuntimeKind::LlamaCpp || (!loading && serving)
+}
+
+/// Asks the chat model which intent the message has. `explicit` is the
+/// model picked for this message, the one that will answer. `None` when no
+/// model answers in time, the model is not loaded, or the answer is not a
+/// known label.
 pub async fn arbitrate(
     state: &AppState,
     settings: &AppSettings,
     text: &str,
+    explicit: Option<&str>,
     installed: &[RuntimeModel],
 ) -> Option<Intent> {
-    let model = resolve_model(state, Capability::Chat, settings, None, installed)?;
+    let model = resolve_model(state, Capability::Chat, settings, explicit, installed)?;
+    // A cloud model has no adapter here: no local model is loaded for it.
     let adapter = state.adapter(model.runtime).ok()?;
     let (num_ctx, num_gpu) =
         crate::commands::chat::aux_options(state, settings, &model.model.name).await;
+    let loading = state.llamacpp.loading_model().is_some();
+    let serving = model.runtime == RuntimeKind::LlamaCpp
+        && state
+            .llamacpp
+            .is_serving(&model.model.name, num_gpu, num_ctx)
+            .await;
+    if !ready(model.runtime, loading, serving) {
+        tracing::info!("intent arbiter skipped: model not loaded");
+        return None;
+    }
     let mut req = ChatRequest {
         model: model.model.name.clone(),
         messages: std::iter::once(ChatMessage {
@@ -138,5 +160,12 @@ mod tests {
         assert_eq!(parse_label("Chat"), Some(Intent::Conversation));
         assert_eq!(parse_label("I think it's a video"), None);
         assert_eq!(parse_label(""), None);
+    }
+
+    #[test]
+    fn a_local_model_is_asked_only_while_loaded() {
+        assert!(ready(RuntimeKind::LlamaCpp, false, true));
+        assert!(!ready(RuntimeKind::LlamaCpp, false, false));
+        assert!(!ready(RuntimeKind::LlamaCpp, true, true));
     }
 }

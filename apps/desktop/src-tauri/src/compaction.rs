@@ -14,7 +14,8 @@
 //! conversation's model; a team of models (Guru) gets one entry each.
 
 use crate::commands::chat::{
-    effective_context, estimate_tokens, prompt_content, resolve_model, ChatEvent, ANSWER_RESERVE,
+    effective_context, estimate_tokens, prompt_content, resolve_model, ChatEvent, GenerationGuard,
+    ANSWER_RESERVE,
 };
 use crate::error::{CmdResult, CommandError};
 use crate::settings::AppSettings;
@@ -166,6 +167,10 @@ pub fn cut_point(messages: &[Message], keep_tokens: u32) -> Option<usize> {
         kept += 1;
         used += t;
         cut = i;
+    }
+    // Only notices or commands: nothing is kept, so nothing is old either.
+    if kept == 0 {
+        return None;
     }
     // An answer is not separated from its question.
     while cut > 0 && messages[cut].role != Role::User {
@@ -766,9 +771,13 @@ pub async fn compact(
     )
     .await;
     let store = state.store()?;
-    let Some(summary) = summary.filter(|s| !s.trim().is_empty()) else {
-        let why = "Não consegui compactar o contexto agora: o modelo não respondeu. As mensagens \
-                   continuam inteiras.";
+    let Some(summary) = summary.filter(|s| !s.trim().is_empty() && !cancel.is_cancelled()) else {
+        let why = if cancel.is_cancelled() {
+            "Compactação cancelada. As mensagens continuam inteiras."
+        } else {
+            "Não consegui compactar o contexto agora: o modelo não respondeu. As mensagens \
+             continuam inteiras."
+        };
         store.update_message(&notice_id, why, MessageStatus::Complete)?;
         store.set_message_meta(
             &notice_id,
@@ -843,7 +852,9 @@ pub fn auto_paused(store: &Store, conversation_id: &str) -> bool {
 
 /// Before a request: when the prompt (system + summary + messages) passes
 /// [`AUTO_AT_PERCENT`] of the window, compacts first and tells the
-/// conversation. Returns what the model reads.
+/// conversation. Returns what the model reads. `cancel` is the turn's
+/// token: "Parar" stops the summary too.
+#[allow(clippy::too_many_arguments)]
 pub async fn before_request(
     state: &AppState,
     settings: &AppSettings,
@@ -852,6 +863,7 @@ pub async fn before_request(
     messages: Vec<Message>,
     system_tokens: u32,
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
+    cancel: &CancellationToken,
 ) -> PromptView {
     let v = for_prompt(state, conversation_id, messages);
     let window = effective_context(settings, state.model_max_context(&chosen.model.name));
@@ -865,18 +877,7 @@ pub async fn before_request(
         return v;
     }
     tracing::info!(prompt, window, "context near the limit; compacting");
-    let cancel = CancellationToken::new();
-    match compact(
-        state,
-        settings,
-        chosen,
-        conversation_id,
-        true,
-        emit,
-        &cancel,
-    )
-    .await
-    {
+    match compact(state, settings, chosen, conversation_id, true, emit, cancel).await {
         Ok(Outcome::Done(_)) => {
             let messages = state
                 .store()
@@ -934,6 +935,8 @@ pub async fn from_chat(
     let installed = state.installed_models().await;
     let outcome = match resolve_model(state, Capability::Chat, &settings, model, &installed) {
         Some(chosen) => {
+            // A turn of its own: "Parar" (and /parar on the phone) stops it.
+            let generation = GenerationGuard::start(&state.generations, conversation_id);
             compact(
                 state,
                 &settings,
@@ -941,7 +944,7 @@ pub async fn from_chat(
                 conversation_id,
                 false,
                 emit,
-                &CancellationToken::new(),
+                generation.token(),
             )
             .await?
         }
@@ -1018,6 +1021,8 @@ pub async fn compact_now(
     let chosen = resolve_model(state, Capability::Chat, &settings, model, &installed)
         .ok_or_else(|| CommandError::new("no_model", "Nenhum modelo de conversa disponível."))?;
     let emit = |ev: ChatEvent| crate::image::emit_everywhere(app, conversation_id, ev);
+    // Not a turn: registering it would let the next message stop it, and
+    // this click must not stop an answer that is streaming.
     let token = CancellationToken::new();
     let r = match compact(
         state,
@@ -1280,6 +1285,22 @@ mod tests {
         assert!(cut_point(&talk(3, 10), 1).is_none());
         assert!(cut_point(&talk(4, 10), 1).is_some());
         assert!(cut_point(&talk(20, 10), 1_000_000).is_none());
+    }
+
+    #[test]
+    fn a_conversation_with_nothing_for_the_prompt_has_no_cut() {
+        // "Compacte a conversa" as the first message used to index past the end.
+        let mut cmd = msg("x", Role::User, "compacte a conversa");
+        cmd.meta = Some(serde_json::json!({ "type": COMMAND_META }));
+        assert!(cut_point(&[cmd.clone()], 1).is_none());
+        assert!(!can_compact(&[cmd], 8192));
+        let notices = vec![
+            msg("n1", Role::Notice, "Aviso"),
+            msg("n2", Role::Notice, "Outro aviso"),
+        ];
+        assert!(cut_point(&notices, 1).is_none());
+        assert!(cut_point(&[msg("e", Role::User, "")], 1).is_none());
+        assert!(cut_point(&[], 1).is_none());
     }
 
     #[test]

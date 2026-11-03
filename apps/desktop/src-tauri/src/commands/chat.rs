@@ -905,6 +905,52 @@ async fn offer_install(
     Ok(notice)
 }
 
+/// Why the answer deserves a stronger model, if it does. A loop is stopped
+/// by the loop detector, so it counts even though the stream was cancelled;
+/// an answer the person stopped (`stopped_by_user`) is not judged.
+fn struggle_of(
+    wrong_sum: bool,
+    looped: bool,
+    says_wrong: bool,
+    stopped_by_user: bool,
+) -> Option<crate::escalation::Struggle> {
+    use crate::escalation::Struggle;
+    if stopped_by_user {
+        None
+    } else if wrong_sum {
+        Some(Struggle::WrongSum)
+    } else if looped {
+        Some(Struggle::Loop)
+    } else if says_wrong {
+        Some(Struggle::UserSaysWrong)
+    } else {
+        None
+    }
+}
+
+/// Moves the request (`user_message`, with the content this turn reads) to
+/// the end of `recent`: the model answers the last user turn, and a final
+/// assistant turn would be continued as a prefill. Messages written after
+/// the request stay before it, as context.
+fn ask_last(recent: &mut Vec<Message>, user_message: &Message) {
+    let mut request = match recent.iter().position(|m| m.id == user_message.id) {
+        Some(i) => recent.remove(i),
+        // Already inside the summary: it is still the request.
+        None => user_message.clone(),
+    };
+    request.content = user_message.content.clone();
+    recent.push(request);
+}
+
+/// The engine refused a prompt longer than its window.
+fn exceeds_context(m: &str) -> bool {
+    let m = m.to_ascii_lowercase();
+    m.contains("exceeds the available context")
+        || m.contains("context size")
+        || m.contains("context length")
+        || m.contains("context window")
+}
+
 fn friendly_error(e: &RuntimeError) -> (String, String) {
     let (code, msg) = match e {
         RuntimeError::NotInstalled => ("runtime_not_installed", "O motor de IA não está instalado. Instale um modelo em Configurações → Modelos.".to_string()),
@@ -922,6 +968,10 @@ fn friendly_error(e: &RuntimeError) -> (String, String) {
         ),
         RuntimeError::NotRunning | RuntimeError::StartFailed(_) => ("runtime_not_running", "Não foi possível iniciar o motor de IA. Tente de novo; se continuar, reinicie o BURO.".to_string()),
         RuntimeError::ModelNotFound(_) => ("model_not_found", "O modelo selecionado não está instalado.".to_string()),
+        RuntimeError::Remote(m) if exceeds_context(m) => (
+            "context_exceeded",
+            "A conversa ficou maior que a janela de contexto do modelo. Compacte a conversa (escreva \"compacte a conversa\"), envie menos texto ou aumente o contexto em Configurações → Avançado.".to_string(),
+        ),
         RuntimeError::Remote(m) if m.to_ascii_lowercase().contains("memory") => (
             "out_of_memory",
             "O modelo não coube na memória disponível. Feche outros programas ou escolha um modelo menor.".to_string(),
@@ -1284,7 +1334,9 @@ pub async fn orchestrate(
     {
         // The rules said "conversation" but the wording suggests an action:
         // let the loaded model decide from a closed list.
-        if let Some(intent) = crate::arbiter::arbitrate(state, &settings, &text, &installed).await {
+        if let Some(intent) =
+            crate::arbiter::arbitrate(state, &settings, &text, model.as_deref(), &installed).await
+        {
             if intent != Intent::Conversation {
                 exec_plan = buro_capability_router::plan_intent(intent, &available);
             }
@@ -1424,12 +1476,7 @@ pub async fn orchestrate(
         return Ok(());
     }
     if let Some(media) = crate::image::Media::for_capability(exec_plan.primary) {
-        let token = CancellationToken::new();
-        if let Ok(mut g) = state.generations.lock() {
-            if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
-                prev.cancel();
-            }
-        }
+        let generation = GenerationGuard::start(&state.generations, &conversation_id);
         let init = files
             .iter()
             .find(|f| f.kind == crate::attachments::FileKind::Image)
@@ -1442,12 +1489,9 @@ pub async fn orchestrate(
             user_message,
             &exec_plan,
             send,
-            token,
+            generation.token().clone(),
         )
         .await;
-        if let Ok(mut g) = state.generations.lock() {
-            g.remove(&conversation_id);
-        }
         return res;
     }
 
@@ -1624,11 +1668,18 @@ pub async fn orchestrate(
         None => state.adapter(chosen.runtime)?,
     };
 
+    // From here on "Parar" stops the turn: the compaction and the model
+    // load below can take minutes.
+    let generation = GenerationGuard::start(&state.generations, &conversation_id);
+    let token = generation.token().clone();
+
     // Memory connector: does the model fit in VRAM? Ask before using RAM.
     let Some(num_gpu) = memory_gate(state, &chosen, &conversation_id, &user_message, send).await?
     else {
         return Ok(());
     };
+    // "Você errou" judges the answer right before it, if there is one.
+    let after_answer = crate::escalation::follows_answer(&history, &user_message.id);
 
     // Near the end of the window, the old messages become a summary first.
     let compacted = crate::compaction::before_request(
@@ -1644,22 +1695,34 @@ pub async fn orchestrate(
         )) + estimate_tokens(&app_guide(&settings, &available))
             + estimate_tokens(&crate::user_memory::prompt_section(state)),
         send,
+        &token,
     )
     .await;
+    // Stopped while compacting: kept as a cancelled answer, as when stopped
+    // before the first word (a Guru turn stops there too).
+    if token.is_cancelled() {
+        let m = state.store()?.add_message(
+            &conversation_id,
+            Role::Assistant,
+            "",
+            MessageStatus::Cancelled,
+        )?;
+        send(ChatEvent::Finished { message: m });
+        return Ok(());
+    }
+    // The request is the last turn the model reads, even when messages came
+    // after it (a request resumed after an install, a Guru step after the
+    // team's answers).
+    let mut recent = compacted.recent;
+    ask_last(&mut recent, &user_message);
 
-    // 4. Assistant placeholder + generation token.
+    // 4. Assistant placeholder.
     let assistant = state.store()?.add_message(
         &conversation_id,
         Role::Assistant,
         "",
         MessageStatus::Streaming,
     )?;
-    let token = CancellationToken::new();
-    if let Ok(mut g) = state.generations.lock() {
-        if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
-            prev.cancel();
-        }
-    }
     send(ChatEvent::Started {
         user_message,
         assistant_message_id: assistant.id.clone(),
@@ -1796,9 +1859,7 @@ pub async fn orchestrate(
                 }
                 Err(e) => {
                     // Deterministic, friendly end: no model guesswork.
-                    if let Ok(mut g) = state.generations.lock() {
-                        g.remove(&conversation_id);
-                    }
+                    drop(generation);
                     let store = state.store()?;
                     store.update_message(
                         &assistant.id,
@@ -1833,6 +1894,7 @@ pub async fn orchestrate(
                     crate::attachments::FileKind::Text
                         | crate::attachments::FileKind::Code
                         | crate::attachments::FileKind::Pdf
+                        | crate::attachments::FileKind::Audio
                 )
             })
             .count()
@@ -1895,9 +1957,37 @@ pub async fn orchestrate(
                 },
                 K::Audio => {
                     status(format!("Transcrevendo {}", f.name));
+                    // A long recording is read like a long document: whole
+                    // it would not fit the window and the engine refuses it.
                     match crate::speech::transcribe_path(state, &f.path).await {
-                        Ok(t) => file_context
+                        Ok(t) if t.chars().count() <= per_doc_chars => file_context
                             .push_str(&format!("\n\n[Transcrição do áudio {}]\n{t}", f.name)),
+                        Ok(t) if crate::longtext::wants_whole(&text) => {
+                            status(format!("Lendo a transcrição de {} inteira, em partes", f.name));
+                            let notes = crate::longtext::fit(
+                                state,
+                                &settings,
+                                &chosen,
+                                &t,
+                                (per_doc_chars as f64 / 3.5) as u32,
+                                &text.chars().take(400).collect::<String>(),
+                                &status,
+                                &token,
+                            )
+                            .await;
+                            file_context.push_str(&format!(
+                                "\n\n[Transcrição do áudio {} — longa demais para ler de uma vez; abaixo, \
+                                 notas fiéis feitas dela parte por parte]\n{notes}",
+                                f.name
+                            ));
+                        }
+                        Ok(t) => file_context.push_str(&format!(
+                            "\n\n[Transcrição do áudio {} — longa; abaixo, os trechos mais ligados ao \
+                             pedido, na ordem da gravação ([…] marca o que foi pulado). Responda com base \
+                             neles e diga se a informação não estiver aqui.]\n{}",
+                            f.name,
+                            crate::longtext::relevant_excerpts(&t, &text, per_doc_chars)
+                        )),
                         Err(e) => {
                             file_context.push_str(&format!("\n\n[Áudio {}: {}]", f.name, e.message))
                         }
@@ -1935,7 +2025,7 @@ Instruções do usuário para este modelo (siga-as):
         role: ChatRole::System,
         content: system,
     }];
-    let mut hist = build_history(&compacted.recent, budget);
+    let mut hist = build_history(&recent, budget);
     // A message larger than the window (a pasted report, a log) is read in
     // parts and condensed into faithful notes, instead of the engine
     // refusing it with "context exceeded".
@@ -2099,9 +2189,12 @@ Instruções do usuário para este modelo (siga-as):
     let preload = if let Err(e) = engine_ready {
         Err(e)
     } else if needs_load {
-        adapter
-            .load_model_with(&chosen.model.name, num_gpu, Some(num_ctx))
-            .await
+        // "Parar" during the wait for another answer or the load itself:
+        // dropping the load is safe (a half-loaded server is killed).
+        tokio::select! {
+            r = adapter.load_model_with(&chosen.model.name, num_gpu, Some(num_ctx)) => r,
+            _ = token.cancelled() => Err(RuntimeError::Cancelled),
+        }
     } else {
         Ok(())
     };
@@ -2129,6 +2222,11 @@ Instruções do usuário para este modelo (siga-as):
              imagem; envie a mensagem de novo quando a imagem ficar pronta"
                 .into(),
         )),
+        // The person stopped it before the first word: a cancelled answer.
+        Err(RuntimeError::Cancelled) => Ok(buro_runtime::ChatOutcome {
+            cancelled: true,
+            ..Default::default()
+        }),
         Err(e) => Err(e),
     };
     // Runtime failure recovery: if the server went away before answering,
@@ -2146,9 +2244,7 @@ Instruções do usuário para este modelo (siga-as):
             result = adapter.chat_stream(request, &on_delta, token.clone()).await;
         }
     }
-    if let Ok(mut g) = state.generations.lock() {
-        g.remove(&conversation_id);
-    }
+    drop(generation);
     let latency_ms = started.elapsed().as_millis() as i64;
     let first_token_ms = first_token
         .lock()
@@ -2301,6 +2397,9 @@ _({})_",
 
     match result {
         Ok(out) => {
+            // The loop detector stops the stream with the same token as
+            // "Parar"; only the person's stop skips the checks below.
+            let stopped_by_user = out.cancelled && !looped;
             send(ChatEvent::Finished {
                 message: final_message,
             });
@@ -2334,7 +2433,7 @@ _({})_",
             // Plain chat never acts on the PC. A model that says it did
             // ("Instalei o Photoshop", obeying a manipulative prompt) gets
             // corrected right below its answer.
-            if !out.cancelled && skill.is_none() && claims_action(&out.content) {
+            if !stopped_by_user && skill.is_none() && claims_action(&out.content) {
                 let m = state.store()?.add_message(
                     &conversation_id,
                     Role::Notice,
@@ -2348,7 +2447,7 @@ _({})_",
             // Small models get long multiplications wrong ("(3847 × 29) − 617
             // = 111.463 − 617"); the computer checks every step "a = b".
             let wrong = wrong_sums(&strip_thinking(&out.content));
-            if !out.cancelled && !wrong.is_empty() {
+            if !stopped_by_user && !wrong.is_empty() {
                 let lines: Vec<String> = wrong
                     .iter()
                     .map(|w| {
@@ -2372,16 +2471,12 @@ _({})_",
                 send(ChatEvent::Notice { message: m });
             }
             // The model struggled: offer (or, when allowed, use) a stronger one.
-            let struggle = if !wrong.is_empty() {
-                Some(crate::escalation::Struggle::WrongSum)
-            } else if looped {
-                Some(crate::escalation::Struggle::Loop)
-            } else if crate::escalation::says_wrong(&text) {
-                Some(crate::escalation::Struggle::UserSaysWrong)
-            } else {
-                None
-            };
-            if let Some(struggle) = struggle.filter(|_| !out.cancelled) {
+            if let Some(struggle) = struggle_of(
+                !wrong.is_empty(),
+                looped,
+                crate::escalation::says_wrong(&text, after_answer),
+                stopped_by_user,
+            ) {
                 let retry = if struggle == crate::escalation::Struggle::UserSaysWrong {
                     "Responda de novo, com cuidado, à minha pergunta anterior.".to_string()
                 } else {
@@ -2722,6 +2817,50 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
     }
 }
 
+/// Cancellation tokens of in-flight work, by conversation id.
+pub type Generations = Mutex<HashMap<String, CancellationToken>>;
+
+/// The token of one turn in [`Generations`], so "Parar" reaches it from the
+/// first step (compaction, model load), not only once the answer streams.
+/// Dropping it removes the entry only while it is still this turn's: a newer
+/// turn of the same conversation (two Telegram messages) keeps its own.
+pub struct GenerationGuard<'a> {
+    generations: &'a Generations,
+    cid: String,
+    token: CancellationToken,
+}
+
+impl<'a> GenerationGuard<'a> {
+    /// A new turn: it replaces (and stops) the conversation's previous one.
+    pub fn start(generations: &'a Generations, cid: &str) -> Self {
+        let token = CancellationToken::new();
+        if let Ok(mut g) = generations.lock() {
+            if let Some(prev) = g.insert(cid.to_string(), token.clone()) {
+                prev.cancel();
+            }
+        }
+        Self {
+            generations,
+            cid: cid.to_string(),
+            token,
+        }
+    }
+
+    pub fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for GenerationGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.generations.lock() {
+            if g.get(&self.cid) == Some(&self.token) {
+                g.remove(&self.cid);
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> CmdResult<bool> {
     let token = state
@@ -2742,6 +2881,93 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    fn msg(id: &str, role: Role, content: &str) -> Message {
+        Message {
+            id: id.into(),
+            conversation_id: "c".into(),
+            role,
+            content: content.into(),
+            status: MessageStatus::Complete,
+            created_at: chrono::Utc::now(),
+            execution: None,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn a_finished_turn_does_not_remove_a_newer_turns_token() {
+        let generations: Generations = Mutex::new(HashMap::new());
+        let first = GenerationGuard::start(&generations, "c");
+        let first_token = first.token().clone();
+        // A second message of the same conversation (Telegram) stops the first.
+        let second = GenerationGuard::start(&generations, "c");
+        assert!(first_token.is_cancelled());
+        drop(first);
+        let registered = generations.lock().unwrap().get("c").cloned();
+        assert_eq!(registered.as_ref(), Some(second.token()));
+        drop(second);
+        assert!(generations.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_request_is_the_last_turn_the_model_reads() {
+        // A request resumed after an install: "oi" was answered meanwhile.
+        let mut recent = vec![
+            msg("u1", Role::User, "o que tem nesta foto?"),
+            msg("u2", Role::User, "oi"),
+            msg("a2", Role::Assistant, "Olá!"),
+        ];
+        let request = recent[0].clone();
+        ask_last(&mut recent, &request);
+        let ids: Vec<&str> = recent.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["u2", "a2", "u1"]);
+        // A Guru step reads its own part after the team's answers.
+        let mut recent = vec![
+            msg("u", Role::User, "pedido"),
+            msg("a1", Role::Assistant, "parte 1"),
+        ];
+        let mut closing = recent[0].clone();
+        closing.content = "pedido\n\n[as respostas acima são do seu time]".into();
+        ask_last(&mut recent, &closing);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[1].id, "u");
+        assert_eq!(recent[1].content, closing.content);
+        let history = build_history(&recent, 10_000);
+        assert_eq!(history.last().map(|m| m.role), Some(ChatRole::User));
+        // Already inside the summary: still asked.
+        let mut recent = vec![msg("a0", Role::Assistant, "resposta antiga")];
+        ask_last(&mut recent, &msg("u9", Role::User, "e agora?"));
+        assert_eq!(recent.last().map(|m| m.id.as_str()), Some("u9"));
+    }
+
+    #[test]
+    fn a_loop_is_offered_a_stronger_model_but_a_stop_is_not() {
+        use crate::escalation::Struggle;
+        // The loop detector cancels the stream itself.
+        assert_eq!(struggle_of(false, true, false, false), Some(Struggle::Loop));
+        assert_eq!(
+            struggle_of(true, true, false, false),
+            Some(Struggle::WrongSum)
+        );
+        assert_eq!(
+            struggle_of(false, false, true, false),
+            Some(Struggle::UserSaysWrong)
+        );
+        assert_eq!(struggle_of(true, false, true, true), None);
+        assert_eq!(struggle_of(false, false, false, false), None);
+    }
+
+    #[test]
+    fn a_prompt_past_the_window_is_explained_in_portuguese() {
+        let (code, msg) = friendly_error(&RuntimeError::Remote(
+            "400 Bad Request: the request exceeds the available context size, try increasing it"
+                .into(),
+        ));
+        assert_eq!(code, "context_exceeded");
+        assert!(msg.contains("janela de contexto"));
+        assert!(!msg.contains("Bad Request"));
+    }
 
     #[test]
     fn load_stage_says_size_and_where_the_model_goes() {

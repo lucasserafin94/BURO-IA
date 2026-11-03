@@ -5,8 +5,10 @@
 
 use crate::settings::{AgentPermissions, AppSettings};
 use crate::state::AppState;
+use buro_conversations::Message;
 use buro_core::Capability;
 use buro_recommendation::Rating;
+use buro_runtime::ChatRole;
 use serde_json::{json, Value};
 
 /// Why the answer needs a stronger model, shown on the card.
@@ -27,29 +29,78 @@ impl Struggle {
     }
 }
 
-/// "Está errado", "errou", "não é isso": the person says the answer failed.
-pub fn says_wrong(text: &str) -> bool {
+/// Feedback that opens the message ("Errou, 3847 × 29 não dá isso").
+const WRONG_OPENINGS: &[&str] = &[
+    "errou",
+    "errado",
+    "esta errad",
+    "ta errad",
+    "incorreto",
+    "nao e isso",
+    "nao e bem isso",
+    "nao esta certo",
+    "nao esta correto",
+    "wrong",
+];
+
+/// Feedback aimed at the answer anywhere in the message ("acho que você
+/// errou"), never a loose "errou" ("o goleiro errou o pênalti").
+const WRONG_ANYWHERE: &[&str] = &[
+    "voce errou",
+    "voce esta errad",
+    "voce ta errad",
+    "resposta errada",
+    "resposta esta errada",
+    "resposta incorreta",
+    "isso esta errad",
+    "isso ta errad",
+    "isso nao esta certo",
+    "isso esta incorreto",
+    "you are wrong",
+    "you're wrong",
+    "that's wrong",
+    "thats wrong",
+];
+
+/// `needle`, found at byte `i` of `t`, is whole words there.
+fn word_at(t: &str, i: usize, needle: &str) -> bool {
+    let before = !t[..i].ends_with(|c: char| c.is_alphanumeric());
+    let after = !t[i + needle.len()..].starts_with(|c: char| c.is_alphanumeric());
+    // "errad" is a stem: "errado", "errada".
+    before && (after || needle.ends_with("errad"))
+}
+
+fn has_phrase(t: &str, needle: &str) -> bool {
+    t.match_indices(needle).any(|(i, _)| word_at(t, i, needle))
+}
+
+/// "Está errado", "você errou", "não é isso": the person says the answer
+/// failed. Only right after an answer (`after_answer`): with nothing to
+/// judge, "por que o goleiro errou?" is just a question.
+pub fn says_wrong(text: &str, after_answer: bool) -> bool {
+    if !after_answer {
+        return false;
+    }
     let t = buro_capability_router::normalize(text);
     if t.chars().count() > 160 {
         return false;
     }
-    [
-        "esta errad",
-        "ta errad",
-        "resposta errada",
-        "voce errou",
-        "errou",
-        "nao e isso",
-        "nao esta certo",
-        "nao esta correto",
-        "isso nao esta certo",
-        "incorreto",
-        "you are wrong",
-        "that's wrong",
-        "thats wrong",
-    ]
-    .iter()
-    .any(|k| t.contains(k))
+    let opening = t.trim_start_matches(|c: char| !c.is_alphanumeric());
+    WRONG_OPENINGS
+        .iter()
+        .any(|k| opening.starts_with(k) && word_at(opening, 0, k))
+        || WRONG_ANYWHERE.iter().any(|k| has_phrase(&t, k))
+}
+
+/// Whether the message `user_id` comes right after an answer of the model
+/// (notices, failed answers and commands do not count).
+pub fn follows_answer(history: &[Message], user_id: &str) -> bool {
+    history
+        .iter()
+        .take_while(|m| m.id != user_id)
+        .filter_map(crate::commands::chat::prompt_content)
+        .last()
+        .is_some_and(|(role, _)| role == ChatRole::Assistant)
 }
 
 /// A stronger chat model for this computer than `current`: the best one
@@ -140,14 +191,60 @@ pub async fn offer(
 mod tests {
     use super::*;
 
+    use buro_conversations::{MessageStatus, Role};
+
+    fn msg(id: &str, role: Role, status: MessageStatus) -> Message {
+        Message {
+            id: id.into(),
+            conversation_id: "c".into(),
+            role,
+            content: "texto".into(),
+            status,
+            created_at: chrono::Utc::now(),
+            execution: None,
+            meta: None,
+        }
+    }
+
     #[test]
     fn the_person_saying_it_is_wrong() {
-        assert!(says_wrong("Está errado, 3847 vezes 29 não dá isso"));
-        assert!(says_wrong("você errou"));
-        assert!(says_wrong("não é isso"));
-        assert!(!says_wrong("qual é o certo?"));
+        assert!(says_wrong("Está errado, 3847 vezes 29 não dá isso", true));
+        assert!(says_wrong("você errou", true));
+        assert!(says_wrong("Errou!", true));
+        assert!(says_wrong("não é isso", true));
+        assert!(says_wrong("Acho que a resposta está errada", true));
+        assert!(!says_wrong("qual é o certo?", true));
         assert!(!says_wrong(
-            &"conte uma história em que o herói errou o caminho ".repeat(5)
+            "conte uma história em que o herói errou o caminho",
+            true
         ));
+        assert!(!says_wrong(
+            "Por que o goleiro errou o pênalti ontem?",
+            true
+        ));
+        assert!(!says_wrong("Qual é o uso incorreto da crase?", true));
+        assert!(!says_wrong("O que é incorreto nesta frase?", true));
+        assert!(!says_wrong("errouxyz", true));
+        // Nothing answered yet: nothing to be wrong.
+        assert!(!says_wrong("você errou", false));
+    }
+
+    #[test]
+    fn only_a_message_right_after_an_answer_judges_it() {
+        let c = MessageStatus::Complete;
+        let history = vec![
+            msg("u1", Role::User, c),
+            msg("a1", Role::Assistant, c),
+            msg("n", Role::Notice, c),
+            msg("u2", Role::User, c),
+        ];
+        assert!(follows_answer(&history, "u2"));
+        assert!(!follows_answer(&history, "u1"));
+        let failed = vec![
+            msg("u1", Role::User, c),
+            msg("a1", Role::Assistant, MessageStatus::Error),
+            msg("u2", Role::User, c),
+        ];
+        assert!(!follows_answer(&failed, "u2"));
     }
 }

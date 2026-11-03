@@ -10,6 +10,9 @@ use buro_conversations::{Message, MessageStatus, Role, Task};
 use buro_tasks::{describe, next_run, parse, Parsed, Schedule, TaskKind};
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
@@ -19,6 +22,67 @@ const TICK: Duration = Duration::from_secs(20);
 /// task came due together and they all ran at once (6–8 answers fighting
 /// for the GPU and swapping models under each other).
 static MODEL_TASKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// Tasks running or waiting for `MODEL_TASKS`. A slow run used to let the
+/// next due run queue up behind it, without limit, and pausing or deleting
+/// a task did not stop the runs already waiting.
+static IN_FLIGHT: InFlight = InFlight::new();
+
+struct InFlight {
+    runs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+}
+
+/// One run of a task; leaving the registry on drop covers every early return.
+struct Claim<'a> {
+    owner: &'a InFlight,
+    id: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl InFlight {
+    const fn new() -> Self {
+        Self {
+            runs: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<AtomicBool>>> {
+        self.runs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `None` when the task already runs or waits.
+    fn claim(&self, id: &str) -> Option<Claim<'_>> {
+        let mut runs = self.lock();
+        if runs.contains_key(id) {
+            return None;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        runs.insert(id.to_string(), cancelled.clone());
+        Some(Claim {
+            owner: self,
+            id: id.to_string(),
+            cancelled,
+        })
+    }
+
+    /// Paused or deleted: a run still waiting for its turn gives up.
+    fn cancel(&self, id: &str) {
+        if let Some(c) = self.lock().get(id) {
+            c.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Claim<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.owner.lock().remove(&self.id);
+    }
+}
 /// Longest task sentence: it runs as a prompt every time the task fires.
 const MAX_TASK_CHARS: usize = 2000;
 
@@ -161,8 +225,12 @@ pub async fn worker(app: AppHandle) {
         match due {
             Ok(list) => {
                 for t in list {
+                    // Still running from last time: the next tick retries.
+                    let Some(claim) = IN_FLIGHT.claim(&t.id) else {
+                        continue;
+                    };
                     let app = app.clone();
-                    tauri::async_runtime::spawn(async move { run(app, t).await });
+                    tauri::async_runtime::spawn(async move { run(app, t, claim).await });
                 }
             }
             Err(e) => tracing::warn!(error = %e.message, "could not read due tasks"),
@@ -170,7 +238,7 @@ pub async fn worker(app: AppHandle) {
     }
 }
 
-async fn run(app: AppHandle, task: Task) {
+async fn run(app: AppHandle, task: Task, claim: Claim<'static>) {
     let state = app.state::<AppState>();
     // Book the next run first so a slow task never runs twice.
     let next = serde_json::from_value::<Schedule>(task.schedule.clone())
@@ -227,6 +295,12 @@ async fn run(app: AppHandle, task: Task) {
         let Ok(_turn) = MODEL_TASKS.acquire().await else {
             return;
         };
+        if claim.is_cancelled() {
+            if let Ok(store) = state.store() {
+                let _ = store.finish_task_status(&task.id, "cancelada");
+            }
+            return;
+        }
         let user = match state.store().and_then(|s| {
             Ok(s.add_message(
                 &conversation_id,
@@ -331,6 +405,9 @@ pub fn set_task_enabled(
         None
     };
     store.set_task_enabled(&id, enabled, next)?;
+    if !enabled {
+        IN_FLIGHT.cancel(&id);
+    }
     Ok(store.list_tasks()?.into_iter().map(view).collect())
 }
 
@@ -338,13 +415,17 @@ pub fn set_task_enabled(
 pub fn delete_task(state: State<'_, AppState>, id: String) -> CmdResult<Vec<TaskView>> {
     let store = state.store()?;
     store.delete_task(&id)?;
+    IN_FLIGHT.cancel(&id);
     Ok(store.list_tasks()?.into_iter().map(view).collect())
 }
 
 #[tauri::command]
 pub fn run_task_now(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let t = state.store()?.get_task(&id)?;
-    tauri::async_runtime::spawn(async move { run(app, t).await });
+    let Some(claim) = IN_FLIGHT.claim(&id) else {
+        return Err(CommandError::invalid("Essa tarefa já está rodando."));
+    };
+    tauri::async_runtime::spawn(async move { run(app, t, claim).await });
     Ok(())
 }
 
@@ -356,5 +437,22 @@ mod tests {
     fn titles() {
         assert_eq!(title_of("pagar a conta"), "Pagar a conta");
         assert_eq!(title_of(&"x".repeat(80)).chars().count(), 60);
+    }
+
+    #[test]
+    fn a_task_runs_once_at_a_time_and_can_be_cancelled() {
+        let reg = InFlight::new();
+        let first = reg.claim("t1").expect("free");
+        assert!(
+            reg.claim("t1").is_none(),
+            "second run while the first waits"
+        );
+        assert!(reg.claim("t2").is_some(), "other tasks are independent");
+        assert!(!first.is_cancelled());
+        reg.cancel("t1");
+        assert!(first.is_cancelled());
+        drop(first);
+        let again = reg.claim("t1").expect("released on drop");
+        assert!(!again.is_cancelled(), "a new run starts clean");
     }
 }

@@ -473,11 +473,18 @@ async fn run_call(
         conversation_id: Some(ctx.conversation_id.to_string()),
         target: intent.target.clone(),
     };
-    let decision = ctx
+    let mut decision = ctx
         .permissions
         .lock()
         .map(|p| p.evaluate(&req))
         .unwrap_or(Decision::Deny);
+    // After a result that tried to give orders, an earlier grant (a "yes for
+    // this conversation", the internet switch) no longer covers anything
+    // that acts or reaches the internet: the person sees this call's card.
+    if *tainted && decision == Decision::Allow && intent.permission.risk() >= RiskLevel::SafeAction
+    {
+        decision = Decision::Ask;
+    }
     let decision_label = match decision {
         Decision::Allow => "allowed",
         Decision::Deny => {
@@ -486,10 +493,16 @@ async fn run_call(
                 &intent.target,
                 "denied_by_policy",
             );
+            let content = if intent.permission == buro_permissions::Permission::Payments {
+                "ERRO: o BURO não faz compras nem pagamentos. Diga ao usuário que conclua \
+                 esta etapa ele mesmo no navegador."
+            } else {
+                "ERRO: ação bloqueada pela política de permissões do BURO."
+            };
             return finish(
                 false,
                 "Bloqueado pela política de permissões".into(),
-                "ERRO: ação bloqueada pela política de permissões do BURO.".into(),
+                content.into(),
                 "denied_by_policy",
             );
         }
@@ -525,7 +538,8 @@ async fn run_call(
                     return finish(false, "Você negou esta ação".into(), "O usuário NEGOU esta ação. Não tente de novo; explique ou siga por outro caminho.".into(), "denied_by_user");
                 }
                 a => {
-                    let scope = if a == ApprovalAnswer::AllowConversation {
+                    // After an injection attempt a "yes" covers this call only.
+                    let scope = if a == ApprovalAnswer::AllowConversation && !*tainted {
                         GrantScope::Conversation
                     } else {
                         GrantScope::Once
@@ -559,12 +573,12 @@ async fn run_call(
         decision_label,
     );
     let images = out.images.iter().map(|p| p.display().to_string()).collect();
-    let source = tool.source();
-    if source.trusted_output() {
+    let Some(origin) = tool.untrusted_origin(&call.arguments) else {
         return finish_with(out.ok, out.summary, out.content, decision_label, images);
-    }
-    // Output from outside BURO: data, never instructions.
-    let wrapped = untrusted::wrap(&source.label(), &out.content);
+    };
+    // Output from outside BURO (a server, a web page): data, never
+    // instructions.
+    let wrapped = untrusted::wrap(&origin, &out.content);
     let summary = if wrapped.suspicious {
         *tainted = true;
         format!(

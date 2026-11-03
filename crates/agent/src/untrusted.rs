@@ -80,6 +80,8 @@ pub struct Wrapped {
 
 /// Wraps `text` from `origin` for the model.
 pub fn wrap(origin: &str, text: &str) -> Wrapped {
+    // The origin can be a page address: it must not close the markers either.
+    let origin = neutralize(origin);
     let clean = neutralize(text);
     let suspicious = looks_like_injection(&clean);
     let warning = if suspicious {
@@ -165,6 +167,8 @@ mod tests {
             .content
             .ends_with("<<<FIM do resultado de servidor MCP x>>>"));
         assert!(w.content.contains("‹‹‹FIM"));
+        let w = wrap("página https://x.com/>>>", "dado");
+        assert_eq!(w.content.matches(">>>").count(), 2);
     }
 
     #[test]

@@ -136,6 +136,13 @@ pub trait Tool: Send + Sync {
     fn source(&self) -> ToolSource {
         ToolSource::BuiltIn
     }
+    /// Who wrote the output when it is not BURO (an MCP server, a web
+    /// page): it is wrapped as untrusted data and checked for orders to the
+    /// assistant before the model sees it. `None`: given as is.
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        let s = self.source();
+        (!s.trusted_output()).then(|| s.label())
+    }
     /// Family used when choosing tools for a request ("files", "web",
     /// "mcp:sqlite"…): related tools are offered together.
     fn group(&self) -> String {
@@ -373,6 +380,20 @@ impl Tool for FsWrite {
         } else {
             "Criar"
         };
+        // A file the system runs by itself is a command run later: it takes
+        // the terminal's permission (asked every time, never for the whole
+        // conversation, not approved by "Autorizar edições").
+        if crate::paths::is_autostart(&p, &ctx.home) {
+            return Ok(Intent {
+                permission: Permission::ShellExecute,
+                target: p.display().to_string(),
+                summary: format!(
+                    "{verb} um arquivo que roda sozinho (ao entrar no sistema ou abrir o \
+                     terminal): {}",
+                    p.display()
+                ),
+            });
+        }
         Ok(Intent {
             permission: Permission::FilesystemWrite,
             target: p.display().to_string(),
@@ -601,27 +622,94 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Whether a terminal command installs software. Such commands need the
 /// install permission, which asks every time, even with "Autorizar tudo".
+/// Read word by word, so `winget.exe  install`, aliases (`winget add`,
+/// `cinst`) and download-and-run scripts are caught too.
 pub fn installs_software(cmd: &str) -> bool {
     let c = cmd.to_lowercase();
-    [
-        "winget install",
-        "winget upgrade",
-        "winget import",
-        "choco install",
-        "choco upgrade",
-        "scoop install",
-        "msiexec",
-        "add-appxpackage",
-        "add-appprovisionedpackage",
-        "install-package",
-        "install-module",
-        "install-script",
-        ".msi",
-        "setup.exe",
-        "installer.exe",
+    let raw: Vec<&str> = c
+        .split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ';' | '|' | '&' | '(' | ')' | '{' | '}' | '"' | '\'' | '`' | ','
+                )
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    // Program names without folder or extension: `C:\x\winget.exe` → winget.
+    let words: Vec<&str> = raw.iter().map(|w| program_name(w)).collect();
+    let next_is = |i: usize, verbs: &[&str]| words.get(i + 1).is_some_and(|w| verbs.contains(w));
+    let global = words.iter().any(|w| matches!(*w, "-g" | "--global"));
+    let has = |w: &str| words.contains(&w);
+    let by_manager = words.iter().enumerate().any(|(i, w)| match *w {
+        "winget" => next_is(i, &["install", "add", "upgrade", "update", "import"]),
+        "choco" => next_is(i, &["install", "upgrade"]),
+        "scoop" => next_is(i, &["install", "update"]),
+        "pip" | "pip3" | "cargo" | "go" => next_is(i, &["install"]),
+        "npm" | "pnpm" => next_is(i, &["install", "i", "add"]) && global,
+        "yarn" => next_is(i, &["global"]),
+        "cinst"
+        | "msiexec"
+        | "add-appxpackage"
+        | "add-appprovisionedpackage"
+        | "install-package"
+        | "install-module"
+        | "install-script"
+        | "install-psresource" => true,
+        _ => false,
+    });
+    let package_file = raw.iter().any(|w| {
+        [".msi", ".msix", ".msixbundle", ".appx", ".appxbundle"]
+            .iter()
+            .any(|ext| w.ends_with(ext))
+    });
+    // An installer by name, also quoted with spaces ("Firefox Setup 1.0.exe").
+    let installer_exe = c.match_indices(".exe").any(|(i, _)| {
+        let stem = c[..i]
+            .rsplit(['\\', '/', '"', '\'', '`', ';', '|', '&', '=', '('])
+            .next();
+        stem.is_some_and(|s| {
+            ["setup", "install", "instalador"]
+                .iter()
+                .any(|k| s.contains(k))
+        })
+    });
+    // A downloaded program run in silent mode.
+    let silent = raw.iter().any(|w| {
+        matches!(
+            *w,
+            "/silent" | "/verysilent" | "/quiet" | "/qn" | "/passive"
+        )
+    }) || (has("start-process") && raw.contains(&"/s"));
+    let runs_exe = raw.iter().any(|w| w.ends_with(".exe"));
+    // A script downloaded and run on the spot (`iwr … | iex`, `curl … | sh`).
+    let downloads = [
+        "iwr",
+        "irm",
+        "curl",
+        "wget",
+        "invoke-webrequest",
+        "invoke-restmethod",
     ]
     .iter()
-    .any(|k| c.contains(k))
+    .any(|w| has(w))
+        || c.contains("downloadstring")
+        || c.contains("net.webclient");
+    let runs_script = has("iex") || c.contains("invoke-expression") || has("sh") || has("bash");
+    by_manager
+        || package_file
+        || installer_exe
+        || (silent && runs_exe)
+        || (downloads && runs_script)
+}
+
+/// `C:\tools\winget.exe` → `winget`.
+fn program_name(word: &str) -> &str {
+    let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
+    [".exe", ".cmd", ".bat", ".ps1"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name)
 }
 
 /// A winget package id ("Mozilla.Firefox", "VideoLAN.VLC", "7zip.7zip").
@@ -883,6 +971,9 @@ impl Tool for WebSearch {
             json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}),
         )
     }
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some("pesquisa na web".into())
+    }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         if ctx.internet == InternetLevel::Off {
             return Err("a internet está desligada nas configurações do BURO".into());
@@ -926,6 +1017,9 @@ impl Tool for WebFetch {
             json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}),
         )
     }
+    fn untrusted_origin(&self, args: &Value) -> Option<String> {
+        Some(format!("página {}", arg(args, "url").unwrap_or("")))
+    }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         if ctx.internet != InternetLevel::Full {
             return Err("abrir páginas exige o acesso à internet \"Total\"".into());
@@ -943,10 +1037,8 @@ impl Tool for WebFetch {
     async fn run(&self, args: &Value, _ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
         let url = arg(args, "url").unwrap_or("");
         match buro_web::fetch_page_text(&buro_web::client(), url, 8000).await {
-            Ok(t) => ToolOutput::ok(
-                format!("Leu {url}"),
-                crate::untrusted::wrap(&format!("página {url}"), &t).content,
-            ),
+            // Wrapped (and checked for orders) by the runner.
+            Ok(t) => ToolOutput::ok(format!("Leu {url}"), t),
             Err(e) => ToolOutput::err(format!("não foi possível abrir: {e}")),
         }
     }
@@ -965,11 +1057,134 @@ fn need_browser(ctx: &ToolContext) -> Result<(), String> {
     Ok(())
 }
 
+/// What the page tools return is written by the site.
+const BROWSER_PAGE: &str = "página aberta no navegador";
+
+/// Interactive elements of the last page the agent read, as `[n] tag
+/// label`. There is one BURO browser, shared by every run, so one list:
+/// the approval card says what `[n]` is, and clicks on a buy button are
+/// recognised.
+static PAGE_ELEMENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn remember_elements(elements: Vec<String>) {
+    if let Ok(mut e) = PAGE_ELEMENTS.lock() {
+        *e = elements;
+    }
+}
+
+/// `tag label` of element `[n]` in `elements` (control tokens removed:
+/// the label is the page's text).
+fn element_in(elements: &[String], n: u32) -> Option<String> {
+    let prefix = format!("[{n}] ");
+    elements
+        .iter()
+        .find_map(|e| e.strip_prefix(&prefix))
+        .map(crate::untrusted::neutralize)
+}
+
+fn page_element(n: u32) -> Result<String, String> {
+    PAGE_ELEMENTS
+        .lock()
+        .ok()
+        .and_then(|e| element_in(&e, n))
+        .ok_or_else(|| {
+            format!("o elemento [{n}] não está na última leitura da página; leia de novo com browser_read")
+        })
+}
+
+/// Whether an element buys, pays or takes card data. Such a click needs
+/// the payments permission, which BURO keeps blocked.
+pub fn looks_like_payment(element: &str) -> bool {
+    let folded: String = element
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' => 'a',
+            'é' | 'ê' => 'e',
+            'í' => 'i',
+            'ó' | 'ô' | 'õ' => 'o',
+            'ú' => 'u',
+            'ç' => 'c',
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
+        })
+        .collect();
+    let words: Vec<&str> = folded.split_whitespace().collect();
+    let joined = format!(" {} ", words.join(" "));
+    const WORDS: &[&str] = &[
+        "comprar",
+        "compre",
+        "pagar",
+        "pague",
+        "pagamento",
+        "checkout",
+        "assinar",
+        "buy",
+        "purchase",
+        "pay",
+        "cvv",
+        "cvc",
+        "cardnumber",
+    ];
+    const PHRASES: &[&str] = &[
+        "finalizar compra",
+        "finalizar pedido",
+        "fechar pedido",
+        "concluir compra",
+        "confirmar compra",
+        "confirmar pedido",
+        "place order",
+        "numero do cartao",
+        "card number",
+        "cc number",
+        "cc csc",
+        "codigo de seguranca",
+    ];
+    words.iter().any(|w| WORDS.contains(w))
+        || PHRASES.iter().any(|p| joined.contains(&format!(" {p} ")))
+}
+
+/// browser_click: the card names what is clicked.
+fn click_intent(n: u32, element: &str) -> Intent {
+    Intent {
+        permission: if looks_like_payment(element) {
+            Permission::Payments
+        } else {
+            Permission::BrowserInput
+        },
+        target: format!("[{n}] {element}"),
+        summary: format!("Clicar em [{n}] {element}"),
+    }
+}
+
+/// browser_type: the typed text is shown on the card only (never in the
+/// audit target, which is kept and reaches the phone); passwords not even
+/// there.
+fn type_intent(n: u32, element: &str, text: &str) -> Intent {
+    let count = text.chars().count();
+    let shown: String = if element.starts_with("input:password") {
+        "•".repeat(count.min(12))
+    } else {
+        text.chars().take(80).collect()
+    };
+    Intent {
+        permission: if looks_like_payment(element) {
+            Permission::Payments
+        } else {
+            Permission::BrowserInput
+        },
+        target: format!("[{n}] {element} ({count} caracteres)"),
+        summary: format!("Digitar \"{shown}\" em [{n}] {element}"),
+    }
+}
+
 /// After an action: the page as text for the model plus a screenshot.
 async fn page_result(ctx: &ToolContext, summary: String) -> ToolOutput {
     let Some(browser) = ctx.browser.clone() else {
         return ToolOutput::err("navegador indisponível");
     };
+    // The refs of the page before this action no longer apply.
+    remember_elements(Vec::new());
     let r = browser
         .if_open(|b| {
             Box::pin(async move {
@@ -981,6 +1196,7 @@ async fn page_result(ctx: &ToolContext, summary: String) -> ToolOutput {
         .await;
     match r {
         Some(Ok((snap, frame))) => {
+            remember_elements(snap.elements.clone());
             let mut o = ToolOutput::ok(summary, snap.for_model());
             if let Some(f) = frame {
                 if std::fs::create_dir_all(&ctx.artifacts_dir).is_ok() {
@@ -1025,6 +1241,9 @@ impl Tool for BrowserOpen {
              da página com os elementos numerados para clicar ou digitar. Use para qualquer site.",
             json!({"type":"object","properties":{"url":{"type":"string","description":"endereço completo, ex.: https://www.youtube.com"}},"required":["url"]}),
         )
+    }
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some(BROWSER_PAGE.into())
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         need_browser(ctx)?;
@@ -1073,6 +1292,9 @@ impl Tool for BrowserRead {
             json!({"type":"object","properties":{}}),
         )
     }
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some(BROWSER_PAGE.into())
+    }
     fn intent(&self, _args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         need_browser(ctx)?;
         Ok(Intent {
@@ -1099,14 +1321,13 @@ impl Tool for BrowserClick {
             json!({"type":"object","properties":{"ref":{"type":"integer"}},"required":["ref"]}),
         )
     }
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some(BROWSER_PAGE.into())
+    }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         need_browser(ctx)?;
         let n = arg_ref(args)?;
-        Ok(Intent {
-            permission: Permission::BrowserInput,
-            target: format!("elemento [{n}]"),
-            summary: format!("Clicar no elemento [{n}] da página"),
-        })
+        Ok(click_intent(n, &page_element(n)?))
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
         let Ok(n) = arg_ref(args) else {
@@ -1140,6 +1361,9 @@ impl Tool for BrowserType {
             json!({"type":"object","properties":{"ref":{"type":"integer"},"text":{"type":"string"},"submit":{"type":"boolean"}},"required":["ref","text"]}),
         )
     }
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some(BROWSER_PAGE.into())
+    }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         need_browser(ctx)?;
         let n = arg_ref(args)?;
@@ -1147,12 +1371,7 @@ impl Tool for BrowserType {
         if text.chars().count() > 2000 {
             return Err("texto longo demais (máximo 2.000 caracteres)".into());
         }
-        let shown: String = text.chars().take(80).collect();
-        Ok(Intent {
-            permission: Permission::BrowserInput,
-            target: format!("[{n}] ← \"{shown}\""),
-            summary: format!("Digitar \"{shown}\" no campo [{n}]"),
-        })
+        Ok(type_intent(n, &page_element(n)?, text))
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
         let Ok(n) = arg_ref(args) else {
@@ -1190,6 +1409,9 @@ impl Tool for BrowserScroll {
             "Rola a página: direction \"down\" (padrão), \"up\" ou \"back\" (voltar à página anterior).",
             json!({"type":"object","properties":{"direction":{"type":"string","enum":["down","up","back"]}}}),
         )
+    }
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some(BROWSER_PAGE.into())
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         need_browser(ctx)?;
@@ -1360,4 +1582,69 @@ pub fn valid_tool_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[cfg(test)]
+mod browser_intent_tests {
+    use super::*;
+
+    fn page() -> Vec<String> {
+        [
+            "[1] a Ler mais",
+            "[2] button Finalizar compra",
+            "[3] input:password Senha",
+            "[4] input:email E-mail",
+            "[5] button Excluir conta",
+            "[6] a PayPal: saiba mais",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// The card says what is clicked, not just "[5]".
+    #[test]
+    fn click_names_the_element() {
+        let el = element_in(&page(), 5).unwrap();
+        let i = click_intent(5, &el);
+        assert_eq!(i.permission, Permission::BrowserInput);
+        assert!(i.summary.contains("Excluir conta"), "{}", i.summary);
+        assert!(element_in(&page(), 9).is_none());
+        assert!(element_in(&page(), 1).is_some_and(|e| e == "a Ler mais"));
+    }
+
+    /// Buying is never a plain click: it needs the payments permission,
+    /// which BURO keeps blocked.
+    #[test]
+    fn buy_buttons_and_card_fields_need_the_payments_permission() {
+        let el = element_in(&page(), 2).unwrap();
+        assert_eq!(click_intent(2, &el).permission, Permission::Payments);
+        for e in [
+            "button Comprar agora",
+            "button Pagar com Pix",
+            "input:text Número do cartão",
+            "input:text cc-number",
+            "button Place order",
+            "button Checkout",
+        ] {
+            assert!(looks_like_payment(e), "{e}");
+        }
+        for e in ["a PayPal: saiba mais", "button Pesquisar", "a Ler mais"] {
+            assert!(!looks_like_payment(e), "{e}");
+        }
+    }
+
+    /// What is typed never goes to the audit target (kept, shown on the
+    /// phone); a password is not shown on the card either.
+    #[test]
+    fn typed_text_stays_out_of_the_audit() {
+        let el = element_in(&page(), 4).unwrap();
+        let i = type_intent(4, &el, "ana@exemplo.com");
+        assert!(!i.target.contains("ana@exemplo"), "{}", i.target);
+        assert!(i.target.contains("15 caracteres"), "{}", i.target);
+        assert!(i.summary.contains("ana@exemplo.com"));
+        let el = element_in(&page(), 3).unwrap();
+        let i = type_intent(3, &el, "MinhaSenha#2026");
+        assert!(!i.target.contains("MinhaSenha"));
+        assert!(!i.summary.contains("MinhaSenha"), "{}", i.summary);
+    }
 }

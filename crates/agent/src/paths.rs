@@ -2,6 +2,7 @@
 //! smaller area where it may change things.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PathError {
@@ -117,8 +118,65 @@ fn lower(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/").to_ascii_lowercase()
 }
 
+/// BURO's own data folder (database, MCP servers, sessions, keys), set by
+/// the app. Off limits to the agent: a servers.json written there would
+/// start any program on the next launch, without a terminal card.
+static APP_DATA: OnceLock<PathBuf> = OnceLock::new();
+
+/// Puts BURO's data folder off limits to the agent's file tools.
+pub fn protect_app_data(dir: &Path) {
+    let _ = APP_DATA.set(real_path(dir));
+}
+
+/// `p` as the file system sees it: short 8.3 names (`SSH~1`), symlinks
+/// and junctions ("Application Data") resolved on the longest part that
+/// exists, the rest (not created yet) kept as written. The protected areas
+/// are checked on this path too, so another spelling cannot reach them.
+pub fn real_path(p: &Path) -> PathBuf {
+    let mut base = p.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(&base) {
+            let mut out = strip_verbatim(c);
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (base.file_name().map(|n| n.to_os_string()), base.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                base = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// `\\?\C:\x` → `C:\x`: the deny list and `inside` compare plain paths.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return p;
+    }
+    let Some(s) = p.to_str() else {
+        return p;
+    };
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(local) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(local)
+    } else {
+        p
+    }
+}
+
 /// System and credential locations the agent never touches.
 pub fn is_protected(p: &Path) -> bool {
+    protected_with(p, APP_DATA.get().map(PathBuf::as_path))
+}
+
+fn protected_with(p: &Path, app_data: Option<&Path>) -> bool {
+    if app_data.is_some_and(|d| inside(p, d)) {
+        return true;
+    }
     let s = lower(p);
     let deny_prefix = [
         "c:/windows",
@@ -144,6 +202,18 @@ pub fn is_protected(p: &Path) -> bool {
         "/appdata/local/microsoft/credentials",
         "/library/keychains",
         "/.password-store",
+        "/.git-credentials",
+        "/.netrc",
+        "/.docker/config.json",
+        "/.cargo/credentials",
+        "/.config/gh",
+        "/.buro-keys",
+        // Browser profiles: saved passwords, cookies of logged-in sites.
+        "/appdata/local/google/chrome/user data",
+        "/appdata/local/microsoft/edge/user data",
+        "/appdata/local/bravesoftware/brave-browser/user data",
+        "/appdata/roaming/mozilla/firefox/profiles",
+        "/appdata/roaming/opera software",
     ];
     deny_prefix
         .iter()
@@ -195,26 +265,62 @@ pub fn inside(p: &Path, root: &Path) -> bool {
     p == r || p.starts_with(&format!("{r}/"))
 }
 
-/// Path the agent may read.
+/// Path the agent may read: the real path (see [`real_path`]), so the
+/// check and the tool act on the same file.
 pub fn readable(input: &str, home: &Path) -> Result<PathBuf, PathError> {
     let p = resolve(input, home)?;
-    if is_protected(&p) {
+    let real = real_path(&p);
+    if is_protected(&p) || is_protected(&real) {
         return Err(PathError::Protected(p.display().to_string()));
     }
-    Ok(p)
+    Ok(real)
 }
 
 /// Path the agent may create, change or delete: inside the user's home
 /// and outside protected areas.
 pub fn writable(input: &str, home: &Path) -> Result<PathBuf, PathError> {
     let p = readable(input, home)?;
-    if !inside(&p, home) {
+    let home = real_path(home);
+    if !inside(&p, &home) {
         return Err(PathError::OutsideHome(p.display().to_string()));
     }
-    if lower(&p) == lower(home).trim_end_matches('/') {
+    if lower(&p) == lower(&home).trim_end_matches('/') {
         return Err(PathError::Invalid("a própria pasta do usuário".into()));
     }
     Ok(p)
+}
+
+/// Files the system runs by itself: at login (Startup folder, autostart)
+/// or whenever a terminal opens (PowerShell profiles, `.bashrc`). Writing
+/// one is running a program later, so it needs the terminal's permission.
+pub fn is_autostart(p: &Path, home: &Path) -> bool {
+    let s = lower(p);
+    if s.contains("/start menu/programs/startup") || s.contains("/library/launchagents") {
+        return true;
+    }
+    let home = real_path(home);
+    let docs = [Some(home.join("Documents")), dirs::document_dir()];
+    let profiles = docs
+        .into_iter()
+        .flatten()
+        .map(|d| real_path(&d))
+        .flat_map(|d| [d.join("WindowsPowerShell"), d.join("PowerShell")]);
+    let shell_files = [
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".zshrc",
+        ".zprofile",
+        ".zshenv",
+    ];
+    profiles
+        .chain([
+            home.join(".config").join("autostart"),
+            home.join(".config").join("systemd").join("user"),
+        ])
+        .any(|d| inside(p, &d))
+        || shell_files.iter().any(|f| lower(p) == lower(&home.join(f)))
 }
 
 #[cfg(test)]
@@ -267,6 +373,106 @@ mod tests {
             readable("~/.aws/credentials", &h),
             Err(PathError::Protected(_))
         ));
+        assert!(is_protected(&h.join(".git-credentials")));
+        assert!(is_protected(
+            &h.join("AppData")
+                .join("Local")
+                .join("Google")
+                .join("Chrome")
+                .join("User Data")
+                .join("Default")
+        ));
+    }
+
+    /// BURO's own data folder: writing mcp/servers.json there would start a
+    /// program on the next launch.
+    #[test]
+    fn buro_data_folder_is_protected() {
+        let h = home();
+        let data = h.join("AppData").join("Roaming").join("ai.buro.desktop");
+        let servers = data.join("mcp").join("servers.json");
+        assert!(protected_with(&servers, Some(&data)));
+        assert!(protected_with(&data, Some(&data)));
+        assert!(!protected_with(&h.join("projeto"), Some(&data)));
+    }
+
+    #[test]
+    fn autostart_locations_are_recognised() {
+        let h = home();
+        let startup = h
+            .join("AppData")
+            .join("Roaming")
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Startup")
+            .join("a.cmd");
+        assert!(is_autostart(&startup, &h));
+        let profile = h
+            .join("Documents")
+            .join("WindowsPowerShell")
+            .join("Microsoft.PowerShell_profile.ps1");
+        assert!(is_autostart(&profile, &h));
+        assert!(is_autostart(&h.join(".bashrc"), &h));
+        assert!(!is_autostart(&h.join("projeto").join(".bashrc"), &h));
+        assert!(!is_autostart(&h.join("Documents").join("notas.txt"), &h));
+    }
+
+    /// Another name for a protected folder (a junction or symlink, like the
+    /// 8.3 short name `SSH~1`) leads to the same place and is refused.
+    #[test]
+    fn links_to_protected_folders_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path();
+        std::fs::create_dir(h.join(".ssh")).unwrap();
+        std::fs::write(h.join(".ssh").join("id_ed25519"), "chave").unwrap();
+        let link = h.join("chaves");
+        if !link_dir(&h.join(".ssh"), &link) {
+            eprintln!("skipped: could not create a link");
+            return;
+        }
+        assert!(matches!(
+            readable("~/chaves/id_ed25519", h),
+            Err(PathError::Protected(_))
+        ));
+        assert!(matches!(
+            writable("~/chaves/authorized_keys", h),
+            Err(PathError::Protected(_))
+        ));
+        assert!(writable("~/outra/a.txt", h).is_ok());
+    }
+
+    /// A junction on Windows (no admin rights needed), a symlink elsewhere.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+    }
+
+    /// This machine: when the volume keeps 8.3 names, `CARGO~1` is
+    /// `.cargo` once resolved.
+    #[test]
+    fn short_names_resolve_to_the_real_folder() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let short = home.join("CARGO~1");
+        if !cfg!(windows) || !short.exists() {
+            eprintln!("skipped: no 8.3 name for .cargo here");
+            return;
+        }
+        assert!(lower(&real_path(&short.join("x.txt"))).ends_with("/.cargo/x.txt"));
     }
 }
 

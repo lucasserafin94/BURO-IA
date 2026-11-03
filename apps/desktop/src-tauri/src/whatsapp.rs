@@ -31,8 +31,9 @@ const CONFIG_KEY: &str = "connections.whatsapp";
 pub const PREFIX: &str = "[BURO]";
 const CHUNK_CHARS: usize = 3500;
 const MAX_INPUT_CHARS: usize = 8000;
-/// Older messages (queued while the PC was off) are not answered.
-const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// Older messages (queued while the PC was off) are not answered. Telegram
+/// uses the same rule.
+pub(crate) const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const SENT_MEMORY: usize = 256;
 
 /// Who BURO answers on WhatsApp.
@@ -839,13 +840,16 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
 
     let app_for_emit = app.clone();
     let cid = conversation_id.clone();
+    let notices = crate::telegram::NoticeFilter::default();
     let send = move |ev: ChatEvent| {
         // Mirror everything to the desktop window.
         crate::image::emit_global(&app_for_emit, &cid, ev.clone());
         let state = app_for_emit.state::<AppState>();
         match ev {
             ChatEvent::Notice { message } => {
-                let _ = tx.send(Outgoing::Text(message.content));
+                if notices.should_send(&message) {
+                    let _ = tx.send(Outgoing::Text(message.content));
+                }
             }
             // Approvals are answered on the PC or the BURO phone app, never
             // here: a WhatsApp message is easy to spoof or send by mistake.

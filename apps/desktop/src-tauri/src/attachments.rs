@@ -247,6 +247,97 @@ fn discard(a: &StagedAttachment) {
     }
 }
 
+/// Removes what a deleted conversation kept in BURO's folder: each
+/// attachment's `attachments/<uuid>/`, its generated files and
+/// `assets/<conversation>/`. The cascade only drops the rows. Paths are
+/// canonicalized and must stay inside those folders, so a stored path or an
+/// id like ".." never reaches anything else (exports saved elsewhere stay).
+pub fn remove_conversation_files(
+    data_dir: &Path,
+    conversation_id: &str,
+    attachments: &[String],
+    assets: &[String],
+) {
+    if let Ok(root) = data_dir.join("attachments").canonicalize() {
+        for p in attachments {
+            let Some(dir) = Path::new(p).parent().and_then(|d| d.canonicalize().ok()) else {
+                continue;
+            };
+            if dir.parent() == Some(root.as_path()) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    let Ok(root) = data_dir.join("assets").canonicalize() else {
+        return;
+    };
+    for p in assets {
+        let Ok(file) = Path::new(p).canonicalize() else {
+            continue;
+        };
+        if file != root && file.starts_with(&root) && file.is_file() {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+    let is_id = uuid::Uuid::parse_str(conversation_id).is_ok()
+        && conversation_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-');
+    if is_id {
+        if let Ok(dir) = root.join(conversation_id).canonicalize() {
+            if dir.parent() == Some(root.as_path()) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// A copy picked but never sent (app closed with the draft) has no row and
+/// nothing else removes it. Only folders older than `min_age`, so a draft
+/// being written is safe.
+fn sweep_abandoned(data_dir: &Path, referenced: &[PathBuf], min_age: Duration) {
+    let Ok(root) = data_dir.join("attachments").canonicalize() else {
+        return;
+    };
+    let keep: std::collections::HashSet<PathBuf> = referenced
+        .iter()
+        .filter_map(|p| p.parent()?.canonicalize().ok())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let Ok(dir) = e.path().canonicalize() else {
+            continue;
+        };
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if dir.is_dir() && dir.parent() == Some(root.as_path()) && !keep.contains(&dir) && old {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Once per start: drops attachment copies no message or draft uses.
+pub fn sweep_on_start(state: &AppState) {
+    let Ok(referenced) = state.store().and_then(|s| Ok(s.all_attachment_paths()?)) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = referenced.into_iter().map(PathBuf::from).collect();
+    if let Ok(s) = state.staged.lock() {
+        paths.extend(s.values().map(|a| a.path.clone()));
+    }
+    sweep_abandoned(
+        &state.paths.data_dir,
+        &paths,
+        Duration::from_secs(24 * 3600),
+    );
+}
+
 fn display_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -550,6 +641,65 @@ mod tests {
         assert_eq!(classify(Path::new("v.mp3")).0, FileKind::Audio);
         assert_eq!(classify(Path::new("x.bin")).0, FileKind::Other);
         assert_eq!(FileKind::Pdf.router_kind(), Some(AttachmentKind::Document));
+    }
+
+    #[test]
+    fn deleting_a_conversation_removes_only_its_own_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let conv = "0b4f6a7e-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+        let mine = data.join("attachments").join("a1");
+        let other = data.join("attachments").join("a2");
+        let conv_dir = data.join("assets").join(conv);
+        for d in [&mine, &other, &conv_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(mine.join("x.pdf"), "x").unwrap();
+        std::fs::write(other.join("y.pdf"), "y").unwrap();
+        std::fs::write(conv_dir.join("voz.wav"), "v").unwrap();
+        let cloud = data.join("assets").join("c.png");
+        std::fs::write(&cloud, "c").unwrap();
+        let export = tmp.path().join("conversa.md");
+        std::fs::write(&export, "e").unwrap();
+        let s = |p: PathBuf| p.display().to_string();
+
+        remove_conversation_files(
+            &data,
+            conv,
+            &[s(mine.join("x.pdf"))],
+            &[s(cloud.clone()), s(export.clone()), s(data.join("assets"))],
+        );
+        assert!(!mine.exists());
+        assert!(other.exists(), "another conversation's attachment");
+        assert!(!cloud.exists());
+        assert!(!conv_dir.exists());
+        assert!(export.exists(), "a file the user saved elsewhere");
+
+        // An id that is not one never removes the assets folder itself.
+        remove_conversation_files(&data, "..", &[], &[]);
+        remove_conversation_files(&data, "", &[], &[]);
+        assert!(data.join("assets").exists());
+        // An attachment path at the root never removes the root.
+        remove_conversation_files(&data, conv, &[s(data.join("attachments"))], &[]);
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn abandoned_attachment_copies_are_swept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let used = data.join("attachments").join("used");
+        let left = data.join("attachments").join("left");
+        for d in [&used, &left] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f.txt"), "x").unwrap();
+        }
+        // Too recent: a draft may still be using it.
+        sweep_abandoned(data, &[used.join("f.txt")], Duration::from_secs(3600));
+        assert!(left.exists());
+        sweep_abandoned(data, &[used.join("f.txt")], Duration::ZERO);
+        assert!(used.exists());
+        assert!(!left.exists());
     }
 
     #[test]

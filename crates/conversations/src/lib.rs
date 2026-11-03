@@ -893,6 +893,24 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Attachment paths of a conversation. Read before deleting it: the
+    /// cascade removes the rows, never the files.
+    pub fn conversation_attachment_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT a.path FROM attachments a JOIN messages m ON m.id = a.message_id
+             WHERE m.conversation_id = ?1",
+        )?;
+        let rows = st.query_map([conversation_id], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every attachment path still referenced, to find abandoned copies.
+    pub fn all_attachment_paths(&self) -> StoreResult<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT path FROM attachments")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     // ------------------------------------------------------------------ assets
 
     /// Records a file BURO produced (export, and later generated media).
@@ -944,6 +962,15 @@ impl Store {
              WHERE ?1 IS NULL OR conversation_id = ?1 ORDER BY created_at DESC LIMIT 200",
         )?;
         let rows = st.query_map([conversation_id], Self::row_asset)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every asset path of a conversation (no limit, unlike `list_assets`).
+    pub fn conversation_asset_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path FROM generated_assets WHERE conversation_id = ?1")?;
+        let rows = st.query_map([conversation_id], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -1352,6 +1379,39 @@ mod tests {
         assert_eq!(s.append_event(&a.id, "TurnStarted", None, &v).unwrap(), 4);
         s.delete_conversation(&a.id).unwrap();
         assert_eq!(s.last_event_seq(&a.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn files_of_a_conversation_are_listed_before_delete() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("a").unwrap();
+        let b = s.create_conversation("b").unwrap();
+        let m = s
+            .add_message(&a.id, Role::User, "oi", MessageStatus::Complete)
+            .unwrap();
+        let other = s
+            .add_message(&b.id, Role::User, "oi", MessageStatus::Complete)
+            .unwrap();
+        s.add_attachment(&m.id, "pdf", "/d/attachments/1/x.pdf", None, 1)
+            .unwrap();
+        s.add_attachment(&other.id, "pdf", "/d/attachments/2/y.pdf", None, 1)
+            .unwrap();
+        s.add_asset(&a.id, None, "image", "/d/assets/a.png")
+            .unwrap();
+        s.add_asset(&b.id, None, "image", "/d/assets/b.png")
+            .unwrap();
+        assert_eq!(
+            s.conversation_attachment_paths(&a.id).unwrap(),
+            vec!["/d/attachments/1/x.pdf".to_string()]
+        );
+        assert_eq!(
+            s.conversation_asset_paths(&a.id).unwrap(),
+            vec!["/d/assets/a.png".to_string()]
+        );
+        assert_eq!(s.all_attachment_paths().unwrap().len(), 2);
+        s.delete_conversation(&a.id).unwrap();
+        assert!(s.conversation_attachment_paths(&a.id).unwrap().is_empty());
+        assert_eq!(s.all_attachment_paths().unwrap().len(), 1);
     }
 
     #[test]

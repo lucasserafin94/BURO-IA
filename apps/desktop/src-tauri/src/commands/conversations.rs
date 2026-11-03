@@ -49,7 +49,21 @@ pub fn delete_conversation(state: State<'_, AppState>, id: String) -> CmdResult<
         t.cancel();
     }
     let store = state.store()?;
+    // Read before the delete: the cascade takes the rows, not the files.
+    let exists = store.get_conversation(&id).is_ok();
+    let attachments = store.conversation_attachment_paths(&id)?;
+    let assets = store.conversation_asset_paths(&id)?;
     store.delete_conversation(&id)?;
+    // Only after the rows are gone, so a failed delete never leaves rows
+    // pointing at removed files.
+    if exists {
+        crate::attachments::remove_conversation_files(
+            &state.paths.data_dir,
+            &id,
+            &attachments,
+            &assets,
+        );
+    }
     state.llamacpp.forget_conversation(&id);
     store.audit("user", "conversation.delete", Some(&id), "allowed", None)?;
     Ok(())

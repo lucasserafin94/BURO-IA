@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { HfFile } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
+import { qk } from '../lib/chat';
 import { selectDownloadFor, useDownloads } from '../store/ui';
 import { DownloadProgress } from './models';
 import { Icon } from './Icon';
@@ -67,7 +68,7 @@ export function HuggingFaceBrowser() {
       if (!m) return;
       setNotice(`"${m.name}" foi importado e já está em Instalados.`);
       void qc.invalidateQueries({ queryKey: ['recommendations'] });
-      void qc.invalidateQueries({ queryKey: ['installed'] });
+      void qc.invalidateQueries({ queryKey: qk.installed });
     },
   });
 

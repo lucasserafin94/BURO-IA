@@ -125,6 +125,7 @@ fn flag_for(role: &str) -> Option<&'static str> {
         "diffusionModel" => "--diffusion-model",
         "model" => "-m",
         "vae" => "--vae",
+        "audioVae" => "--audio-vae",
         "llm" => "--llm",
         "clipL" => "--clip_l",
         "clipG" => "--clip_g",
@@ -868,6 +869,40 @@ mod tests {
         );
         e.remove_model("m", "v").unwrap();
         assert!(!e.model_installed("m", "v", &sp));
+    }
+
+    #[test]
+    fn ltx_catalog_entry_passes_audio_vae_and_gemma_encoder() {
+        let doc =
+            buro_model_registry::RegistryDocument::parse(buro_model_registry::BUNDLED_REGISTRY)
+                .unwrap();
+        let m = doc.models.iter().find(|m| m.id == "ltx-2.5-22b").unwrap();
+        let spec = m.variants[0].runtime_refs.sd_cpp.clone().unwrap();
+        let e = SdCppEngine::new(std::path::PathBuf::from("root"));
+        let req = GenerateRequest {
+            prompt: "p".into(),
+            negative_prompt: None,
+            width: None,
+            height: None,
+            seed: 1,
+            offload_to_cpu: true,
+            device: None,
+            init_image: None,
+            strength: None,
+            low_memory: false,
+        };
+        let a = e
+            .build_args(
+                std::path::Path::new("m"),
+                &spec,
+                &req,
+                std::path::Path::new("o.webm"),
+            )
+            .unwrap()
+            .join(" ");
+        assert!(a.contains("--audio-vae"), "{a}");
+        assert!(a.contains("--llm"), "{a}");
+        assert!(a.contains("-M vid_gen --video-frames 97 --fps 24"), "{a}");
     }
 
     #[test]

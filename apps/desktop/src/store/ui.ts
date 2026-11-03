@@ -61,13 +61,19 @@ interface UiState {
   /** The live browser panel replaces the info panel while open. */
   browserOpen: boolean;
   setBrowserOpen: (open: boolean) => void;
-  /** The agent's live activity; under the browser panel when both are open. */
+  /** The agent's live activity; the browser panel covers it when both are open. */
   activityOpen: boolean;
   setActivityOpen: (open: boolean) => void;
+  /** Conversation whose work the activity panel shows (null = the active one). */
+  activityConversationId: string | null;
+  /** Opens the activity panel on that conversation's work, even one in the background. */
+  showActivity: (conversationId: string | null) => void;
   setModelOverride: (model: string | null) => void;
   controlsDraft: ControlsDraft | null;
   setControlsDraft: (d: ControlsDraft | null) => void;
   togglePanel: () => void;
+  /** The header's "Painel" button: brings the info panel forward, or hides it when it is on screen. */
+  toggleInfoPanel: () => void;
   toggleSidebar: () => void;
   settingsOpen: boolean;
   settingsSection: SettingsSection;
@@ -87,7 +93,9 @@ export const useUi = create<UiState>((set) => ({
   browserOpen: false,
   setBrowserOpen: (open) => set({ browserOpen: open }),
   activityOpen: false,
-  setActivityOpen: (open) => set({ activityOpen: open }),
+  setActivityOpen: (open) => set(open ? { activityOpen: true } : { activityOpen: false, activityConversationId: null }),
+  activityConversationId: null,
+  showActivity: (conversationId) => set({ activityOpen: true, activityConversationId: conversationId || null }),
   setModelOverride: (model) =>
     set((s) => ({
       modelOverride: model,
@@ -99,6 +107,16 @@ export const useUi = create<UiState>((set) => ({
     set((s) => {
       writeOpenPref(PANEL_KEY, !s.panelOpen);
       return { panelOpen: !s.panelOpen };
+    }),
+  toggleInfoPanel: () =>
+    set((s) => {
+      // The browser and the activity cover the info panel: close them and show it.
+      const covered = s.browserOpen || s.activityOpen;
+      const panelOpen = covered ? true : !s.panelOpen;
+      writeOpenPref(PANEL_KEY, panelOpen);
+      return covered
+        ? { panelOpen, browserOpen: false, activityOpen: false, activityConversationId: null }
+        : { panelOpen };
     }),
   toggleSidebar: () =>
     set((s) => {

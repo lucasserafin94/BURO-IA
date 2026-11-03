@@ -83,7 +83,8 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       break;
     case 'showPanel':
       if (e.data.panel === 'browser') useUi.getState().setBrowserOpen(true);
-      if (e.data.panel === 'activity') useUi.getState().setActivityOpen(true);
+      // The panel follows the conversation that is working, even in the background.
+      if (e.data.panel === 'activity') useUi.getState().showActivity(conversationId);
       break;
     case 'failed':
       if (e.data.message) {

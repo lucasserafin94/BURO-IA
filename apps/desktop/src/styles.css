@@ -3460,8 +3460,8 @@ svg.flip {
 
 /* Atividade do agente (painel ao vivo) */
 .activity-panel {
-  display: grid;
-  grid-template-rows: auto 1fr;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   border-left: 1px solid var(--border);
   background: var(--bg);
@@ -3495,7 +3495,19 @@ svg.flip {
 .activity-empty {
   padding: 16px;
 }
+/* The work shown is from a conversation that is not on screen. */
+.activity-elsewhere {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+}
 .activity-list {
+  flex: 1;
+  min-height: 0;
   list-style: none;
   margin: 0;
   padding: 10px;

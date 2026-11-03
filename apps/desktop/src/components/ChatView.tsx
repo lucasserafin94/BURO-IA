@@ -68,10 +68,11 @@ export function ChatView() {
   const jobs = useJobs((s) => s.jobs);
   const modelOverride = useUi((s) => s.modelOverride);
   const setModelOverride = useUi((s) => s.setModelOverride);
-  const panelOpen = useUi((s) => s.panelOpen);
   const browserOpen = useUi((s) => s.browserOpen);
   const setBrowserOpen = useUi((s) => s.setBrowserOpen);
-  const togglePanel = useUi((s) => s.togglePanel);
+  const toggleInfoPanel = useUi((s) => s.toggleInfoPanel);
+  // The browser and the activity cover the info panel: the button reflects what is on screen.
+  const infoShown = useUi((s) => s.panelOpen && !s.browserOpen && !s.activityOpen);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const toggleSidebar = useUi((s) => s.toggleSidebar);
   const scroller = useRef<HTMLDivElement>(null);
@@ -203,10 +204,10 @@ export function ChatView() {
           </button>
           <button
             type="button"
-            className={`icon-btn${panelOpen && !browserOpen ? ' active' : ''}`}
-            onClick={() => (browserOpen ? setBrowserOpen(false) : togglePanel())}
-            aria-label={panelOpen ? 'Ocultar painel' : 'Mostrar painel'}
-            aria-pressed={panelOpen}
+            className={`icon-btn${infoShown ? ' active' : ''}`}
+            onClick={toggleInfoPanel}
+            aria-label={infoShown ? 'Ocultar painel' : 'Mostrar painel'}
+            aria-pressed={infoShown}
             title="Painel"
           >
             <Icon name="panel" />

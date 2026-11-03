@@ -57,7 +57,18 @@ function StepCard({ step, now }: { step: AgentStep; now: number }) {
  */
 export function ActivityPanel() {
   const close = useUi((s) => s.setActivityOpen);
-  const cid = useUi((s) => s.activeConversationId);
+  const activeId = useUi((s) => s.activeConversationId);
+  const setActive = useUi((s) => s.setActiveConversation);
+  // The conversation that is working, which may not be the one on screen
+  // (a scheduled task, WhatsApp, the phone).
+  const cid = useUi((s) => s.activityConversationId ?? s.activeConversationId);
+  const elsewhere = !!cid && cid !== activeId;
+  const conversations = useQuery({
+    queryKey: qk.conversations(''),
+    queryFn: () => api.listConversations(),
+    enabled: elsewhere,
+  });
+  const title = conversations.data?.find((c) => c.id === cid)?.title;
   const stream = useChat((s) => (cid ? s.streams[cid] : undefined));
   const messages = useQuery({
     queryKey: qk.messages(cid ?? ''),
@@ -109,6 +120,23 @@ export function ActivityPanel() {
           <Icon name="x" size={16} />
         </button>
       </div>
+      {elsewhere && (
+        <div className="activity-elsewhere small">
+          <span>
+            Em outra conversa
+            {title ? (
+              <>
+                : <b>{title}</b>
+              </>
+            ) : (
+              ''
+            )}
+          </span>
+          <button type="button" className="ghost-btn small" onClick={() => setActive(cid)}>
+            Abrir conversa
+          </button>
+        </div>
+      )}
       {steps.length === 0 ? (
         <div className="activity-empty muted small">
           Quando o agente agir no computador (pastas, arquivos, terminal, programas), cada ação aparece aqui ao vivo,

@@ -27,6 +27,9 @@ const MOE_MARGIN: u64 = 512 * 1024 * 1024;
 /// GPU memory beyond weights and KV cache (compute buffers), measured
 /// under 0.5 GB on 27B–35B models at 8k tokens; kept on the safe side.
 const COMPUTE_RESERVE: u64 = 1 << 30;
+/// Free VRAM needed on top of the plan for `-ub 1024` ([`Tuning::big_batch`]):
+/// the output buffer grows with the vocabulary (Gemma 3: 262k tokens).
+const BIG_BATCH_ROOM: u64 = 3 << 29;
 /// Speculative decoding with the MTP head: its own context and buffers
 /// (measured 0.9 GB on Qwen 3.8 27B).
 const MTP_RESERVE: u64 = 1 << 30;
@@ -153,7 +156,11 @@ pub fn plan_memory(
     let f16 = with(KvCacheType::F16);
     if budget == 0 || f16 <= budget {
         return MemoryPlan {
-            tuning: Tuning::default(),
+            tuning: Tuning {
+                // The bigger compute buffer needs real room; never on CPU.
+                big_batch: budget > 0 && f16 + BIG_BATCH_ROOM <= budget,
+                ..Tuning::default()
+            },
             vram: f16,
             total: f16,
         };
@@ -163,6 +170,7 @@ pub fn plan_memory(
         tuning: Tuning {
             cache: KvCacheType::Q8_0,
             cpu_moe_layers: None,
+            big_batch: false,
         },
         vram: q8,
         total: q8,
@@ -743,7 +751,17 @@ mod tests {
     #[test]
     fn a_model_that_fits_keeps_the_f16_cache() {
         let plan = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[]);
-        assert_eq!(plan.tuning, Tuning::default());
+        // Room to spare: the bigger batch reads long prompts faster.
+        assert_eq!(
+            plan.tuning,
+            Tuning {
+                big_batch: true,
+                ..Tuning::default()
+            }
+        );
+        // Just fits: no bigger buffers.
+        let tight = plan_memory(7 * GB, Some(KV_8B), 8192, 7 * GB + KV_8B * 4096 + GB, &[]);
+        assert_eq!(tight.tuning, Tuning::default());
         assert_eq!(plan.vram, 7 * GB + KV_8B * 4096);
         assert_eq!(plan.total, plan.vram);
         // No GPU: nothing to tune.
@@ -802,7 +820,8 @@ mod tests {
         let roomy = plan_memory(28_700_000_000, Some(20_480), 8192, 27 * GB, &experts);
         assert_eq!(roomy.tuning.cpu_moe_layers, Some(5));
         let fits = plan_memory(20 * GB, Some(20_480), 8192, 22 * GB, &experts);
-        assert_eq!(fits.tuning, Tuning::default());
+        assert_eq!(fits.tuning.cpu_moe_layers, None);
+        assert_eq!(fits.tuning.cache, KvCacheType::F16);
         // Even all the experts are not enough: all of them move.
         let huge = plan_memory(80 * GB, Some(20_480), 8192, 22 * GB, &experts);
         assert_eq!(huge.tuning.cpu_moe_layers, Some(40));

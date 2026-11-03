@@ -237,6 +237,16 @@ async fn real_bench_vs_ollama() {
         let (id, om) = pair.split_once('=').unwrap();
         let reference = format!("llamacpp:{id}");
         let engine = engine_with(&reference).await;
+        // What the app's memory plan picks when the model fits with room.
+        if std::env::var("BURO_BENCH_BIG_BATCH").is_ok_and(|v| v.split(',').any(|m| m == id)) {
+            engine.set_tuning(
+                &reference,
+                buro_llama::Tuning {
+                    big_batch: true,
+                    ..Default::default()
+                },
+            );
+        }
         let listener = buro_api_server::bind(0).await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let stop = CancellationToken::new();

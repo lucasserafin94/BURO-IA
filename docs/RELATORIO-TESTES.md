@@ -282,6 +282,29 @@ três testes que estavam errados (a data esperava "29 de outubro"; "inflação" 
 | App em segundo plano 20 s no meio da resposta | ✅ ao voltar, a resposta estava lá |
 | Texto longo | ⚠️ o teste só conseguiu digitar 657 caracteres (limite do `adb input`, não do app); o modelo contou "100" palavras onde havia 78: contar palavras continua sendo um ponto fraco dos modelos |
 
+### BURO × Ollama no mesmo PC (03/11)
+
+Mesmo arquivo GGUF nos dois (importado no Ollama 0.40.12 com `ollama create` + `FROM <arquivo>`),
+mesmo pedido, contexto de 8k, cada motor sozinho na placa (RTX 5090 Laptop), mediana de 3 rodadas.
+Teste: `cargo test -p buro-llama --test real_api_server real_bench -- --ignored`.
+
+| Modelo | Geração (tok/s) BURO × Ollama | Leitura de 3 mil tokens | Carregar |
+|---|---|---|---|
+| Qwen3 4B | 155,6 × 171,9 (outra rodada: 173,2 × 171,9) | 8.582 × 8.688 | 2,2 s × 2,5 s |
+| Gemma 3 12B | 66,1 × 65,8 | 3.122 × 3.143 | 6,0 s × 4,5 s |
+| Qwen 3.8 27B (MTP) | **57,4 × 33,8 (+69%)** | 1.464 × 1.192 | 9,3 s × 8,5 s |
+| Qwen 3.6 35B MoE | 147,8 × 147,3 | 4.684 × 4.748 | 12,8 s × 10,7 s |
+
+- Empate dentro do ruído (±10% entre rodadas neste notebook) em geração e leitura nos modelos sem MTP;
+  nos que têm MTP o BURO gera ~70% mais rápido, porque o Ollama não usa a previsão de vários tokens.
+- O que a medição mudou no motor: lote de 1024 tokens quando sobra ≥1,5 GB na placa (leitura +5 a 9%;
+  o Gemma 12B passou de −2% para empate e o Qwen3 4B de −5% para empate) e carregamento sem `mmap` no
+  Windows com CUDA (27B: 7,1 → 3,8 s; 12B: 3,5 → 2,2 s, medido no llama-server sozinho). No teste, cada
+  modelo usa um motor novo, que detecta a placa de novo (~1 s), o que no app acontece uma vez só.
+- Testado e descartado: `--cache-reuse` desligado e lote de 2048 (sem ganho além do de 1024).
+- Uma medição feita com outro programa (Bionic, com o motor do LM Studio) usando 20 GB da placa dava o
+  BURO 7–17% atrás: os números acima são com a placa livre.
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela

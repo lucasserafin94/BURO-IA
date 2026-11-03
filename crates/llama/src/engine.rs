@@ -93,6 +93,10 @@ pub struct Tuning {
     /// a Mixture-of-Experts model larger than the VRAM keeps its attention
     /// and the other layers on the GPU.
     pub cpu_moe_layers: Option<u32>,
+    /// `-ub 1024` (llama.cpp's default is 512): long prompts read 5–9%
+    /// faster (Gemma 3 12B: 2843 → 3035 tok/s), at the cost of a bigger
+    /// compute buffer, so only when the model fits with room to spare.
+    pub big_batch: bool,
 }
 
 /// How a server was started; a request with other settings restarts it.
@@ -106,6 +110,11 @@ pub struct LaunchSettings {
     pub flash_attention: bool,
     /// Speculative decoding with the model's own MTP head.
     pub mtp: bool,
+    /// `--load-mode none`: read the file instead of memory-mapping it. On
+    /// Windows with CUDA the model loads about twice as fast (Qwen 3.8 27B:
+    /// 7.1 → 3.8 s; Gemma 3 12B: 3.5 → 2.2 s), the reason Ollama does it
+    /// too. Only when the whole model goes to the GPU.
+    pub direct_load: bool,
 }
 
 impl LaunchSettings {
@@ -117,6 +126,7 @@ impl LaunchSettings {
             tuning: Tuning::default(),
             flash_attention: false,
             mtp: false,
+            direct_load: false,
         }
     }
 
@@ -135,10 +145,12 @@ impl LaunchSettings {
         Self {
             tuning: Tuning {
                 cache: KvCacheType::F16,
+                big_batch: false,
                 ..self.tuning
             },
             flash_attention: false,
             mtp: false,
+            direct_load: false,
             ..self
         }
     }
@@ -160,6 +172,12 @@ impl LaunchSettings {
         }
         if self.mtp {
             on.push("previsão de vários tokens por vez (MTP)".into());
+        }
+        if self.tuning.big_batch {
+            on.push("leitura em lotes de 1024 tokens".into());
+        }
+        if self.direct_load {
+            on.push("carregamento direto do arquivo".into());
         }
         if let Some(n) = self.tuning.cpu_moe_layers.filter(|n| *n > 0) {
             on.push(format!(
@@ -197,6 +215,9 @@ struct EmbedServer {
     model: String,
     api: LlamaCppAdapter,
 }
+
+/// Physical batch with [`Tuning::big_batch`] (what Ollama uses too).
+pub const BIG_UBATCH: u32 = 1024;
 
 /// Most tokens per embedding input (the model's own limit when smaller):
 /// a whole input must fit in one batch.
@@ -853,6 +874,14 @@ impl LlamaEngine {
                 a.push(settings.tuning.cache.arg().into());
             }
         }
+        if settings.direct_load {
+            a.push("--load-mode".into());
+            a.push("none".into());
+        }
+        if settings.tuning.big_batch {
+            a.push("-ub".into());
+            a.push(BIG_UBATCH.to_string());
+        }
         if let Some(n) = settings.tuning.cpu_moe_layers.filter(|n| *n > 0) {
             a.push("--n-cpu-moe".into());
             a.push(n.to_string());
@@ -904,14 +933,22 @@ impl LlamaEngine {
             let _ = old.child.kill().await;
         }
         let mtp = self.gguf_info(reference).is_ok_and(|i| i.mtp_layers > 0);
+        let gpu_layers = gpu_layers.or(keep.and_then(|k| k.gpu_layers));
+        let cuda = self
+            .installed_package()
+            .is_some_and(|p| p.backend == crate::release::LlamaBackend::Cuda);
         let settings = LaunchSettings {
-            gpu_layers: gpu_layers.or(keep.and_then(|k| k.gpu_layers)),
+            gpu_layers,
             context: context
                 .or(keep.map(|k| k.context))
                 .unwrap_or(DEFAULT_CONTEXT),
             tuning,
             flash_attention: true,
             mtp,
+            direct_load: cfg!(windows)
+                && cuda
+                && gpu_layers.is_none()
+                && tuning.cpu_moe_layers.unwrap_or(0) == 0,
         };
         let server = match self.spawn(reference, settings).await {
             Err(RuntimeError::StartFailed(reason))
@@ -1995,6 +2032,7 @@ mod tests {
             tuning: Tuning {
                 cache: KvCacheType::Q8_0,
                 cpu_moe_layers: Some(12),
+                big_batch: false,
             },
             flash_attention: true,
             mtp: true,
@@ -2006,6 +2044,23 @@ mod tests {
         assert!(a.contains("--n-cpu-moe 12"));
         assert!(a.contains("--spec-type draft-mtp"));
         assert!(a.contains("-c 32768"));
+        assert!(!a.contains("-ub"));
+        let roomy = LaunchSettings {
+            tuning: Tuning {
+                big_batch: true,
+                ..Tuning::default()
+            },
+            ..LaunchSettings::basic(None, 8192)
+        };
+        assert!(args(roomy).contains("-ub 1024"));
+        assert!(!roomy.conservative().tuning.big_batch, "the retry drops it");
+        assert!(!args(roomy).contains("--load-mode"));
+        let direct = LaunchSettings {
+            direct_load: true,
+            ..roomy
+        };
+        assert!(args(direct).contains("--load-mode none"));
+        assert!(!direct.conservative().direct_load);
         // No experts in RAM: no flag.
         let none = LaunchSettings {
             tuning: Tuning {
@@ -2023,6 +2078,7 @@ mod tests {
             tuning: Tuning {
                 cache: KvCacheType::Q8_0,
                 cpu_moe_layers: Some(4),
+                big_batch: false,
             },
             flash_attention: true,
             mtp: true,
@@ -2054,6 +2110,7 @@ mod tests {
             tuning: Tuning {
                 cache: KvCacheType::Q8_0,
                 cpu_moe_layers: Some(1),
+                big_batch: false,
             },
             mtp: true,
             ..fa

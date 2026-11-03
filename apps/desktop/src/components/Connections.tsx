@@ -366,9 +366,9 @@ function RemoteCard() {
             </p>
           )}
           <p className="field-help">
-            Relay: <code>{s.relayUrl}</code>. Este computador só faz conexões de saída. O relay repassa mensagens
-            cifradas (Noise) e não consegue lê-las. Toda resposta e toda ação acontecem aqui; ações no computador pedem
-            sua autorização no celular ou aqui.
+            Relay: <code>{s.relayUrl}</code>. {relayReach(s.relayUrl)} O relay repassa mensagens cifradas (Noise) e não
+            consegue lê-las. Toda resposta e toda ação acontecem aqui; ações no computador pedem sua autorização no
+            celular ou aqui.
           </p>
         </>
       )}
@@ -622,12 +622,30 @@ function WhatsAppCard() {
   );
 }
 
+/**
+ * How this computer reaches the relay. The home relay (`ws://`) listens on
+ * a port of the local network, so "outgoing only" is not true there.
+ */
+export function relayReach(relayUrl: string): string {
+  if (!relayUrl.startsWith('ws://')) return 'Este computador só faz conexões de saída.';
+  let port = '';
+  try {
+    port = new URL(relayUrl).port;
+  } catch {
+    // Not a valid URL: describe it without the port.
+  }
+  return port
+    ? `O BURO abriu a porta ${port} só na rede local deste computador para o celular se conectar.`
+    : 'O BURO abriu uma porta só na rede local deste computador para o celular se conectar.';
+}
+
 export function ConnectionsSettings() {
   return (
     <div className="settings-body">
       <h2>Conexões</h2>
       <p className="field-help">
-        Use o BURO fora do computador. Tudo continua rodando aqui; o BURO só faz conexões de saída e não abre portas.
+        Use o BURO fora do computador. Tudo continua rodando aqui. Pela internet, o BURO só faz conexões de saída; no
+        modo em casa, ele abre uma porta só na rede local (Wi-Fi).
       </p>
       <RemoteCard />
       <TelegramCard />

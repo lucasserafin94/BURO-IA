@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), Channel: class {} }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+  Channel: class {
+    onmessage: unknown = null;
+  },
+}));
 
 import { relayReach } from './Connections';
 

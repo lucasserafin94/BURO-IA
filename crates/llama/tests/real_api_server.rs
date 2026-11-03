@@ -46,17 +46,26 @@ impl Backend for EngineBackend {
     }
     async fn load(&self, id: &str) -> Result<Upstream, BackendError> {
         let reference = format!("llamacpp:{id}");
-        let api = if id.contains("embed") {
-            self.0.ensure_embedding_server(&reference).await
+        let err = |e: buro_runtime::RuntimeError| BackendError::Unavailable(e.to_string());
+        let (api, held) = if id.contains("embed") {
+            (
+                self.0
+                    .ensure_embedding_server(&reference)
+                    .await
+                    .map_err(err)?,
+                self.0.hold(),
+            )
         } else {
-            self.0.ensure_server(&reference, None, Some(self.1)).await
-        }
-        .map_err(|e| BackendError::Unavailable(e.to_string()))?;
+            self.0
+                .ensure_server_held(&reference, None, Some(self.1))
+                .await
+                .map_err(err)?
+        };
         Ok(Upstream {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),
             model: reference,
-            hold: Some(Arc::new(self.0.hold())),
+            hold: Some(Arc::new(held)),
         })
     }
 }
@@ -674,4 +683,59 @@ async fn real_bench_vs_lmstudio() {
         table.push(row);
     }
     println!("\n{}", table.join("\n"));
+}
+
+/// A request for another model waits for the answer in progress instead of
+/// cutting it (before, the running server was killed at once).
+#[tokio::test]
+#[ignore = "runs two real models"]
+async fn real_switching_models_waits_for_the_answer() {
+    if std::env::var("BURO_LLAMA_IT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let (a, b) = ("llamacpp:llama3.2-1b/q8_0", "llamacpp:qwen3-4b/q4_k_m");
+    let engine = engine_with(a).await;
+    let _ = engine_with(b).await;
+    let listener = buro_api_server::bind(0).await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(buro_api_server::serve(
+        listener,
+        Arc::new(EngineBackend(engine.clone(), 4096)),
+        Config::default(),
+        CancellationToken::new(),
+    ));
+    let ask = |model: &str, text: &str, max: u32| {
+        let url = format!("{base}/v1/chat/completions");
+        let body = json!({ "model": model.trim_start_matches("llamacpp:"), "max_tokens": max, "ignore_eos": max > 100, "temperature": 0,
+                           "messages": [{ "role": "user", "content": text }] });
+        async move {
+            reqwest::Client::new()
+                .post(url)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    // Load A, then a long answer from A and, meanwhile, a request for B.
+    let _ = ask(a, "oi", 1).await;
+    let long = tokio::spawn(ask(a, "Conte de 1 a 300 por extenso.", 500));
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let other = ask(b, "Diga só: pronto /no_think", 20).await;
+    let long = long.await.unwrap();
+    let n = long["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    println!(
+        "resposta longa de A: {n} tokens, {:?}; B: {:?}",
+        long["choices"][0]["finish_reason"], other["choices"][0]["message"]["content"]
+    );
+    // Forced to the full length: anything shorter means it was cut.
+    assert_eq!(n, 500, "A was cut: {long}");
+    assert!(
+        other["choices"][0]["message"]["content"].is_string(),
+        "{other}"
+    );
+    let _ = engine.unload_if_idle(std::time::Duration::ZERO).await;
 }

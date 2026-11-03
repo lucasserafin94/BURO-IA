@@ -249,7 +249,9 @@ pub fn ram_free(ram_available: u64, loaded: &[LoadedModel]) -> u64 {
 /// model has the whole GPU (the engine runs one model at a time).
 pub async fn keep_only(state: &AppState, model: &str) {
     if let Some((active, _)) = state.llamacpp.active_model().await {
-        if active != model {
+        // Still answering someone (the chat, another app through the local
+        // API): the next load waits for it instead of cutting it.
+        if active != model && !state.llamacpp.busy() {
             state.llamacpp.stop_server().await;
             tracing::info!(unloaded = %active, active = %model, "freed GPU for the active model");
         }

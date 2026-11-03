@@ -326,6 +326,17 @@ de 3 rodadas. Teste: `cargo test -p buro-llama --test real_api_server real_bench
   rodou sem projetor.
 - Ruído de ±10% entre rodadas neste notebook: diferenças menores que isso contam como empate.
 
+### Caça a falhas no motor e no agendador (03/11, noite)
+
+Baterias na janela (modo automático, Qwen 3.8 27B): sem internet 23/23, com internet 4/4, difícil 16/16.
+
+| Falha | Como aparecia | Correção | Reteste |
+|---|---|---|---|
+| Trocar de modelo cortava a resposta em andamento | Um programa pedindo outro modelo pela API (ou o chat, a compactação, o agente) matava o servidor que ainda respondia | A troca espera as respostas em curso (até 10 min); o pedido segura o motor dentro da mesma trava que o carrega; `keep_only` não derruba um modelo ocupado | ✅ resposta longa de A chegou inteira (500 de 500 tokens) e B respondeu depois |
+| Tarefas atrasadas rodavam todas juntas | Ao abrir o app, 6–8 tarefas com IA disputavam a placa e trocavam o modelo umas das outras (visto no registro: 8 "freed GPU" no mesmo milissegundo) | Uma tarefa com IA por vez; o próximo horário é marcado antes de esperar, então nunca roda duas vezes; lembretes simples não esperam | ✅ testes |
+| "Porta em uso" falso ao mudar a chave ou a porta do Servidor local | O servidor anterior ainda soltava a porta | Novas tentativas por até 2 s | ✅ testes |
+| Tela dizia "Ligado" com o servidor parado | O servidor caía sozinho e o estado não mudava | Ao terminar sem ser parado, o estado volta a "desligado" | ✅ testes |
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela

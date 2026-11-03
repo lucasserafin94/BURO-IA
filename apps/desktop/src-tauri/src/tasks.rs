@@ -14,6 +14,11 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 const TICK: Duration = Duration::from_secs(20);
+
+/// One task with the model at a time. After the PC was off, every missed
+/// task came due together and they all ran at once (6–8 answers fighting
+/// for the GPU and swapping models under each other).
+static MODEL_TASKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// Longest task sentence: it runs as a prompt every time the task fires.
 const MAX_TASK_CHARS: usize = 2000;
 
@@ -218,6 +223,10 @@ async fn run(app: AppHandle, task: Task) {
         crate::whatsapp::send_to_conversation(&app, &conversation_id, &reminder).await;
         "ok"
     } else {
+        // Booked above, so waiting here never runs it twice.
+        let Ok(_turn) = MODEL_TASKS.acquire().await else {
+            return;
+        };
         let user = match state.store().and_then(|s| {
             Ok(s.add_message(
                 &conversation_id,

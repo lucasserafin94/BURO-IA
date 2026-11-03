@@ -224,6 +224,9 @@ struct EmbedServer {
     api: LlamaCppAdapter,
 }
 
+/// Longest wait for other answers before switching models.
+const SWITCH_WAIT: Duration = Duration::from_secs(600);
+
 /// Physical batch with [`Tuning::big_batch`] (what Ollama uses too).
 pub const BIG_UBATCH: u32 = 1024;
 
@@ -933,15 +936,45 @@ impl LlamaEngine {
         gpu_layers: Option<u32>,
         context: Option<u32>,
     ) -> RuntimeResult<LlamaCppAdapter> {
+        self.ensure_server_held(reference, gpu_layers, context)
+            .await
+            .map(|(api, _)| api)
+    }
+
+    /// [`Self::ensure_server`], plus a guard that keeps this server (and
+    /// its model) until dropped. Taken under the same lock that loads it, so
+    /// no other model can replace it in between. A server still answering
+    /// someone else (the chat, another app through the local API) is not
+    /// replaced until those answers end: before, a request for another
+    /// model cut the answer in the middle.
+    pub async fn ensure_server_held(
+        &self,
+        reference: &str,
+        gpu_layers: Option<u32>,
+        context: Option<u32>,
+    ) -> RuntimeResult<(LlamaCppAdapter, InUse)> {
         self.touch();
         let tuning = self.tuning_for(reference);
         let mut guard = self.server.lock().await;
         if let Some(s) = guard.as_mut() {
             if s.model == reference && s.settings.serves(gpu_layers, context, tuning) {
                 if s.alive() {
-                    return Ok(s.api.clone());
+                    return Ok((s.api.clone(), self.hold()));
                 }
                 tracing::warn!(model = %reference, "llama-server exited; restarting");
+            }
+        }
+        if guard.as_mut().is_some_and(Server::alive) && self.usage.busy() {
+            tracing::info!(model = %reference, "waiting for the answers in progress before switching models");
+            let deadline = Instant::now() + SWITCH_WAIT;
+            while self.usage.busy() {
+                if Instant::now() > deadline {
+                    return Err(RuntimeError::Remote(
+                        "o motor está respondendo outro pedido com outro modelo; tente de novo daqui a pouco"
+                            .into(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         let keep = guard
@@ -986,7 +1019,7 @@ impl LlamaEngine {
         };
         let api = server.api.clone();
         *guard = Some(server);
-        Ok(api)
+        Ok((api, self.hold()))
     }
 
     /// Whether [`Self::ensure_server`] with these arguments would reuse the
@@ -1318,6 +1351,11 @@ impl LlamaEngine {
             .unwrap_or_default()
     }
 
+    /// A request is using the server right now.
+    pub fn busy(&self) -> bool {
+        self.usage.busy()
+    }
+
     /// Marks the server as in use until the returned guard is dropped.
     pub fn hold(&self) -> InUse {
         self.usage
@@ -1547,12 +1585,13 @@ impl LlamaEngine {
         F: Fn(LlamaCppAdapter) -> Fut,
         Fut: std::future::Future<Output = RuntimeResult<T>>,
     {
-        let _in_use = self.hold();
-        let api = self.ensure_server(model, gpu_layers, context).await?;
+        let (api, held) = self.ensure_server_held(model, gpu_layers, context).await?;
         match f(api).await {
             Err(RuntimeError::NotRunning) => {
                 tracing::warn!(%model, "llama-server unreachable; restarting once");
-                let api = self.ensure_server(model, gpu_layers, context).await?;
+                // Its own hold would make the restart wait for itself.
+                drop(held);
+                let (api, _held) = self.ensure_server_held(model, gpu_layers, context).await?;
                 f(api).await
             }
             other => other,

@@ -151,21 +151,31 @@ impl Backend for BuroBackend {
             .capabilities_of(&reference)
             .contains(&Capability::Embeddings);
         let gpu = crate::memory::gpu_layers_for(&state, &reference).await;
-        let api = if embedding {
+        let unavailable = |e: buro_runtime::RuntimeError| {
+            BackendError::Unavailable(format!("não foi possível carregar {id}: {e}"))
+        };
+        let (api, held) = if embedding {
             // Its own small server: the chat model stays loaded.
-            state.llamacpp.ensure_embedding_server(&reference).await
+            let api = state
+                .llamacpp
+                .ensure_embedding_server(&reference)
+                .await
+                .map_err(unavailable)?;
+            (api, state.llamacpp.hold())
         } else {
+            // Held from the load on: another model cannot replace it
+            // before this answer has been sent.
             state
                 .llamacpp
-                .ensure_server(&reference, gpu, Some(context))
+                .ensure_server_held(&reference, gpu, Some(context))
                 .await
-        }
-        .map_err(|e| BackendError::Unavailable(format!("não foi possível carregar {id}: {e}")))?;
+                .map_err(unavailable)?
+        };
         Ok(Upstream {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),
             model: reference,
-            hold: Some(Arc::new(state.llamacpp.hold())),
+            hold: Some(Arc::new(held)),
         })
     }
 
@@ -209,7 +219,17 @@ pub async fn apply(app: &AppHandle) {
             return;
         }
     };
-    let listener = match buro_api_server::bind(cfg.port).await {
+    // The server just stopped may still hold the port for a moment: a
+    // change of key or port must not read as "port in use".
+    let mut bound = buro_api_server::bind(cfg.port).await;
+    for _ in 0..10 {
+        if bound.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        bound = buro_api_server::bind(cfg.port).await;
+    }
+    let listener = match bound {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!(port = cfg.port, error = %e, "local API server could not start");
@@ -235,9 +255,19 @@ pub async fn apply(app: &AppHandle) {
     let backend: Arc<dyn Backend> = Arc::new(BuroBackend { app: app.clone() });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = buro_api_server::serve(listener, backend, Config { api_key }, token).await {
+        let mine = token.clone();
+        let res = buro_api_server::serve(listener, backend, Config { api_key }, token).await;
+        let state = app.state::<AppState>();
+        if let Err(e) = res {
             tracing::warn!(error = %e, "local API server stopped");
-            set_error(&app.state::<AppState>(), Some(e.to_string()));
+            set_error(&state, Some(e.to_string()));
+        }
+        // Ended without being stopped: the screen must not say "Ligado".
+        // (A stop or a restart cancels this token first and replaces it.)
+        if !mine.is_cancelled() {
+            if let Ok(mut r) = state.api_server.running.lock() {
+                *r = None;
+            }
         }
     });
 }

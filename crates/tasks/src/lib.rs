@@ -202,6 +202,39 @@ fn number(w: &str) -> Option<u32> {
     })
 }
 
+/// Compact durations: "2h", "2hs", "1h30", "30min", "30m" → minutes. Only
+/// after "em"/"daqui a"/"a cada", where a clock time makes no sense.
+fn duration_token(w: &str) -> Option<u32> {
+    let split = w.find(|c: char| !c.is_ascii_digit()).filter(|&k| k > 0)?;
+    let n: u32 = w[..split].parse().ok()?;
+    match &w[split..] {
+        "m" | "min" | "mins" | "minuto" | "minutos" => Some(n),
+        "h" | "hs" | "hr" | "hrs" | "hora" | "horas" => n.checked_mul(60),
+        rest => {
+            let m = rest.strip_prefix('h')?;
+            let m: u32 = m.strip_suffix("min").unwrap_or(m).parse().ok()?;
+            (m < 60).then_some(n.checked_mul(60)?.checked_add(m)?)
+        }
+    }
+}
+
+/// "as 3" is a clock time only when it reads like one: written "às", or
+/// followed by "da noite", "horas", a connector or the end ("às 9 de
+/// pagar"), never "pagar as 3 contas".
+fn bare_number_is_time(original: &str, w: &str, after: Option<&str>) -> bool {
+    let lower = original.to_lowercase();
+    if lower.starts_with("às") || lower.starts_with("ás") || w == "at" || w == "pelas" {
+        return true;
+    }
+    match after {
+        None => true,
+        Some(a) => matches!(
+            a,
+            "da" | "hora" | "horas" | "h" | "pm" | "am" | "de" | "para" | "pra" | "e" | ""
+        ),
+    }
+}
+
 fn unit_minutes(w: &str) -> Option<u32> {
     if w.starts_with("min") {
         Some(1)
@@ -306,7 +339,12 @@ pub fn parse(text: &str, now: DateTime<Local>) -> Option<Parsed> {
                 Some(n) => (n, i + off + 1),
                 None => (1, i + off),
             };
-            if let Some(u) = words.get(unit_at).and_then(|x| unit_minutes(x)) {
+            if let Some(mins) = duration_token(n_word) {
+                recurrence = Some(Schedule::Every {
+                    minutes: mins.max(MIN_EVERY_MINUTES),
+                });
+                consumed = off + 1;
+            } else if let Some(u) = words.get(unit_at).and_then(|x| unit_minutes(x)) {
                 recurrence = Some(Schedule::Every {
                     minutes: (n * u).max(MIN_EVERY_MINUTES),
                 });
@@ -322,6 +360,9 @@ pub fn parse(text: &str, now: DateTime<Local>) -> Option<Parsed> {
             {
                 relative = Some(30);
                 consumed = j + 2 - i;
+            } else if let Some(mins) = words.get(j).and_then(|x| duration_token(x)) {
+                relative = Some(mins);
+                consumed = j + 1 - i;
             } else if let Some(n) = words.get(j).and_then(|x| number(x)) {
                 if let Some(u) = words.get(j + 1).and_then(|x| unit_minutes(x)) {
                     relative = Some(n * u);
@@ -362,7 +403,10 @@ pub fn parse(text: &str, now: DateTime<Local>) -> Option<Parsed> {
             if i > 0 && matches!(words[i - 1].as_str(), "a" | "as" | "at") {
                 used[i - 1] = true;
             }
-        } else if (w == "as" || w == "a" || w == "at" || w == "pelas") && time_token(next).is_some()
+        } else if (w == "as" || w == "a" || w == "at" || w == "pelas")
+            && time_token(next).is_some()
+            && (!next.chars().all(|c| c.is_ascii_digit())
+                || bare_number_is_time(original[i], w, words.get(i + 2).map(String::as_str)))
         {
             time = time_token(next);
             consumed = 2;
@@ -615,6 +659,31 @@ mod tests {
         );
         assert_eq!(d.body, "tomar remédio");
 
+        // An article before a number is not "às".
+        let d = task("me lembre amanhã de pagar as 3 contas");
+        assert_eq!(
+            d.schedule,
+            Schedule::Once {
+                at: Local.with_ymd_and_hms(2026, 10, 29, 9, 0, 0).unwrap()
+            }
+        );
+        assert_eq!(d.body, "pagar as 3 contas");
+        let d = task("me lembre amanhã as 9 de pagar a conta");
+        assert_eq!(
+            d.schedule,
+            Schedule::Once {
+                at: Local.with_ymd_and_hms(2026, 10, 29, 9, 0, 0).unwrap()
+            }
+        );
+        assert_eq!(d.body, "pagar a conta");
+        let d = task("me lembre amanhã às 10 de ligar");
+        assert_eq!(
+            d.schedule,
+            Schedule::Once {
+                at: Local.with_ymd_and_hms(2026, 10, 29, 10, 0, 0).unwrap()
+            }
+        );
+
         let d = task("me lembre às 8 da noite de regar as plantas");
         assert_eq!(
             d.schedule,
@@ -641,6 +710,39 @@ mod tests {
                 at: now() + Duration::hours(2)
             }
         );
+        let d = task("me lembre em 2h de buscar as crianças");
+        assert_eq!(
+            d.schedule,
+            Schedule::Once {
+                at: now() + Duration::hours(2)
+            }
+        );
+        assert_eq!(d.body, "buscar as crianças");
+        let d = task("daqui a 2h me lembre de ligar pra Ana");
+        assert_eq!(
+            d.schedule,
+            Schedule::Once {
+                at: now() + Duration::hours(2)
+            }
+        );
+        assert_eq!(d.body, "ligar pra Ana");
+        let d = task("me lembra em 30min de tirar o bolo");
+        assert_eq!(
+            d.schedule,
+            Schedule::Once {
+                at: now() + Duration::minutes(30)
+            }
+        );
+        let d = task("me lembre em 1h30 de sair");
+        assert_eq!(
+            d.schedule,
+            Schedule::Once {
+                at: now() + Duration::minutes(90)
+            }
+        );
+        let d = task("a cada 2h me lembre de beber água");
+        assert_eq!(d.schedule, Schedule::Every { minutes: 120 });
+        assert_eq!(d.body, "beber água");
         let d = task("me lembre na sexta às 18h de comprar vinho");
         assert_eq!(
             d.schedule,

@@ -126,7 +126,12 @@ export const useUi = create<UiState>((set) => ({
   settingsOpen: false,
   settingsSection: 'general',
   setActiveConversation: (id) =>
-    set((s) => ({ activeConversationId: id, modelOverride: s.modelOverrides[id ?? ''] ?? null, controlsDraft: null })),
+    set((s) => ({
+      activeConversationId: id,
+      modelOverride: s.modelOverrides[id ?? ''] ?? null,
+      controlsDraft: null,
+      activityConversationId: null,
+    })),
   startConversation: (id) =>
     set((s) => {
       // The draft's choice moves to the conversation; the next new chat starts on auto.

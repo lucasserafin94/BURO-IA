@@ -663,9 +663,7 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
         Err((s, m)) => {
             ctx.backend.record(route, &id, false);
             // llama-server refuses /infill for models without FIM tokens.
-            let m = if t.target == Target::Infill
-                && (s.is_client_error() || s == StatusCode::NOT_IMPLEMENTED)
-            {
+            let m = if t.target == Target::Infill && s == StatusCode::NOT_IMPLEMENTED {
                 format!(
                     "o modelo \"{}\" não suporta inserção (suffix): {m}",
                     t.model

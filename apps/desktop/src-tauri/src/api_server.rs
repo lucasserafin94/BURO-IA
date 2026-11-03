@@ -7,6 +7,7 @@ use crate::state::AppState;
 use async_trait::async_trait;
 use buro_api_server::{Backend, BackendError, Config, ModelInfo, Upstream};
 use buro_core::{Capability, RuntimeKind};
+use buro_runtime::RuntimeAdapter;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
@@ -190,6 +191,17 @@ impl Backend for BuroBackend {
             model: reference,
             hold: Some(Arc::new(held)),
         })
+    }
+
+    async fn unload(&self, id: &str) -> Result<(), BackendError> {
+        let state = self.app.state::<AppState>();
+        // Stops its embedding server, or the chat server only when it holds
+        // this model and no answer is in progress; never loads anything.
+        state
+            .llamacpp
+            .unload_model(&format!("{PREFIX}{id}"))
+            .await
+            .map_err(|e| BackendError::Unavailable(format!("{id}: {e}")))
     }
 
     fn record(&self, route: &str, model: &str, ok: bool) {

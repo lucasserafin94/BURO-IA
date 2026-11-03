@@ -79,6 +79,9 @@ export function ApiServerSettings() {
         </li>
         <li>Só conversa: a API não chega ao agente, aos arquivos nem ao terminal. Cada pedido fica na auditoria.</li>
         <li>O modelo pedido é carregado sozinho, com as mesmas otimizações de velocidade do chat do BURO.</li>
+        <li>
+          Programas em Docker neste computador usam <code>{base.replace('127.0.0.1', 'host.docker.internal')}</code>.
+        </li>
       </ul>
 
       <div className="connector-card">

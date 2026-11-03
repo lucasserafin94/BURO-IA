@@ -22,4 +22,10 @@ describe('side panels', () => {
     useUi.getState().setActivityOpen(false);
     expect(useUi.getState().activityConversationId).toBeNull();
   });
+
+  it('switching conversation drops the pinned activity of the previous one', () => {
+    useUi.getState().showActivity('c1');
+    useUi.getState().setActiveConversation('c2');
+    expect(useUi.getState().activityConversationId).toBeNull();
+  });
 });

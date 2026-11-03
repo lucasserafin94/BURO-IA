@@ -33,6 +33,7 @@ buro-remote-protocol = { path = "crates/remote-protocol" }
 buro-remote-crypto = { path = "crates/remote-crypto" }
 buro-mcp = { path = "crates/mcp" }
 buro-api-server = { path = "crates/api-server" }
+buro-agents = { path = "crates/agents" }
 
 async-trait = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }

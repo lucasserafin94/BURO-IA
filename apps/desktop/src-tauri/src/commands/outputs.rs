@@ -54,13 +54,74 @@ fn existing_path(state: &AppState, id: &str) -> CmdResult<String> {
     Ok(asset.path)
 }
 
-/// Opens the file with the system's default application.
+fn extension(path: &str) -> Option<String> {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+/// Pictures, video and sound: what the phone offers to open on the computer.
+fn is_media(path: &str) -> bool {
+    matches!(
+        extension(path).as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "webm"
+                | "mp4"
+                | "wav"
+                | "mp3"
+                | "ogg"
+                | "flac"
+                | "m4a"
+        )
+    )
+}
+
+/// Types whose default action only shows the file. An allowlist, because
+/// Windows runs far too many extensions (bat, cmd, js, vbs, hta, py, scr…)
+/// and the code BURO saves from an answer may come from a prompt injection.
+fn opens_safely(path: &str) -> bool {
+    is_media(path)
+        || matches!(
+            extension(path).as_deref(),
+            Some("pdf" | "txt" | "md" | "csv" | "json" | "html" | "htm" | "svg")
+        )
+}
+
+/// Opens the file with the system's default application when that only
+/// shows it; any other file (scripts, programs) opens as text, so a click
+/// never runs model-written code outside the PermissionsEngine.
 #[tauri::command]
 pub fn open_output(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
     let path = existing_path(&state, &id)?;
-    app.opener()
-        .open_path(path, None::<&str>)
-        .map_err(|e| CommandError::internal(e.to_string()))
+    let opener = app.opener();
+    let res = if opens_safely(&path) {
+        opener.open_path(path, None::<&str>)
+    } else if cfg!(windows) {
+        opener.open_path(path, Some("notepad.exe"))
+    } else {
+        opener.reveal_item_in_dir(path)
+    };
+    res.map_err(|e| CommandError::internal(e.to_string()))
+}
+
+/// The phone may only open media on the computer (the only kind its app
+/// offers); any other file stays a choice made at the computer.
+pub fn open_output_from_phone(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<()> {
+    let path = existing_path(&state, &id)?;
+    if !is_media(&path) {
+        return Err(CommandError::invalid("Abra este arquivo no computador."));
+    }
+    open_output(app, state, id)
 }
 
 /// Shows the file selected in the system file manager.
@@ -189,6 +250,27 @@ fn check_copy_destination(dest: &Path, ext: &str) -> CmdResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_never_open_with_the_default_app() {
+        for p in [
+            "/a/codigo-1.bat",
+            "/a/x.hta",
+            "/a/run.JS",
+            "/a/limpar.vbs",
+            "/a/a.py",
+            "/a/a.exe",
+            "/a/a.scr",
+            "/a/semextensao",
+        ] {
+            assert!(!opens_safely(p), "{p}");
+            assert!(!is_media(p), "{p}");
+        }
+        assert!(opens_safely("/a/foto.PNG"));
+        assert!(opens_safely("/a/nota.md"));
+        assert!(!is_media("/a/nota.md"));
+        assert!(is_media("/a/voz.wav"));
+    }
 
     #[test]
     fn copy_name_keeps_original_extension() {

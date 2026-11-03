@@ -164,7 +164,7 @@ pub async fn call(
             )
             .await,
         ),
-        M::OpenOutput => to_value(crate::commands::outputs::open_output(
+        M::OpenOutput => to_value(crate::commands::outputs::open_output_from_phone(
             app.clone(),
             s(),
             arg(args, "id")?,

@@ -3,7 +3,7 @@
 //! answers (streamed or whole) are translated back.
 
 use serde_json::{json, Map, Value};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -13,14 +13,51 @@ pub enum Kind {
     Generate,
 }
 
-/// An Ollama request turned into an OpenAI chat request.
+/// Which llama-server endpoint an Ollama request goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// `/v1/chat/completions`: the model's chat template is applied.
+    Chat,
+    /// `/v1/completions`: `raw` prompts, already formatted by the client.
+    Completions,
+    /// `/infill`: `prompt` + `suffix` (editors' fill-in-the-middle).
+    Infill,
+}
+
+impl Target {
+    pub fn path(self) -> &'static str {
+        match self {
+            Target::Chat => "/v1/chat/completions",
+            Target::Completions => "/v1/completions",
+            Target::Infill => "/infill",
+        }
+    }
+}
+
+/// An Ollama request turned into a llama-server request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Translated {
     pub model: String,
     pub stream: bool,
     pub body: Value,
-    /// `/api/generate` with an empty prompt only loads the model.
+    pub target: Target,
+    /// No prompt and no messages: Ollama only loads (or unloads) the model.
     pub load_only: bool,
+    /// `keep_alive: 0`: the client wants the model out of memory.
+    pub unload: bool,
+}
+
+/// `keep_alive` of zero (`0`, `"0"`, `"0s"`, `"0m"`…): unload now.
+fn keep_alive_zero(req: &Value) -> bool {
+    match req.get("keep_alive") {
+        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
+        Some(Value::String(s)) => s
+            .trim()
+            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+            .parse::<f64>()
+            .is_ok_and(|n| n == 0.0),
+        _ => false,
+    }
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -172,32 +209,61 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
     }
     apply_options(req, &mut body);
     Ok(Translated {
+        load_only: body["messages"].as_array().is_some_and(Vec::is_empty),
+        unload: keep_alive_zero(req),
+        target: Target::Chat,
         model,
         stream,
         body: Value::Object(body),
-        load_only: false,
     })
 }
 
+/// Same order as Ollama: `raw` sends the prompt as it is (the suffix is
+/// then ignored, the prompt already carries the FIM tokens); otherwise a
+/// `suffix` asks for an insertion; otherwise it is one chat turn.
 pub fn generate_request(req: &Value) -> Result<Translated, String> {
     let model = model_of(req)?;
     let prompt = str_field(req, "prompt").unwrap_or("");
-    let mut messages = Vec::new();
-    if let Some(system) = str_field(req, "system").filter(|s| !s.is_empty()) {
-        messages.push(json!({ "role": "system", "content": system }));
-    }
-    messages.push(json!({ "role": "user", "content": content(prompt, req.get("images")) }));
+    let raw = req.get("raw").and_then(Value::as_bool).unwrap_or(false);
+    let suffix = str_field(req, "suffix").filter(|s| !s.is_empty());
+    let target = match (raw, suffix) {
+        (true, _) => Target::Completions,
+        (false, Some(_)) => Target::Infill,
+        (false, None) => Target::Chat,
+    };
     let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(true);
     let mut body = Map::new();
     body.insert("model".into(), json!(model));
-    body.insert("messages".into(), Value::Array(messages));
+    match target {
+        Target::Chat => {
+            let mut messages = Vec::new();
+            if let Some(system) = str_field(req, "system").filter(|s| !s.is_empty()) {
+                messages.push(json!({ "role": "system", "content": system }));
+            }
+            messages.push(json!({ "role": "user", "content": content(prompt, req.get("images")) }));
+            body.insert("messages".into(), Value::Array(messages));
+        }
+        Target::Completions => {
+            body.insert("prompt".into(), json!(prompt));
+        }
+        Target::Infill => {
+            body.insert("input_prefix".into(), json!(prompt));
+            body.insert("input_suffix".into(), json!(suffix.unwrap_or("")));
+        }
+    }
     body.insert("stream".into(), json!(stream));
-    if stream {
+    if stream && target != Target::Infill {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
     }
     apply_options(req, &mut body);
+    if target != Target::Chat {
+        // Without a chat template there is no thinking to turn on or off.
+        body.remove("chat_template_kwargs");
+    }
     Ok(Translated {
-        load_only: prompt.trim().is_empty() && req.get("images").is_none(),
+        load_only: prompt.trim().is_empty() && req.get("images").is_none() && suffix.is_none(),
+        unload: keep_alive_zero(req),
+        target,
         model,
         stream,
         body: Value::Object(body),
@@ -218,6 +284,10 @@ pub struct StreamTranslator {
     done_reason: String,
     prompt_tokens: u64,
     completion_tokens: u64,
+    /// llama-server's `timings`, for the durations Ollama clients divide by.
+    prompt_ms: Option<f64>,
+    predicted_ms: Option<f64>,
+    load: Duration,
 }
 
 impl StreamTranslator {
@@ -230,7 +300,18 @@ impl StreamTranslator {
             done_reason: "stop".into(),
             prompt_tokens: 0,
             completion_tokens: 0,
+            prompt_ms: None,
+            predicted_ms: None,
+            load: Duration::ZERO,
         }
+    }
+
+    /// When the request arrived and how long loading the model took, so
+    /// `total_duration` and `load_duration` cover the whole request.
+    pub fn timed(mut self, started: Instant, load: Duration) -> Self {
+        self.started = started;
+        self.load = load;
+        self
     }
 
     fn line(&self, text: &str, thinking: &str) -> Value {
@@ -253,7 +334,8 @@ impl StreamTranslator {
         v
     }
 
-    /// Lines to send for one OpenAI chunk (often one, sometimes none).
+    /// Lines to send for one llama-server chunk (often one, sometimes
+    /// none): OpenAI chat or completion chunks, or `/infill`'s own form.
     pub fn chunk(&mut self, chunk: &Value) -> Vec<Value> {
         if let Some(u) = chunk.get("usage").filter(|u| u.is_object()) {
             self.prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -262,7 +344,38 @@ impl StreamTranslator {
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
         }
+        if let Some(n) = chunk.get("tokens_evaluated").and_then(Value::as_u64) {
+            self.prompt_tokens = n;
+        }
+        if let Some(n) = chunk.get("tokens_predicted").and_then(Value::as_u64) {
+            self.completion_tokens = n;
+        }
+        if let Some(t) = chunk.get("timings").filter(|t| t.is_object()) {
+            let ms = |key: &str| t.get(key).and_then(Value::as_f64);
+            self.prompt_ms = ms("prompt_ms").or(self.prompt_ms);
+            self.predicted_ms = ms("predicted_ms").or(self.predicted_ms);
+            let n = |key: &str| t.get(key).and_then(Value::as_u64).unwrap_or(0);
+            if self.prompt_tokens == 0 {
+                self.prompt_tokens = n("prompt_n");
+            }
+            if self.completion_tokens == 0 {
+                self.completion_tokens = n("predicted_n");
+            }
+        }
         let mut out = Vec::new();
+        // `/infill`: `{"content": …, "stop": …}`, with no `choices`.
+        if chunk.get("choices").is_none() {
+            if let Some(text) = str_field(chunk, "content").filter(|t| !t.is_empty()) {
+                out.push(self.line(text, ""));
+            }
+            if chunk.get("stop").and_then(Value::as_bool) == Some(true) {
+                self.done_reason = match str_field(chunk, "stop_type") {
+                    Some("limit") => "length".into(),
+                    _ => "stop".into(),
+                };
+            }
+            return out;
+        }
         let choices = chunk
             .get("choices")
             .and_then(Value::as_array)
@@ -270,7 +383,10 @@ impl StreamTranslator {
             .unwrap_or_default();
         for c in &choices {
             let delta = c.get("delta").cloned().unwrap_or_default();
-            let text = str_field(&delta, "content").unwrap_or("");
+            // `/v1/completions` puts the text in `choices[i].text`.
+            let text = str_field(&delta, "content")
+                .or_else(|| str_field(c, "text"))
+                .unwrap_or("");
             let thinking = str_field(&delta, "reasoning_content")
                 .or_else(|| str_field(&delta, "reasoning"))
                 .unwrap_or("");
@@ -327,8 +443,16 @@ impl StreamTranslator {
         last["done_reason"] = json!(self.done_reason);
         let nanos = self.started.elapsed().as_nanos() as u64;
         last["total_duration"] = json!(nanos);
+        last["load_duration"] = json!(self.load.as_nanos() as u64);
         last["eval_count"] = json!(self.completion_tokens);
         last["prompt_eval_count"] = json!(self.prompt_tokens);
+        let nanos_of = |ms: f64| (ms * 1e6).max(0.0) as u64;
+        if let Some(ms) = self.prompt_ms {
+            last["prompt_eval_duration"] = json!(nanos_of(ms));
+        }
+        if let Some(ms) = self.predicted_ms {
+            last["eval_duration"] = json!(nanos_of(ms));
+        }
         if self.kind == Kind::Generate {
             last["context"] = json!([]);
         }
@@ -337,14 +461,29 @@ impl StreamTranslator {
     }
 }
 
-/// A whole (non-streamed) OpenAI answer as one Ollama answer.
+/// A whole (non-streamed) llama-server answer as one Ollama answer.
 pub fn whole_response(kind: Kind, model: &str, resp: &Value) -> Value {
-    let mut t = StreamTranslator::new(kind, model);
+    whole_with(StreamTranslator::new(kind, model), resp)
+}
+
+/// [`whole_response`] with a translator that already knows the timings.
+pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Value {
+    let kind = t.kind;
+    if resp.get("choices").is_none() {
+        // `/infill` answers in its streamed form, all at once.
+        let text = str_field(resp, "content").unwrap_or("").to_string();
+        t.chunk(resp);
+        let mut last = t.finish().pop().unwrap_or_default();
+        last["response"] = json!(text);
+        return last;
+    }
     let choice = resp.pointer("/choices/0").cloned().unwrap_or_default();
     let msg = choice.get("message").cloned().unwrap_or_default();
     // Same shape as one streamed delta with everything in it.
     let mut delta = json!({
-        "content": str_field(&msg, "content").unwrap_or(""),
+        "content": str_field(&msg, "content")
+            .or_else(|| str_field(&choice, "text"))
+            .unwrap_or(""),
         "reasoning_content": str_field(&msg, "reasoning_content").unwrap_or(""),
     });
     if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
@@ -362,6 +501,7 @@ pub fn whole_response(kind: Kind, model: &str, resp: &Value) -> Value {
     let chunk = json!({
         "choices": [{ "delta": delta, "finish_reason": choice.get("finish_reason").cloned().unwrap_or(json!("stop")) }],
         "usage": resp.get("usage").cloned().unwrap_or_default(),
+        "timings": resp.get("timings").cloned().unwrap_or_default(),
     });
     let lines = t.chunk(&chunk);
     let text: String = lines
@@ -442,6 +582,109 @@ mod tests {
         assert!(!t.load_only);
         assert_eq!(t.body["messages"][0]["role"], "system");
         assert!(generate_request(&json!({ "prompt": "oi" })).is_err());
+    }
+
+    #[test]
+    fn empty_chat_only_loads_and_keep_alive_zero_unloads() {
+        let t = chat_request(&json!({ "model": "m", "messages": [] })).unwrap();
+        assert!(t.load_only && !t.unload);
+        let t = chat_request(
+            &json!({ "model": "m", "messages": [{ "role": "user", "content": "oi" }] }),
+        )
+        .unwrap();
+        assert!(!t.load_only);
+        for k in [json!(0), json!("0"), json!("0s"), json!("0m"), json!(0.0)] {
+            let t = generate_request(&json!({ "model": "m", "keep_alive": k })).unwrap();
+            assert!(t.load_only && t.unload, "{k}");
+        }
+        for k in [json!(-1), json!("5m"), json!("-1"), json!(null)] {
+            let t = generate_request(&json!({ "model": "m", "keep_alive": k })).unwrap();
+            assert!(!t.unload, "{k}");
+        }
+    }
+
+    #[test]
+    fn raw_prompts_and_suffixes_skip_the_chat_template() {
+        let fim = "<|fim_prefix|>def f(<|fim_suffix|>)<|fim_middle|>";
+        // Like Ollama, `raw` wins over `suffix`: the prompt already has the FIM tokens.
+        let t = generate_request(&json!({
+            "model": "m", "prompt": fim, "raw": true, "suffix": "x", "system": "s", "think": false
+        }))
+        .unwrap();
+        assert_eq!(t.target, Target::Completions);
+        assert_eq!(t.body["prompt"], fim);
+        assert!(t.body.get("messages").is_none());
+        assert!(t.body.get("chat_template_kwargs").is_none());
+        let t = generate_request(&json!({
+            "model": "m", "prompt": "def f(", "suffix": "):\n", "options": { "num_predict": 16 }
+        }))
+        .unwrap();
+        assert_eq!(t.target, Target::Infill);
+        assert_eq!(t.body["input_prefix"], "def f(");
+        assert_eq!(t.body["input_suffix"], "):\n");
+        assert_eq!(t.body["max_tokens"], 16);
+        assert!(t.body.get("messages").is_none());
+        // A suffix with an empty prefix still asks for an insertion.
+        let t = generate_request(&json!({ "model": "m", "prompt": "", "suffix": "x" })).unwrap();
+        assert!(!t.load_only);
+        let t = generate_request(&json!({ "model": "m", "prompt": "oi", "suffix": "" })).unwrap();
+        assert_eq!(t.target, Target::Chat);
+    }
+
+    #[test]
+    fn completion_and_infill_answers_become_response() {
+        let mut s = StreamTranslator::new(Kind::Generate, "m");
+        let l = s.chunk(&json!({ "choices": [{ "text": "x)", "index": 0 }] }));
+        assert_eq!(l[0]["response"], "x)");
+        let mut s = StreamTranslator::new(Kind::Generate, "m");
+        let l = s.chunk(&json!({ "content": "x", "stop": false }));
+        assert_eq!(l[0]["response"], "x");
+        let l = s.chunk(&json!({ "content": "", "stop": true, "stop_type": "limit",
+            "tokens_predicted": 4, "tokens_evaluated": 9 }));
+        assert!(l.is_empty());
+        let last = s.finish().pop().unwrap();
+        assert_eq!(last["done_reason"], "length");
+        assert_eq!(last["eval_count"], 4);
+        assert_eq!(last["prompt_eval_count"], 9);
+
+        let g = whole_response(
+            Kind::Generate,
+            "m",
+            &json!({ "choices": [{ "text": "391", "finish_reason": "stop" }] }),
+        );
+        assert_eq!(g["response"], "391");
+        let g = whole_response(
+            Kind::Generate,
+            "m",
+            &json!({ "content": "a + b", "stop": true, "tokens_predicted": 3 }),
+        );
+        assert_eq!(g["response"], "a + b");
+        assert_eq!(g["eval_count"], 3);
+    }
+
+    #[test]
+    fn timings_become_durations_for_tokens_per_second() {
+        let mut s = StreamTranslator::new(Kind::Chat, "m")
+            .timed(Instant::now(), Duration::from_millis(1500));
+        s.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }],
+            "timings": { "prompt_n": 12, "prompt_ms": 40.5, "predicted_n": 5, "predicted_ms": 100.0 } }));
+        let last = s.finish().pop().unwrap();
+        assert_eq!(last["prompt_eval_duration"], 40_500_000);
+        assert_eq!(last["eval_duration"], 100_000_000);
+        assert_eq!(last["load_duration"], 1_500_000_000u64);
+        // Counters from `timings` when `usage` did not come.
+        assert_eq!(last["eval_count"], 5);
+        assert_eq!(last["prompt_eval_count"], 12);
+
+        let resp = json!({
+            "choices": [{ "message": { "content": "ok" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 1 },
+            "timings": { "prompt_ms": 2.0, "predicted_ms": 8.0 }
+        });
+        let v = whole_response(Kind::Generate, "m", &resp);
+        assert_eq!(v["eval_duration"], 8_000_000);
+        assert_eq!(v["prompt_eval_duration"], 2_000_000);
+        assert_eq!(v["eval_count"], 1);
     }
 
     #[test]

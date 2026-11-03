@@ -12,6 +12,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 struct Fake {
     upstream: String,
     loaded: Mutex<Vec<String>>,
+    unloaded: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -53,6 +54,10 @@ impl Backend for Fake {
             hold: None,
         })
     }
+    async fn unload(&self, id: &str) -> Result<(), BackendError> {
+        self.unloaded.lock().unwrap().push(id.to_string());
+        Ok(())
+    }
 }
 
 async fn start(cfg: Config) -> (String, MockServer, Arc<Fake>, CancellationToken) {
@@ -60,6 +65,7 @@ async fn start(cfg: Config) -> (String, MockServer, Arc<Fake>, CancellationToken
     let fake = Arc::new(Fake {
         upstream: mock.uri(),
         loaded: Mutex::new(Vec::new()),
+        unloaded: Mutex::new(Vec::new()),
     });
     let listener = buro_api_server::bind(0).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -339,4 +345,204 @@ async fn embeddings_in_both_formats_and_wrong_kinds_explained() {
             "nomic-embed-text/f16"
         ]
     );
+}
+
+#[tokio::test]
+async fn editors_autocomplete_with_raw_prompts_and_suffixes() {
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    let fim = "<|fim_prefix|>def f(<|fim_suffix|>)<|fim_middle|>";
+    Mock::given(method("POST"))
+        .and(path("/v1/completions"))
+        .and(body_partial_json(json!({ "prompt": fim, "stream": false })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "text": "a, b", "index": 0, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 9, "completion_tokens": 3 }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/infill"))
+        .and(body_partial_json(
+            json!({ "input_prefix": "def f(", "input_suffix": "):\n", "stream": true }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "data: {\"content\":\"a, \",\"stop\":false}\n\n\
+data: {\"content\":\"b\",\"stop\":false}\n\n\
+data: {\"content\":\"\",\"stop\":true,\"tokens_predicted\":2,\"tokens_evaluated\":8,\
+\"timings\":{\"prompt_ms\":4.0,\"predicted_ms\":10.0}}\n\n",
+            "text/event-stream",
+        ))
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+
+    let o: Value = http
+        .post(format!("{base}/api/generate"))
+        .json(&json!({ "model": "gemma3-12b", "prompt": fim, "raw": true, "stream": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(o["response"], "a, b");
+    assert_eq!(o["eval_count"], 3);
+
+    let text = http
+        .post(format!("{base}/api/generate"))
+        .json(&json!({ "model": "gemma3-12b", "prompt": "def f(", "suffix": "):\n" }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let said: String = lines
+        .iter()
+        .filter_map(|l| l.get("response").and_then(Value::as_str))
+        .collect();
+    assert_eq!(said, "a, b");
+    let last = lines.last().unwrap();
+    assert_eq!(last["done"], true);
+    assert_eq!(last["eval_count"], 2);
+    assert_eq!(last["eval_duration"], 10_000_000);
+    assert_eq!(last["prompt_eval_duration"], 4_000_000);
+    assert!(last["load_duration"].is_u64());
+}
+
+#[tokio::test]
+async fn keep_alive_zero_unloads_without_loading() {
+    let (base, _mock, fake, _stop) = start(Config::default()).await;
+    let http = reqwest::Client::new();
+    let r: Value = http
+        .post(format!("{base}/api/generate"))
+        .json(&json!({ "model": "gemma3-12b", "keep_alive": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["done"], true);
+    assert_eq!(r["done_reason"], "unload");
+    // Embedding models can be stopped too.
+    let r: Value = http
+        .post(format!("{base}/api/chat"))
+        .json(&json!({ "model": "nomic-embed-text", "messages": [], "keep_alive": "0s" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["done_reason"], "unload");
+    assert!(fake.loaded.lock().unwrap().is_empty(), "nothing loaded");
+    assert_eq!(
+        fake.unloaded.lock().unwrap().as_slice(),
+        ["gemma3-12b/q4_k_m", "nomic-embed-text/f16"]
+    );
+    let r = http
+        .post(format!("{base}/api/generate"))
+        .json(&json!({ "model": "llama3", "keep_alive": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+
+    // An empty chat only loads, as in Ollama.
+    let r: Value = http
+        .post(format!("{base}/api/chat"))
+        .json(&json!({ "model": "gemma3-12b", "messages": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["done_reason"], "load");
+    assert_eq!(
+        fake.loaded.lock().unwrap().as_slice(),
+        ["gemma3-12b/q4_k_m"]
+    );
+}
+
+#[tokio::test]
+async fn allowed_apps_get_cors_and_containers_get_in() {
+    let (base, _mock, _fake, _stop) = start(Config {
+        api_key: Some("segredo".into()),
+    })
+    .await;
+    let http = reqwest::Client::new();
+    // Preflight: no key, as browsers send it.
+    let r = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/api/chat"))
+        .header("origin", "app://obsidian.md")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "content-type, x-stainless-os",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "app://obsidian.md"
+    );
+    assert_eq!(
+        r.headers()["access-control-allow-headers"],
+        "content-type, x-stainless-os"
+    );
+    assert!(r.headers()["access-control-allow-methods"]
+        .to_str()
+        .unwrap()
+        .contains("POST"));
+    let r = http
+        .get(format!("{base}/api/tags"))
+        .header("origin", "app://obsidian.md")
+        .bearer_auth("segredo")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "app://obsidian.md"
+    );
+    // Errors are readable by the app too.
+    let r = http
+        .get(format!("{base}/api/tags"))
+        .header("origin", "http://localhost:3000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "http://localhost:3000"
+    );
+    // Web sites: refused, and no CORS headers.
+    let r = http
+        .request(reqwest::Method::OPTIONS, format!("{base}/api/chat"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(r.headers().get("access-control-allow-origin").is_none());
+
+    // Open WebUI in Docker reaches the PC as host.docker.internal.
+    let r = http
+        .get(format!("{base}/api/tags"))
+        .header("host", "host.docker.internal:11434")
+        .bearer_auth("segredo")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
 }

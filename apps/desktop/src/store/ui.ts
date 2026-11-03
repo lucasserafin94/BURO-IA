@@ -53,23 +53,33 @@ interface UiState {
   activeConversationId: string | null;
   /** Model chosen in the chat header for the active conversation (null = auto). */
   modelOverride: string | null;
+  /** The choice of each conversation visited ('' = the new conversation not created yet). */
+  modelOverrides: Record<string, string | null>;
   panelOpen: boolean;
   /** The conversation list on the left. */
   sidebarOpen: boolean;
   /** The live browser panel replaces the info panel while open. */
   browserOpen: boolean;
   setBrowserOpen: (open: boolean) => void;
-  /** The agent's live activity; under the browser panel when both are open. */
+  /** The agent's live activity; the browser panel covers it when both are open. */
   activityOpen: boolean;
   setActivityOpen: (open: boolean) => void;
+  /** Conversation whose work the activity panel shows (null = the active one). */
+  activityConversationId: string | null;
+  /** Opens the activity panel on that conversation's work, even one in the background. */
+  showActivity: (conversationId: string | null) => void;
   setModelOverride: (model: string | null) => void;
   controlsDraft: ControlsDraft | null;
   setControlsDraft: (d: ControlsDraft | null) => void;
   togglePanel: () => void;
+  /** The header's "Painel" button: brings the info panel forward, or hides it when it is on screen. */
+  toggleInfoPanel: () => void;
   toggleSidebar: () => void;
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   setActiveConversation: (id: string | null) => void;
+  /** The conversation just created from the new-chat screen: keeps the model picked there. */
+  startConversation: (id: string) => void;
   openSettings: (section?: SettingsSection) => void;
   closeSettings: () => void;
 }
@@ -77,19 +87,36 @@ interface UiState {
 export const useUi = create<UiState>((set) => ({
   activeConversationId: null,
   modelOverride: null,
+  modelOverrides: {},
   panelOpen: readOpenPref(PANEL_KEY),
   sidebarOpen: readOpenPref(SIDEBAR_KEY),
   browserOpen: false,
   setBrowserOpen: (open) => set({ browserOpen: open }),
   activityOpen: false,
-  setActivityOpen: (open) => set({ activityOpen: open }),
-  setModelOverride: (model) => set({ modelOverride: model }),
+  setActivityOpen: (open) => set(open ? { activityOpen: true } : { activityOpen: false, activityConversationId: null }),
+  activityConversationId: null,
+  showActivity: (conversationId) => set({ activityOpen: true, activityConversationId: conversationId || null }),
+  setModelOverride: (model) =>
+    set((s) => ({
+      modelOverride: model,
+      modelOverrides: { ...s.modelOverrides, [s.activeConversationId ?? '']: model },
+    })),
   controlsDraft: null,
   setControlsDraft: (d) => set({ controlsDraft: d }),
   togglePanel: () =>
     set((s) => {
       writeOpenPref(PANEL_KEY, !s.panelOpen);
       return { panelOpen: !s.panelOpen };
+    }),
+  toggleInfoPanel: () =>
+    set((s) => {
+      // The browser and the activity cover the info panel: close them and show it.
+      const covered = s.browserOpen || s.activityOpen;
+      const panelOpen = covered ? true : !s.panelOpen;
+      writeOpenPref(PANEL_KEY, panelOpen);
+      return covered
+        ? { panelOpen, browserOpen: false, activityOpen: false, activityConversationId: null }
+        : { panelOpen };
     }),
   toggleSidebar: () =>
     set((s) => {
@@ -98,7 +125,19 @@ export const useUi = create<UiState>((set) => ({
     }),
   settingsOpen: false,
   settingsSection: 'general',
-  setActiveConversation: (id) => set({ activeConversationId: id, modelOverride: null, controlsDraft: null }),
+  setActiveConversation: (id) =>
+    set((s) => ({ activeConversationId: id, modelOverride: s.modelOverrides[id ?? ''] ?? null, controlsDraft: null })),
+  startConversation: (id) =>
+    set((s) => {
+      // The draft's choice moves to the conversation; the next new chat starts on auto.
+      const { ['']: draft = null, ...rest } = s.modelOverrides;
+      return {
+        activeConversationId: id,
+        modelOverride: draft,
+        modelOverrides: { ...rest, [id]: draft },
+        controlsDraft: null,
+      };
+    }),
   openSettings: (section) => set((s) => ({ settingsOpen: true, settingsSection: section ?? s.settingsSection })),
   closeSettings: () => set({ settingsOpen: false }),
 }));

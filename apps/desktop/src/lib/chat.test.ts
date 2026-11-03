@@ -10,7 +10,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { applyChatEvent, qk } from './chat';
-import { useChat } from '../store/ui';
+import { useChat, useUi } from '../store/ui';
 
 const msg = (id: string, role: Message['role'], content: string): Message => ({
   id,
@@ -54,6 +54,14 @@ describe('applyChatEvent', () => {
     expect(qc.getQueryData<Message[]>(qk.messages('c1'))?.map((m) => m.id)).toEqual(['u1', 'a1']);
     useChat.getState().end('c1');
     expect(useChat.getState().streams.c1).toBeUndefined();
+  });
+
+  it('opens the activity panel on the conversation that is working', () => {
+    useUi.setState({ activeConversationId: 'y', activityOpen: false, activityConversationId: null });
+    applyChatEvent(qc, 'x', { event: 'showPanel', data: { panel: 'activity' } });
+    expect(useUi.getState().activityOpen).toBe(true);
+    expect(useUi.getState().activityConversationId).toBe('x');
+    useUi.getState().setActivityOpen(false);
   });
 
   it('keeps the error after a failure', () => {

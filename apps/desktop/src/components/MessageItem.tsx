@@ -308,11 +308,11 @@ export function StepImage({ id }: { id: string }) {
   );
 }
 
-function AgentSteps({ steps }: { steps: AgentStep[] }) {
+function AgentSteps({ steps, conversationId }: { steps: AgentStep[]; conversationId: string }) {
   if (steps.length === 0) return null;
   return (
     <>
-      <button type="button" className="ghost-btn small" onClick={() => useUi.getState().setActivityOpen(true)}>
+      <button type="button" className="ghost-btn small" onClick={() => useUi.getState().showActivity(conversationId)}>
         Ver atividade
       </button>
       <ol className="agent-steps">
@@ -600,9 +600,9 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
     <div className="msg assistant">
       {author && <div className="msg-author">{author}</div>}
       {streaming && stream ? (
-        <AgentSteps steps={stream.steps} />
+        <AgentSteps steps={stream.steps} conversationId={message.conversationId} />
       ) : (
-        meta?.type === 'agent' && <AgentSteps steps={meta.steps} />
+        meta?.type === 'agent' && <AgentSteps steps={meta.steps} conversationId={message.conversationId} />
       )}
       {streaming && stream?.approval && <ApprovalCard req={stream.approval} />}
       {(!streaming || answer) && <Thinking text={thinking} open={false} />}

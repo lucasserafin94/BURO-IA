@@ -87,6 +87,7 @@ export function MemorySettings() {
 const DECISION_LABEL: Record<string, string> = {
   allowed: 'automático',
   approved_by_user: 'você autorizou',
+  approved_by_mode: 'autorizado pelo modo',
   denied_by_user: 'você negou',
   denied_by_policy: 'bloqueado',
 };
@@ -99,10 +100,23 @@ const ACTION_LABEL: Record<string, string> = {
   SoftwareInstall: 'Instalar programa',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
+  BrowserInput: 'Clicar/digitar em site',
+  BrowserDownload: 'Baixar arquivo de site',
   McpRead: 'Ferramenta MCP (leitura)',
   McpWrite: 'Ferramenta MCP (altera)',
   McpDestructive: 'Ferramenta MCP (pode apagar)',
 };
+
+/**
+ * Target shown for an audit entry. Older typing entries carry the typed
+ * text (`[5] ← "…"`), which may be a password: only the field is shown.
+ */
+export function auditTarget(action: string, target: string | null): string {
+  if (!target) return '';
+  if (action !== 'BrowserInput') return target;
+  const i = target.indexOf(' ← ');
+  return i === -1 ? target : `campo ${target.slice(0, i)}`;
+}
 
 /** What the agent can do, how it is protected, and what it did. */
 export function AgentSettings() {
@@ -124,10 +138,11 @@ export function AgentSettings() {
           <b>Ler arquivos</b>: automático, exceto pastas do sistema e de senhas/chaves (sempre bloqueadas).
         </li>
         <li>
-          <b>Criar ou alterar arquivos, rodar comandos</b>: pede sua autorização (uma vez ou para a conversa).
+          <b>Criar ou alterar arquivos, usar sites, rodar comandos</b>: pede sua autorização (uma vez ou para a
+          conversa), a não ser que o modo escolhido no chat autorize.
         </li>
         <li>
-          <b>Apagar</b>: pede toda vez e manda para a Lixeira.
+          <b>Apagar</b>: manda para a Lixeira; pede toda vez, exceto no modo &quot;Autorizar tudo&quot;.
         </li>
         <li>
           <b>Instalar programas</b> (catálogo oficial do Windows, winget): pede toda vez, mesmo com &quot;Autorizar
@@ -148,8 +163,8 @@ export function AgentSettings() {
               <tr key={e.id}>
                 <td className="muted small">{new Date(e.at).toLocaleString('pt-BR')}</td>
                 <td>{ACTION_LABEL[e.action] ?? e.action}</td>
-                <td className="audit-target" title={e.target ?? ''}>
-                  {e.target}
+                <td className="audit-target" title={auditTarget(e.action, e.target)}>
+                  {auditTarget(e.action, e.target)}
                 </td>
                 <td className={`audit-decision ${e.decision}`}>{DECISION_LABEL[e.decision] ?? e.decision}</td>
               </tr>

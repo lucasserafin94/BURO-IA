@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react';
-import type { AgentPermissions, InternetAccess } from '@buro/shared-types';
+import type { AgentPermissions, InternetAccess, StagedAttachment } from '@buro/shared-types';
 import { Icon } from './Icon';
 import { MicButton, Waveform, useVoice } from './MicButton';
 import { api, errorMessage } from '../lib/ipc';
@@ -152,8 +152,11 @@ const PASTE_AS_FILE_CHARS = 20_000;
 const MAX_MESSAGE_CHARS = 100_000;
 
 interface Queued {
+  /** The conversation it was written for: it is sent only there. */
+  key: string | null;
   text: string;
-  files: string[];
+  /** Whole attachments, so they can go back to the box. */
+  files: StagedAttachment[];
 }
 
 export function Composer({
@@ -208,15 +211,24 @@ export function Composer({
     if (!busy) ref.current?.focus();
   }, [busy]);
 
+  const key = conversationKey ?? null;
   useEffect(() => {
-    if (busy || !queued) return;
+    if (busy || !queued || queued.key !== key) return;
     setQueued(null);
-    onSend(queued.text, queued.files);
-  }, [busy, queued, onSend]);
+    onSend(
+      queued.text,
+      queued.files.map((f) => f.id),
+    );
+  }, [busy, queued, key, onSend]);
 
+  // Another conversation on screen: the queued message goes back to the box
+  // (text and attachments) instead of being sent there or lost.
   useEffect(() => {
+    if (!queued || queued.key === key) return;
+    setText((cur) => [queued.text, cur].filter(Boolean).join('\n\n'));
+    addFiles(queued.files);
     setQueued(null);
-  }, [conversationKey]);
+  }, [key, queued, addFiles]);
 
   /** Stages a long text as a file; null (and the reason shown) if it failed. */
   const asFile = async (long: string): Promise<string | null> => {
@@ -250,8 +262,9 @@ export function Composer({
       if ((!t && files.length === 0) || recording) return;
       // A second message while one waits joins it (Enter used to do nothing).
       setQueued((q) => ({
+        key,
         text: q ? [q.text, t].filter(Boolean).join('\n\n') : t,
-        files: [...(q?.files ?? []), ...files.map((f) => f.id)],
+        files: [...(q?.files ?? []), ...files],
       }));
       setText('');
       clearFiles();
@@ -315,9 +328,10 @@ export function Composer({
             type="button"
             className="icon-btn tiny"
             aria-label="Tirar da fila"
-            title="Tirar da fila (o texto volta para a caixa)"
+            title="Tirar da fila (o texto e os anexos voltam para a caixa)"
             onClick={() => {
               setText(queued.text);
+              addFiles(queued.files);
               setQueued(null);
             }}
           >

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async () => []),
   Channel: class {
@@ -47,6 +48,29 @@ describe('ActivityPanel', () => {
     expect(screen.getByText(/em andamento/)).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent('Trabalhando · 2 ações');
     useChat.getState().end('c1');
+  });
+
+  it('shows the work of a conversation in the background, with a way to open it', async () => {
+    useUi.setState({ activeConversationId: 'y' });
+    useChat.getState().started('x', 'a2', 'qwen3', 'llamaCpp');
+    useChat.getState().agent('x', {
+      kind: 'stepStarted',
+      stepId: 's1',
+      tool: 'fs_write',
+      summary: 'Criar C:\\Users\\x\\nota.txt',
+    });
+    useUi.getState().showActivity('x');
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ActivityPanel />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText('Criar C:\\Users\\x\\nota.txt')).toBeInTheDocument();
+    expect(screen.getByText(/Em outra conversa/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Abrir conversa' }));
+    expect(useUi.getState().activeConversationId).toBe('x');
+    useChat.getState().end('x');
+    useUi.getState().setActivityOpen(false);
   });
 
   it('names the kind of work of each tool', () => {

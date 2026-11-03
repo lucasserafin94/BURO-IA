@@ -540,7 +540,7 @@ function Memory() {
         </div>
         <UsageBar used={ramUsed} total={data.ramTotal} />
       </div>
-      <Connector status={data} currentModel={usage.data?.runtime === 'ollama' ? usage.data.model : null} />
+      <Connector status={data} currentModel={usage.data?.runtime === 'llamaCpp' ? (usage.data.model ?? null) : null} />
       {data.loaded.length === 0 ? (
         <div className="muted small">Nenhum modelo carregado. Eles são carregados quando você conversa.</div>
       ) : (

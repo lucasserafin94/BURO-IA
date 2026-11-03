@@ -3304,6 +3304,34 @@ svg.flip {
   max-width: calc(100vw - 32px);
 }
 
+/* A request for authorization that is not on screen; below the update banner. */
+.approval-notice {
+  top: 56px;
+  z-index: 61;
+  border-color: var(--accent);
+}
+
+/* Conversation working in the background (Sidebar). */
+.conv-state {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: activity-pulse 1.2s ease-in-out infinite;
+}
+.conv-state.waiting {
+  width: auto;
+  height: auto;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
 /* ------------------------------------------------------------ team (Guru) */
 .team-btn {
   position: relative;
@@ -3460,8 +3488,8 @@ svg.flip {
 
 /* Atividade do agente (painel ao vivo) */
 .activity-panel {
-  display: grid;
-  grid-template-rows: auto 1fr;
+  display: flex;
+  flex-direction: column;
   min-height: 0;
   border-left: 1px solid var(--border);
   background: var(--bg);
@@ -3495,7 +3523,19 @@ svg.flip {
 .activity-empty {
   padding: 16px;
 }
+/* The work shown is from a conversation that is not on screen. */
+.activity-elsewhere {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--accent-soft);
+}
 .activity-list {
+  flex: 1;
+  min-height: 0;
   list-style: none;
   margin: 0;
   padding: 10px;

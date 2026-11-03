@@ -198,7 +198,8 @@ function General({ settings }: { settings: AppSettings }) {
   );
 }
 
-function InstalledList() {
+/** Every installed model (llama.cpp, image, speech, voice) can be removed from here. */
+export function InstalledList() {
   const qc = useQueryClient();
   const { data: models = [], isLoading } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -229,9 +230,14 @@ function InstalledList() {
               {m.parameterSize ? ` · ${m.parameterSize}` : ''}
             </div>
           </div>
-          {confirm === m.name ? (
+          {confirm === `${m.runtime}:${m.name}` ? (
             <div className="row-actions">
-              <button type="button" className="ghost-btn small danger" onClick={() => remove.mutate(m)}>
+              <button
+                type="button"
+                className="ghost-btn small danger"
+                disabled={remove.isPending}
+                onClick={() => remove.mutate(m)}
+              >
                 Remover
               </button>
               <button type="button" className="ghost-btn small" onClick={() => setConfirm(null)}>
@@ -242,8 +248,8 @@ function InstalledList() {
             <button
               type="button"
               className="ghost-btn small"
-              disabled={m.runtime !== 'ollama'}
-              onClick={() => setConfirm(m.name)}
+              disabled={remove.isPending}
+              onClick={() => setConfirm(`${m.runtime}:${m.name}`)}
             >
               <Icon name="trash" size={14} /> Remover
             </button>

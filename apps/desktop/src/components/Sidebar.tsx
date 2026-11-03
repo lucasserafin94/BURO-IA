@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Conversation } from '@buro/shared-types';
 import { api } from '../lib/ipc';
 import { qk } from '../lib/chat';
-import { useUi } from '../store/ui';
+import { useChat, useUi } from '../store/ui';
 import { Icon, Logo } from './Icon';
 
 function groupLabel(iso: string): string {
@@ -21,6 +21,10 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
   const setActive = useUi((s) => s.setActiveConversation);
   const [mode, setMode] = useState<'view' | 'rename' | 'confirm'>('view');
   const [title, setTitle] = useState(c.title);
+  // Work in the background shows here, so a request for authorization is not missed.
+  const stream = useChat((s) => s.streams[c.id]);
+  const waiting = !!stream?.approval;
+  const answering = !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
 
   const rename = useMutation({
     mutationFn: (t: string) => api.renameConversation(c.id, t),
@@ -76,6 +80,13 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
       <button type="button" className="conv-title" onClick={() => setActive(c.id)} title={c.title}>
         {c.title}
       </button>
+      {waiting ? (
+        <span className="conv-state waiting" title="Aguardando sua autorização">
+          autorizar?
+        </span>
+      ) : (
+        answering && <span className="conv-state" role="img" title="Respondendo…" aria-label="Respondendo…" />
+      )}
       <div className="conv-actions">
         <button
           type="button"

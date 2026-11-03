@@ -156,6 +156,30 @@ fn has_any(normalized: &str, phrases: &[String]) -> bool {
         .any(|p| contains_at_word(normalized, normalize(p).as_str()))
 }
 
+/// Words of a request to act on the computer (a folder path, the terminal,
+/// running a program). Writing skills only answer with text, so they must
+/// not take these: "rode o teste no terminal e, se falhar, corrija o
+/// defeito" went to the proofreader and nothing was run or fixed.
+fn acts_on_computer(original: &str, normalized: &str) -> bool {
+    let path = original.contains(":\\") || original.contains(":/") && !original.contains("://");
+    path || [
+        " terminal ",
+        " no terminal",
+        " powershell",
+        " prompt de comando",
+        " rode ",
+        " rodar ",
+        " execute ",
+        " executar ",
+        " na pasta ",
+        " da pasta ",
+        " o arquivo ",
+        " os arquivos ",
+    ]
+    .iter()
+    .any(|w| normalized.contains(w))
+}
+
 /// Picks the skill for a message among the enabled ones. Built-ins whose
 /// inputs are present win over instruction skills; `None` = no skill.
 pub fn match_skill(
@@ -166,6 +190,7 @@ pub fn match_skill(
     let t = format!(" {} ", normalize(message));
     let url = first_url(message);
     let has_doc = attachments.contains(&AttachmentKind::Document);
+    let computer = acts_on_computer(message, &t);
 
     // A YouTube link always goes to the video pipeline: whatever the user
     // asks about it ("resuma", "do que fala", "transcreva"), it needs the
@@ -187,6 +212,10 @@ pub fn match_skill(
             continue;
         }
         if s.builtin == Some(Builtin::YoutubeSummary) {
+            continue;
+        }
+        // A writing skill (instructions only) cannot run or change anything.
+        if computer && s.builtin.is_none() && !has_doc {
             continue;
         }
         // Built-ins that take a URL also run when the message is mostly the link.
@@ -499,6 +528,19 @@ mod tests {
     fn instruction_skills_and_no_match() {
         let m = match_skill("traduza para inglês: bom dia", &[], &enabled()).unwrap();
         assert_eq!(m.skill.id, "translate");
+        // A task on the computer is not a text to proofread.
+        assert!(match_skill(
+            r"Na pasta C:\Users\x\bug, rode no terminal: python test_conta.py. Se falhar, corrija o defeito.",
+            &[],
+            &enabled()
+        )
+        .is_none());
+        assert!(match_skill(
+            "revise o arquivo notas.txt da pasta Documentos",
+            &[],
+            &enabled()
+        )
+        .is_none());
         let m = match_skill("corrija este texto: eu vai na escola", &[], &enabled()).unwrap();
         assert_eq!(m.skill.id, "proofread");
         assert!(match_skill("oi, tudo bem?", &[], &enabled()).is_none());

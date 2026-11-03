@@ -14,6 +14,7 @@ import { InfoPanel } from './components/InfoPanel';
 import { BrowserPanel } from './components/BrowserPanel';
 import { ActivityPanel } from './components/ActivityPanel';
 import { UpdateBanner } from './components/Updates';
+import { ApprovalNotice } from './components/ApprovalNotice';
 
 function useTheme(theme: Theme | undefined) {
   useEffect(() => {
@@ -126,6 +127,7 @@ export function App() {
       {browserOpen ? <BrowserPanel /> : activityOpen ? <ActivityPanel /> : panelOpen && <InfoPanel />}
       {settingsOpen && <SettingsDialog settings={settings.data} />}
       <UpdateBanner />
+      <ApprovalNotice />
     </div>
   );
 }

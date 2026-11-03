@@ -486,14 +486,34 @@ fn fits_beside_image(size: u64, vram_total: u64) -> bool {
     size <= vram_total / 100 * 60
 }
 
+/// Longest wait for a chat answer in progress (another conversation, an
+/// app through the local API) before the image model shares the card.
+const ROOM_WAIT: Duration = Duration::from_secs(120);
+
+/// What [`make_room`] did.
+#[derive(Default)]
+struct Room {
+    /// Chat models unloaded, to load again afterwards.
+    freed: Vec<(String, u64)>,
+    /// A chat model still answering stayed on the card: the image model
+    /// keeps its weights in RAM so both fit.
+    crowded: bool,
+}
+
 /// Frees GPU memory held by chat models when the image model would not fit
-/// next to them. Returns the names of the unloaded models.
-async fn make_room(state: &AppState, needed: u64) -> Vec<(String, u64)> {
+/// next to them. An answer in progress ends first (up to [`ROOM_WAIT`]):
+/// before, the image cut it in the middle.
+async fn make_room(
+    state: &AppState,
+    needed: u64,
+    cancel: &CancellationToken,
+    waiting: &(dyn Fn() + Sync),
+) -> Room {
     let Some(total) = state
         .cached_hardware()
         .and_then(|h| h.best_gpu().and_then(|g| g.vram_total))
     else {
-        return Vec::new();
+        return Room::default();
     };
     let loaded = crate::commands::models::loaded_text_models(state).await;
     let used: u64 = loaded.iter().map(|m| m.size_vram).sum();
@@ -504,30 +524,42 @@ async fn make_room(state: &AppState, needed: u64) -> Vec<(String, u64)> {
     // chat model is reloaded in the background right after.
     let small = fits_beside_image(used + needed, total);
     if used == 0 || small {
-        return Vec::new();
+        return Room::default();
     }
     // A chat model still loading would keep filling the card under the
     // image model: stop the load (its chat request gets "cancelled").
     if state.llamacpp.abort_loading() {
         tracing::info!("stopped a chat model load to make room for the image model");
     }
-    let mut freed = Vec::new();
+    let mut room = Room::default();
     for m in loaded.iter().filter(|m| m.size_vram > 0) {
-        match state.llamacpp.unload_model(&m.name).await {
-            Ok(()) => freed.push((m.name.clone(), m.size_vram)),
-            Err(e) => tracing::warn!(model = %m.name, error = %e, "unload failed"),
+        if state.llamacpp.busy() {
+            waiting();
+        }
+        match state
+            .llamacpp
+            .unload_when_free(&m.name, ROOM_WAIT, cancel)
+            .await
+        {
+            Ok(true) => room.freed.push((m.name.clone(), m.size_vram)),
+            Ok(false) => {}
+            Err(RuntimeError::Cancelled) => return room,
+            Err(e) => {
+                tracing::warn!(model = %m.name, error = %e, "chat model kept on the card");
+                room.crowded = true;
+            }
         }
     }
-    if !freed.is_empty() {
+    if !room.freed.is_empty() {
         tracing::info!(
-            ?freed,
+            freed = ?room.freed,
             needed,
             "unloaded chat models to make room for image model"
         );
         // Give the driver a moment to release the memory.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    freed
+    room
 }
 
 /// Reloads, in the background, the chat models `make_room` unloaded, with
@@ -655,19 +687,26 @@ pub async fn run_image_generation(
     progress("Aguardando a placa de vídeo", None, None);
     // Waiting for another image to finish listens to "Parar": the stop button
     // used to do nothing until the card was free (minutes, on a busy GPU).
-    let gpu = if refused {
+    // Stopped while the prompt was written: the card is not touched (before,
+    // the chat model was unloaded and loaded again for nothing).
+    let gpu = if refused || cancel.is_cancelled() {
         None
     } else {
         tokio::select! {
-            g = GPU_LOCK.lock() => Some(g),
+            biased;
             _ = cancel.cancelled() => None,
+            g = GPU_LOCK.lock() => Some(g),
         }
     };
-    let freed = if gpu.is_some() {
-        make_room(state, memory).await
+    let room = if gpu.is_some() && !cancel.is_cancelled() {
+        make_room(state, memory, &cancel, &|| {
+            progress("Aguardando a resposta em andamento terminar", None, None)
+        })
+        .await
     } else {
-        Default::default()
+        Room::default()
     };
+    let freed = room.freed;
     if !freed.is_empty() {
         progress("Memória da placa de vídeo liberada", None, None);
     }
@@ -675,7 +714,8 @@ pub async fn run_image_generation(
         .cached_hardware()
         .and_then(|h| h.best_gpu().and_then(|g| g.vram_total))
         .unwrap_or(0);
-    let offload = memory > gpu_budget / 100 * 90;
+    let offload = memory > gpu_budget / 100 * 90 || room.crowded;
+    let gpu = gpu.filter(|_| !cancel.is_cancelled());
 
     let out = state
         .paths
@@ -686,7 +726,12 @@ pub async fn run_image_generation(
     let gpu_name = state
         .cached_hardware()
         .and_then(|h| h.best_gpu().map(|g| g.model.clone()));
-    let device = buro_image::pick_device(&state.image.list_devices().await, gpu_name.as_deref());
+    // `--list-devices` starts sd-cli: not for a request that will not run.
+    let device = if gpu.is_some() {
+        buro_image::pick_device(&state.image.list_devices().await, gpu_name.as_deref())
+    } else {
+        None
+    };
     tracing::info!(?device, "image generation device");
     // Editing keeps the photo's aspect ratio.
     let init_image = init_image.filter(|_| media == Media::ImageEdit);
@@ -717,7 +762,7 @@ pub async fn run_image_generation(
         Err(RuntimeError::Remote(
             "o pedido foi recusado: o BURO não cria conteúdo sexual envolvendo menores".into(),
         ))
-    } else if gpu.is_some() {
+    } else if gpu.is_some() && !cancel.is_cancelled() {
         state
             .image
             .generate(&model_id, &variant_id, &spec, &req, &out, &on_step, &cancel)

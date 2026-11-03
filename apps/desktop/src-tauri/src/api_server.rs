@@ -163,6 +163,19 @@ impl Backend for BuroBackend {
                 .map_err(unavailable)?;
             (api, state.llamacpp.hold())
         } else {
+            // The chat's memory plan (cache, experts in RAM, projector): the
+            // chat reuses this server, and the defaults run a model larger
+            // than the card slower.
+            if let Some(model) = state
+                .installed_models()
+                .await
+                .into_iter()
+                .find(|m| m.model.name == reference)
+            {
+                crate::memory::apply_plan(&state, &model)
+                    .await
+                    .map_err(|e| BackendError::Unavailable(format!("{id}: {e}")))?;
+            }
             // Held from the load on: another model cannot replace it
             // before this answer has been sent.
             state

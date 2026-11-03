@@ -273,12 +273,20 @@ pub fn run() {
         }
         if let tauri::RunEvent::Exit = event {
             tracing::info!("BURO exiting");
-            // Stop the chat engine (llama-server) with the app.
+            // Stop the chat engine (llama-server) with the app, and its
+            // embedding server: outside Windows no job object kills them.
+            // Bounded: the window is gone, and a process left holding the
+            // GPU for minutes would look like a hang.
             if let Some(state) = handle.try_state::<AppState>() {
                 let llamacpp = state.llamacpp.clone();
                 let mcp = state.mcp.host.clone();
                 tauri::async_runtime::block_on(async move {
-                    llamacpp.stop_server().await;
+                    if tokio::time::timeout(std::time::Duration::from_secs(5), llamacpp.shutdown())
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("llama-server did not stop in time");
+                    }
                     // MCP servers would die with BURO anyway (job object);
                     // this closes them politely first.
                     mcp.stop_all().await;

@@ -13,9 +13,13 @@ use buro_core::RuntimeKind;
 use buro_llama::Tuning;
 use buro_runtime::{KvCacheType, LoadedModel, RuntimeAdapter};
 use serde::Serialize;
+use std::time::Duration;
 use tauri::{AppHandle, State};
+use tokio_util::sync::CancellationToken;
 
 pub const MEMORY_CAPABILITY: &str = "MEMORY_SPLIT";
+/// Longest wait for an answer in progress before applying a new split.
+const SPLIT_WAIT: Duration = Duration::from_secs(120);
 /// VRAM kept free for the desktop and the runtime's own buffers.
 const VRAM_HEADROOM: f64 = 0.92;
 /// Kept free on top of the VRAM the driver reports free right now.
@@ -248,11 +252,19 @@ pub fn ram_free(ram_available: u64, loaded: &[LoadedModel]) -> u64 {
 /// Stops the engine's server when it holds another model, so the active
 /// model has the whole GPU (the engine runs one model at a time).
 pub async fn keep_only(state: &AppState, model: &str) {
-    if let Some((active, _)) = state.llamacpp.active_model().await {
+    // Not `active_model`: it waits for a load or a model switch (minutes).
+    if let Some((active, _)) = state.llamacpp.current_model() {
         // Still answering someone (the chat, another app through the local
         // API): the next load waits for it instead of cutting it.
-        if active != model && !state.llamacpp.busy() {
-            state.llamacpp.stop_server().await;
+        if active != model
+            && matches!(
+                state
+                    .llamacpp
+                    .unload_when_free(&active, Duration::ZERO, &CancellationToken::new())
+                    .await,
+                Ok(true)
+            )
+        {
             tracing::info!(unloaded = %active, active = %model, "freed GPU for the active model");
         }
     }
@@ -349,21 +361,30 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
     split
 }
 
-/// Decides how to load `model` for a turn.
-pub async fn decide(
+/// What [`decide`] measures for a model before choosing.
+struct Measured {
+    num_ctx: u32,
+    layers: Option<u32>,
+    loaded: Vec<LoadedModel>,
+    static_budget: u64,
+    budget: u64,
+    /// Layers with experts (MoE), for the notice.
+    expert_layers: usize,
+    /// GPU share the user chose for this model.
+    chosen: Option<u8>,
+    plan: MemoryPlan,
+}
+
+/// Measures the card and plans `model` on it, and gives the engine the
+/// plan's cache choices for its next start.
+async fn measure_and_plan(
     state: &AppState,
+    settings: &crate::settings::AppSettings,
     model: &RuntimeModel,
-    conversation_id: &str,
-    user_message: &Message,
-) -> CmdResult<Decision> {
-    if model.runtime != RuntimeKind::LlamaCpp {
-        return Ok(Decision::Run(None));
-    }
-    let settings = state.settings()?;
+) -> Measured {
     let name = &model.model.name;
     let layers = state.llamacpp.layer_count(name).await.ok().flatten();
-    let num_ctx =
-        crate::commands::chat::effective_context(&settings, state.model_max_context(name));
+    let num_ctx = crate::commands::chat::effective_context(settings, state.model_max_context(name));
     let info = state.llamacpp.model_info(name).ok();
     let kv = info.as_ref().and_then(|i| i.kv_bytes_per_token);
     let loaded = state.llamacpp.loaded_models().await.unwrap_or_default();
@@ -394,13 +415,75 @@ pub async fn decide(
     // more than it saves.
     // Not `active_model`: it waits for a load in progress (minutes).
     let running = state.llamacpp.current_model();
-    let already_loaded = loaded.iter().any(|m| &m.name == name);
     let same_window = running
         .as_ref()
         .is_some_and(|(m, s)| m == name && s.context == num_ctx);
     if !same_window {
         state.llamacpp.set_tuning(name, plan.tuning);
     }
+    Measured {
+        num_ctx,
+        layers,
+        loaded,
+        static_budget,
+        budget,
+        expert_layers: experts.iter().filter(|b| **b > 0).count(),
+        chosen,
+        plan,
+    }
+}
+
+/// For a load that cannot ask anything (the local API for other apps):
+/// the same memory plan as the chat, so the server is not started with the
+/// defaults and then reused by the chat. `Err` with the reason in the "GPU
+/// only" mode when the model would need RAM.
+pub async fn apply_plan(state: &AppState, model: &RuntimeModel) -> Result<(), String> {
+    if model.runtime != RuntimeKind::LlamaCpp {
+        return Ok(());
+    }
+    let settings = state.settings().map_err(|e| e.message)?;
+    let m = measure_and_plan(state, &settings, model).await;
+    if settings.memory_mode == MemoryMode::GpuOnly && !fits_the_card(&m) {
+        return Err(
+            "o modo \"só placa de vídeo\" está ligado e este modelo não cabe inteiro na placa \
+             de vídeo agora"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether the plan runs the model on the GPU alone, as [`decide`] requires
+/// in the "GPU only" mode. A split the user chose counts as fitting.
+fn fits_the_card(m: &Measured) -> bool {
+    m.chosen.is_some()
+        || m.static_budget == 0
+        || (fitting_percent(m.plan.vram, m.budget) >= 100 && m.plan.tuning.cpu_moe_layers.is_none())
+}
+
+/// Decides how to load `model` for a turn.
+pub async fn decide(
+    state: &AppState,
+    model: &RuntimeModel,
+    conversation_id: &str,
+    user_message: &Message,
+) -> CmdResult<Decision> {
+    if model.runtime != RuntimeKind::LlamaCpp {
+        return Ok(Decision::Run(None));
+    }
+    let settings = state.settings()?;
+    let name = &model.model.name;
+    let Measured {
+        num_ctx,
+        layers,
+        loaded,
+        static_budget,
+        budget,
+        expert_layers,
+        chosen,
+        plan,
+    } = measure_and_plan(state, &settings, model).await;
+    let already_loaded = loaded.iter().any(|m| &m.name == name);
     if let Some(pct) = chosen {
         return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
     }
@@ -425,7 +508,7 @@ pub async fn decide(
         // A MoE model larger than the GPU: its experts of `n` layers go to
         // RAM. Still quick (each token reads a few experts), so nothing to
         // choose; the user is told once, unless only the GPU may be used.
-        let total_layers = experts.iter().filter(|b| **b > 0).count();
+        let total_layers = expert_layers;
         let notice = format!(
             "Este modelo é maior que a placa de vídeo. Como ele é do tipo \"mistura de \
              especialistas\", o BURO deixa os especialistas de {n} das {total_layers} camadas na \
@@ -575,11 +658,14 @@ pub async fn set_model_gpu_split(
         }
     }
     state.save_settings(&s)?;
-    // Apply now if loaded: unload, then load with the new split.
+    // Apply now if loaded: unload, then load with the new split. An answer
+    // in progress (the chat, another app) ends first instead of being cut.
     let loaded = crate::commands::models::loaded_text_models(&state).await;
     if loaded.iter().any(|m| m.name == model) {
         let adapter = state.llamacpp.clone();
-        adapter.unload_model(&model).await?;
+        adapter
+            .unload_when_free(&model, SPLIT_WAIT, &CancellationToken::new())
+            .await?;
         let num_gpu = match percent {
             Some(p) => adapter.layer_count(&model).await?.map(|l| layers_for(p, l)),
             None => None,
@@ -685,20 +771,27 @@ pub async fn resolve_memory_split(
             "A porcentagem deve ficar entre 5% e 100%.",
         ));
     }
-    let mut s = state.settings()?;
-    s.model_gpu_percent.insert(model, percent);
-    if never_ask {
-        s.memory_mode = MemoryMode::AllowRam;
-    }
-    state.save_settings(&s)?;
     let p = state
         .store()?
         .take_pending_by_id(&pending_id)?
         .ok_or_else(|| CommandError::new("not_found", "Esse pedido já foi atendido."))?;
     let cid = p.conversation_id.clone();
+    let notice = p
+        .notice_message_id
+        .as_ref()
+        .and_then(|id| state.store().ok()?.get_message(&cid, id).ok());
+    // The model the card asked about (the one picked for that message, maybe
+    // by hand), not whatever the client sent nor the default model.
+    let model = asked_model(notice.as_ref().and_then(|n| n.meta.as_ref()), model);
+    let mut s = state.settings()?;
+    s.model_gpu_percent.insert(model.clone(), percent);
+    if never_ask {
+        s.memory_mode = MemoryMode::AllowRam;
+    }
+    state.save_settings(&s)?;
     if let Some(notice_id) = &p.notice_message_id {
         let store = state.store()?;
-        if let Ok(mut n) = store.get_message(&cid, notice_id) {
+        if let Some(mut n) = notice {
             let mut meta = n.meta.take().unwrap_or_else(|| serde_json::json!({}));
             meta["status"] = serde_json::json!("resumed");
             meta["chosenPercent"] = serde_json::json!(percent);
@@ -721,7 +814,7 @@ pub async fn resolve_memory_split(
             &state,
             cid.clone(),
             user_message,
-            None,
+            Some(model),
             &emit,
         )
         .await;
@@ -735,9 +828,59 @@ pub async fn resolve_memory_split(
     Ok(())
 }
 
+/// Model named in a "use RAM too?" card, else `fallback`.
+fn asked_model(meta: Option<&serde_json::Value>, fallback: String) -> String {
+    meta.and_then(|m| m["model"].as_str())
+        .filter(|m| !m.is_empty())
+        .map_or(fallback, str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resumed_request_runs_on_the_model_the_card_asked_about() {
+        let meta = serde_json::json!({ "type": "memorySplit", "model": "llamacpp:big/q4" });
+        assert_eq!(
+            asked_model(Some(&meta), "llamacpp:other/q4".into()),
+            "llamacpp:big/q4"
+        );
+        assert_eq!(asked_model(None, "llamacpp:x/q4".into()), "llamacpp:x/q4");
+        let none = serde_json::json!({ "type": "memorySplit" });
+        assert_eq!(
+            asked_model(Some(&none), "llamacpp:x/q4".into()),
+            "llamacpp:x/q4"
+        );
+    }
+
+    fn measured(plan: MemoryPlan, budget: u64, chosen: Option<u8>) -> Measured {
+        Measured {
+            num_ctx: 8192,
+            layers: Some(40),
+            loaded: Vec::new(),
+            static_budget: 24 * GB,
+            budget,
+            expert_layers: 40,
+            chosen,
+            plan,
+        }
+    }
+
+    #[test]
+    fn gpu_only_lets_the_api_load_only_what_fits_the_card() {
+        let fits = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[], 0);
+        assert!(fits_the_card(&measured(fits, 22 * GB, None)));
+        // A MoE larger than the card: experts in RAM.
+        let moe = plan_memory(30 * GB, Some(20_480), 4096, 21 * GB, &[GB; 40], 0);
+        assert!(moe.tuning.cpu_moe_layers.is_some());
+        assert!(!fits_the_card(&measured(moe, 21 * GB, None)));
+        // A dense model split by layers.
+        let dense = plan_memory(30 * GB, Some(20_480), 4096, 21 * GB, &[], 0);
+        assert!(!fits_the_card(&measured(dense, 21 * GB, None)));
+        // A split the user chose is what they asked for.
+        assert!(fits_the_card(&measured(dense, 21 * GB, Some(60))));
+    }
 
     #[test]
     fn fitting_and_layers() {

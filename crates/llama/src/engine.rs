@@ -35,6 +35,8 @@ const STDERR_LINES: usize = 40;
 const LOAD_TIMEOUT: &str = "o modelo não terminou de carregar em 5 minutos";
 /// Start refused: the file uses tensor types this llama.cpp does not know.
 pub const UNSUPPORTED_FORMAT: &str = "unsupported tensor format";
+/// Prefix of a start that failed for lack of memory (see `failure_reason`).
+const OUT_OF_MEMORY: &str = "out of memory";
 /// `--cache-reuse`: smallest chunk of an earlier prompt reused by shifting
 /// the KV cache, so a long conversation is not processed again each turn.
 const CACHE_REUSE: u32 = 256;
@@ -104,6 +106,17 @@ pub struct Tuning {
     pub whole_on_gpu: bool,
 }
 
+impl Tuning {
+    /// Without the cache and batch choices a build or GPU may not support.
+    fn safe(self) -> Self {
+        Self {
+            cache: KvCacheType::F16,
+            big_batch: false,
+            ..self
+        }
+    }
+}
+
 /// How a server was started; a request with other settings restarts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchSettings {
@@ -148,11 +161,7 @@ impl LaunchSettings {
     /// start. Layer placement stays, since it is what makes the model fit.
     fn conservative(self) -> Self {
         Self {
-            tuning: Tuning {
-                cache: KvCacheType::F16,
-                big_batch: false,
-                ..self.tuning
-            },
+            tuning: self.tuning.safe(),
             flash_attention: false,
             mtp: false,
             direct_load: false,
@@ -162,6 +171,28 @@ impl LaunchSettings {
 
     fn accelerated(&self) -> bool {
         *self != self.conservative()
+    }
+
+    /// The second try after a failed start, if one can help. Out of memory:
+    /// only without the extras that cost memory, since the f16 cache and no
+    /// flash attention of [`Self::conservative`] need more. A timeout or a
+    /// format no build reads fails the same way again.
+    fn retry_after(self, reason: &str) -> Option<Self> {
+        if reason == LOAD_TIMEOUT || reason.starts_with(UNSUPPORTED_FORMAT) {
+            return None;
+        }
+        if reason.starts_with(OUT_OF_MEMORY) {
+            let lighter = Self {
+                mtp: false,
+                tuning: Tuning {
+                    big_batch: false,
+                    ..self.tuning
+                },
+                ..self
+            };
+            return (lighter != self).then_some(lighter);
+        }
+        self.accelerated().then(|| self.conservative())
     }
 
     /// One honest sentence on what is on, for the answer details.
@@ -215,6 +246,16 @@ struct Server {
 impl Server {
     fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            model: self.model.clone(),
+            settings: self.settings,
+            weights: self.weights,
+            endpoint: self.api.endpoint().to_string(),
+            pid: self.child.id(),
+        }
     }
 }
 
@@ -270,6 +311,17 @@ impl Drop for InUse {
 struct SlotOwner {
     file: String,
     tokens: u64,
+    /// [`LlamaEngine::slot_uses`] after the owner's last turn: a different
+    /// count means another request (the arbiter, the agent, another app)
+    /// replaced the cache since, and saving it would store that request
+    /// under this conversation's name.
+    uses: u64,
+}
+
+impl SlotOwner {
+    fn worth_saving(&self, uses: u64) -> bool {
+        self.tokens >= MIN_SLOT_TOKENS && self.uses == uses
+    }
 }
 
 /// Shorter conversations are read again faster than a file is written.
@@ -353,6 +405,16 @@ pub struct LlamaEngine {
     /// The server being started, while `server` is locked for the load
     /// (minutes for a big model): status and memory checks must still see it.
     loading: std::sync::Mutex<Option<Snapshot>>,
+    /// The server running, for status while `server` is locked by a load or
+    /// a model switch.
+    running: std::sync::Mutex<Option<Snapshot>>,
+    /// Set by [`LlamaEngine::shutdown`]: loads and waits stop at once.
+    shutting_down: std::sync::atomic::AtomicBool,
+    /// Requests the chat server has taken (see [`SlotOwner::uses`]).
+    slot_uses: std::sync::atomic::AtomicU64,
+    /// Models whose start failed with the speed options and worked without
+    /// them: later starts skip the try that fails.
+    needs_safe: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Set by [`LlamaEngine::abort_loading`]; the load loop stops and kills
     /// the half-loaded server.
     abort_load: std::sync::atomic::AtomicBool,
@@ -387,6 +449,10 @@ impl LlamaEngine {
             server: tokio::sync::Mutex::new(None),
             embed_server: tokio::sync::Mutex::new(None),
             loading: std::sync::Mutex::new(None),
+            running: std::sync::Mutex::new(None),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            slot_uses: std::sync::atomic::AtomicU64::new(0),
+            needs_safe: std::sync::Mutex::new(std::collections::HashSet::new()),
             abort_load: std::sync::atomic::AtomicBool::new(false),
             slot_owner: std::sync::Mutex::new(None),
             gpu_hint: std::sync::Mutex::new(None),
@@ -432,6 +498,31 @@ impl LlamaEngine {
             .ok()
             .and_then(|t| t.get(reference).copied())
             .unwrap_or_default()
+    }
+
+    fn needs_safe(&self, reference: &str) -> bool {
+        self.needs_safe.lock().is_ok_and(|n| n.contains(reference))
+    }
+
+    /// The tuning a start of `reference` uses: the memory connector's, made
+    /// safe for a model that only starts that way.
+    fn launch_tuning(&self, reference: &str) -> Tuning {
+        let t = self.tuning_for(reference);
+        if self.needs_safe(reference) {
+            t.safe()
+        } else {
+            t
+        }
+    }
+
+    fn set_running(&self, server: Option<&Server>) {
+        if let Ok(mut r) = self.running.lock() {
+            *r = server.map(Server::snapshot);
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// What the GGUF header says about an installed model (layers, KV
@@ -954,34 +1045,46 @@ impl LlamaEngine {
         context: Option<u32>,
     ) -> RuntimeResult<(LlamaCppAdapter, InUse)> {
         self.touch();
-        let tuning = self.tuning_for(reference);
-        let mut guard = self.server.lock().await;
-        if let Some(s) = guard.as_mut() {
-            if s.model == reference && s.settings.serves(gpu_layers, context, tuning) {
-                if s.alive() {
-                    return Ok((s.api.clone(), self.hold()));
-                }
-                tracing::warn!(model = %reference, "llama-server exited; restarting");
+        let deadline = Instant::now() + SWITCH_WAIT;
+        let mut waited = false;
+        let (mut guard, tuning) = loop {
+            if self.is_shutting_down() {
+                return Err(RuntimeError::Cancelled);
             }
-        }
-        if guard.as_mut().is_some_and(Server::alive) && self.usage.busy() {
-            tracing::info!(model = %reference, "waiting for the answers in progress before switching models");
-            let deadline = Instant::now() + SWITCH_WAIT;
-            while self.usage.busy() {
-                if Instant::now() > deadline {
-                    return Err(RuntimeError::Remote(
-                        "o motor está respondendo outro pedido com outro modelo; tente de novo daqui a pouco"
-                            .into(),
-                    ));
+            let tuning = self.launch_tuning(reference);
+            let mut guard = self.server.lock().await;
+            if let Some(s) = guard.as_mut() {
+                if s.model == reference && s.settings.serves(gpu_layers, context, tuning) {
+                    if s.alive() {
+                        return Ok((s.api.clone(), self.hold_server()));
+                    }
+                    tracing::warn!(model = %reference, "llama-server exited; restarting");
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-        }
+            if !(guard.as_mut().is_some_and(Server::alive) && self.usage.busy()) {
+                break (guard, tuning);
+            }
+            // Waits without the lock: status, the memory checks and the
+            // end of the very answer being waited on all need it.
+            drop(guard);
+            if !waited {
+                tracing::info!(model = %reference, "waiting for the answers in progress before switching models");
+                waited = true;
+            }
+            if Instant::now() > deadline {
+                return Err(RuntimeError::Remote(
+                    "o motor está respondendo outro pedido com outro modelo; tente de novo daqui a pouco"
+                        .into(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
         let keep = guard
             .as_ref()
             .filter(|s| s.model == reference)
             .map(|s| s.settings);
         if let Some(mut old) = guard.take() {
+            self.set_running(None);
             let _ = old.child.kill().await;
         }
         let mtp = self.gguf_info(reference).is_ok_and(|i| i.mtp_layers > 0);
@@ -1001,25 +1104,36 @@ impl LlamaEngine {
             // to RAM it was slower (Qwen 3.6 35B: 46.8 tok/s against 137).
             direct_load: cfg!(windows) && cuda && gpu_layers.is_none() && tuning.whole_on_gpu,
         };
+        let settings = if self.needs_safe(reference) {
+            settings.conservative()
+        } else {
+            settings
+        };
         let server = match self.spawn(reference, settings).await {
-            Err(RuntimeError::StartFailed(reason))
-                if settings.accelerated()
-                    && reason != LOAD_TIMEOUT
-                    && !reason.starts_with(UNSUPPORTED_FORMAT) =>
-            {
-                tracing::warn!(model = %reference, %reason, "llama-server failed with speed options; retrying without them");
-                let safe = settings.conservative();
-                let server = self.spawn(reference, safe).await?;
+            Err(RuntimeError::StartFailed(reason)) => {
+                let Some(retry) = settings.retry_after(&reason) else {
+                    return Err(RuntimeError::StartFailed(reason));
+                };
+                tracing::warn!(model = %reference, %reason, "llama-server failed to start; retrying with lighter options");
+                let server = self.spawn(reference, retry).await?;
+                // Not memory: this build or GPU does not take the options,
+                // so every later start of the model goes without them.
+                if !reason.starts_with(OUT_OF_MEMORY) {
+                    if let Ok(mut n) = self.needs_safe.lock() {
+                        n.insert(reference.to_string());
+                    }
+                }
                 // Remembered, or the next request would not match the
                 // running server and load the model again every message.
-                self.set_tuning(reference, safe.tuning);
+                self.set_tuning(reference, retry.tuning);
                 server
             }
             other => other?,
         };
         let api = server.api.clone();
+        self.set_running(Some(&server));
         *guard = Some(server);
-        Ok((api, self.hold()))
+        Ok((api, self.hold_server()))
     }
 
     /// Whether [`Self::ensure_server`] with these arguments would reuse the
@@ -1031,7 +1145,7 @@ impl LlamaEngine {
         gpu_layers: Option<u32>,
         context: Option<u32>,
     ) -> bool {
-        let tuning = self.tuning_for(reference);
+        let tuning = self.launch_tuning(reference);
         let Ok(mut guard) = self.server.try_lock() else {
             return false;
         };
@@ -1139,6 +1253,7 @@ impl LlamaEngine {
             if self
                 .abort_load
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
+                || self.is_shutting_down()
             {
                 let _ = server.child.kill().await;
                 tracing::info!(model = %reference, "llama-server load aborted");
@@ -1181,7 +1296,7 @@ impl LlamaEngine {
             .cloned()
             .unwrap_or_else(|| "o llama-server encerrou ao iniciar".into());
         if important.to_ascii_lowercase().contains("memory") {
-            format!("out of memory: {important}")
+            format!("{OUT_OF_MEMORY}: {important}")
         } else {
             important
         }
@@ -1241,7 +1356,8 @@ impl LlamaEngine {
         if previous.as_ref().is_some_and(|p| p.file == file) {
             return None;
         }
-        if let Some(prev) = previous.filter(|p| p.tokens >= MIN_SLOT_TOKENS) {
+        let uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(prev) = previous.filter(|p| p.worth_saving(uses)) {
             match api.slot_file("save", &prev.file).await {
                 Ok(n) => {
                     tracing::info!(tokens = n, "saved the previous conversation's cache");
@@ -1267,6 +1383,7 @@ impl LlamaEngine {
             *o = Some(SlotOwner {
                 file,
                 tokens: restored.unwrap_or(0),
+                uses,
             });
         }
         restored
@@ -1309,6 +1426,7 @@ impl LlamaEngine {
         if let Ok(mut o) = self.slot_owner.lock() {
             if let Some(owner) = o.as_mut() {
                 owner.tokens = tokens;
+                owner.uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
             }
         }
     }
@@ -1356,6 +1474,14 @@ impl LlamaEngine {
         self.usage.busy()
     }
 
+    /// [`Self::hold`] for a request to the chat server, which may replace
+    /// the conversation in its cache.
+    fn hold_server(&self) -> InUse {
+        self.slot_uses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.hold()
+    }
+
     /// Marks the server as in use until the returned guard is dropped.
     pub fn hold(&self) -> InUse {
         self.usage
@@ -1385,7 +1511,8 @@ impl LlamaEngine {
             (s.api.clone(), s.model.clone())
         };
         let owner = self.slot_owner.lock().ok().and_then(|o| o.clone());
-        if let Some(prev) = owner.filter(|p| p.tokens >= MIN_SLOT_TOKENS) {
+        let uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(prev) = owner.filter(|p| p.worth_saving(uses)) {
             match api.slot_file("save", &prev.file).await {
                 Ok(n) => {
                     tracing::info!(
@@ -1409,6 +1536,7 @@ impl LlamaEngine {
             *o = None;
         }
         if let Some(mut s) = guard.take() {
+            self.set_running(None);
             let _ = s.child.kill().await;
         }
         tracing::info!(%model, idle_secs = idle.as_secs(), "freed the GPU after the model sat idle");
@@ -1419,6 +1547,9 @@ impl LlamaEngine {
     /// model), started when needed next to the chat server.
     pub async fn ensure_embedding_server(&self, reference: &str) -> RuntimeResult<LlamaCppAdapter> {
         self.touch();
+        if self.is_shutting_down() {
+            return Err(RuntimeError::Cancelled);
+        }
         let mut guard = self.embed_server.lock().await;
         if let Some(s) = guard.as_mut() {
             if s.model == reference && matches!(s.child.try_wait(), Ok(None)) {
@@ -1467,6 +1598,10 @@ impl LlamaEngine {
         let api = LlamaCppAdapter::new(format!("http://127.0.0.1:{port}")).with_api_key(key);
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
+            if self.is_shutting_down() {
+                let _ = child.kill().await;
+                return Err(RuntimeError::Cancelled);
+            }
             if !matches!(child.try_wait(), Ok(None)) {
                 return Err(RuntimeError::StartFailed(
                     "o modelo de embeddings não iniciou".into(),
@@ -1527,10 +1662,21 @@ impl LlamaEngine {
         .collect()
     }
 
-    async fn stop_embedding_server(&self) -> Option<String> {
+    /// Stops the embedding server; returns the model it ran.
+    pub async fn stop_embedding_server(&self) -> Option<String> {
         let mut s = self.embed_server.lock().await.take()?;
         let _ = s.child.kill().await;
         Some(s.model)
+    }
+
+    /// Stops the embedding server when it runs `reference`.
+    async fn stop_embedding_server_for(&self, reference: &str) {
+        let mut guard = self.embed_server.lock().await;
+        if guard.as_ref().is_some_and(|s| s.model == reference) {
+            if let Some(mut s) = guard.take() {
+                let _ = s.child.kill().await;
+            }
+        }
     }
 
     pub async fn stop_server(&self) {
@@ -1538,9 +1684,65 @@ impl LlamaEngine {
             *o = None;
         }
         if let Some(mut s) = self.server.lock().await.take() {
+            self.set_running(None);
             let _ = s.child.kill().await;
             tracing::info!(model = %s.model, "stopped llama-server");
         }
+    }
+
+    /// Stops the server running `reference` once no request holds it, so an
+    /// answer streaming to the chat or to another app is not cut. Waits up
+    /// to `wait` (zero: not at all) and gives up when `cancel` fires.
+    /// `Ok(false)`: the server was not running this model.
+    pub async fn unload_when_free(
+        &self,
+        reference: &str,
+        wait: Duration,
+        cancel: &CancellationToken,
+    ) -> RuntimeResult<bool> {
+        let deadline = Instant::now() + wait;
+        loop {
+            {
+                // Checked and killed under the lock: a request that reuses
+                // the server takes its hold under the same lock.
+                let mut guard = self.server.lock().await;
+                if guard.as_ref().is_none_or(|s| s.model != reference) {
+                    return Ok(false);
+                }
+                if !self.usage.busy() {
+                    if let Ok(mut o) = self.slot_owner.lock() {
+                        *o = None;
+                    }
+                    if let Some(mut s) = guard.take() {
+                        self.set_running(None);
+                        let _ = s.child.kill().await;
+                        tracing::info!(model = %s.model, "stopped llama-server");
+                    }
+                    return Ok(true);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(RuntimeError::Remote(
+                    "o modelo está respondendo agora; tente de novo quando a resposta terminar"
+                        .into(),
+                ));
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+
+    /// BURO is closing: a load or a wait for another answer stops at once
+    /// (both hold the lock the stop needs), then both servers stop.
+    pub async fn shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.abort_load
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.stop_embedding_server().await;
+        self.stop_server().await;
     }
 
     /// Process id of the running server (diagnostics and tests).
@@ -1553,16 +1755,15 @@ impl LlamaEngine {
     /// A model still loading is reported too: it is already taking memory.
     fn peek(&self) -> Option<Snapshot> {
         let Ok(mut g) = self.server.try_lock() else {
-            return self.loading.lock().ok().and_then(|l| l.clone());
+            return self
+                .loading
+                .lock()
+                .ok()
+                .and_then(|l| l.clone())
+                .or_else(|| self.running.lock().ok().and_then(|r| r.clone()));
         };
         let s = g.as_mut()?;
-        s.alive().then(|| Snapshot {
-            model: s.model.clone(),
-            settings: s.settings,
-            weights: s.weights,
-            endpoint: s.api.endpoint().to_string(),
-            pid: s.child.id(),
-        })
+        s.alive().then(|| s.snapshot())
     }
 
     /// Model the server is running, if it is alive.
@@ -1758,6 +1959,7 @@ impl RuntimeAdapter for LlamaEngine {
     }
 
     async fn stop(&self) -> RuntimeResult<()> {
+        let _ = self.stop_embedding_server().await;
         self.stop_server().await;
         Ok(())
     }
@@ -1842,6 +2044,8 @@ impl RuntimeAdapter for LlamaEngine {
         if self.active_model().await.is_some_and(|(m, _)| m == model) {
             self.stop_server().await;
         }
+        // Windows does not delete a file the embedding server has open.
+        self.stop_embedding_server_for(model).await;
         let dir = self.model_dir(model)?;
         if !dir.exists() {
             return Err(RuntimeError::ModelNotFound(model.to_string()));
@@ -1876,11 +2080,13 @@ impl RuntimeAdapter for LlamaEngine {
         Ok(self.gguf_info(model)?.kv_bytes_per_token)
     }
 
+    /// Refuses while the model is answering (the chat, another app): the
+    /// answer would be cut in the middle.
     async fn unload_model(&self, model: &str) -> RuntimeResult<()> {
-        if self.active_model().await.is_some_and(|(m, _)| m == model) {
-            self.stop_server().await;
-        }
-        Ok(())
+        self.stop_embedding_server_for(model).await;
+        self.unload_when_free(model, Duration::ZERO, &CancellationToken::new())
+            .await
+            .map(|_| ())
     }
 
     async fn chat_stream(
@@ -2172,6 +2378,101 @@ mod tests {
         assert_eq!(safe.tuning.cpu_moe_layers, Some(4));
         assert_eq!(safe.gpu_layers, Some(30));
         assert!(!LaunchSettings::basic(None, 8192).accelerated());
+    }
+
+    #[test]
+    fn out_of_memory_retries_only_without_the_extras_that_cost_memory() {
+        let fast = LaunchSettings {
+            tuning: Tuning {
+                cache: KvCacheType::Q8_0,
+                big_batch: true,
+                ..Tuning::default()
+            },
+            flash_attention: true,
+            mtp: true,
+            ..LaunchSettings::basic(None, 8192)
+        };
+        let oom = format!("{OUT_OF_MEMORY}: cudaMalloc failed");
+        let lighter = fast.retry_after(&oom).unwrap();
+        // The q8 cache and flash attention save memory: they stay.
+        assert_eq!(lighter.tuning.cache, KvCacheType::Q8_0);
+        assert!(lighter.flash_attention);
+        assert!(!lighter.mtp && !lighter.tuning.big_batch);
+        // Nothing left to drop: the same start would fail again.
+        assert_eq!(lighter.retry_after(&oom), None);
+        // Other failures: the conservative start, once.
+        assert_eq!(fast.retry_after("bad flag"), Some(fast.conservative()));
+        assert_eq!(fast.conservative().retry_after("bad flag"), None);
+        assert_eq!(fast.retry_after(LOAD_TIMEOUT), None);
+    }
+
+    fn engine() -> (tempfile::TempDir, LlamaEngine) {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Arc::new(RwLock::new(ModelRegistry::from_document(
+            buro_model_registry::RegistryDocument::parse(buro_model_registry::BUNDLED_REGISTRY)
+                .unwrap(),
+        )));
+        let engine = LlamaEngine::new(dir.path().join("llama"), reg);
+        (dir, engine)
+    }
+
+    #[test]
+    fn a_model_that_needed_the_safe_start_keeps_it() {
+        let (_dir, engine) = engine();
+        let r = "llamacpp:m/v";
+        let q8 = Tuning {
+            cache: KvCacheType::Q8_0,
+            big_batch: true,
+            ..Tuning::default()
+        };
+        engine.set_tuning(r, q8);
+        assert_eq!(engine.launch_tuning(r), q8);
+        engine.needs_safe.lock().unwrap().insert(r.to_string());
+        // The memory connector sets its plan again before each cold load;
+        // the start still skips what failed before.
+        engine.set_tuning(r, q8);
+        assert_eq!(engine.launch_tuning(r), q8.safe());
+    }
+
+    #[test]
+    fn a_cache_used_by_another_request_is_not_saved_under_the_owner() {
+        let owner = SlotOwner {
+            file: "p.bin".into(),
+            tokens: 5000,
+            uses: 7,
+        };
+        assert!(owner.worth_saving(7));
+        // The arbiter, the agent or another app used the slot since.
+        assert!(!owner.worth_saving(8));
+        let short = SlotOwner {
+            tokens: MIN_SLOT_TOKENS - 1,
+            ..owner
+        };
+        assert!(!short.worth_saving(7));
+    }
+
+    #[tokio::test]
+    async fn closing_stops_loads_and_waits_at_once() {
+        let (_dir, engine) = engine();
+        engine.shutdown().await;
+        assert!(matches!(
+            engine.ensure_server_held("llamacpp:m/v", None, None).await,
+            Err(RuntimeError::Cancelled)
+        ));
+        assert!(matches!(
+            engine.ensure_embedding_server("llamacpp:e/v").await,
+            Err(RuntimeError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unloading_a_model_not_running_does_nothing() {
+        let (_dir, engine) = engine();
+        let free = engine
+            .unload_when_free("llamacpp:m/v", Duration::ZERO, &CancellationToken::new())
+            .await;
+        assert!(matches!(free, Ok(false)));
+        assert!(engine.unload_model("llamacpp:m/v").await.is_ok());
     }
 
     #[test]

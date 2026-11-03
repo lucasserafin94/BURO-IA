@@ -111,11 +111,13 @@ pub struct Frame {
 
 type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
-/// One CDP connection to a page target.
+/// One CDP connection to a page target. Clones share the connection:
+/// commands are matched to answers by id, so two can be in flight at once.
+#[derive(Clone)]
 struct Cdp {
     out: mpsc::UnboundedSender<String>,
     pending: Pending,
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
     alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -167,8 +169,58 @@ impl Cdp {
         Ok(Self {
             out,
             pending,
-            next: AtomicU64::new(1),
+            next: Arc::new(AtomicU64::new(1)),
             alive,
+        })
+    }
+
+    async fn eval(&self, expr: &str) -> BrowserResult<Value> {
+        let r = self
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }),
+            )
+            .await?;
+        if let Some(ex) = r.get("exceptionDetails") {
+            let msg = ex
+                .pointer("/exception/description")
+                .and_then(Value::as_str)
+                .unwrap_or("erro de script");
+            return Err(BrowserError::Protocol(msg.chars().take(200).collect()));
+        }
+        Ok(r.pointer("/result/value").cloned().unwrap_or(Value::Null))
+    }
+
+    /// What the page shows now (the live panel).
+    async fn frame(&self) -> BrowserResult<Frame> {
+        let shot = self
+            .call(
+                "Page.captureScreenshot",
+                json!({ "format": "jpeg", "quality": 70 }),
+            )
+            .await?;
+        let data = shot.get("data").and_then(Value::as_str).unwrap_or_default();
+        let jpeg =
+            decode_base64(data).ok_or_else(|| BrowserError::Protocol("captura inválida".into()))?;
+        let info = self
+            .eval("JSON.stringify({u: location.href, t: document.title, w: innerWidth, h: innerHeight})")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
+            .unwrap_or(Value::Null);
+        let text = |k: &str| {
+            info.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let num = |k: &str, d: u32| info.get(k).and_then(Value::as_u64).map_or(d, |v| v as u32);
+        Ok(Frame {
+            jpeg,
+            width: num("w", VIEWPORT.0),
+            height: num("h", VIEWPORT.1),
+            url: text("u"),
+            title: text("t"),
         })
     }
 
@@ -416,21 +468,7 @@ impl BrowserSession {
     }
 
     async fn eval(&self, expr: &str) -> BrowserResult<Value> {
-        let r = self
-            .cdp
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }),
-            )
-            .await?;
-        if let Some(ex) = r.get("exceptionDetails") {
-            let msg = ex
-                .pointer("/exception/description")
-                .and_then(Value::as_str)
-                .unwrap_or("erro de script");
-            return Err(BrowserError::Protocol(msg.chars().take(200).collect()));
-        }
-        Ok(r.pointer("/result/value").cloned().unwrap_or(Value::Null))
+        self.cdp.eval(expr).await
     }
 
     async fn wait_loaded(&self) {
@@ -527,43 +565,7 @@ impl BrowserSession {
     }
 
     pub async fn frame(&self) -> BrowserResult<Frame> {
-        let shot = self
-            .cdp
-            .call(
-                "Page.captureScreenshot",
-                json!({ "format": "jpeg", "quality": 70 }),
-            )
-            .await?;
-        let data = shot.get("data").and_then(Value::as_str).unwrap_or_default();
-        let jpeg =
-            decode_base64(data).ok_or_else(|| BrowserError::Protocol("captura inválida".into()))?;
-        let info = self
-            .eval("JSON.stringify({u: location.href, t: document.title, w: innerWidth, h: innerHeight})")
-            .await
-            .ok()
-            .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
-            .unwrap_or(Value::Null);
-        Ok(Frame {
-            jpeg,
-            width: info
-                .get("w")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::from(VIEWPORT.0)) as u32,
-            height: info
-                .get("h")
-                .and_then(Value::as_u64)
-                .unwrap_or(u64::from(VIEWPORT.1)) as u32,
-            url: info
-                .get("u")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            title: info
-                .get("t")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-        })
+        self.cdp.frame().await
     }
 
     /// Center of element `[n]` from the last snapshot, scrolled into view.
@@ -876,6 +878,10 @@ fn decode_base64(s: &str) -> Option<Vec<u8>> {
 pub struct SharedBrowser {
     profile_dir: PathBuf,
     session: Mutex<Option<BrowserSession>>,
+    /// The open window's connection, for frames while a long task (reading
+    /// a YouTube video) holds `session`: the panel showed "Abrindo…" the
+    /// whole time.
+    live: std::sync::Mutex<Option<Cdp>>,
 }
 
 impl SharedBrowser {
@@ -883,6 +889,7 @@ impl SharedBrowser {
         Self {
             profile_dir,
             session: Mutex::new(None),
+            live: std::sync::Mutex::new(None),
         }
     }
 
@@ -901,6 +908,9 @@ impl SharedBrowser {
             *guard = Some(BrowserSession::launch(&self.profile_dir, true).await?);
         }
         let s = guard.as_ref().ok_or(BrowserError::Closed)?;
+        if let Ok(mut l) = self.live.lock() {
+            *l = Some(s.cdp.clone());
+        }
         f(s).await
     }
 
@@ -922,6 +932,29 @@ impl SharedBrowser {
         Some(f(s).await)
     }
 
+    /// The current frame without waiting for a task that is using the
+    /// window. `None` when no window is open.
+    pub async fn frame_now(&self) -> Option<BrowserResult<Frame>> {
+        if let Ok(mut guard) = self.session.try_lock() {
+            if !guard.as_mut().is_some_and(BrowserSession::is_alive) {
+                *guard = None;
+                if let Ok(mut l) = self.live.lock() {
+                    *l = None;
+                }
+                return None;
+            }
+            return match guard.as_ref() {
+                Some(s) => Some(s.frame().await),
+                None => None,
+            };
+        }
+        let cdp = self.live.lock().ok()?.clone()?;
+        if !cdp.alive.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(cdp.frame().await)
+    }
+
     pub async fn is_open(&self) -> bool {
         self.session
             .lock()
@@ -931,6 +964,9 @@ impl SharedBrowser {
     }
 
     pub async fn close(&self) {
+        if let Ok(mut l) = self.live.lock() {
+            *l = None;
+        }
         if let Some(s) = self.session.lock().await.take() {
             s.close().await;
         }

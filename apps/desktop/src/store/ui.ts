@@ -59,6 +59,9 @@ interface UiState {
   /** The live browser panel replaces the info panel while open. */
   browserOpen: boolean;
   setBrowserOpen: (open: boolean) => void;
+  /** The agent's live activity; under the browser panel when both are open. */
+  activityOpen: boolean;
+  setActivityOpen: (open: boolean) => void;
   setModelOverride: (model: string | null) => void;
   controlsDraft: ControlsDraft | null;
   setControlsDraft: (d: ControlsDraft | null) => void;
@@ -78,6 +81,8 @@ export const useUi = create<UiState>((set) => ({
   sidebarOpen: readOpenPref(SIDEBAR_KEY),
   browserOpen: false,
   setBrowserOpen: (open) => set({ browserOpen: open }),
+  activityOpen: false,
+  setActivityOpen: (open) => set({ activityOpen: open }),
   setModelOverride: (model) => set({ modelOverride: model }),
   controlsDraft: null,
   setControlsDraft: (d) => set({ controlsDraft: d }),
@@ -212,13 +217,25 @@ export const useChat = create<ChatStore>((set) => ({
       let next = cur;
       switch (e.kind) {
         case 'stepStarted':
-          next = { ...cur, steps: [...cur.steps, { stepId: e.stepId, tool: e.tool, summary: e.summary }] };
+          next = {
+            ...cur,
+            steps: [...cur.steps, { stepId: e.stepId, tool: e.tool, summary: e.summary, startedAt: Date.now() }],
+          };
           break;
         case 'stepCompleted':
           next = {
             ...cur,
             steps: cur.steps.map((st) =>
-              st.stepId === e.stepId ? { ...st, ok: e.ok, summary: e.summary, detail: e.detail, images: e.images } : st,
+              st.stepId === e.stepId
+                ? {
+                    ...st,
+                    ok: e.ok,
+                    summary: e.summary,
+                    detail: e.detail,
+                    images: e.images,
+                    ms: st.startedAt ? Date.now() - st.startedAt : undefined,
+                  }
+                : st,
             ),
           };
           break;

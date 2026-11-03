@@ -204,7 +204,12 @@ impl Tool for FsList {
         }
         lines.sort();
         ToolOutput::ok(
-            format!("{} itens em {}", lines.len(), p.display()),
+            format!(
+                "{} {} em {}",
+                lines.len(),
+                if lines.len() == 1 { "item" } else { "itens" },
+                p.display()
+            ),
             lines.join("\n"),
         )
     }
@@ -504,7 +509,11 @@ impl Tool for ShellRun {
         let dir = readable(cwd, &ctx.home).unwrap_or_else(|_| ctx.home.clone());
         let mut c = if cfg!(windows) {
             let mut c = tokio::process::Command::new("powershell.exe");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &cmd]);
+            // UTF-8 for PowerShell and for the programs it starts; older
+            // ones (ipconfig) still write the OEM code page: see
+            // [`decode_output`].
+            let wrapped = format!("chcp 65001 > $null; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {cmd}");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
             c
         } else {
             let mut c = tokio::process::Command::new("sh");
@@ -527,8 +536,8 @@ impl Tool for ShellRun {
             Err(_) => ToolOutput::err("o comando passou de 2 minutos e foi interrompido"),
             Ok(Err(e)) => ToolOutput::err(format!("não foi possível executar: {e}")),
             Ok(Ok(o)) => {
-                let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
-                let err = String::from_utf8_lossy(&o.stderr);
+                let mut text = decode_output(&o.stdout);
+                let err = decode_output(&o.stderr);
                 if !err.trim().is_empty() {
                     text.push_str("\n[stderr]\n");
                     text.push_str(&err);
@@ -548,6 +557,40 @@ impl Tool for ShellRun {
             }
         }
     }
+}
+
+/// Upper half of code page 850, the Windows console's default in Portuguese
+/// and Western Europe.
+const CP850: [char; 128] = [
+    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', //
+    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', 'ø', '£', 'Ø', '×', 'ƒ', //
+    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '®', '¬', '½', '¼', '¡', '«', '»', //
+    '░', '▒', '▓', '│', '┤', 'Á', 'Â', 'À', '©', '╣', '║', '╗', '╝', '¢', '¥', '┐', //
+    '└', '┴', '┬', '├', '─', '┼', 'ã', 'Ã', '╚', '╔', '╩', '╦', '╠', '═', '╬', '¤', //
+    'ð', 'Ð', 'Ê', 'Ë', 'È', 'ı', 'Í', 'Î', 'Ï', '┘', '┌', '█', '▄', '¦', 'Ì', '▀', //
+    'Ó', 'ß', 'Ô', 'Ò', 'õ', 'Õ', 'µ', 'þ', 'Þ', 'Ú', 'Û', 'Ù', 'ý', 'Ý', '¯', '´', //
+    '\u{ad}', '±', '‗', '¾', '¶', '§', '÷', '¸', '°', '¨', '·', '¹', '³', '²', '■', '\u{a0}',
+];
+
+/// Terminal output as text: each line as UTF-8 when it is, otherwise in
+/// code page 850. Programs like `ipconfig` ignore the UTF-8 console and
+/// came out as "Configura��o".
+pub fn decode_output(raw: &[u8]) -> String {
+    raw.split_inclusive(|b| *b == b'\n')
+        .map(|line| match std::str::from_utf8(line) {
+            Ok(s) => s.to_string(),
+            Err(_) => line
+                .iter()
+                .map(|&b| {
+                    if b < 0x80 {
+                        b as char
+                    } else {
+                        CP850[(b - 0x80) as usize]
+                    }
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------- programs

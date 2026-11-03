@@ -125,6 +125,12 @@ pub enum ChatEvent {
         current: Option<u32>,
         total: Option<u32>,
     },
+    /// Opens a side panel so the person sees the work as it happens:
+    /// `browser` when a skill reads a video or a page in BURO's browser,
+    /// `activity` when the agent acts on the computer.
+    ShowPanel {
+        panel: String,
+    },
     /// Agent activity (tool steps, approval requests) of a message.
     Agent {
         message_id: String,
@@ -1760,6 +1766,11 @@ pub async fn orchestrate(
                     total: None,
                 })
             };
+            let show = |panel: &str| {
+                send(ChatEvent::ShowPanel {
+                    panel: panel.to_string(),
+                })
+            };
             let room =
                 num_ctx.saturating_sub(estimate_tokens(&system) + 2 * ANSWER_RESERVE) / 10 * 6;
             match crate::skills::gather(
@@ -1772,6 +1783,7 @@ pub async fn orchestrate(
                 &chosen,
                 room.max(600),
                 &status,
+                &show,
                 &token,
             )
             .await

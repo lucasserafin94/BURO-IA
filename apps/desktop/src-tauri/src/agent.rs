@@ -321,6 +321,10 @@ pub async fn run(
         runtime: chosen.runtime,
         plan: plan.clone(),
     });
+    // The person watches the work live in the side panel ("Atividade").
+    send(ChatEvent::ShowPanel {
+        panel: "activity".into(),
+    });
 
     let home = home_dir();
     // Same window as chat, so switching between the two never reloads.

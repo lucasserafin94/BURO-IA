@@ -140,9 +140,13 @@ pub struct AgentContext<'a> {
     pub max_steps: usize,
 }
 
+/// Result kept with each step: enough for the live "Atividade" panel to
+/// show a whole command output or listing, not just its first lines.
+const DETAIL_CHARS: usize = 2000;
+
 fn detail_excerpt(s: &str) -> String {
-    let t: String = s.chars().take(600).collect();
-    if s.chars().count() > 600 {
+    let t: String = s.chars().take(DETAIL_CHARS).collect();
+    if s.chars().count() > DETAIL_CHARS {
         format!("{t}…")
     } else {
         t

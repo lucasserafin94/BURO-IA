@@ -81,6 +81,10 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
     case 'progress':
       chat.progress(conversationId, e.data.label, e.data.current, e.data.total);
       break;
+    case 'showPanel':
+      if (e.data.panel === 'browser') useUi.getState().setBrowserOpen(true);
+      if (e.data.panel === 'activity') useUi.getState().setActivityOpen(true);
+      break;
     case 'failed':
       if (e.data.message) {
         const m = e.data.message;

@@ -115,6 +115,8 @@ impl TurnMapper {
                     worker: model.clone(),
                 }]
             }
+            // The phone has no side panels yet.
+            ChatEvent::ShowPanel { .. } => vec![],
             ChatEvent::Delta { text } => match &self.assistant_id {
                 Some(id) => vec![rp::Message::MessageDelta {
                     message_id: id.clone(),

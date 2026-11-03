@@ -763,7 +763,9 @@ export type ChatEvent =
       event: 'progress';
       data: { messageId: string; label: string; current: number | null; total: number | null };
     }
-  | { event: 'agent'; data: { messageId: string; event: AgentEvent } };
+  | { event: 'agent'; data: { messageId: string; event: AgentEvent } }
+  /** Opens a side panel so the work shows as it happens. */
+  | { event: 'showPanel'; data: { panel: 'browser' | 'activity' } };
 
 // ---------------------------------------------------------------- MCP
 
@@ -871,6 +873,10 @@ export interface AgentStep {
   decision?: string;
   /** Asset ids of images the step produced (screenshots). */
   images?: string[];
+  /** When it started on this screen (live view only). */
+  startedAt?: number;
+  /** How long it took (live view only). */
+  ms?: number;
 }
 
 export interface ChatEventEnvelope {

@@ -337,6 +337,18 @@ Baterias na janela (modo automático, Qwen 3.8 27B): sem internet 23/23, com int
 | "Porta em uso" falso ao mudar a chave ou a porta do Servidor local | O servidor anterior ainda soltava a porta | Novas tentativas por até 2 s | ✅ testes |
 | Tela dizia "Ligado" com o servidor parado | O servidor caía sozinho e o estado não mudava | Ao terminar sem ser parado, o estado volta a "desligado" | ✅ testes |
 
+### Ver a IA trabalhando (03/11, noite)
+
+| Caso | Antes | Agora (testado na janela) |
+|---|---|---|
+| "resuma <vídeo do YouTube>" | Só "Abrindo o vídeo no navegador do BURO"; o painel não abria, e aberto à mão ficava em "Abrindo…" até o fim (a captura esperava a trava que a leitura segurava) | O painel Navegador abre sozinho e mostra o YouTube ao vivo (imagem 1280×860 em 3 s, 8 s, 15 s) |
+| Agente lista uma pasta e roda `ipconfig` | Passos só como linhas no chat | Painel **Atividade do agente** ao lado: "Pasta" com a lista, "Terminal" com a saída, estado e tempo de cada ação |
+| Saída do terminal | "Configura��o", "M�scara" | UTF-8 no PowerShell e código de página 850 para programas antigos: "Configuração", "Máscara" |
+| Listagem de 1 arquivo | "1 itens" | "1 item" |
+
+Ponto aberto: nessa leitura o YouTube estava passando um anúncio e o BURO não achou a transcrição
+(resumiu pelo título e pela descrição, avisando que era parcial).
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela

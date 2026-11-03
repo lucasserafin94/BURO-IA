@@ -38,11 +38,8 @@ fn to_frame(f: buro_browser::Frame) -> BrowserFrame {
 /// Current frame, or `None` when the window is closed.
 #[tauri::command]
 pub async fn browser_frame(state: State<'_, AppState>) -> CmdResult<Option<BrowserFrame>> {
-    match state
-        .browser
-        .if_open(|b| Box::pin(async move { b.frame().await }))
-        .await
-    {
+    // Without waiting: a skill may be using the window for a while.
+    match state.browser.frame_now().await {
         None => Ok(None),
         Some(Ok(f)) => Ok(Some(to_frame(f))),
         Some(Err(e)) => Err(err(e)),

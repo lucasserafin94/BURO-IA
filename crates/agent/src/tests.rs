@@ -760,3 +760,22 @@ fn registry_refuses_shadowing_and_bad_names() {
     assert_eq!(infos[0].group, "files");
     assert_eq!(infos.last().unwrap().group, "other");
 }
+
+#[test]
+fn terminal_output_keeps_its_accents() {
+    // ipconfig on a Portuguese Windows: code page 850.
+    let ipconfig =
+        b"Configura\x87\xc6o de IP do Windows\r\n   M\xa0scara de Sub-rede: 255.255.255.0\r\n";
+    assert_eq!(
+        tools::decode_output(ipconfig),
+        "Configuração de IP do Windows\r\n   Máscara de Sub-rede: 255.255.255.0\r\n"
+    );
+    // UTF-8 lines (PowerShell, git) stay as they are, line by line.
+    let mixed = "ação\n"
+        .as_bytes()
+        .iter()
+        .chain(b"Endere\x87o\n")
+        .copied()
+        .collect::<Vec<u8>>();
+    assert_eq!(tools::decode_output(&mixed), "ação\nEndereço\n");
+}

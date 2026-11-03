@@ -12,6 +12,7 @@ import { SettingsDialog } from './components/Settings';
 import { Logo } from './components/Icon';
 import { InfoPanel } from './components/InfoPanel';
 import { BrowserPanel } from './components/BrowserPanel';
+import { ActivityPanel } from './components/ActivityPanel';
 import { UpdateBanner } from './components/Updates';
 
 function useTheme(theme: Theme | undefined) {
@@ -92,6 +93,8 @@ export function App() {
   const panelOpen = useUi((s) => s.panelOpen);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const browserOpen = useUi((s) => s.browserOpen);
+  const activityOpen = useUi((s) => s.activityOpen);
+  const side = browserOpen || activityOpen;
   useTheme(settings.data?.theme);
   useDownloadEvents();
   useBackgroundChatEvents();
@@ -116,11 +119,11 @@ export function App() {
   }
   return (
     <div
-      className={`shell${browserOpen ? ' with-browser' : panelOpen ? ' with-panel' : ''}${sidebarOpen ? '' : ' no-sidebar'}`}
+      className={`shell${side ? ' with-browser' : panelOpen ? ' with-panel' : ''}${sidebarOpen ? '' : ' no-sidebar'}`}
     >
       {sidebarOpen && <Sidebar />}
       <ChatView />
-      {browserOpen ? <BrowserPanel /> : panelOpen && <InfoPanel />}
+      {browserOpen ? <BrowserPanel /> : activityOpen ? <ActivityPanel /> : panelOpen && <InfoPanel />}
       {settingsOpen && <SettingsDialog settings={settings.data} />}
       <UpdateBanner />
     </div>

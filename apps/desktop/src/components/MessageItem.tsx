@@ -298,7 +298,7 @@ function AnswerActions({
 }
 import type { AgentStep, ApprovalRequest } from '@buro/shared-types';
 
-function StepImage({ id }: { id: string }) {
+export function StepImage({ id }: { id: string }) {
   const url = useAssetUrl(id);
   if (!url.data) return null;
   return (
@@ -311,17 +311,22 @@ function StepImage({ id }: { id: string }) {
 function AgentSteps({ steps }: { steps: AgentStep[] }) {
   if (steps.length === 0) return null;
   return (
-    <ol className="agent-steps">
-      {steps.map((s) => (
-        <li key={s.stepId} className={s.ok === undefined ? 'running' : s.ok ? 'ok' : 'failed'} title={s.detail}>
-          <Icon name={s.ok === undefined ? 'chevronRight' : s.ok ? 'check' : 'info'} size={13} />
-          <span>{s.summary}</span>
-          {s.images?.map((id) => (
-            <StepImage key={id} id={id} />
-          ))}
-        </li>
-      ))}
-    </ol>
+    <>
+      <button type="button" className="ghost-btn small" onClick={() => useUi.getState().setActivityOpen(true)}>
+        Ver atividade
+      </button>
+      <ol className="agent-steps">
+        {steps.map((s) => (
+          <li key={s.stepId} className={s.ok === undefined ? 'running' : s.ok ? 'ok' : 'failed'} title={s.detail}>
+            <Icon name={s.ok === undefined ? 'chevronRight' : s.ok ? 'check' : 'info'} size={13} />
+            <span>{s.summary}</span>
+            {s.images?.map((id) => (
+              <StepImage key={id} id={id} />
+            ))}
+          </li>
+        ))}
+      </ol>
+    </>
   );
 }
 

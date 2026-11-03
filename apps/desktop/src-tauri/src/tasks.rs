@@ -216,6 +216,8 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
 
 /// Scheduler loop: runs due tasks every few seconds.
 pub async fn worker(app: AppHandle) {
+    // Background housekeeping that needs the store, once per start.
+    crate::attachments::sweep_on_start(&app.state::<AppState>());
     loop {
         tokio::time::sleep(TICK).await;
         let due = {

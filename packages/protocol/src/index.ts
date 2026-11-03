@@ -236,7 +236,7 @@ const bodies = {
   }),
   TurnCompleted: z.object({ message: ChatMessage }),
   TurnFailed: z.object({ code: z.string(), error: z.string(), message: opt(ChatMessage) }),
-  Error: z.object({ code: z.string(), message: z.string() }),
+  Error: z.object({ code: z.string(), message: z.string(), assetId: opt(id) }),
   PairingStatus: z.object({ state: PairingState, detail: opt(z.string()) }),
   ApprovalResolved: z.object({ approvalId: id, allowed: z.boolean() }),
   MessageReset: z.object({ messageId: id }),

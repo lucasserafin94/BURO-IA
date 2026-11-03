@@ -509,6 +509,9 @@ pub enum Message {
     Error {
         code: String,
         message: String,
+        /// Set when a `GetAsset` failed, so the phone stops waiting for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asset_id: Option<String>,
     },
     Pong,
     /// First message after the handshake; `Accepted` lets the device `Hello`.

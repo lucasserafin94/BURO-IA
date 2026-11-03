@@ -549,6 +549,7 @@ impl Worker {
                     Message::Error {
                         code: "malformed".into(),
                         message: e.to_string(),
+                        asset_id: None,
                     },
                 );
                 return;
@@ -561,6 +562,7 @@ impl Worker {
                 Message::Error {
                     code: "forbidden".into(),
                     message: "Mensagem não permitida.".into(),
+                    asset_id: None,
                 },
             );
             return;
@@ -595,6 +597,7 @@ impl Worker {
                 Message::Error {
                     code: "hello_required".into(),
                     message: "Envie Hello primeiro.".into(),
+                    asset_id: None,
                 },
             ),
             Message::Ping => self.send_msg(peer, Message::Pong),
@@ -662,6 +665,7 @@ impl Worker {
                                 message: format!(
                                     "O arquivo {name} não chegou inteiro. Envie de novo."
                                 ),
+                                asset_id: None,
                             },
                         );
                         return;
@@ -780,6 +784,7 @@ impl Worker {
                         Message::Error {
                             code: "upload".into(),
                             message: e,
+                            asset_id: None,
                         },
                     );
                 }
@@ -896,6 +901,7 @@ fn not_implemented(what: &str) -> Message {
     Message::Error {
         code: "not_implemented".into(),
         message: format!("{what}: ainda não implementado."),
+        asset_id: None,
     }
 }
 
@@ -950,6 +956,7 @@ fn list_conversations(app: &AppHandle, query: Option<&str>) -> Message {
         Err(e) => Message::Error {
             code: e.code.into(),
             message: e.message,
+            asset_id: None,
         },
     }
 }
@@ -974,6 +981,7 @@ fn get_messages(app: &AppHandle, conversation_id: &str) -> Message {
         Err(e) => Message::Error {
             code: e.code.into(),
             message: e.message,
+            asset_id: None,
         },
     }
 }
@@ -984,6 +992,7 @@ fn asset_chunk(app: &AppHandle, asset_id: &str, offset: u64, length: u64) -> Mes
     let fail = |m: &str| Message::Error {
         code: "asset".into(),
         message: m.into(),
+        asset_id: Some(asset_id.to_string()),
     };
     let Ok(asset) = state.store().and_then(|s| Ok(s.get_asset(asset_id)?)) else {
         return fail("Arquivo não encontrado.");
@@ -1028,6 +1037,7 @@ fn answer_approval(
         Some(Message::Error {
             code: code.into(),
             message: m.into(),
+            asset_id: None,
         })
     };
     let Some(device) = config(&state)
@@ -1128,6 +1138,7 @@ async fn remote_turn(
             Message::Error {
                 code: code.into(),
                 message: m.into(),
+                asset_id: None,
             },
             None,
         )

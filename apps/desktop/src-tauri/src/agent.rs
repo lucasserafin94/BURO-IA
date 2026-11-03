@@ -327,6 +327,9 @@ pub async fn run(
     });
 
     let home = home_dir();
+    // The database, MCP servers and sessions are not the agent's to read or
+    // change (servers.json would start any program on the next launch).
+    buro_agent::paths::protect_app_data(&state.paths.data_dir);
     // Same window as chat, so switching between the two never reloads.
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
     let compacted = crate::compaction::for_prompt(state, conversation_id, history);

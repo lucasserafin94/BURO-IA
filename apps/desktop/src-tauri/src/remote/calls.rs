@@ -177,9 +177,10 @@ pub async fn call(
         M::GetRuntimeStatus => to_value(system::get_runtime_status(s()).await),
         M::TranscribeUpload => {
             let upload_id: String = arg(args, "uploadId")?;
+            // Dictation consumes the upload; its slot is free again.
             let staged_id = super::lock(&state.remote.uploads)
-                .get(&format!("{peer}/{upload_id}"))
-                .and_then(|u| u.staged.clone())
+                .remove(&format!("{peer}/{upload_id}"))
+                .and_then(|u| u.staged)
                 .ok_or_else(|| {
                     err(
                         "upload_missing",

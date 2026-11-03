@@ -33,6 +33,21 @@ pub struct Upload {
     received: u64,
     /// Attachment id once the last chunk arrived.
     pub(super) staged: Option<String>,
+    /// Arrival order, so the limit drops the oldest upload.
+    started: std::time::Instant,
+}
+
+/// Upload to drop when a phone reaches the limit: the oldest unfinished one
+/// (an abandoned send), else the oldest finished one. A HashMap has no
+/// order, so without `started` the file just sent with the same message
+/// could be dropped.
+fn upload_to_evict(uploads: &HashMap<String, Upload>, peer: &str) -> Option<String> {
+    let prefix = format!("{peer}/");
+    uploads
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .min_by_key(|(_, u)| (u.staged.is_some(), u.started))
+        .map(|(k, _)| k.clone())
 }
 const RESUME_LIMIT: u32 = 2000;
 
@@ -644,16 +659,22 @@ impl Worker {
             } => {
                 let found: Result<Vec<String>, String> = {
                     let state = self.state();
-                    let uploads = lock(&state.remote.uploads);
-                    attachments
-                        .iter()
-                        .map(|a| {
-                            uploads
-                                .get(&format!("{peer}/{}", a.upload_id))
-                                .and_then(|u| u.staged.clone())
-                                .ok_or_else(|| a.name.clone())
-                        })
-                        .collect()
+                    // A resent turn is answered as a duplicate; its uploads
+                    // were already handed to the message.
+                    if lock(&state.remote.turns).get(&client_turn_id).is_some() {
+                        Ok(Vec::new())
+                    } else {
+                        let uploads = lock(&state.remote.uploads);
+                        attachments
+                            .iter()
+                            .map(|a| {
+                                uploads
+                                    .get(&format!("{peer}/{}", a.upload_id))
+                                    .and_then(|u| u.staged.clone())
+                                    .ok_or_else(|| a.name.clone())
+                            })
+                            .collect()
+                    }
                 };
                 let staged = match found {
                     Ok(s) => s,
@@ -828,11 +849,7 @@ impl Worker {
                 .filter(|k| k.starts_with(&format!("{peer}/")))
                 .count();
             if mine >= MAX_UPLOADS_PER_PHONE {
-                let oldest = uploads
-                    .keys()
-                    .find(|k| k.starts_with(&format!("{peer}/")))
-                    .cloned();
-                if let Some(k) = oldest {
+                if let Some(k) = upload_to_evict(&uploads, peer) {
                     if let Some(u) = uploads.remove(&k) {
                         let _ = std::fs::remove_file(&u.path);
                     }
@@ -850,6 +867,7 @@ impl Worker {
                     total,
                     received: 0,
                     staged: None,
+                    started: std::time::Instant::now(),
                 },
             );
         }
@@ -1215,7 +1233,15 @@ async fn remote_turn(
                 Ok(store.get_message(&cid, &user_message.id)?)
             });
         match bound {
-            Ok(m) => m,
+            Ok(m) => {
+                // The message owns the files now; free the phone's slots.
+                let prefix = format!("{peer}/");
+                lock(&rt.uploads).retain(|k, u| {
+                    !(k.starts_with(&prefix)
+                        && u.staged.as_ref().is_some_and(|s| attachments.contains(s)))
+                });
+                m
+            }
             Err(e) => {
                 fail(e.code, &e.message);
                 return;
@@ -1255,5 +1281,38 @@ async fn remote_turn(
             message: None,
         };
         crate::image::emit_everywhere(&app, &cid, ev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn upload(staged: bool, started: Instant) -> Upload {
+        Upload {
+            path: std::path::PathBuf::from("x"),
+            name: "x".into(),
+            total: 1,
+            received: u64::from(staged),
+            staged: staged.then(|| "s".to_string()),
+            started,
+        }
+    }
+
+    #[test]
+    fn evicts_oldest_unfinished_upload_then_oldest() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut m = HashMap::new();
+        for i in 0..9u64 {
+            m.insert(format!("p/done-{i}"), upload(true, at(i + 10)));
+        }
+        m.insert("p/abandoned".into(), upload(false, at(5)));
+        m.insert("other/old".into(), upload(false, at(0)));
+        assert_eq!(upload_to_evict(&m, "p").as_deref(), Some("p/abandoned"));
+        m.remove("p/abandoned");
+        assert_eq!(upload_to_evict(&m, "p").as_deref(), Some("p/done-0"));
+        assert_eq!(upload_to_evict(&m, "nobody"), None);
     }
 }

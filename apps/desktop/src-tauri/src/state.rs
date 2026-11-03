@@ -61,6 +61,8 @@ pub struct AppState {
     pub mcp: crate::mcp::McpRuntime,
     /// Cached model lists of the cloud providers (opt-in).
     pub cloud: crate::cloud::CloudState,
+    /// "Servidor local": the models for other apps on this computer (off by default).
+    pub api_server: crate::api_server::ApiServerRuntime,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -153,6 +155,7 @@ impl AppState {
             browser,
             dropped: crate::attachments::PendingDrop::default(),
             cloud,
+            api_server: Default::default(),
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))

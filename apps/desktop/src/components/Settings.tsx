@@ -9,6 +9,7 @@ import { HardwareCard, ModelCard } from './models';
 import { Icon } from './Icon';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
+import { ApiServerSettings } from './ApiServer';
 import { SkillsSettings } from './SkillsSettings';
 import { McpSettings } from './McpSettings';
 import { TasksSettings } from './TasksSettings';
@@ -27,6 +28,7 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'memory', label: 'Memória' },
   { id: 'agents', label: 'Agente' },
   { id: 'connections', label: 'Conexões' },
+  { id: 'api', label: 'Servidor local (API)' },
   { id: 'audio', label: 'Áudio' },
   { id: 'privacy', label: 'Privacidade' },
   { id: 'advanced', label: 'Avançado' },
@@ -682,6 +684,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           {section === 'memory' && <MemorySettings />}
           {section === 'agents' && <AgentSettings />}
           {section === 'connections' && <ConnectionsSettings />}
+          {section === 'api' && <ApiServerSettings />}
           {section === 'audio' && <AudioSettings />}
           {section === 'privacy' && <Privacy settings={settings} />}
           {section === 'advanced' && <Advanced settings={settings} />}

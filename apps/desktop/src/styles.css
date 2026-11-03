@@ -3402,3 +3402,44 @@ svg.flip {
   color: var(--accent-strong);
   font-weight: 600;
 }
+
+/* Servidor local (API) */
+.api-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+  flex-wrap: wrap;
+}
+.api-line code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--bg-sunken, rgba(127, 127, 127, 0.12));
+  font-size: 12px;
+}
+.api-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.field-row .text-input {
+  width: 96px;
+}
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 13px;
+}

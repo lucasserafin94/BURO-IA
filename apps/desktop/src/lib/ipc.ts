@@ -4,6 +4,7 @@
 import { Channel, invoke as tauriInvoke, type InvokeArgs } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  ApiServerStatus,
   AppInfo,
   CustomModelAdded,
   HfFile,
@@ -111,6 +112,10 @@ export const api = {
   hfSearch: (query: string) => invoke<HfRepo[]>('hf_search', { query }),
   // web search engine (Brave Search key in the OS credential store)
   searchKeyStatus: () => invoke<boolean>('search_key_status'),
+  apiServerStatus: () => invoke<ApiServerStatus>('api_server_status'),
+  setApiServer: (enabled: boolean, port: number, requireKey: boolean) =>
+    invoke<ApiServerStatus>('set_api_server', { enabled, port, requireKey }),
+  newApiServerKey: () => invoke<ApiServerStatus>('new_api_server_key'),
   /** null removes the key. */
   setSearchKey: (key: string | null) => invoke<boolean>('set_search_key', { key }),
   hfRepoFiles: (repo: string) => invoke<HfFile[]>('hf_repo_files', { repo }),

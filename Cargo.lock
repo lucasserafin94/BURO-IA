@@ -329,6 +329,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
  "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
@@ -615,6 +617,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "buro-api-server"
+version = "0.4.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "buro-browser"
 version = "0.4.0"
 dependencies = [
@@ -666,6 +687,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "buro-agent",
+ "buro-api-server",
  "buro-browser",
  "buro-capability-router",
  "buro-conversations",
@@ -754,6 +776,7 @@ version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "buro-api-server",
  "buro-core",
  "buro-hardware",
  "buro-model-manager",
@@ -761,6 +784,7 @@ dependencies = [
  "buro-runtime",
  "chrono",
  "flate2",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -5367,6 +5391,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

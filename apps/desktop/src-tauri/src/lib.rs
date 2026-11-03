@@ -2,6 +2,7 @@
 //! exposes typed commands; domain logic lives in `crates/*`.
 
 mod agent;
+mod api_server;
 mod app_actions;
 mod apps;
 mod arbiter;
@@ -117,6 +118,7 @@ pub fn run() {
             telegram::start_if_configured(app.handle());
             whatsapp::start_if_configured(app.handle());
             remote::start(app.handle());
+            api_server::start_if_configured(app.handle());
             tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
             mcp::start_enabled(app.handle());
             app.manage(updates::PendingUpdate::default());
@@ -167,6 +169,9 @@ pub fn run() {
             attachments::save_text_file,
             attachments::attach_pasted_text,
             web::search_key_status,
+            api_server::api_server_status,
+            api_server::set_api_server,
+            api_server::new_api_server_key,
             web::set_search_key,
             cloud::cloud_status,
             cloud::set_cloud_key,

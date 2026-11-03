@@ -950,6 +950,19 @@ export interface PairedChat {
   pairedAt: string;
 }
 
+/** "Servidor local": BURO's models for other apps (OpenAI/Ollama API). */
+export interface ApiServerStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  /** http://127.0.0.1:<port> while running. */
+  url: string | null;
+  requireKey: boolean;
+  /** Only when a key is required. */
+  key: string | null;
+  error: string | null;
+}
+
 export interface TelegramStatus {
   configured: boolean;
   enabled: boolean;

@@ -25,6 +25,7 @@ export type SettingsSection =
   | 'tasks'
   | 'agents'
   | 'connections'
+  | 'api'
   | 'audio'
   | 'privacy'
   | 'advanced';

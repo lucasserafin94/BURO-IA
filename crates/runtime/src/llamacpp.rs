@@ -61,6 +61,11 @@ impl LlamaCppAdapter {
         &self.endpoint
     }
 
+    /// Key for requests made outside this client (BURO's local API).
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.endpoint, path)
     }

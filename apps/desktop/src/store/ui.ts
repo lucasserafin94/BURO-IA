@@ -53,6 +53,8 @@ interface UiState {
   activeConversationId: string | null;
   /** Model chosen in the chat header for the active conversation (null = auto). */
   modelOverride: string | null;
+  /** The choice of each conversation visited ('' = the new conversation not created yet). */
+  modelOverrides: Record<string, string | null>;
   panelOpen: boolean;
   /** The conversation list on the left. */
   sidebarOpen: boolean;
@@ -70,6 +72,8 @@ interface UiState {
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   setActiveConversation: (id: string | null) => void;
+  /** The conversation just created from the new-chat screen: keeps the model picked there. */
+  startConversation: (id: string) => void;
   openSettings: (section?: SettingsSection) => void;
   closeSettings: () => void;
 }
@@ -77,13 +81,18 @@ interface UiState {
 export const useUi = create<UiState>((set) => ({
   activeConversationId: null,
   modelOverride: null,
+  modelOverrides: {},
   panelOpen: readOpenPref(PANEL_KEY),
   sidebarOpen: readOpenPref(SIDEBAR_KEY),
   browserOpen: false,
   setBrowserOpen: (open) => set({ browserOpen: open }),
   activityOpen: false,
   setActivityOpen: (open) => set({ activityOpen: open }),
-  setModelOverride: (model) => set({ modelOverride: model }),
+  setModelOverride: (model) =>
+    set((s) => ({
+      modelOverride: model,
+      modelOverrides: { ...s.modelOverrides, [s.activeConversationId ?? '']: model },
+    })),
   controlsDraft: null,
   setControlsDraft: (d) => set({ controlsDraft: d }),
   togglePanel: () =>
@@ -98,7 +107,19 @@ export const useUi = create<UiState>((set) => ({
     }),
   settingsOpen: false,
   settingsSection: 'general',
-  setActiveConversation: (id) => set({ activeConversationId: id, modelOverride: null, controlsDraft: null }),
+  setActiveConversation: (id) =>
+    set((s) => ({ activeConversationId: id, modelOverride: s.modelOverrides[id ?? ''] ?? null, controlsDraft: null })),
+  startConversation: (id) =>
+    set((s) => {
+      // The draft's choice moves to the conversation; the next new chat starts on auto.
+      const { ['']: draft = null, ...rest } = s.modelOverrides;
+      return {
+        activeConversationId: id,
+        modelOverride: draft,
+        modelOverrides: { ...rest, [id]: draft },
+        controlsDraft: null,
+      };
+    }),
   openSettings: (section) => set((s) => ({ settingsOpen: true, settingsSection: section ?? s.settingsSection })),
   closeSettings: () => set({ settingsOpen: false }),
 }));

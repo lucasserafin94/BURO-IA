@@ -61,7 +61,7 @@ function ExportMenu({ conversationId }: { conversationId: string }) {
 export function ChatView() {
   const qc = useQueryClient();
   const activeId = useUi((s) => s.activeConversationId);
-  const setActive = useUi((s) => s.setActiveConversation);
+  const startConversation = useUi((s) => s.startConversation);
   const openSettings = useUi((s) => s.openSettings);
   const stream = useChat((s) => (activeId ? s.streams[activeId] : undefined));
   const clearError = useChat((s) => s.clearError);
@@ -107,7 +107,7 @@ export function ChatView() {
       const c = await create.mutateAsync();
       id = c.id;
       if (draft) await api.setModelControls(id, draft.model, draft.effort, draft.fast).catch(() => {});
-      setActive(id);
+      startConversation(id);
       qc.setQueryData<Message[]>(qk.messages(id), []);
     }
     await sendChat(qc, id, text, modelOverride, attachments);

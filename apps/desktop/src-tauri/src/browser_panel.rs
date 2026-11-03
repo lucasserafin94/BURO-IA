@@ -3,6 +3,7 @@
 //! user's actions, so they need no agent permission; they are audited.
 
 use crate::error::{CmdResult, CommandError};
+use crate::settings::InternetAccess;
 use crate::state::AppState;
 use serde::Serialize;
 use tauri::State;
@@ -49,16 +50,19 @@ pub async fn browser_frame(state: State<'_, AppState>) -> CmdResult<Option<Brows
     }
 }
 
-/// Opens the window if needed and goes to `url` (a search when it is not
-/// an address).
-#[tauri::command]
-pub async fn browser_go(
-    state: State<'_, AppState>,
-    url: String,
-) -> CmdResult<Option<BrowserFrame>> {
-    let input = url.trim().to_string();
+/// Address the panel goes to for what the user typed (a search when it is
+/// not an address). Same limits as the agent's web: the internet switch,
+/// and only public hosts, so neither the panel nor a paired phone can use
+/// the computer to look at localhost or the local network.
+fn go_target(input: &str, internet: InternetAccess) -> CmdResult<String> {
+    let input = input.trim().to_string();
     if input.is_empty() {
         return Err(CommandError::invalid("Digite um endereço ou uma pesquisa."));
+    }
+    if internet == InternetAccess::Off {
+        return Err(CommandError::invalid(
+            "A internet está desligada. Ligue no botão do globo, abaixo da caixa de mensagem, para usar o navegador.",
+        ));
     }
     let target = if input.contains("://") {
         input.clone()
@@ -78,6 +82,21 @@ pub async fn browser_go(
     if !(lower.starts_with("https://") || lower.starts_with("http://")) {
         return Err(CommandError::invalid("Só endereços http(s)."));
     }
+    if !buro_web::is_public_http_url(&target) {
+        return Err(CommandError::invalid(
+            "Só endereços públicos: o navegador não abre este computador nem a rede local.",
+        ));
+    }
+    Ok(target)
+}
+
+/// Opens the window if needed and goes to `url`.
+#[tauri::command]
+pub async fn browser_go(
+    state: State<'_, AppState>,
+    url: String,
+) -> CmdResult<Option<BrowserFrame>> {
+    let target = go_target(&url, state.settings()?.internet)?;
     let t = target.clone();
     state
         .browser
@@ -194,8 +213,31 @@ pub async fn browser_close(state: State<'_, AppState>) -> CmdResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn urlencode_escapes() {
         assert_eq!(super::urlencode("preço é"), "pre%C3%A7o%20%C3%A9");
+    }
+
+    #[test]
+    fn go_follows_internet_switch_and_public_hosts() {
+        let on = InternetAccess::Limited;
+        assert!(go_target("example.com", InternetAccess::Off).is_err());
+        assert_eq!(
+            go_target(" example.com ", on).ok().as_deref(),
+            Some("https://example.com")
+        );
+        assert!(go_target("preço do pão", on)
+            .is_ok_and(|t| t.starts_with("https://www.google.com/search?q=")));
+        for local in [
+            "http://127.0.0.1:8080",
+            "http://192.168.0.1",
+            "http://localhost:3000",
+            "10.0.0.5",
+            "file:///C:/x",
+        ] {
+            assert!(go_target(local, on).is_err(), "{local}");
+        }
     }
 }

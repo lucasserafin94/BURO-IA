@@ -152,7 +152,11 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
       <Icon name="download" size={16} />
       <div className="install-body">
         <Markdown text={message.content} />
-        {done ? (
+        {meta.status === 'branched' ? (
+          <div className="install-done-line muted-line">
+            Este pedido ficou na conversa original. Para fazê-lo aqui, envie a mensagem de novo.
+          </div>
+        ) : done ? (
           <div className="install-done-line">
             <Icon name="check" size={14} /> Modelo instalado — executando seu pedido.
           </div>

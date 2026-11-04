@@ -549,6 +549,8 @@ export type MessageMeta =
   | { type: 'audio'; assetId: string; autoplay?: boolean }
   | { type: 'browser'; url: string }
   | { type: 'task'; taskId: string }
+  /** "Guardei na memória" / "Apaguei da memória": a chat memory command's result. */
+  | { type: 'memory' }
   | { type: 'attachments'; items: StagedAttachment[] }
   /** The "Contexto compactado" line; `summary` is shown by "Ver resumo". */
   | {
@@ -574,14 +576,16 @@ export type MessageMeta =
       vramBytes: number;
       ramAvailable: number;
       suggestedPercent: number;
-      status: 'waiting' | 'resumed' | 'declined';
+      /** `branched`: a copy in a branch; the request stayed in the original (no `pendingId`). */
+      status: 'waiting' | 'resumed' | 'declined' | 'branched';
       chosenPercent?: number;
     }
   | {
       type: 'installRequired';
       capability: Capability;
       pendingId: string;
-      status: 'waiting' | 'resumed';
+      /** `branched`: a copy in a branch; the request stayed in the original (no `pendingId`). */
+      status: 'waiting' | 'resumed' | 'branched';
       autoInstall: boolean;
       installRef?: string;
       modelName?: string;

@@ -3,7 +3,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
-import { qk, sendChat } from '../lib/chat';
+import { editChat, forkChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { useChat, useComposerFiles, useJobs, useUi } from '../store/ui';
@@ -119,6 +119,7 @@ export function ChatView() {
   };
 
   const rendered = messages;
+  const lastAnswer = lastAnswerId(rendered);
   const addFiles = useComposerFiles((st) => st.add);
   const [dragging, setDragging] = useState(false);
 
@@ -243,6 +244,19 @@ export function ChatView() {
                   showDetails={showDetails}
                   stream={job ?? stream}
                   author={hasTeam ? authorOf(m.execution?.model) : undefined}
+                  historyBusy={busy}
+                  onRegenerate={
+                    activeId && m.id === lastAnswer
+                      ? () => void regenerateChat(qc, activeId, m.id, modelOverride)
+                      : undefined
+                  }
+                  onEdit={
+                    activeId && m.role === 'user'
+                      ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
+                      : undefined
+                  }
+                  editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
+                  onFork={activeId ? () => void forkChat(qc, activeId, m.id) : undefined}
                 />
               );
             })}
@@ -251,7 +265,7 @@ export function ChatView() {
                 <div className="bubble">{stream.pendingUserText}</div>
               </div>
             )}
-            {stream?.pendingUserText && (
+            {stream && stream.pendingUserText !== null && (
               <div className="msg assistant">
                 <Activity label="Pensando" since={stream.startedAt} />
               </div>

@@ -96,6 +96,16 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
   }
 }
 
+/** After a turn (sent, regenerated or edited): the stored state is the truth. */
+async function afterTurn(qc: QueryClient, conversationId: string) {
+  useChat.getState().end(conversationId);
+  await qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+  await qc.invalidateQueries({ queryKey: ['conversations'] });
+  await qc.invalidateQueries({ queryKey: ['context'] });
+  await qc.invalidateQueries({ queryKey: ['loaded-models'] });
+  await qc.invalidateQueries({ queryKey: ['memory'] });
+}
+
 export async function sendChat(
   qc: QueryClient,
   conversationId: string,
@@ -110,12 +120,107 @@ export async function sendChat(
   } catch (err) {
     useChat.getState().fail(conversationId, errorMessage(err));
   } finally {
-    useChat.getState().end(conversationId);
-    await qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+    await afterTurn(qc, conversationId);
+  }
+}
+
+// ------------------------------------------------------ history controls
+
+/** The messages kept when the turn after `messageId` is redone: up to it, inclusive. */
+export function messagesThrough(list: Message[], messageId: string): Message[] {
+  const i = list.findIndex((m) => m.id === messageId);
+  return i === -1 ? list : list.slice(0, i + 1);
+}
+
+/** A line posted on its own (a reminder that fired, Guru's image job, a compaction, a memory saved), not an answer. */
+export function isBackgroundNotice(m: Message): boolean {
+  const t = m.meta?.type;
+  return m.role === 'notice' && (t === 'task' || t === 'teamJob' || t === 'compaction' || t === 'memory');
+}
+
+/** A line saying the turn created a task or reminder, or changed the memory: doing it again would repeat that. */
+export function hasSideEffect(m: Message): boolean {
+  return m.role === 'notice' && (m.meta?.type === 'task' || m.meta?.type === 'memory');
+}
+
+/**
+ * The answer "Regenerar" applies to: the last message, when it answers your last one.
+ * Not a line posted later on its own, and not a turn that made a task or saved a memory
+ * (the backend refuses the same cases).
+ */
+export function lastAnswerId(list: Message[]): string | null {
+  const last = list[list.length - 1];
+  if (!last || last.role === 'user' || isBackgroundNotice(last)) return null;
+  const user = list.map((m) => m.role).lastIndexOf('user');
+  if (user === -1) return null;
+  return list.slice(user + 1).some(hasSideEffect) ? null : last.id;
+}
+
+/** Whether the messages after `messageId` created tasks, reminders or memories ("Editar" warns: they stay). */
+export function sideEffectsAfter(list: Message[], messageId: string): boolean {
+  const i = list.findIndex((m) => m.id === messageId);
+  return i !== -1 && list.slice(i + 1).some(hasSideEffect);
+}
+
+/** Runs a redone turn with the same live view as a sent message (no new bubble of yours). */
+async function redo(
+  qc: QueryClient,
+  conversationId: string,
+  keep: (list: Message[]) => Message[],
+  call: (onEvent: (e: ChatEvent) => void) => Promise<null>,
+): Promise<void> {
+  const chat = useChat.getState();
+  if (chat.streams[conversationId]?.pendingUserText != null || chat.streams[conversationId]?.assistantId) return;
+  chat.beginRedo(conversationId);
+  qc.setQueryData<Message[]>(qk.messages(conversationId), (old) => keep(old ?? []));
+  try {
+    await call((e) => applyChatEvent(qc, conversationId, e));
+  } catch (err) {
+    useChat.getState().fail(conversationId, errorMessage(err));
+  } finally {
+    await afterTurn(qc, conversationId);
+  }
+}
+
+/** "Regenerar": drops the last answer and answers your last message again. */
+export function regenerateChat(qc: QueryClient, conversationId: string, messageId: string, model: string | null) {
+  return redo(
+    qc,
+    conversationId,
+    (list) => {
+      const user = list.map((m) => m.role).lastIndexOf('user');
+      return user === -1 ? list : list.slice(0, user + 1);
+    },
+    (onEvent) => api.regenerateMessage(conversationId, messageId, model, onEvent),
+  );
+}
+
+/** "Editar": new text for a message of yours; what came after it goes and it is answered again. */
+export function editChat(
+  qc: QueryClient,
+  conversationId: string,
+  messageId: string,
+  text: string,
+  model: string | null,
+) {
+  return redo(
+    qc,
+    conversationId,
+    (list) => messagesThrough(list, messageId).map((m) => (m.id === messageId ? { ...m, content: text.trim() } : m)),
+    (onEvent) => api.editMessage(conversationId, messageId, text, model, onEvent),
+  );
+}
+
+/** "Ramificar daqui": a new conversation with the messages up to this one, opened right away. */
+export async function forkChat(qc: QueryClient, conversationId: string, messageId: string): Promise<string | null> {
+  try {
+    const branch = await api.forkConversation(conversationId, messageId);
     await qc.invalidateQueries({ queryKey: ['conversations'] });
-    await qc.invalidateQueries({ queryKey: ['context'] });
-    await qc.invalidateQueries({ queryKey: ['loaded-models'] });
-    await qc.invalidateQueries({ queryKey: ['memory'] });
+    useUi.getState().setActiveConversation(branch.id);
+    return branch.id;
+  } catch (err) {
+    useChat.getState().fail(conversationId, errorMessage(err));
+    return null;
   }
 }
 

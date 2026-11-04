@@ -258,6 +258,27 @@ pub fn remove_conversation_files(
     attachments: &[String],
     assets: &[String],
 ) {
+    remove_message_files(data_dir, attachments, assets);
+    let Ok(root) = data_dir.join("assets").canonicalize() else {
+        return;
+    };
+    let is_id = uuid::Uuid::parse_str(conversation_id).is_ok()
+        && conversation_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-');
+    if is_id {
+        if let Ok(dir) = root.join(conversation_id).canonicalize() {
+            if dir.parent() == Some(root.as_path()) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// Removes the files of deleted messages ("Regenerar", "Editar"): each
+/// attachment's `attachments/<uuid>/` and each generated file, with the
+/// same confinement as [`remove_conversation_files`].
+pub fn remove_message_files(data_dir: &Path, attachments: &[String], assets: &[String]) {
     if let Ok(root) = data_dir.join("attachments").canonicalize() {
         for p in attachments {
             let Some(dir) = Path::new(p).parent().and_then(|d| d.canonicalize().ok()) else {
@@ -277,17 +298,6 @@ pub fn remove_conversation_files(
         };
         if file != root && file.starts_with(&root) && file.is_file() {
             let _ = std::fs::remove_file(&file);
-        }
-    }
-    let is_id = uuid::Uuid::parse_str(conversation_id).is_ok()
-        && conversation_id
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-');
-    if is_id {
-        if let Ok(dir) = root.join(conversation_id).canonicalize() {
-            if dir.parent() == Some(root.as_path()) {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
         }
     }
 }

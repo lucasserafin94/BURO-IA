@@ -291,6 +291,34 @@ export const api = {
   prepareSpeech: () => invoke<DownloadState | null>('prepare_speech'),
   transcribeAudio: (wavBase64: string, language: string | null) =>
     invoke<string>('transcribe_audio', { wavBase64, language }),
+
+  // Group A: chat history controls (Regenerar, Editar, Ramificar daqui)
+  /** Answers the last message again; `model` null = the model that wrote the answer. */
+  regenerateMessage: (
+    conversationId: string,
+    messageId: string,
+    model: string | null,
+    onEvent: (e: ChatEvent) => void,
+  ) => {
+    const channel = new Channel<ChatEvent>();
+    channel.onmessage = onEvent;
+    return invoke<null>('regenerate_message', { conversationId, messageId, model, onEvent: channel });
+  },
+  /** New text for a message of yours; what came after it is removed and it is answered again. */
+  editMessage: (
+    conversationId: string,
+    messageId: string,
+    text: string,
+    model: string | null,
+    onEvent: (e: ChatEvent) => void,
+  ) => {
+    const channel = new Channel<ChatEvent>();
+    channel.onmessage = onEvent;
+    return invoke<null>('edit_message', { conversationId, messageId, text, model, onEvent: channel });
+  },
+  /** A new conversation with the messages up to and including `messageId`. */
+  forkConversation: (conversationId: string, messageId: string) =>
+    invoke<Conversation>('fork_conversation', { conversationId, messageId }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

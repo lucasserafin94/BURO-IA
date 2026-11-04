@@ -36,7 +36,7 @@ pub struct ConversationControls {
     pub models: Vec<ModelChoice>,
 }
 
-fn key(conversation_id: &str) -> String {
+pub(crate) fn key(conversation_id: &str) -> String {
     format!("model_controls:{conversation_id}")
 }
 

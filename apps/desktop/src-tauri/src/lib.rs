@@ -249,6 +249,10 @@ pub fn run() {
             mcp::mcp_set_tool_policy,
             mcp::mcp_set_secret,
             mcp::mcp_remove,
+            // Group A: chat history controls (Regenerar, Editar, Ramificar daqui)
+            commands::history::regenerate_message,
+            commands::history::edit_message,
+            commands::history::fork_conversation,
         ])
         .build(tauri::generate_context!());
 

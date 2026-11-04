@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import type {
   ApiServerStatus,
   ModelPreset,
+  ModelLoadInfo,
   AppInfo,
   CustomModelAdded,
   HfFile,
@@ -291,6 +292,9 @@ export const api = {
   prepareSpeech: () => invoke<DownloadState | null>('prepare_speech'),
   transcribeAudio: (wavBase64: string, language: string | null) =>
     invoke<string>('transcribe_audio', { wavBase64, language }),
+
+  // Group D: per-model load settings ("Carregamento")
+  getModelLoadInfo: (model: string) => invoke<ModelLoadInfo>('get_model_load_info', { model }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

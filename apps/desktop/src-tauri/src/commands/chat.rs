@@ -167,7 +167,7 @@ pub async fn aux_options(
     model: &str,
 ) -> (Option<u32>, Option<u32>) {
     (
-        Some(effective_context(settings, state.model_max_context(model))),
+        Some(crate::model_presets::context_for(state, settings, model)),
         crate::memory::gpu_layers_for(state, model).await,
     )
 }
@@ -708,7 +708,10 @@ pub async fn get_context_usage(
     let model_max = chosen
         .as_ref()
         .and_then(|c| state.model_max_context(&c.model.name));
-    let window = effective_context(&settings, model_max);
+    let window = match &chosen {
+        Some(c) => crate::model_presets::context_for(&state, &settings, &c.model.name),
+        None => effective_context(&settings, model_max),
+    };
     let system_tokens = estimate_tokens(&system_prompt());
     let messages = match &conversation_id {
         Some(id) => state.store()?.list_messages(id)?,
@@ -1771,7 +1774,7 @@ pub async fn orchestrate(
         });
     }
 
-    let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
+    let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
     let mut system = system_prompt_for(internet_on, settings.uncensored_mode, &text);
     if let Some(note) = &uncensored_note {
         system.push_str("\n\n");

@@ -249,6 +249,8 @@ pub fn run() {
             mcp::mcp_set_tool_policy,
             mcp::mcp_set_secret,
             mcp::mcp_remove,
+            // Group D: per-model load settings.
+            model_presets::get_model_load_info,
         ])
         .build(tauri::generate_context!());
 

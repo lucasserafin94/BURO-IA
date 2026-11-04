@@ -144,10 +144,7 @@ impl Backend for BuroBackend {
         let settings = state
             .settings()
             .map_err(|e| BackendError::Unavailable(e.message))?;
-        let context = crate::commands::chat::effective_context(
-            &settings,
-            state.model_max_context(&reference),
-        );
+        let context = crate::model_presets::context_for(&state, &settings, &reference);
         let embedding = state
             .capabilities_of(&reference)
             .contains(&Capability::Embeddings);

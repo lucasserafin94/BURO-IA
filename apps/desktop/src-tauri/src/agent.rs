@@ -3,9 +3,7 @@
 //! actions that need confirmation show an approval card and wait for the
 //! user's answer (denied on timeout).
 
-use crate::commands::chat::{
-    build_history, effective_context, resolve_model, ChatEvent, ANSWER_RESERVE,
-};
+use crate::commands::chat::{build_history, resolve_model, ChatEvent, ANSWER_RESERVE};
 use crate::error::{CmdResult, CommandError};
 use crate::settings::InternetAccess;
 use crate::state::{AppState, RuntimeModel};
@@ -331,7 +329,7 @@ pub async fn run(
     // change (servers.json would start any program on the next launch).
     buro_agent::paths::protect_app_data(&state.paths.data_dir);
     // Same window as chat, so switching between the two never reloads.
-    let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
+    let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
     let compacted = crate::compaction::for_prompt(state, conversation_id, history);
     let system = system_prompt(&home, settings.internet, settings.uncensored_mode)
         + &crate::user_memory::prompt_section(state)

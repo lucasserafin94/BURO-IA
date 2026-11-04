@@ -14,8 +14,7 @@
 //! conversation's model; a team of models (Guru) gets one entry each.
 
 use crate::commands::chat::{
-    effective_context, estimate_tokens, prompt_content, resolve_model, ChatEvent, GenerationGuard,
-    ANSWER_RESERVE,
+    estimate_tokens, prompt_content, resolve_model, ChatEvent, GenerationGuard, ANSWER_RESERVE,
 };
 use crate::error::{CmdResult, CommandError};
 use crate::settings::AppSettings;
@@ -708,7 +707,7 @@ pub async fn compact(
             "Já estou compactando esta conversa.".into(),
         ));
     };
-    let window = effective_context(settings, state.model_max_context(&chosen.model.name));
+    let window = crate::model_presets::context_for(state, settings, &chosen.model.name);
     let (messages, previous) = {
         let store = state.store()?;
         let messages = store.list_messages(conversation_id)?;
@@ -866,7 +865,7 @@ pub async fn before_request(
     cancel: &CancellationToken,
 ) -> PromptView {
     let v = for_prompt(state, conversation_id, messages);
-    let window = effective_context(settings, state.model_max_context(&chosen.model.name));
+    let window = crate::model_presets::context_for(state, settings, &chosen.model.name);
     let prompt =
         system_tokens + estimate_tokens(&v.section) + tokens_of(&v.recent) + ANSWER_RESERVE;
     let paused = state
@@ -1077,7 +1076,7 @@ pub async fn start_in_background(
         &installed,
     )
     .ok_or_else(|| CommandError::new("no_model", "Nenhum modelo de conversa disponível."))?;
-    let window = effective_context(&settings, state.model_max_context(&chosen.model.name));
+    let window = crate::model_presets::context_for(&state, &settings, &chosen.model.name);
     let ready = {
         let store = state.store()?;
         store.get_conversation(&conversation_id)?;

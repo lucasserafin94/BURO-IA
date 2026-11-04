@@ -10,7 +10,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 
-import { editChat, forkChat, lastAnswerId, messagesThrough, qk, regenerateChat } from './chat';
+import { editChat, forkChat, lastAnswerId, messagesThrough, qk, regenerateChat, sideEffectsAfter } from './chat';
 import { useChat, useUi } from '../store/ui';
 
 const msg = (id: string, role: Message['role'], content = id): Message => ({
@@ -43,6 +43,32 @@ describe('history helpers', () => {
     expect(lastAnswerId(list.slice(0, 3))).toBeNull();
     expect(lastAnswerId([msg('n', 'notice')])).toBeNull();
     expect(lastAnswerId([])).toBeNull();
+  });
+
+  it('does not offer "Regenerar" on a line posted later on its own', () => {
+    const later = (meta: Message['meta']): Message => ({ ...msg('n3', 'notice'), meta });
+    for (const meta of [
+      { type: 'task', taskId: 't' } as const,
+      { type: 'teamJob', alias: 'sd', ok: true } as const,
+      { type: 'compaction', status: 'active' } as const,
+    ]) {
+      expect(lastAnswerId([...list, later(meta)])).toBeNull();
+    }
+    // A plain notice of the turn can be answered again.
+    expect(lastAnswerId([...list, msg('n3', 'notice')])).toBe('n3');
+  });
+
+  it('does not offer "Regenerar" when the turn made a task or saved a memory', () => {
+    const effect = (meta: Message['meta']): Message => ({ ...msg('n', 'notice'), meta });
+    const withTask = [msg('u1', 'user'), effect({ type: 'task', taskId: 't' }), msg('a1', 'assistant')];
+    expect(lastAnswerId(withTask)).toBeNull();
+    const withMemory = [msg('u1', 'user'), effect({ type: 'memory' }), msg('a1', 'assistant')];
+    expect(lastAnswerId(withMemory)).toBeNull();
+    // An older turn's task does not count.
+    expect(lastAnswerId([...withTask, msg('u2', 'user'), msg('a2', 'assistant')])).toBe('a2');
+    expect(sideEffectsAfter(withTask, 'u1')).toBe(true);
+    expect(sideEffectsAfter(withTask, 'a1')).toBe(false);
+    expect(sideEffectsAfter(list, 'u1')).toBe(false);
   });
 });
 

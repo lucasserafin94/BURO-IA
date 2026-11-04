@@ -12,7 +12,7 @@ mod migrations;
 
 pub use compaction::{Compaction, MAIN_MEMBER};
 pub use export::{export_conversation, ExportFormat};
-pub use history::{ForkFile, RemovedFiles};
+pub use history::{ForkFile, ForkFiles, RemovedFiles};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};

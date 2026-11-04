@@ -10,7 +10,10 @@
 use crate::commands::chat::{self, ChatEvent};
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
-use buro_conversations::{Conversation, ForkFile, Message, MessageStatus, RemovedFiles, Role};
+use buro_conversations::{
+    Conversation, ForkFile, ForkFiles, Message, MessageStatus, RemovedFiles, Role,
+};
+use std::collections::HashMap;
 use std::path::Path;
 use tauri::ipc::Channel;
 use tauri::State;
@@ -34,6 +37,10 @@ pub enum HistoryError {
     NotLastAnswer,
     #[error("Só mensagens suas podem ser editadas.")]
     NotUserMessage,
+    #[error(
+        "Esta resposta criou um lembrete, uma tarefa ou uma memória; gerar de novo criaria outra vez. Edite a mensagem ou envie um novo pedido."
+    )]
+    SideEffect,
 }
 
 impl From<HistoryError> for CommandError {
@@ -41,23 +48,49 @@ impl From<HistoryError> for CommandError {
         let code = match e {
             HistoryError::Busy => BUSY_CODE,
             HistoryError::NotFound => "not_found",
-            HistoryError::NotLastAnswer | HistoryError::NotUserMessage => "invalid_input",
+            HistoryError::NotLastAnswer
+            | HistoryError::NotUserMessage
+            | HistoryError::SideEffect => "invalid_input",
         };
         CommandError::new(code, e.to_string())
     }
 }
 
+fn meta_str<'a>(m: &'a Message, key: &str) -> Option<&'a str> {
+    m.meta.as_ref()?.get(key)?.as_str()
+}
+
 /// An answer still being written: a streaming message, or an image,
-/// video or agent card that has not finished.
+/// video, agent or compaction card that has not finished. Other cards with
+/// a "running" status (Guru's "@sd está criando a imagem" line) are only
+/// history: the job's own image card is what shows it is still running.
 pub fn turn_in_progress(messages: &[Message]) -> bool {
     messages.iter().any(|m| {
         m.status == MessageStatus::Streaming
-            || m.meta
-                .as_ref()
-                .and_then(|v| v.get("status"))
-                .and_then(|s| s.as_str())
-                .is_some_and(|s| s == "generating" || s == "running")
+            || matches!(
+                (meta_str(m, "type"), meta_str(m, "status")),
+                (Some("image" | "video"), Some("generating"))
+                    | (Some("agent" | "compaction"), Some("running"))
+            )
     })
+}
+
+/// A line posted on its own, not as the turn's answer: a reminder that
+/// fired, Guru's background image job, a compaction, a memory saved.
+/// "Regenerar" is not offered on it.
+pub fn is_background_notice(m: &Message) -> bool {
+    m.role == Role::Notice
+        && matches!(
+            meta_str(m, "type"),
+            Some("task" | "teamJob" | "compaction" | "memory")
+        )
+}
+
+/// A line of a turn that changed something outside the conversation (a
+/// task or reminder created, memory saved): answering again would do it
+/// a second time.
+pub fn has_side_effect(m: &Message) -> bool {
+    m.role == Role::Notice && matches!(meta_str(m, "type"), Some("task" | "memory"))
 }
 
 fn ensure_idle(state: &AppState, conversation_id: &str) -> CmdResult<()> {
@@ -73,7 +106,10 @@ fn ensure_idle(state: &AppState, conversation_id: &str) -> CmdResult<()> {
 }
 
 /// The turn "Regenerar" redoes when clicked on `message_id`: the index of
-/// its user message, and the model that wrote the answer (to use again).
+/// its user message, and the model that wrote the answer. Only the last
+/// message, when it is the answer to your last message: not a line posted
+/// later on its own (a reminder, a finished image job), and not a turn that
+/// created a task or saved a memory.
 pub fn regenerate_target(
     messages: &[Message],
     message_id: &str,
@@ -86,12 +122,23 @@ pub fn regenerate_target(
         .iter()
         .rposition(|m| m.role == Role::User)
         .ok_or(HistoryError::NotLastAnswer)?;
-    if at <= user {
+    if at <= user || at + 1 != messages.len() || is_background_notice(&messages[at]) {
         return Err(HistoryError::NotLastAnswer);
+    }
+    if messages[user + 1..].iter().any(has_side_effect) {
+        return Err(HistoryError::SideEffect);
     }
     let model_of = |m: &Message| m.execution.as_ref().and_then(|e| e.model.clone());
     let model = model_of(&messages[at]).or_else(|| messages[user + 1..].iter().find_map(model_of));
     Ok((user, model))
+}
+
+/// The model "Regenerar" asks for when none is picked: the one that wrote
+/// the answer, unless it was in the cloud. Then "Automático" decides again,
+/// as a sent message would (the cloud may be off now, or the conversation
+/// "só local"), instead of stopping with a notice.
+pub fn regenerate_model(original: Option<String>) -> Option<String> {
+    original.filter(|m| !buro_runtime::is_cloud_ref(m))
 }
 
 /// "<title> (ramo)", within the title limit.
@@ -168,7 +215,7 @@ fn channel_sender(on_event: &Channel<ChatEvent>) -> impl Fn(ChatEvent) + Send + 
 
 /// "Regenerar": drops the last answer (every message after the last one you
 /// wrote) and answers that message again, with the same files and, unless
-/// `model` picks another, the model that wrote the answer. A conversation
+/// `model` picks another, the local model that wrote the answer. A conversation
 /// with a team answers with the team again.
 #[tauri::command]
 pub async fn regenerate_message(
@@ -184,12 +231,16 @@ pub async fn regenerate_message(
         let store = state.store()?;
         let messages = store.list_messages(&conversation_id)?;
         let (user, original) = regenerate_target(&messages, &message_id)?;
+        let user_message = messages[user].clone();
+        // Older memory lines have no card type: the message itself says.
+        if crate::user_memory::parse(&user_message.content).is_some() {
+            return Err(HistoryError::SideEffect.into());
+        }
         let model = match model {
             Some(m) => Some(m),
-            None if store.team(&conversation_id)?.is_empty() => original,
+            None if store.team(&conversation_id)?.is_empty() => regenerate_model(original),
             None => None,
         };
-        let user_message = messages[user].clone();
         let removed = store.delete_messages_after(&conversation_id, &user_message.id)?;
         remove_files(&state, &removed);
         let _ = store.audit(
@@ -244,51 +295,114 @@ pub async fn edit_message(
     chat::answer_turn(&app, &state, conversation_id, user_message, model, &send).await
 }
 
-/// "Ramificar daqui": a new conversation, "<title> (ramo)", with copies of
-/// the messages up to and including `message_id` (files copied too). The
-/// original stays as it is.
-#[tauri::command]
-pub fn fork_conversation(
-    state: State<'_, AppState>,
-    conversation_id: String,
-    message_id: String,
+/// Old path -> copy path.
+type CopyMap = HashMap<String, String>;
+
+/// Copies the files of a branch before the store is touched, so a long
+/// copy (videos, big attachments) never holds the database. A file left
+/// out of the maps is shared.
+fn copy_fork_files(data_dir: &Path, files: &ForkFiles, from: &str, to: &str) -> (CopyMap, CopyMap) {
+    let attachments = files
+        .attachments
+        .iter()
+        .filter_map(|p| copy_attachment(data_dir, p).map(|c| (p.clone(), c)))
+        .collect();
+    let assets = files
+        .assets
+        .iter()
+        .filter_map(|p| copy_asset(data_dir, p, from, to).map(|c| (p.clone(), c)))
+        .collect();
+    (attachments, assets)
+}
+
+fn fork_store_error(e: buro_conversations::StoreError) -> CommandError {
+    match e {
+        buro_conversations::StoreError::NotFound(_) => HistoryError::NotFound.into(),
+        other => CommandError::from(other),
+    }
+}
+
+/// The database part of a branch: one short transaction, with the files
+/// already copied (`attachments` / `assets` map old paths to copies).
+fn create_branch(
+    state: &AppState,
+    conversation_id: &str,
+    message_id: &str,
+    branch_id: &str,
+    title: &str,
+    attachments: &CopyMap,
+    assets: &CopyMap,
 ) -> CmdResult<Conversation> {
-    ensure_idle(&state, &conversation_id)?;
     let store = state.store()?;
-    let original = store.get_conversation(&conversation_id)?;
-    let data_dir = state.paths.data_dir.clone();
-    let from = conversation_id.clone();
-    let mut copy = |f: ForkFile<'_>| match f {
-        ForkFile::Attachment { path } => copy_attachment(&data_dir, path),
-        ForkFile::Asset {
-            path,
-            conversation_id,
-        } => copy_asset(&data_dir, path, &from, conversation_id),
+    let mut lookup = |f: ForkFile<'_>| match f {
+        ForkFile::Attachment { path } => attachments.get(path).cloned(),
+        ForkFile::Asset { path, .. } => assets.get(path).cloned(),
     };
     let branch = store
-        .fork_conversation(
-            &conversation_id,
-            &message_id,
-            &branch_title(&original.title),
-            &mut copy,
-        )
-        .map_err(|e| match e {
-            buro_conversations::StoreError::NotFound(_) => HistoryError::NotFound.into(),
-            other => CommandError::from(other),
-        })?;
+        .fork_conversation(conversation_id, message_id, branch_id, title, &mut lookup)
+        .map_err(fork_store_error)?;
     // Effort and fast mode chosen for this conversation go with the branch.
-    let controls = crate::model_controls::key(&conversation_id);
+    let controls = crate::model_controls::key(conversation_id);
     if let Some(v) = store.get_setting::<serde_json::Value>(&controls)? {
         store.set_setting(&crate::model_controls::key(&branch.id), &v)?;
     }
     let _ = store.audit(
         "user",
         "conversation.fork",
-        Some(&conversation_id),
+        Some(conversation_id),
         "allowed",
         None,
     );
     Ok(branch)
+}
+
+/// "Ramificar daqui": a new conversation, "<title> (ramo)", with copies of
+/// the messages up to and including `message_id` (files copied too). The
+/// original stays as it is. Files are copied off the main thread and
+/// without the store; if the branch cannot be saved, the copies go.
+#[tauri::command]
+pub async fn fork_conversation(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: String,
+) -> CmdResult<Conversation> {
+    ensure_idle(&state, &conversation_id)?;
+    let (title, files) = {
+        let store = state.store()?;
+        let original = store.get_conversation(&conversation_id)?;
+        let files = store
+            .fork_files(&conversation_id, &message_id)
+            .map_err(fork_store_error)?;
+        (branch_title(&original.title), files)
+    };
+    let branch_id = uuid::Uuid::new_v4().to_string();
+    let data_dir = state.paths.data_dir.clone();
+    let (attachments, assets) = {
+        let (dir, from, to) = (data_dir.clone(), conversation_id.clone(), branch_id.clone());
+        tauri::async_runtime::spawn_blocking(move || copy_fork_files(&dir, &files, &from, &to))
+            .await
+            .map_err(|e| CommandError::internal(format!("cópia dos arquivos falhou: {e}")))?
+    };
+    let result = create_branch(
+        &state,
+        &conversation_id,
+        &message_id,
+        &branch_id,
+        &title,
+        &attachments,
+        &assets,
+    );
+    if result.is_err() {
+        let copied_attachments: Vec<String> = attachments.into_values().collect();
+        let copied_assets: Vec<String> = assets.into_values().collect();
+        crate::attachments::remove_conversation_files(
+            &data_dir,
+            &branch_id,
+            &copied_attachments,
+            &copied_assets,
+        );
+    }
+    result
 }
 
 #[cfg(test)]
@@ -336,10 +450,10 @@ mod tests {
             regenerate_target(&list, "a2"),
             Ok((2, Some("llamacpp:qwen/q4".into())))
         );
-        // A notice of the same turn redoes the turn with the answer's model.
+        // Only the last message is the answer to redo.
         assert_eq!(
             regenerate_target(&list, "n2"),
-            Ok((2, Some("llamacpp:qwen/q4".into())))
+            Err(HistoryError::NotLastAnswer)
         );
         assert_eq!(
             regenerate_target(&list, "a1"),
@@ -357,6 +471,79 @@ mod tests {
         );
     }
 
+    fn with_meta(mut m: Message, meta: serde_json::Value) -> Message {
+        m.meta = Some(meta);
+        m
+    }
+
+    #[test]
+    fn a_line_posted_later_is_not_the_answer_to_regenerate() {
+        let base = vec![
+            msg("u1", Role::User, None),
+            msg("a1", Role::Assistant, Some("llamacpp:qwen/q4")),
+        ];
+        // A reminder that fired hours later, Guru's finished image job and a
+        // compaction are not the answer: Regenerar would wipe the real one.
+        for meta in [
+            serde_json::json!({"type": "task", "taskId": "t"}),
+            serde_json::json!({"type": "teamJob", "alias": "sd", "ok": true}),
+            serde_json::json!({"type": "compaction", "status": "active"}),
+        ] {
+            let mut list = base.clone();
+            list.push(with_meta(msg("n", Role::Notice, None), meta));
+            assert_eq!(
+                regenerate_target(&list, "n"),
+                Err(HistoryError::NotLastAnswer)
+            );
+            assert_eq!(
+                regenerate_target(&list, "a1"),
+                Err(HistoryError::NotLastAnswer)
+            );
+        }
+        // A plain notice of the turn ("só local", "modelo indisponível") can
+        // be answered again.
+        let mut list = base.clone();
+        list.push(msg("n", Role::Notice, None));
+        assert_eq!(
+            regenerate_target(&list, "n"),
+            Ok((0, Some("llamacpp:qwen/q4".into())))
+        );
+    }
+
+    #[test]
+    fn a_turn_that_made_a_task_or_memory_is_not_regenerated() {
+        for meta in [
+            serde_json::json!({"type": "task", "taskId": "t"}),
+            serde_json::json!({"type": "memory"}),
+        ] {
+            let list = vec![
+                msg("u1", Role::User, None),
+                with_meta(msg("n", Role::Notice, None), meta),
+                msg("a1", Role::Assistant, Some("m")),
+            ];
+            assert_eq!(
+                regenerate_target(&list, "a1"),
+                Err(HistoryError::SideEffect)
+            );
+        }
+        let e: CommandError = HistoryError::SideEffect.into();
+        assert_eq!(e.code, "invalid_input");
+        assert!(e.message.contains("lembrete"));
+    }
+
+    #[test]
+    fn regenerate_lets_automatico_pick_again_for_a_cloud_answer() {
+        assert_eq!(
+            regenerate_model(Some("llamacpp:qwen/q4".into())),
+            Some("llamacpp:qwen/q4".into())
+        );
+        assert_eq!(
+            regenerate_model(Some("cloud:openrouter/deepseek/deepseek-v4-pro".into())),
+            None
+        );
+        assert_eq!(regenerate_model(None), None);
+    }
+
     #[test]
     fn a_live_answer_or_card_blocks_history_changes() {
         let mut list = vec![msg("u", Role::User, None), msg("a", Role::Assistant, None)];
@@ -367,6 +554,15 @@ mod tests {
         list[1].meta = Some(serde_json::json!({"type": "image", "status": "generating"}));
         assert!(turn_in_progress(&list));
         list[1].meta = Some(serde_json::json!({"type": "image", "status": "done"}));
+        assert!(!turn_in_progress(&list));
+        list[1].meta = Some(serde_json::json!({"type": "agent", "status": "running"}));
+        assert!(turn_in_progress(&list));
+        list[1].meta = Some(serde_json::json!({"type": "compaction", "status": "running"}));
+        assert!(turn_in_progress(&list));
+        // Guru's "@sd está criando a imagem" line keeps "running" for good;
+        // it must not lock the conversation after the image is done.
+        list[1].meta =
+            Some(serde_json::json!({"type": "teamJob", "alias": "sd", "status": "running"}));
         assert!(!turn_in_progress(&list));
         let e: CommandError = HistoryError::Busy.into();
         assert_eq!(e.code, BUSY_CODE);

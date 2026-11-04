@@ -3,7 +3,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
-import { editChat, forkChat, lastAnswerId, qk, regenerateChat, sendChat } from '../lib/chat';
+import { editChat, forkChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { useChat, useComposerFiles, useJobs, useUi } from '../store/ui';
@@ -255,6 +255,7 @@ export function ChatView() {
                       ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
                       : undefined
                   }
+                  editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
                   onFork={activeId ? () => void forkChat(qc, activeId, m.id) : undefined}
                 />
               );

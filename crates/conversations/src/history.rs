@@ -35,6 +35,30 @@ pub enum ForkFile<'a> {
     },
 }
 
+/// The files a branch would copy: attachments and generated files of the
+/// messages up to and including the one it starts from (each path once).
+/// Listed first so they can be copied without holding the store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForkFiles {
+    pub attachments: Vec<String>,
+    pub assets: Vec<String>,
+}
+
+/// A request card ("usar RAM também?", "instalar e continuar") whose
+/// waiting request stays with the original conversation: in a branch it is
+/// only history, with no button that would run the original's request.
+fn detach_waiting_request(meta: &mut serde_json::Value) {
+    let Some(o) = meta.as_object_mut() else {
+        return;
+    };
+    let kind = o.get("type").and_then(|v| v.as_str());
+    let waiting = o.get("status").and_then(|v| v.as_str()) == Some("waiting");
+    if waiting && matches!(kind, Some("memorySplit") | Some("installRequired")) {
+        o.insert("status".into(), "branched".into());
+        o.insert("pendingId".into(), "".into());
+    }
+}
+
 /// Ids of the messages of a conversation, in display order.
 fn ordered_ids(store: &Store, conversation_id: &str) -> StoreResult<Vec<String>> {
     let mut st = store.conn.prepare(
@@ -172,15 +196,58 @@ impl Store {
         self.get_message(conversation_id, message_id)
     }
 
+    /// The files [`Store::fork_conversation`] would hand to `copy_file`
+    /// for a branch through `through_message_id`.
+    pub fn fork_files(
+        &self,
+        conversation_id: &str,
+        through_message_id: &str,
+    ) -> StoreResult<ForkFiles> {
+        let ids = ordered_ids(self, conversation_id)?;
+        let at = position(&ids, through_message_id)?;
+        let copied: HashSet<&str> = ids[..=at].iter().map(String::as_str).collect();
+        let mut out = ForkFiles::default();
+        for id in &ids[..=at] {
+            let mut st = self
+                .conn
+                .prepare("SELECT path FROM attachments WHERE message_id = ?1 ORDER BY rowid")?;
+            let rows = st.query_map([id], |r| r.get::<_, String>(0))?;
+            for p in rows {
+                let p = p?;
+                if !out.attachments.contains(&p) {
+                    out.attachments.push(p);
+                }
+            }
+        }
+        let mut st = self.conn.prepare(
+            "SELECT message_id, path FROM generated_assets
+             WHERE conversation_id = ?1 AND message_id IS NOT NULL ORDER BY rowid",
+        )?;
+        let rows = st.query_map([conversation_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (mid, p) = row?;
+            if copied.contains(mid.as_str()) && !out.assets.contains(&p) {
+                out.assets.push(p);
+            }
+        }
+        Ok(out)
+    }
+
     /// A new conversation with copies of the messages of `conversation_id`
     /// up to and including `through_message_id`, in the same order, with
     /// their details, attachments, generated files, team, "só local" flag
     /// and the compactions that only cover copied messages. The original is
-    /// not touched. `copy_file` copies each file; `None` shares it.
+    /// not touched. `copy_file` copies each file; `None` shares it. The
+    /// branch gets the id `new_conversation_id` (a fresh uuid from the
+    /// caller, who may have copied files into its folder already).
+    /// Request cards still waiting in the original become history only.
     pub fn fork_conversation(
         &self,
         conversation_id: &str,
         through_message_id: &str,
+        new_conversation_id: &str,
         title: &str,
         copy_file: &mut dyn FnMut(ForkFile<'_>) -> Option<String>,
     ) -> StoreResult<Conversation> {
@@ -197,7 +264,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let stamp = Utc::now().to_rfc3339();
         let new = Conversation {
-            id: new_id(),
+            id: new_conversation_id.to_string(),
             title: title.to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -326,6 +393,7 @@ impl Store {
         for m in copied {
             if let Some(mut meta) = m.meta.clone() {
                 remap_asset_ids(&mut meta, &asset_ids);
+                detach_waiting_request(&mut meta);
                 tx.execute(
                     "UPDATE messages SET meta = ?2 WHERE id = ?1",
                     params![ids[&m.id], serde_json::to_string(&meta)?],
@@ -555,7 +623,7 @@ mod tests {
 
         let mut seen = Vec::new();
         let f = s
-            .fork_conversation(&c.id, &a1.id, "Viagem (ramo)", &mut |file| {
+            .fork_conversation(&c.id, &a1.id, &new_id(), "Viagem (ramo)", &mut |file| {
                 seen.push(format!("{file:?}"));
                 match file {
                     ForkFile::Attachment { path } => Some(format!("{path}.copia")),
@@ -595,7 +663,7 @@ mod tests {
         assert_eq!(contents(&s, &f.id), vec!["1", "2"]);
         assert!(s.get_asset(new_asset).is_ok());
         assert!(matches!(
-            s.fork_conversation(&f.id, "nada", "x", &mut |_| None),
+            s.fork_conversation(&f.id, "nada", &new_id(), "x", &mut |_| None),
             Err(StoreError::NotFound(_))
         ));
     }
@@ -608,16 +676,94 @@ mod tests {
         let a = add(&s, &c.id, Role::User, "2");
         s.add_attachment(&a.id, "pdf", "/d/attachments/a/x.pdf", None, 1)
             .unwrap();
-        s.fork_conversation(&c.id, &a.id, "ramo", &mut |_| None)
+        s.fork_conversation(&c.id, &a.id, &new_id(), "ramo", &mut |_| None)
             .unwrap();
         s.add_asset(&c.id, Some(&a.id), "image", "/d/assets/c/a.png")
             .unwrap();
-        s.fork_conversation(&c.id, &a.id, "ramo 2", &mut |_| None)
+        s.fork_conversation(&c.id, &a.id, &new_id(), "ramo 2", &mut |_| None)
             .unwrap();
         // Deleting the original would not take the shared files either.
         assert!(s.conversation_attachment_paths(&c.id).unwrap().is_empty());
         assert!(s.conversation_asset_paths(&c.id).unwrap().is_empty());
         let removed = s.delete_messages_after(&c.id, &u.id).unwrap();
         assert!(removed.attachments.is_empty(), "the branch still uses it");
+    }
+
+    #[test]
+    fn fork_files_lists_what_the_branch_copies() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let u = add(&s, &c.id, Role::User, "1");
+        let a = add(&s, &c.id, Role::Assistant, "2");
+        let later = add(&s, &c.id, Role::Assistant, "3");
+        s.add_attachment(&u.id, "pdf", "/d/attachments/u/y.pdf", None, 1)
+            .unwrap();
+        s.add_asset(&c.id, Some(&a.id), "image", "/d/assets/c/a.png")
+            .unwrap();
+        s.add_asset(&c.id, Some(&later.id), "image", "/d/assets/c/b.png")
+            .unwrap();
+        s.add_asset(&c.id, None, "export.markdown", "/tmp/e.md")
+            .unwrap();
+        let files = s.fork_files(&c.id, &a.id).unwrap();
+        assert_eq!(files.attachments, vec!["/d/attachments/u/y.pdf"]);
+        assert_eq!(files.assets, vec!["/d/assets/c/a.png"]);
+        assert!(matches!(
+            s.fork_files(&c.id, "nada"),
+            Err(StoreError::NotFound(_))
+        ));
+        // The branch takes the id it was given.
+        let id = new_id();
+        let f = s
+            .fork_conversation(&c.id, &a.id, &id, "ramo", &mut |_| None)
+            .unwrap();
+        assert_eq!(f.id, id);
+        assert!(s
+            .fork_conversation(&c.id, &a.id, &id, "ramo", &mut |_| None)
+            .is_err());
+    }
+
+    #[test]
+    fn a_waiting_request_card_is_only_history_in_a_branch() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let u = add(&s, &c.id, Role::User, "1");
+        let p = s.add_pending(&c.id, &u.id, "VISION", "1").unwrap();
+        let split = serde_json::json!({"type": "memorySplit", "pendingId": p.id, "model": "m", "status": "waiting"});
+        let install =
+            serde_json::json!({"type": "installRequired", "pendingId": p.id, "status": "waiting"});
+        let done =
+            serde_json::json!({"type": "memorySplit", "pendingId": p.id, "status": "resumed"});
+        let mut last = u.id.clone();
+        for meta in [&split, &install, &done] {
+            let m = s
+                .add_message_with_meta(
+                    &c.id,
+                    Role::Notice,
+                    "?",
+                    MessageStatus::Complete,
+                    Some(meta.clone()),
+                )
+                .unwrap();
+            last = m.id;
+        }
+        let f = s
+            .fork_conversation(&c.id, &last, &new_id(), "ramo", &mut |_| None)
+            .unwrap();
+        let metas: Vec<serde_json::Value> = s
+            .list_messages(&f.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|m| m.meta)
+            .collect();
+        assert_eq!(metas[0]["status"], "branched");
+        assert_eq!(metas[0]["pendingId"], "");
+        assert_eq!(metas[1]["status"], "branched");
+        assert_eq!(metas[1]["pendingId"], "");
+        // A card already answered keeps what happened.
+        assert_eq!(metas[2]["status"], "resumed");
+        // The original still waits.
+        let orig = s.list_messages(&c.id).unwrap();
+        assert_eq!(orig[1].meta.as_ref().unwrap()["status"], "waiting");
+        assert_eq!(s.pending_count_for_message(&u.id).unwrap(), 1);
     }
 }

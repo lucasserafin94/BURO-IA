@@ -40,6 +40,33 @@ describe('MessageItem history actions', () => {
     expect(screen.queryByLabelText('Editar mensagem')).not.toBeInTheDocument();
   });
 
+  it('warns that tasks and memories made after the message stay', async () => {
+    wrap(<MessageItem message={msg('user', 'antes')} showDetails={false} onEdit={() => {}} editKeepsEffects />);
+    await userEvent.click(screen.getByRole('button', { name: /Editar/ }));
+    expect(
+      screen.getByText(/Lembretes, tarefas e memórias criados depois desta mensagem continuam salvos/),
+    ).toBeInTheDocument();
+  });
+
+  it('a request card copied into a branch has no buttons', () => {
+    const card: Message = {
+      ...msg('notice', 'Este modelo não cabe na placa de vídeo. Usar a RAM também?'),
+      meta: {
+        type: 'memorySplit',
+        pendingId: '',
+        model: 'llamacpp:big/q4',
+        neededBytes: 1,
+        vramBytes: 1,
+        ramAvailable: 1,
+        suggestedPercent: 50,
+        status: 'branched',
+      },
+    };
+    wrap(<MessageItem message={card} showDetails={false} />);
+    expect(screen.getByText(/Este pedido ficou na conversa original/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Usar RAM/ })).not.toBeInTheDocument();
+  });
+
   it('cancelling an edit sends nothing and an empty text cannot be sent', async () => {
     const onEdit = vi.fn();
     wrap(<MessageItem message={msg('user', 'antes')} showDetails={false} onEdit={onEdit} />);

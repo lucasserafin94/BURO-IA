@@ -1246,11 +1246,13 @@ pub async fn orchestrate(
             },
         };
         let _ = store.audit("user", "memory.chat", None, "allowed", None);
-        let m = store.add_message(
+        // Typed so "Regenerar" knows this turn changed the memory.
+        let m = store.add_message_with_meta(
             &conversation_id,
             Role::Notice,
             &content,
             MessageStatus::Complete,
+            Some(serde_json::json!({ "type": "memory" })),
         )?;
         drop(store);
         send(ChatEvent::Notice { message: m });

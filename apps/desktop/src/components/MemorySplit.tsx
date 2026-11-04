@@ -99,7 +99,11 @@ export function MemorySplitCard({ message, meta }: { message: Message; meta: Spl
           <span>Livre na placa de vídeo: {formatBytes(meta.vramBytes)}</span>
           <span>RAM livre: {formatBytes(meta.ramAvailable)}</span>
         </div>
-        {declined ? (
+        {meta.status === 'branched' ? (
+          <div className="install-done-line muted-line">
+            Este pedido ficou na conversa original. Para fazê-lo aqui, envie a mensagem de novo.
+          </div>
+        ) : declined ? (
           <div className="install-done-line muted-line">Sem RAM: o pedido foi cancelado.</div>
         ) : done ? (
           <div className="install-done-line">

@@ -278,11 +278,13 @@ function HistoryActions({
 function UserMessage({
   message,
   busy,
+  keepsEffects,
   onEdit,
   onFork,
 }: {
   message: Message;
   busy: boolean;
+  keepsEffects: boolean;
   onEdit?: (text: string) => void;
   onFork?: () => void;
 }) {
@@ -332,6 +334,12 @@ function UserMessage({
             </button>
             <span className="muted small">As mensagens depois desta serão apagadas.</span>
           </div>
+          {keepsEffects && (
+            <div className="muted small">
+              Lembretes, tarefas e memórias criados depois desta mensagem continuam salvos; se o novo texto pedir o
+              mesmo, eles serão criados de novo. Veja em Tarefas e em Configurações → Memória.
+            </div>
+          )}
         </div>
       ) : (
         <div className="bubble">{message.content}</div>
@@ -522,6 +530,8 @@ interface Props {
   onRegenerate?: () => void;
   /** "Editar" (only on your messages). */
   onEdit?: (text: string) => void;
+  /** Messages after this one created tasks, reminders or memories (they are not undone by "Editar"). */
+  editKeepsEffects?: boolean;
   /** "Ramificar daqui". */
   onFork?: () => void;
 }
@@ -683,6 +693,7 @@ export function MessageItem({
   historyBusy = false,
   onRegenerate,
   onEdit,
+  editKeepsEffects = false,
   onFork,
 }: Props) {
   const meta = message.meta;
@@ -706,7 +717,15 @@ export function MessageItem({
     );
   }
   if (message.role === 'user') {
-    return <UserMessage message={message} busy={historyBusy} onEdit={onEdit} onFork={onFork} />;
+    return (
+      <UserMessage
+        message={message}
+        busy={historyBusy}
+        keepsEffects={editKeepsEffects}
+        onEdit={onEdit}
+        onFork={onFork}
+      />
+    );
   }
   if (message.role === 'notice') {
     return (

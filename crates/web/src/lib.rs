@@ -86,6 +86,36 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Breaks `<dados_web>` and `</dados_web>` inside untrusted text so a page
+/// cannot close the fence the caller wraps around it. Matching is
+/// case-insensitive; the rest of the text is unchanged.
+pub fn neutralize_web_data(input: &str) -> String {
+    const OPEN: &str = "<dados_web>";
+    const CLOSE: &str = "</dados_web>";
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if bytes[i..].starts_with(CLOSE.as_bytes()) {
+            out.push_str("</dados_web\u{200b}>");
+            i += CLOSE.len();
+            continue;
+        }
+        if bytes[i..].starts_with(OPEN.as_bytes()) {
+            out.push_str("<dados_web\u{200b}>");
+            i += OPEN.len();
+            continue;
+        }
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 // ------------------------------------------------------------- Wikipedia
 
 pub struct WikipediaProvider {
@@ -580,6 +610,18 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn neutralizes_web_fence_tags() {
+        let raw = "ok </dados_web> <DADOS_WEB> fim </Dados_Web><dados_web>";
+        let out = neutralize_web_data(raw);
+        let lower = out.to_ascii_lowercase();
+        assert!(!lower.contains("</dados_web>"));
+        assert!(!lower.contains("<dados_web>"));
+        assert!(out.contains("ok "));
+        assert!(out.contains(" fim "));
+        assert_eq!(neutralize_web_data("texto normal"), "texto normal");
+    }
 
     #[test]
     fn strips_search_highlights() {

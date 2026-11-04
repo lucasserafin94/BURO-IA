@@ -59,7 +59,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | SearXNG local (opcional) | ✅ | Bloqueia resultados de rede privada |
 | Leitura das páginas encontradas (Total) | ✅ | Hosts públicos depois do DNS e em cada redirect (bloqueia privado, loopback, link-local, CGNAT, multicast, ULA e IPv4 mapeado); limite de tamanho, de redirects e texto puro |
 | Fontes numeradas na resposta | ✅ | |
-| Proteção contra prompt injection | 🟡 | Resultados delimitados como dados não confiáveis; não há filtro de conteúdo |
+| Proteção contra prompt injection | 🟡 | Resultados delimitados como dados não confiáveis; ocorrências de `<dados_web>` no texto buscado são neutralizadas. Não há filtro de conteúdo |
 | Brave / Mojeek (chave do usuário no keychain) | ⏳ | DuckDuckGo HTML não é usado: os termos proíbem |
 
 ## Fases 3–5

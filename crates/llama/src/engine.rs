@@ -1662,6 +1662,15 @@ impl LlamaEngine {
         .collect()
     }
 
+    /// Model the embedding server runs, if one is up. Does not wait: `None`
+    /// while it is being started or stopped.
+    pub fn embedding_model(&self) -> Option<String> {
+        self.embed_server
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.model.clone()))
+    }
+
     /// Stops the embedding server; returns the model it ran.
     pub async fn stop_embedding_server(&self) -> Option<String> {
         let mut s = self.embed_server.lock().await.take()?;

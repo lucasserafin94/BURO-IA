@@ -319,6 +319,8 @@ export const api = {
   /** A new conversation with the messages up to and including `messageId`. */
   forkConversation: (conversationId: string, messageId: string) =>
     invoke<Conversation>('fork_conversation', { conversationId, messageId }),
+  // Group B: local API server on the local network
+  setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

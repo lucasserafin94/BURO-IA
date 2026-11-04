@@ -2,13 +2,18 @@
 //! models installed in BURO the way they use Ollama or LM Studio:
 //! OpenAI-compatible (`/v1/models`, `/v1/chat/completions`,
 //! `/v1/completions`) and Ollama-compatible (`/api/tags`, `/api/chat`,
-//! `/api/generate`, `/api/show`, `/api/version`).
+//! `/api/generate`, `/api/show`, `/api/version`, `/api/ps`) and
+//! Anthropic-compatible (`/v1/messages`, `/v1/messages/count_tokens`).
 //!
 //! Only chat: no tools of BURO, files, terminal or agent are reachable
-//! from here. The server listens on 127.0.0.1 only, refuses requests whose
+//! from here. The server listens on 127.0.0.1, refuses requests whose
 //! `Host` is not local (DNS rebinding) and whose `Origin` is a web site, so
 //! a page in the browser cannot use the models. A key can be required.
+//! With [`Config::lan`] it listens on every interface; the key is then
+//! mandatory and `Host` may also be a private IPv4 address or one of this
+//! computer's names.
 
+pub mod anthropic;
 pub mod names;
 pub mod ollama;
 
@@ -20,7 +25,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use futures_util::StreamExt;
-use ollama::{Kind, StreamTranslator, Target};
+use ollama::{KeepAlive, Kind, StreamTranslator, Target};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -69,6 +74,27 @@ pub enum BackendError {
     Unavailable(String),
 }
 
+/// What a request asks of the load, beyond BURO's settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadOptions {
+    /// Context size the client asked for (`options.num_ctx`), already
+    /// limited to the model's own maximum. `None`: BURO's setting.
+    pub context: Option<u32>,
+}
+
+/// A model in memory now, for `/api/ps`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedModel {
+    /// BURO id, one of [`Backend::models`].
+    pub id: String,
+    /// Context it was loaded with (`None`: the model's maximum is shown).
+    pub context_length: Option<u32>,
+    /// Bytes in video memory, when known (`None`: the whole model).
+    pub size_vram: Option<u64>,
+    /// RFC 3339 time it will be freed if unused (`None`: not on a timer).
+    pub expires_at: Option<String>,
+}
+
 /// What the API needs from BURO.
 #[async_trait]
 pub trait Backend: Send + Sync {
@@ -76,10 +102,19 @@ pub trait Backend: Send + Sync {
     async fn models(&self) -> Vec<ModelInfo>;
     /// Loads `id` (one of [`Backend::models`]) with BURO's settings.
     async fn load(&self, id: &str) -> Result<Upstream, BackendError>;
+    /// [`Backend::load`] with what the request asked for (`num_ctx`).
+    /// The default ignores the options.
+    async fn load_with(&self, id: &str, _opts: &LoadOptions) -> Result<Upstream, BackendError> {
+        self.load(id).await
+    }
     /// Frees `id` (chat or embedding) if it is loaded and no answer is in
     /// progress (`keep_alive: 0`, `ollama stop`). Never loads anything.
     async fn unload(&self, _id: &str) -> Result<(), BackendError> {
         Ok(())
+    }
+    /// Models in memory now (`/api/ps`). Never loads anything.
+    async fn loaded(&self) -> Vec<LoadedModel> {
+        Vec::new()
     }
     /// One request served (for the audit log; never the content).
     fn record(&self, _route: &str, _model: &str, _ok: bool) {}
@@ -87,8 +122,24 @@ pub trait Backend: Send + Sync {
 
 #[derive(Debug, Clone, Default)]
 pub struct Config {
-    /// When set, `Authorization: Bearer <key>` is required.
+    /// When set, `Authorization: Bearer <key>` (or `x-api-key: <key>`) is
+    /// required.
     pub api_key: Option<String>,
+    /// "Permitir acesso na rede local": listen on every interface (see
+    /// [`bind_on`]) and accept private IPv4 addresses and `host_names` in
+    /// `Host`. [`serve`] refuses it without `api_key`.
+    pub lan: bool,
+    /// This computer's names (`meu-pc`, `meu-pc.local`), accepted in `Host`
+    /// when `lan` is on.
+    pub host_names: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error("o acesso na rede local exige uma chave da API")]
+    LanWithoutKey,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
 }
 
 struct Ctx {
@@ -101,19 +152,62 @@ type Shared = State<Arc<Ctx>>;
 
 /// Listens on 127.0.0.1 only.
 pub async fn bind(port: u16) -> std::io::Result<tokio::net::TcpListener> {
-    tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
+    bind_on(port, false).await
 }
 
-/// Serves until `shutdown` is cancelled.
+/// Listens on 127.0.0.1, or on every interface (0.0.0.0) when `lan`.
+pub async fn bind_on(port: u16, lan: bool) -> std::io::Result<tokio::net::TcpListener> {
+    let ip = if lan {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    tokio::net::TcpListener::bind(SocketAddr::from((ip, port))).await
+}
+
+/// This computer's private IPv4 addresses on the local network, best
+/// effort: the source address the system picks towards a few private and
+/// public targets (a UDP `connect` sends no packet).
+pub fn lan_addresses() -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for probe in ["192.168.0.1:9", "10.0.0.1:9", "172.16.0.1:9", "8.8.8.8:53"] {
+        let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+            continue;
+        };
+        if sock.connect(probe).is_err() {
+            continue;
+        }
+        if let Ok(SocketAddr::V4(a)) = sock.local_addr() {
+            let ip = *a.ip();
+            if is_lan_ipv4(ip) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
+/// Private (RFC 1918) and link-local IPv4: addresses only a local network
+/// reaches.
+fn is_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
+/// Serves until `shutdown` is cancelled. With [`Config::lan`] and no key,
+/// refuses to start.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     backend: Arc<dyn Backend>,
     cfg: Config,
     shutdown: CancellationToken,
-) -> std::io::Result<()> {
+) -> Result<(), ServeError> {
+    if cfg.lan && cfg.api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
+        return Err(ServeError::LanWithoutKey);
+    }
     axum::serve(listener, router(backend, cfg))
         .with_graceful_shutdown(async move { shutdown.cancelled().await })
-        .await
+        .await?;
+    Ok(())
 }
 
 pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
@@ -129,7 +223,10 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/", get(root).head(root))
         .route("/api/version", get(version))
         .route("/api/tags", get(tags))
+        .route("/api/ps", get(ps))
         .route("/api/show", post(show))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/api/chat", post(ollama_chat))
         .route("/api/generate", post(ollama_generate))
         .route("/v1/models", get(openai_models))
@@ -144,7 +241,7 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/api/embeddings", post(ollama_embeddings_legacy))
         .route("/v1/embeddings", post(openai_embeddings))
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(axum::middleware::from_fn(cors))
+        .layer(axum::middleware::from_fn_with_state(ctx.clone(), cors))
         .with_state(ctx)
 }
 
@@ -188,6 +285,18 @@ fn host_allowed(host: &str) -> bool {
     }
 }
 
+/// `Host` values the LAN option adds: a private or link-local IPv4 literal,
+/// or one of this computer's names. DNS rebinding needs a name the attacker
+/// controls, and neither of these is one.
+fn lan_host_allowed(host: &str, names: &[String]) -> bool {
+    let name = host_name(host);
+    match name.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => is_lan_ipv4(ip),
+        Ok(IpAddr::V6(ip)) => ip.to_ipv4_mapped().is_some_and(is_lan_ipv4),
+        Err(_) => !name.is_empty() && names.iter().any(|n| n.eq_ignore_ascii_case(&name)),
+    }
+}
+
 /// Origins that are not web sites: local pages and desktop/editor apps.
 fn origin_allowed(origin: &str) -> bool {
     let o = origin.trim().to_ascii_lowercase();
@@ -206,10 +315,11 @@ fn origin_allowed(origin: &str) -> bool {
 
 /// Host and Origin only: what a CORS preflight, which never carries the
 /// key, must pass.
-fn check_place(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+fn check_place(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> {
     let text = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok());
     if let Some(host) = text(header::HOST) {
-        if !host_allowed(host) {
+        let lan = cfg.lan && lan_host_allowed(host, &cfg.host_names);
+        if !host_allowed(host) && !lan {
             return Err((StatusCode::FORBIDDEN, "endereço não local recusado".into()));
         }
     }
@@ -225,11 +335,14 @@ fn check_place(headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
 }
 
 fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> {
-    check_place(headers)?;
-    let text = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok());
+    check_place(headers, cfg)?;
+    let text = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
     if let Some(key) = &cfg.api_key {
-        let sent = text(header::AUTHORIZATION)
+        // OpenAI and Ollama clients send a bearer token; Anthropic's send
+        // `x-api-key`.
+        let sent = text("authorization")
             .and_then(|a| a.strip_prefix("Bearer "))
+            .or_else(|| text("x-api-key"))
             .unwrap_or("");
         if !constant_eq(sent.as_bytes(), key.as_bytes()) {
             return Err((
@@ -246,20 +359,25 @@ fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> 
 const CORS_HEADERS: &str = "authorization, content-type, accept, user-agent, x-requested-with, \
 x-stainless-lang, x-stainless-package-version, x-stainless-os, x-stainless-arch, \
 x-stainless-runtime, x-stainless-runtime-version, x-stainless-retry-count, \
-x-stainless-timeout, x-stainless-async";
+x-stainless-timeout, x-stainless-async, x-api-key, anthropic-version, anthropic-beta, \
+anthropic-dangerous-direct-browser-access";
 
 /// CORS for the origins [`origin_allowed`] lets in (Obsidian, Tauri and
 /// VS Code webviews, local pages): without it their browsers drop every
 /// answer, and the `OPTIONS` preflight would get 405 from the routes.
 /// Refused origins never get CORS headers.
-async fn cors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn cors(
+    State(ctx): Shared,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     let origin = req
         .headers()
         .get(header::ORIGIN)
         .filter(|o| o.to_str().is_ok_and(origin_allowed))
         .cloned();
     let mut resp = if req.method() == axum::http::Method::OPTIONS {
-        match check_place(req.headers()) {
+        match check_place(req.headers(), &ctx.cfg) {
             Err((s, m)) => return (s, m).into_response(),
             Ok(()) => {
                 let asked = req
@@ -302,11 +420,31 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 enum Style {
     OpenAi,
     Ollama,
+    Anthropic,
+}
+
+/// Anthropic's error `type` for a status.
+fn anthropic_error_type(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 | 422 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        413 => "request_too_large",
+        429 => "rate_limit_error",
+        529 => "overloaded_error",
+        _ if status.is_client_error() => "invalid_request_error",
+        _ => "api_error",
+    }
 }
 
 fn error(style: Style, status: StatusCode, message: &str) -> Response {
     let body = match style {
         Style::Ollama => json!({ "error": message }),
+        Style::Anthropic => json!({ "type": "error", "error": {
+            "type": anthropic_error_type(status),
+            "message": message,
+        }}),
         Style::OpenAi => json!({ "error": {
             "message": message,
             "type": if status.is_client_error() { "invalid_request_error" } else { "server_error" },
@@ -338,11 +476,26 @@ async fn resolve_any(ctx: &Ctx, requested: &str) -> Result<String, (StatusCode, 
     })
 }
 
-/// Resolves and loads the requested model, of the kind the route needs.
+/// Smallest context a request may ask for: below it no chat fits.
+const MIN_NUM_CTX: u32 = 512;
+
+/// A requested context limited to what the model supports.
+fn clamp_context(requested: u32, model_max: u32) -> u32 {
+    let c = requested.max(MIN_NUM_CTX);
+    if model_max > 0 {
+        c.min(model_max.max(MIN_NUM_CTX))
+    } else {
+        c
+    }
+}
+
+/// Resolves and loads the requested model, of the kind the route needs,
+/// with the context the client asked for (`num_ctx`, chat models only).
 async fn open(
     ctx: &Ctx,
     requested: &str,
     embedding: bool,
+    num_ctx: Option<u32>,
 ) -> Result<(String, Upstream), (StatusCode, String)> {
     let models = ctx.backend.models().await;
     let ids: Vec<String> = models
@@ -378,12 +531,96 @@ async fn open(
             ),
         )
     })?;
+    let model_max = models
+        .iter()
+        .find(|m| m.id == id)
+        .map_or(0, |m| m.context_length);
+    let opts = LoadOptions {
+        context: num_ctx
+            .filter(|_| !embedding)
+            .map(|c| clamp_context(c, model_max)),
+    };
     let up = ctx
         .backend
-        .load(&id)
+        .load_with(&id, &opts)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
     Ok((id, up))
+}
+
+/// `keep_alive: 0` on a request that was answered: frees the model once
+/// the answer is out. Best effort: callers run it after the answer went
+/// (in the streaming task, or spawned for a whole answer).
+async fn unload_after(ctx: &Ctx, id: &str, keep: KeepAlive) {
+    if keep != KeepAlive::Unload {
+        return;
+    }
+    if let Err(e) = ctx.backend.unload(id).await {
+        tracing::debug!(error = %e, "keep_alive 0: model not freed");
+    }
+}
+
+/// The `data:` JSON values of an upstream SSE answer, until `[DONE]` or
+/// the end. Dropping the stream drops the upstream response, and
+/// llama-server stops generating.
+fn sse_values(resp: reqwest::Response) -> impl futures_util::Stream<Item = Value> + Send {
+    let bytes = resp.bytes_stream().boxed();
+    futures_util::stream::unfold(
+        (bytes, Vec::<u8>::new()),
+        |(mut bytes, mut buf)| async move {
+            loop {
+                if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let line = String::from_utf8_lossy(&line);
+                    let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                        continue;
+                    };
+                    if data == "[DONE]" {
+                        return None;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(data) {
+                        return Some((v, (bytes, buf)));
+                    }
+                    continue;
+                }
+                match bytes.next().await {
+                    Some(Ok(chunk)) => buf.extend_from_slice(&chunk),
+                    _ => return None,
+                }
+            }
+        },
+    )
+}
+
+/// A response body fed from a channel.
+/// The next upstream value, or `None` at its end or as soon as the client
+/// went away (`tx` closed). Watching `tx` matters while nothing is sent,
+/// as when the model reasons and the client did not ask to see it: a
+/// failed send would notice only at the first text.
+async fn next_unless_gone<S>(
+    values: &mut S,
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> Option<Value>
+where
+    S: futures_util::Stream<Item = Value> + Unpin,
+{
+    tokio::select! {
+        v = values.next() => v,
+        () = tx.closed() => None,
+    }
+}
+
+fn channel_body(
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    content_type: &'static str,
+) -> Response {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let mut out = Response::new(Body::from_stream(stream));
+    out.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    out
 }
 
 async fn send(
@@ -477,6 +714,39 @@ async fn tags(State(ctx): Shared, headers: HeaderMap) -> Response {
     axum::Json(json!({ "models": models })).into_response()
 }
 
+/// What Ollama shows for a model kept loaded with no timer.
+const NEVER_EXPIRES: &str = "2318-11-25T00:00:00Z";
+
+/// Ollama's `/api/ps`: the models in memory now (chat and embeddings).
+async fn ps(State(ctx): Shared, headers: HeaderMap) -> Response {
+    if let Err((s, m)) = check(&headers, &ctx.cfg) {
+        return error(Style::Ollama, s, &m);
+    }
+    let models = ctx.backend.models().await;
+    let loaded: Vec<Value> = ctx
+        .backend
+        .loaded()
+        .await
+        .iter()
+        .filter_map(|l| {
+            let m = models.iter().find(|m| m.id == l.id)?;
+            let name = m.id.replacen('/', ":", 1);
+            Some(json!({
+                "name": name,
+                "model": name,
+                "size": m.size,
+                // The same digest as /api/tags: `ollama ps` prints 12 digits of it.
+                "digest": digest(&m.id, m.size),
+                "details": ollama_details(m),
+                "expires_at": l.expires_at.as_deref().unwrap_or(NEVER_EXPIRES),
+                "size_vram": l.size_vram.unwrap_or(m.size),
+                "context_length": l.context_length.unwrap_or(m.context_length),
+            }))
+        })
+        .collect();
+    axum::Json(json!({ "models": loaded })).into_response()
+}
+
 async fn show(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
     if let Err((s, m)) = check(&headers, &ctx.cfg) {
         return error(Style::Ollama, s, &m);
@@ -554,7 +824,7 @@ async fn openai_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, path: 
     if let Err((s, m)) = check(&headers, &ctx.cfg) {
         return error(Style::OpenAi, s, &m);
     }
-    let req = match parse(&body) {
+    let mut req = match parse(&body) {
         Ok(v) => v,
         Err((s, m)) => return error(Style::OpenAi, s, &m),
     };
@@ -563,7 +833,19 @@ async fn openai_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, path: 
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let (id, up) = match open(&ctx, &requested, false).await {
+    // An extra some clients send (Ollama's `options.num_ctx`, or `num_ctx`):
+    // the context to load the model with. Not for llama-server.
+    let num_ctx = ollama::num_ctx(&req);
+    if let Some(o) = req.as_object_mut() {
+        o.remove("num_ctx");
+        if let Some(opts) = o.get_mut("options").and_then(Value::as_object_mut) {
+            opts.remove("num_ctx");
+            if opts.is_empty() {
+                o.remove("options");
+            }
+        }
+    }
+    let (id, up) = match open(&ctx, &requested, false, num_ctx).await {
         Ok(x) => x,
         Err((s, m)) => return error(Style::OpenAi, s, &m),
     };
@@ -646,7 +928,7 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
         last["done_reason"] = json!("unload");
         return axum::Json(last).into_response();
     }
-    let (id, up) = match open(&ctx, &t.model, false).await {
+    let (id, up) = match open(&ctx, &t.model, false, t.num_ctx).await {
         Ok(x) => x,
         Err((s, m)) => return error(Style::Ollama, s, &m),
     };
@@ -675,36 +957,33 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
         }
     };
     ctx.backend.record(route, &id, true);
+    let keep = t.keep_alive;
     if !t.stream {
-        return match resp.json::<Value>().await {
+        let answer = match resp.json::<Value>().await {
             Ok(v) => axum::Json(ollama::whole_with(translator(), &v)).into_response(),
             Err(e) => error(Style::Ollama, StatusCode::BAD_GATEWAY, &e.to_string()),
         };
+        // Released first: the model is not freed while a request holds it.
+        drop(up);
+        if keep == KeepAlive::Unload {
+            // The client gets the answer without waiting for the engine to
+            // stop.
+            let ctx = ctx.clone();
+            tokio::spawn(async move { unload_after(&ctx, &id, keep).await });
+        }
+        return answer;
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let hold = up.hold.clone();
+    drop(up);
+    let ctx = ctx.clone();
     tokio::spawn(async move {
-        let _in_use = hold;
+        let in_use = hold;
         let mut tr = translator();
-        let mut bytes = resp.bytes_stream();
-        let mut buf: Vec<u8> = Vec::new();
-        // Stops when the client goes away (send fails): dropping the
-        // upstream response makes llama-server stop generating.
-        'read: while let Some(chunk) = bytes.next().await {
-            let Ok(chunk) = chunk else { break };
-            buf.extend_from_slice(&chunk);
-            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = buf.drain(..=pos).collect();
-                let line = String::from_utf8_lossy(&line);
-                let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
-                    continue;
-                };
-                if data == "[DONE]" {
-                    break 'read;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(data) else {
-                    continue;
-                };
+        let mut values = Box::pin(sse_values(resp));
+        let sent = async {
+            // Stops when the client goes away.
+            while let Some(v) = next_unless_gone(&mut values, &tx).await {
                 if let Some(e) = v.get("error") {
                     let msg = e
                         .get("message")
@@ -719,22 +998,20 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
                     }
                 }
             }
-        }
-        for l in tr.finish() {
-            if tx.send(Ok(ndjson_line(&l))).await.is_err() {
-                return;
+            for l in tr.finish() {
+                if tx.send(Ok(ndjson_line(&l))).await.is_err() {
+                    return;
+                }
             }
-        }
+        };
+        sent.await;
+        // The answer ends for the client before the model is freed.
+        drop(tx);
+        drop(values);
+        drop(in_use);
+        unload_after(&ctx, &id, keep).await;
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-    let mut out = Response::new(Body::from_stream(stream));
-    out.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-ndjson"),
-    );
-    out
+    channel_body(rx, "application/x-ndjson")
 }
 
 async fn not_here(State(ctx): Shared, headers: HeaderMap) -> Response {
@@ -755,7 +1032,7 @@ async fn embed(
     inputs: Value,
     route: &str,
 ) -> Result<(Value, String), (StatusCode, String)> {
-    let (id, up) = open(ctx, requested, true).await?;
+    let (id, up) = open(ctx, requested, true, None).await?;
     let resp = send(ctx, &up, "/v1/embeddings", json!({ "input": inputs })).await;
     ctx.backend.record(route, &id, resp.is_ok());
     let v: Value = resp?
@@ -848,6 +1125,153 @@ async fn ollama_embeddings_legacy(State(ctx): Shared, headers: HeaderMap, body: 
     }
 }
 
+/// A fresh `msg_…` id for an Anthropic answer.
+fn message_id() -> String {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let h = Sha256::digest(format!("{nanos}:{n}").as_bytes());
+    let hex: String = h.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("msg_{hex}")
+}
+
+/// Checks and translates an Anthropic request.
+fn anthropic_request(
+    ctx: &Ctx,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<anthropic::Translated, (StatusCode, String)> {
+    check(headers, &ctx.cfg)?;
+    let req = parse(body)?;
+    anthropic::request(&req).map_err(|m| (StatusCode::BAD_REQUEST, m))
+}
+
+/// Anthropic's Messages API (Claude Code, the Anthropic SDKs): whole
+/// answers, or Anthropic's SSE events with `stream: true`.
+async fn anthropic_messages(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    const ROUTE: &str = "/v1/messages";
+    let t = match anthropic_request(&ctx, &headers, &body) {
+        Ok(t) => t,
+        Err((s, m)) => return error(Style::Anthropic, s, &m),
+    };
+    let (id, up) = match open(&ctx, &t.model, false, None).await {
+        Ok(x) => x,
+        Err((s, m)) => return error(Style::Anthropic, s, &m),
+    };
+    let resp = match send(&ctx, &up, "/v1/chat/completions", t.body).await {
+        Ok(r) => r,
+        Err((s, m)) => {
+            ctx.backend.record(ROUTE, &id, false);
+            return error(Style::Anthropic, s, &m);
+        }
+    };
+    ctx.backend.record(ROUTE, &id, true);
+    let msg_id = message_id();
+    if !t.stream {
+        return match resp.json::<Value>().await {
+            Ok(v) => {
+                axum::Json(anthropic::whole(&t.model, &msg_id, &v, t.thinking)).into_response()
+            }
+            Err(e) => error(Style::Anthropic, StatusCode::BAD_GATEWAY, &e.to_string()),
+        };
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let hold = up.hold.clone();
+    let mut tr = anthropic::StreamTranslator::new(&t.model, msg_id, t.thinking);
+    tokio::spawn(async move {
+        let _in_use = hold;
+        let event = |e: &anthropic::Event| Ok(Bytes::from(anthropic::sse(e)));
+        for e in tr.start() {
+            if tx.send(event(&e)).await.is_err() {
+                return;
+            }
+        }
+        let mut values = Box::pin(sse_values(resp));
+        // Stops when the client goes away, even while nothing is sent.
+        while let Some(v) = next_unless_gone(&mut values, &tx).await {
+            if let Some(e) = v.get("error") {
+                let message = e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("erro no motor");
+                let err = (
+                    "error",
+                    json!({ "type": "error", "error": { "type": "api_error", "message": message } }),
+                );
+                let _ = tx.send(event(&err)).await;
+                return;
+            }
+            for e in tr.chunk(&v) {
+                if tx.send(event(&e)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        for e in tr.finish() {
+            if tx.send(event(&e)).await.is_err() {
+                return;
+            }
+        }
+    });
+    channel_body(rx, "text/event-stream")
+}
+
+/// Anthropic's token count: the model's chat template applied by
+/// llama-server (`/apply-template`), then tokenized (`/tokenize`). Loads
+/// the model, as the next message would.
+async fn anthropic_count_tokens(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    const ROUTE: &str = "/v1/messages/count_tokens";
+    let t = match anthropic_request(&ctx, &headers, &body) {
+        Ok(t) => t,
+        Err((s, m)) => return error(Style::Anthropic, s, &m),
+    };
+    let (id, up) = match open(&ctx, &t.model, false, None).await {
+        Ok(x) => x,
+        Err((s, m)) => return error(Style::Anthropic, s, &m),
+    };
+    let counted = async {
+        let mut body = t.body;
+        if let Some(o) = body.as_object_mut() {
+            o.remove("stream");
+            o.remove("stream_options");
+        }
+        let v: Value = send(&ctx, &up, "/apply-template", body)
+            .await?
+            .json()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        let prompt = v.get("prompt").and_then(Value::as_str).unwrap_or("");
+        let v: Value = send(
+            &ctx,
+            &up,
+            "/tokenize",
+            // The template already wrote BOS and the other special tokens
+            // (as text, which /tokenize parses): adding them again counts
+            // one too many.
+            json!({ "content": prompt, "add_special": false }),
+        )
+        .await?
+        .json()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+        Ok::<usize, (StatusCode, String)>(
+            v.get("tokens")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len),
+        )
+    }
+    .await;
+    ctx.backend.record(ROUTE, &id, counted.is_ok());
+    match counted {
+        Ok(n) => axum::Json(json!({ "input_tokens": n })).into_response(),
+        Err((s, m)) => error(Style::Anthropic, s, &m),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +1341,84 @@ mod tests {
         for o in ["http://host.docker.internal", "http://x.localhost:3000"] {
             assert!(!origin_allowed(o), "{o}");
         }
+    }
+
+    #[test]
+    fn lan_mode_adds_private_addresses_and_own_names_only() {
+        let names = vec!["meu-pc".to_string(), "meu-pc.local".to_string()];
+        for h in [
+            "192.168.0.5:11434",
+            "10.1.2.3",
+            "172.20.0.9:8080",
+            "169.254.10.1:11434",
+            "MEU-PC:11434",
+            "meu-pc.local",
+            "[::ffff:192.168.0.5]:11434",
+        ] {
+            assert!(lan_host_allowed(h, &names), "{h}");
+        }
+        for h in [
+            "8.8.8.8:11434",
+            "172.32.0.1",
+            "evil.com",
+            "meu-pc.evil.com",
+            "192.168.0.5.evil.com",
+            "[fe80::1]:11434",
+            "",
+        ] {
+            assert!(!lan_host_allowed(h, &names), "{h}");
+        }
+        let headers = |host: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_str(host).unwrap());
+            h
+        };
+        let off = Config::default();
+        assert!(check_place(&headers("192.168.0.5:11434"), &off).is_err());
+        let on = Config {
+            api_key: Some("k".into()),
+            lan: true,
+            host_names: names,
+        };
+        assert!(check_place(&headers("192.168.0.5:11434"), &on).is_ok());
+        assert!(check_place(&headers("evil.com"), &on).is_err());
+        // Web pages stay out, even from the local network.
+        let mut h = headers("192.168.0.5:11434");
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://192.168.0.7"),
+        );
+        assert!(check_place(&h, &on).is_err());
+    }
+
+    #[test]
+    fn contexts_are_clamped_to_the_model() {
+        assert_eq!(clamp_context(16_384, 131_072), 16_384);
+        assert_eq!(clamp_context(1_000_000, 8192), 8192);
+        assert_eq!(clamp_context(10, 8192), MIN_NUM_CTX);
+        assert_eq!(clamp_context(4096, 0), 4096);
+    }
+
+    #[test]
+    fn anthropic_error_types() {
+        assert_eq!(
+            anthropic_error_type(StatusCode::BAD_REQUEST),
+            "invalid_request_error"
+        );
+        assert_eq!(
+            anthropic_error_type(StatusCode::UNAUTHORIZED),
+            "authentication_error"
+        );
+        assert_eq!(
+            anthropic_error_type(StatusCode::NOT_FOUND),
+            "not_found_error"
+        );
+        assert_eq!(
+            anthropic_error_type(StatusCode::SERVICE_UNAVAILABLE),
+            "api_error"
+        );
+        assert!(message_id().starts_with("msg_"));
+        assert_ne!(message_id(), message_id());
     }
 
     #[test]

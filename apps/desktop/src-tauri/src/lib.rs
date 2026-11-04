@@ -253,6 +253,8 @@ pub fn run() {
             commands::history::regenerate_message,
             commands::history::edit_message,
             commands::history::fork_conversation,
+            // Group B: local API server on the local network
+            api_server::set_api_server_lan,
         ])
         .build(tauri::generate_context!());
 

@@ -2,7 +2,9 @@
 //! The API against a fake llama-server: what editors and Ollama clients see.
 
 use async_trait::async_trait;
-use buro_api_server::{Backend, BackendError, Config, ModelInfo, Upstream};
+use buro_api_server::{
+    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, Upstream,
+};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -13,6 +15,10 @@ struct Fake {
     upstream: String,
     loaded: Mutex<Vec<String>>,
     unloaded: Mutex<Vec<String>>,
+    /// The context each load asked for.
+    contexts: Mutex<Vec<Option<u32>>>,
+    /// Freeing a model takes this long (stopping llama-server).
+    unload_delay: Mutex<std::time::Duration>,
 }
 
 #[async_trait]
@@ -54,9 +60,38 @@ impl Backend for Fake {
             hold: None,
         })
     }
+    async fn load_with(&self, id: &str, opts: &LoadOptions) -> Result<Upstream, BackendError> {
+        self.contexts.lock().unwrap().push(opts.context);
+        self.load(id).await
+    }
     async fn unload(&self, id: &str) -> Result<(), BackendError> {
+        let delay = *self.unload_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         self.unloaded.lock().unwrap().push(id.to_string());
         Ok(())
+    }
+    async fn loaded(&self) -> Vec<LoadedModel> {
+        vec![
+            LoadedModel {
+                id: "gemma3-12b/q4_k_m".into(),
+                context_length: Some(16_384),
+                size_vram: Some(7_000_000_000),
+                expires_at: Some("2026-11-04T12:00:00Z".into()),
+            },
+            LoadedModel {
+                id: "nomic-embed-text/f16".into(),
+                context_length: None,
+                size_vram: None,
+                expires_at: None,
+            },
+            // Something no longer installed is not listed.
+            LoadedModel {
+                id: "apagado/q4".into(),
+                context_length: None,
+                size_vram: None,
+                expires_at: None,
+            },
+        ]
     }
 }
 
@@ -66,6 +101,8 @@ async fn start(cfg: Config) -> (String, MockServer, Arc<Fake>, CancellationToken
         upstream: mock.uri(),
         loaded: Mutex::new(Vec::new()),
         unloaded: Mutex::new(Vec::new()),
+        contexts: Mutex::new(Vec::new()),
+        unload_delay: Mutex::new(std::time::Duration::ZERO),
     });
     let listener = buro_api_server::bind(0).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -248,6 +285,7 @@ async fn web_pages_unknown_models_and_missing_keys_are_refused() {
 
     let (base, _mock, _fake, _stop) = start(Config {
         api_key: Some("segredo".into()),
+        ..Config::default()
     })
     .await;
     let r = http.get(format!("{base}/v1/models")).send().await.unwrap();
@@ -474,6 +512,7 @@ async fn keep_alive_zero_unloads_without_loading() {
 async fn allowed_apps_get_cors_and_containers_get_in() {
     let (base, _mock, _fake, _stop) = start(Config {
         api_key: Some("segredo".into()),
+        ..Config::default()
     })
     .await;
     let http = reqwest::Client::new();
@@ -545,4 +584,476 @@ async fn allowed_apps_get_cors_and_containers_get_in() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+}
+
+/// Parses `event:`/`data:` pairs of an Anthropic SSE answer.
+fn anthropic_events(text: &str) -> Vec<(String, Value)> {
+    text.split("\n\n")
+        .filter(|b| !b.trim().is_empty())
+        .map(|block| {
+            let mut name = String::new();
+            let mut data = Value::Null;
+            for line in block.lines() {
+                if let Some(n) = line.strip_prefix("event: ") {
+                    name = n.to_string();
+                } else if let Some(d) = line.strip_prefix("data: ") {
+                    data = serde_json::from_str(d).unwrap();
+                }
+            }
+            (name, data)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn anthropic_clients_get_messages_whole_and_streamed() {
+    let (base, mock, fake, _stop) = start(Config {
+        api_key: Some("segredo".into()),
+        ..Config::default()
+    })
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({
+            "model": "llamacpp:gemma3-12b/q4_k_m", "stream": false,
+            "max_tokens": 32, "top_k": 40, "stop": ["FIM"]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "391" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 1 }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(
+            json!({ "stream": true, "stream_options": { "include_usage": true } }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SSE, "text/event-stream"))
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    let ask = json!({
+        "model": "gemma3-12b",
+        "max_tokens": 32,
+        "top_k": 40,
+        "stop_sequences": ["FIM"],
+        "system": [{ "type": "text", "text": "seja breve" }],
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "17*23" }] }]
+    });
+
+    // Anthropic's SDKs send the key in x-api-key.
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "segredo")
+        .header("anthropic-version", "2023-06-01")
+        .json(&ask)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let m: Value = r.json().await.unwrap();
+    assert_eq!(m["type"], "message");
+    assert_eq!(m["role"], "assistant");
+    assert_eq!(m["model"], "gemma3-12b");
+    assert!(m["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(m["content"], json!([{ "type": "text", "text": "391" }]));
+    assert_eq!(m["stop_reason"], "end_turn");
+    assert_eq!(
+        m["usage"],
+        json!({ "input_tokens": 12, "output_tokens": 1 })
+    );
+
+    let mut streamed = ask.clone();
+    streamed["stream"] = json!(true);
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "segredo")
+        .json(&streamed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "text/event-stream");
+    let events = anthropic_events(&r.text().await.unwrap());
+    let names: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "message_start",
+            "ping",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    for (name, data) in &events {
+        assert_eq!(&data["type"], name, "data.type is the event name");
+    }
+    let said: String = events
+        .iter()
+        .filter_map(|e| e.1.pointer("/delta/text").and_then(Value::as_str))
+        .collect();
+    assert_eq!(said, "Olá!");
+    assert_eq!(events[3].1["delta"]["type"], "text_delta");
+    assert_eq!(events[6].1["delta"]["stop_reason"], "end_turn");
+    assert_eq!(events[6].1["usage"]["output_tokens"], 2);
+
+    // Errors in Anthropic's shape.
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .json(&ask)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["type"], "error");
+    assert_eq!(e["error"]["type"], "authentication_error");
+    let mut with_tools = ask.clone();
+    with_tools["tools"] = json!([{ "name": "hora", "input_schema": { "type": "object" } }]);
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("segredo")
+        .json(&with_tools)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["type"], "invalid_request_error");
+    assert!(e["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("tools não suportados"));
+    let mut unknown = ask.clone();
+    unknown["model"] = json!("claude-sonnet-4-5");
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .bearer_auth("segredo")
+        .json(&unknown)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    let e: Value = r.json().await.unwrap();
+    assert_eq!(e["error"]["type"], "not_found_error");
+    // Refused requests load nothing.
+    assert_eq!(fake.loaded.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn anthropic_token_count_uses_the_models_template() {
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    Mock::given(method("POST"))
+        .and(path("/apply-template"))
+        .and(body_partial_json(json!({
+            "messages": [{ "role": "system", "content": "s" }, { "role": "user", "content": "oi" }]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "prompt": "<s>s oi" })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tokenize"))
+        // The template wrote BOS already: not added a second time.
+        .and(body_partial_json(
+            json!({ "content": "<s>s oi", "add_special": false }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tokens": [1, 2, 3, 4] })))
+        .mount(&mock)
+        .await;
+    let r: Value = reqwest::Client::new()
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&json!({ "model": "gemma3-12b", "system": "s", "messages": [{ "role": "user", "content": "oi" }] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r, json!({ "input_tokens": 4 }));
+}
+
+#[tokio::test]
+async fn ps_lists_the_models_in_memory() {
+    let (base, _mock, fake, _stop) = start(Config::default()).await;
+    let ps: Value = reqwest::Client::new()
+        .get(format!("{base}/api/ps"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let models = ps["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2, "only installed models");
+    let chat = &models[0];
+    assert_eq!(chat["name"], "gemma3-12b:q4_k_m");
+    assert_eq!(chat["model"], "gemma3-12b:q4_k_m");
+    assert_eq!(chat["size"], 7_300_000_000u64);
+    assert_eq!(chat["size_vram"], 7_000_000_000u64);
+    assert_eq!(chat["context_length"], 16_384);
+    assert_eq!(chat["expires_at"], "2026-11-04T12:00:00Z");
+    assert_eq!(chat["details"]["family"], "gemma3");
+    assert_eq!(chat["digest"].as_str().unwrap().len(), 64);
+    let embed = &models[1];
+    assert_eq!(embed["name"], "nomic-embed-text:f16");
+    assert_eq!(embed["size_vram"], 274_290_560u64);
+    assert_eq!(embed["context_length"], 8192);
+    assert!(embed["expires_at"].as_str().unwrap().starts_with("2318"));
+    assert!(fake.loaded.lock().unwrap().is_empty(), "nothing loaded");
+}
+
+#[tokio::test]
+async fn num_ctx_reaches_the_load_and_keep_alive_zero_frees_after_the_answer() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }]
+        })))
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    let msgs = json!([{ "role": "user", "content": "oi" }]);
+    for (body, route) in [
+        (
+            json!({ "model": "gemma3-12b", "messages": msgs, "stream": false, "options": { "num_ctx": 16384 } }),
+            "/api/chat",
+        ),
+        // Larger than the model: its maximum.
+        (
+            json!({ "model": "gemma3-12b", "prompt": "oi", "stream": false, "options": { "num_ctx": 1_000_000 } }),
+            "/api/generate",
+        ),
+        // OpenAI clients: as an extra field, removed before llama-server.
+        (
+            json!({ "model": "gemma3-12b", "messages": msgs, "num_ctx": 4096 }),
+            "/v1/chat/completions",
+        ),
+        (
+            json!({ "model": "gemma3-12b", "messages": msgs, "options": { "num_ctx": 8192 } }),
+            "/v1/chat/completions",
+        ),
+        (
+            json!({ "model": "gemma3-12b", "messages": msgs }),
+            "/v1/chat/completions",
+        ),
+    ] {
+        let r = http
+            .post(format!("{base}{route}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{route}");
+        r.bytes().await.unwrap();
+    }
+    assert_eq!(
+        fake.contexts.lock().unwrap().as_slice(),
+        [Some(16_384), Some(131_072), Some(4096), Some(8192), None]
+    );
+    for req in mock.received_requests().await.unwrap() {
+        let b: Value = serde_json::from_slice(&req.body).unwrap();
+        assert!(b.get("num_ctx").is_none(), "{b}");
+        assert!(b.pointer("/options/num_ctx").is_none(), "{b}");
+    }
+    assert!(fake.unloaded.lock().unwrap().is_empty());
+
+    // keep_alive 0 with a question: answered without waiting for the
+    // engine to stop, then freed.
+    *fake.unload_delay.lock().unwrap() = std::time::Duration::from_secs(3);
+    let asked = std::time::Instant::now();
+    let r: Value = http
+        .post(format!("{base}/api/chat"))
+        .json(&json!({ "model": "gemma3-12b", "messages": msgs, "stream": false, "keep_alive": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["message"]["content"], "ok");
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(2),
+        "the answer waited for the unload"
+    );
+    assert!(fake.unloaded.lock().unwrap().is_empty());
+    for _ in 0..100 {
+        if !fake.unloaded.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        fake.unloaded.lock().unwrap().as_slice(),
+        ["gemma3-12b/q4_k_m"]
+    );
+    *fake.unload_delay.lock().unwrap() = std::time::Duration::ZERO;
+    // A duration or forever keeps it.
+    for keep in [json!("5m"), json!(-1)] {
+        http.post(format!("{base}/api/chat"))
+            .json(&json!({ "model": "gemma3-12b", "messages": msgs, "stream": false, "keep_alive": keep }))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+    }
+    assert_eq!(fake.unloaded.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn lan_mode_needs_a_key_and_accepts_lan_hosts() {
+    // No key: the server does not start.
+    let listener = buro_api_server::bind(0).await.unwrap();
+    let fake = Arc::new(Fake {
+        upstream: "http://127.0.0.1:9".into(),
+        loaded: Mutex::new(Vec::new()),
+        unloaded: Mutex::new(Vec::new()),
+        contexts: Mutex::new(Vec::new()),
+        unload_delay: Mutex::new(std::time::Duration::ZERO),
+    });
+    let res = buro_api_server::serve(
+        listener,
+        fake,
+        Config {
+            lan: true,
+            ..Config::default()
+        },
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(
+        res,
+        Err(buro_api_server::ServeError::LanWithoutKey)
+    ));
+
+    let (base, _mock, _fake, _stop) = start(Config {
+        api_key: Some("segredo".into()),
+        lan: true,
+        host_names: vec!["meu-pc".into(), "meu-pc.local".into()],
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let status = |host: &'static str, key: Option<&'static str>| {
+        let mut r = http.get(format!("{base}/api/tags")).header("host", host);
+        if let Some(k) = key {
+            r = r.bearer_auth(k);
+        }
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(status("192.168.1.20:11434", Some("segredo")).await, 200);
+    assert_eq!(status("10.0.0.7:11434", Some("segredo")).await, 200);
+    assert_eq!(status("meu-pc.local:11434", Some("segredo")).await, 200);
+    assert_eq!(status("127.0.0.1:11434", Some("segredo")).await, 200);
+    assert_eq!(status("192.168.1.20:11434", None).await, 401);
+    assert_eq!(status("192.168.1.20:11434", Some("errada")).await, 401);
+    assert_eq!(status("evil.example:11434", Some("segredo")).await, 403);
+    assert_eq!(status("8.8.8.8:11434", Some("segredo")).await, 403);
+    // Web pages stay out from the network too.
+    let r = http
+        .get(format!("{base}/api/tags"))
+        .header("host", "192.168.1.20:11434")
+        .header("origin", "http://192.168.1.30:8080")
+        .bearer_auth("segredo")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+
+    // Off: the same LAN address is refused.
+    let (base, _mock, _fake, _stop) = start(Config {
+        api_key: Some("segredo".into()),
+        ..Config::default()
+    })
+    .await;
+    let r = http
+        .get(format!("{base}/api/tags"))
+        .header("host", "192.168.1.20:11434")
+        .bearer_auth("segredo")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+/// A llama-server that reasons forever, one chunk every 50 ms, and tells
+/// when its connection was closed.
+async fn endless_reasoning() -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = closed.clone();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 65_536];
+        let _ = sock.read(&mut buf).await;
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                    transfer-encoding: chunked\r\n\r\n";
+        if sock.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let data = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm \"}}]}\n\n";
+        let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+        for _ in 0..400 {
+            if sock.write_all(chunk.as_bytes()).await.is_err() || sock.flush().await.is_err() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+    (format!("http://{addr}"), closed)
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_while_the_model_reasons_stops_the_generation() {
+    let (upstream, closed) = endless_reasoning().await;
+    let fake = Arc::new(Fake {
+        upstream,
+        loaded: Mutex::new(Vec::new()),
+        unloaded: Mutex::new(Vec::new()),
+        contexts: Mutex::new(Vec::new()),
+        unload_delay: Mutex::new(std::time::Duration::ZERO),
+    });
+    let listener = buro_api_server::bind(0).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    tokio::spawn(buro_api_server::serve(
+        listener,
+        fake,
+        Config::default(),
+        stop.clone(),
+    ));
+    // Streamed, without `thinking`: the reasoning sends nothing.
+    let mut r = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/messages"))
+        .json(&json!({
+            "model": "gemma3-12b", "max_tokens": 64, "stream": true,
+            "messages": [{ "role": "user", "content": "oi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let first = r.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("message_start"));
+    drop(r);
+    for _ in 0..60 {
+        if closed.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        closed.load(std::sync::atomic::Ordering::SeqCst),
+        "llama-server kept generating for a client that left"
+    );
+    stop.cancel();
 }

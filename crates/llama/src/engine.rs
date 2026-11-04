@@ -117,6 +117,57 @@ impl Tuning {
     }
 }
 
+/// `-ngl` for "all layers on the GPU" (llama.cpp caps it at the model's).
+pub const ALL_GPU_LAYERS: u32 = 999;
+
+/// Built-in chat templates of `llama-server` the person may pick instead of
+/// the GGUF's own (`--chat-template NAME`). Only these names reach the
+/// command line: never a path or template text from the interface.
+pub const BUILTIN_CHAT_TEMPLATES: &[&str] = &[
+    "chatml",
+    "llama2",
+    "llama2-sys",
+    "llama3",
+    "llama4",
+    "mistral-v1",
+    "mistral-v3",
+    "mistral-v3-tekken",
+    "mistral-v7",
+    "phi3",
+    "phi4",
+    "gemma",
+    "zephyr",
+    "vicuna",
+    "deepseek",
+    "deepseek2",
+    "deepseek3",
+    "command-r",
+    "chatglm4",
+    "granite",
+    "falcon3",
+    "exaone3",
+];
+
+/// The allowlisted name for `name`, or `None` when it is not a built-in
+/// template of `llama-server`.
+pub fn builtin_chat_template(name: &str) -> Option<&'static str> {
+    BUILTIN_CHAT_TEMPLATES.iter().copied().find(|t| *t == name)
+}
+
+/// Load settings the person chose for a model ("Ajustes" → Carregamento),
+/// on top of the memory connector's plan. `None` = automatic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoadOverrides {
+    /// `-fa on` / `-fa off`.
+    pub flash_attention: Option<bool>,
+    /// A built-in template (see [`BUILTIN_CHAT_TEMPLATES`]) instead of the
+    /// GGUF's. Without `--jinja`: llama-server would read the name as a
+    /// Jinja template, so the model loses tool calls with it.
+    pub chat_template: Option<&'static str>,
+    /// `-ngl` chosen by the person ([`ALL_GPU_LAYERS`] = all).
+    pub gpu_layers: Option<u32>,
+}
+
 /// How a server was started; a request with other settings restarts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchSettings {
@@ -133,6 +184,8 @@ pub struct LaunchSettings {
     /// 7.1 → 3.8 s; Gemma 3 12B: 3.5 → 2.2 s), the reason Ollama does it
     /// too. Only when the whole model goes to the GPU.
     pub direct_load: bool,
+    /// The person's load settings for the model.
+    pub overrides: LoadOverrides,
 }
 
 impl LaunchSettings {
@@ -145,15 +198,24 @@ impl LaunchSettings {
             flash_attention: false,
             mtp: false,
             direct_load: false,
+            overrides: LoadOverrides::default(),
         }
     }
 
     /// Whether a running server can answer a request that wants
-    /// `gpu_layers` / `context` (`None` = no preference) with `tuning`.
-    fn serves(&self, gpu_layers: Option<u32>, context: Option<u32>, tuning: Tuning) -> bool {
+    /// `gpu_layers` / `context` (`None` = no preference) with `tuning` and
+    /// the person's `overrides`: a changed load setting reloads the model.
+    pub fn serves(
+        &self,
+        gpu_layers: Option<u32>,
+        context: Option<u32>,
+        tuning: Tuning,
+        overrides: LoadOverrides,
+    ) -> bool {
         gpu_layers.is_none_or(|g| Some(g) == self.gpu_layers)
             && context.is_none_or(|c| c == self.context)
             && tuning == self.tuning
+            && overrides == self.overrides
     }
 
     /// Without the options a build or a GPU may not support (flash
@@ -198,8 +260,11 @@ impl LaunchSettings {
     /// One honest sentence on what is on, for the answer details.
     pub fn describe(&self) -> String {
         let mut on: Vec<String> = Vec::new();
-        if self.flash_attention {
+        if self.flash_on() {
             on.push("flash attention".into());
+        }
+        if let Some(t) = self.overrides.chat_template {
+            on.push(format!("modelo de conversa {t}"));
         }
         match self.tuning.cache {
             KvCacheType::F16 => {}
@@ -228,6 +293,24 @@ impl LaunchSettings {
             [] => "Configuração padrão do llama.cpp.".into(),
             [one] => format!("Ligado: {one}."),
             [rest @ .., last] => format!("Ligado: {} e {last}.", rest.join(", ")),
+        }
+    }
+
+    /// Whether flash attention is forced on (the person's choice first).
+    fn flash_on(&self) -> bool {
+        self.overrides
+            .flash_attention
+            .unwrap_or(self.flash_attention)
+    }
+
+    /// The `-fa` value: the person's choice, else on when BURO asks for it,
+    /// else llama.cpp's `auto`.
+    fn flash_arg(&self) -> &'static str {
+        match self.overrides.flash_attention {
+            Some(true) => "on",
+            Some(false) => "off",
+            None if self.flash_attention => "on",
+            None => "auto",
         }
     }
 }
@@ -428,6 +511,8 @@ pub struct LlamaEngine {
     info: std::sync::Mutex<HashMap<String, GgufInfo>>,
     /// Memory choices per model (see [`Tuning`]).
     tuning: std::sync::Mutex<HashMap<String, Tuning>>,
+    /// The person's load settings per model (see [`LoadOverrides`]).
+    overrides: std::sync::Mutex<HashMap<String, LoadOverrides>>,
     stderr_tail: Arc<std::sync::Mutex<VecDeque<String>>>,
     /// Requests in flight and the last one (see [`LlamaEngine::unload_if_idle`]).
     usage: Arc<Usage>,
@@ -459,6 +544,7 @@ impl LlamaEngine {
             devices: tokio::sync::OnceCell::new(),
             info: std::sync::Mutex::new(HashMap::new()),
             tuning: std::sync::Mutex::new(HashMap::new()),
+            overrides: std::sync::Mutex::new(HashMap::new()),
             stderr_tail: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             usage: Arc::new(Usage {
                 last: std::sync::Mutex::new(Instant::now()),
@@ -490,6 +576,26 @@ impl LlamaEngine {
         if let Ok(mut t) = self.tuning.lock() {
             t.insert(reference.to_string(), tuning);
         }
+    }
+
+    /// The person's load settings for `reference` (a running server with
+    /// other settings is restarted on its next request).
+    pub fn set_overrides(&self, reference: &str, overrides: LoadOverrides) {
+        if let Ok(mut o) = self.overrides.lock() {
+            if overrides == LoadOverrides::default() {
+                o.remove(reference);
+            } else {
+                o.insert(reference.to_string(), overrides);
+            }
+        }
+    }
+
+    pub fn overrides_for(&self, reference: &str) -> LoadOverrides {
+        self.overrides
+            .lock()
+            .ok()
+            .and_then(|o| o.get(reference).copied())
+            .unwrap_or_default()
     }
 
     fn tuning_for(&self, reference: &str) -> Tuning {
@@ -963,16 +1069,18 @@ impl LlamaEngine {
             // One conversation at a time: every slot would split the context.
             "-np".into(),
             "1".into(),
-            "--jinja".into(),
             "--no-webui".into(),
             "-fa".into(),
-            if settings.flash_attention {
-                "on"
-            } else {
-                "auto"
-            }
-            .into(),
+            settings.flash_arg().into(),
         ];
+        match settings.overrides.chat_template {
+            // Only allowlisted names: never a path or text from the UI.
+            Some(t) if builtin_chat_template(t).is_some() => {
+                a.push("--chat-template".into());
+                a.push(t.into());
+            }
+            _ => a.push("--jinja".into()),
+        }
         // llama-server turns it off for multimodal models (it says so).
         if mmproj.is_none() {
             a.push("--cache-reuse".into());
@@ -1052,9 +1160,17 @@ impl LlamaEngine {
                 return Err(RuntimeError::Cancelled);
             }
             let tuning = self.launch_tuning(reference);
+            let overrides = self.overrides_for(reference);
             let mut guard = self.server.lock().await;
             if let Some(s) = guard.as_mut() {
-                if s.model == reference && s.settings.serves(gpu_layers, context, tuning) {
+                if s.model == reference
+                    && s.settings.serves(
+                        gpu_layers.or(overrides.gpu_layers),
+                        context,
+                        tuning,
+                        overrides,
+                    )
+                {
                     if s.alive() {
                         return Ok((s.api.clone(), self.hold_server()));
                     }
@@ -1079,16 +1195,21 @@ impl LlamaEngine {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
+        let overrides = self.overrides_for(reference);
+        // A restart for changed load settings starts from them, not from
+        // the layers the old server had.
         let keep = guard
             .as_ref()
-            .filter(|s| s.model == reference)
+            .filter(|s| s.model == reference && s.settings.overrides == overrides)
             .map(|s| s.settings);
         if let Some(mut old) = guard.take() {
             self.set_running(None);
             let _ = old.child.kill().await;
         }
         let mtp = self.gguf_info(reference).is_ok_and(|i| i.mtp_layers > 0);
-        let gpu_layers = gpu_layers.or(keep.and_then(|k| k.gpu_layers));
+        let gpu_layers = gpu_layers
+            .or(overrides.gpu_layers)
+            .or(keep.and_then(|k| k.gpu_layers));
         let cuda = self
             .installed_package()
             .is_some_and(|p| p.backend == crate::release::LlamaBackend::Cuda);
@@ -1102,7 +1223,11 @@ impl LlamaEngine {
             mtp,
             // Only when the plan fits the whole model: with layers spilling
             // to RAM it was slower (Qwen 3.6 35B: 46.8 tok/s against 137).
-            direct_load: cfg!(windows) && cuda && gpu_layers.is_none() && tuning.whole_on_gpu,
+            direct_load: cfg!(windows)
+                && cuda
+                && gpu_layers.is_none_or(|n| n >= ALL_GPU_LAYERS)
+                && tuning.whole_on_gpu,
+            overrides,
         };
         let settings = if self.needs_safe(reference) {
             settings.conservative()
@@ -1146,11 +1271,19 @@ impl LlamaEngine {
         context: Option<u32>,
     ) -> bool {
         let tuning = self.launch_tuning(reference);
+        let overrides = self.overrides_for(reference);
         let Ok(mut guard) = self.server.try_lock() else {
             return false;
         };
         guard.as_mut().is_some_and(|s| {
-            s.model == reference && s.settings.serves(gpu_layers, context, tuning) && s.alive()
+            s.model == reference
+                && s.settings.serves(
+                    gpu_layers.or(overrides.gpu_layers),
+                    context,
+                    tuning,
+                    overrides,
+                )
+                && s.alive()
         })
     }
 
@@ -1324,8 +1457,14 @@ impl LlamaEngine {
         }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in format!(
-            "{model}|{tag}|{}|{:?}",
-            settings.context, settings.tuning.cache
+            "{model}|{tag}|{}|{:?}{}",
+            settings.context,
+            settings.tuning.cache,
+            settings
+                .overrides
+                .chat_template
+                .map(|t| format!("|{t}"))
+                .unwrap_or_default()
         )
         .bytes()
         {
@@ -2140,7 +2279,8 @@ impl RuntimeAdapter for LlamaEngine {
                 .unwrap_or(false),
         };
         let mut caps = vec!["completion".to_string()];
-        if tools {
+        // A built-in template runs without `--jinja`: no tool calls.
+        if tools && self.overrides_for(model).chat_template.is_none() {
             caps.push("tools".into());
         }
         if m.mmproj.is_some() {
@@ -2357,6 +2497,75 @@ mod tests {
     }
 
     #[test]
+    fn load_overrides_become_server_flags() {
+        let base = LaunchSettings::basic(None, 8192);
+        assert!(args(base).contains("--jinja"));
+        assert!(!args(base).contains("--chat-template"));
+        let off = LaunchSettings {
+            flash_attention: true,
+            overrides: LoadOverrides {
+                flash_attention: Some(false),
+                ..LoadOverrides::default()
+            },
+            ..base
+        };
+        assert!(args(off).contains("-fa off"));
+        let on = LaunchSettings {
+            overrides: LoadOverrides {
+                flash_attention: Some(true),
+                ..LoadOverrides::default()
+            },
+            ..base
+        };
+        assert!(args(on).contains("-fa on"));
+        // A built-in template replaces the GGUF's Jinja template.
+        let chatml = LaunchSettings {
+            overrides: LoadOverrides {
+                chat_template: builtin_chat_template("chatml"),
+                ..LoadOverrides::default()
+            },
+            ..base
+        };
+        let a = args(chatml);
+        assert!(a.contains("--chat-template chatml"));
+        assert!(!a.contains("--jinja"));
+        // Changing a load setting is a different server.
+        assert!(base.serves(
+            None,
+            Some(8192),
+            Tuning::default(),
+            LoadOverrides::default()
+        ));
+        assert!(!base.serves(None, Some(8192), Tuning::default(), chatml.overrides));
+        assert!(!chatml.serves(
+            None,
+            Some(8192),
+            Tuning::default(),
+            LoadOverrides::default()
+        ));
+        assert!(chatml.describe().contains("modelo de conversa chatml"));
+    }
+
+    #[test]
+    fn only_allowlisted_chat_templates_are_accepted() {
+        assert_eq!(builtin_chat_template("llama3"), Some("llama3"));
+        for bad in [
+            "",
+            "LLAMA3",
+            "../t.jinja",
+            "C:\\t.jinja",
+            "/etc/passwd",
+            "chatml --jinja",
+            "{{ messages }}",
+        ] {
+            assert_eq!(builtin_chat_template(bad), None, "{bad}");
+        }
+        assert!(BUILTIN_CHAT_TEMPLATES
+            .iter()
+            .all(|t| t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')));
+    }
+
+    #[test]
     fn a_failed_start_retries_without_the_risky_options() {
         let fast = LaunchSettings {
             tuning: Tuning {
@@ -2507,16 +2716,16 @@ mod tests {
     fn settings_reuse() {
         let s = LaunchSettings::basic(Some(10), 8192);
         let t = Tuning::default();
-        assert!(s.serves(None, None, t));
-        assert!(s.serves(Some(10), Some(8192), t));
-        assert!(!s.serves(Some(11), None, t));
-        assert!(!s.serves(None, Some(4096), t));
+        assert!(s.serves(None, None, t, LoadOverrides::default()));
+        assert!(s.serves(Some(10), Some(8192), t, LoadOverrides::default()));
+        assert!(!s.serves(Some(11), None, t, LoadOverrides::default()));
+        assert!(!s.serves(None, Some(4096), t, LoadOverrides::default()));
         // New memory choices (e.g. a compressed cache) restart the server.
         let q8 = Tuning {
             cache: KvCacheType::Q8_0,
             ..t
         };
-        assert!(!s.serves(None, None, q8));
+        assert!(!s.serves(None, None, q8, LoadOverrides::default()));
     }
 
     #[test]

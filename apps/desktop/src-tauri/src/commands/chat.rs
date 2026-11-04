@@ -1006,16 +1006,7 @@ pub async fn send_message(
     on_event: Channel<ChatEvent>,
 ) -> CmdResult<()> {
     let attachment_ids = attachments.unwrap_or_default();
-    let mut text = text.trim().to_string();
-    if text.is_empty() && !attachment_ids.is_empty() {
-        text = "Veja o que eu anexei.".to_string();
-    }
-    if text.is_empty() {
-        return Err(CommandError::invalid("Mensagem vazia."));
-    }
-    if text.chars().count() > MAX_INPUT_CHARS {
-        return Err(CommandError::invalid("Mensagem muito longa."));
-    }
+    let text = message_text(&text, !attachment_ids.is_empty())?;
     let send = |ev: ChatEvent| {
         if let Err(e) = on_event.send(ev) {
             tracing::debug!(error = %e, "chat channel closed");
@@ -1043,15 +1034,44 @@ pub async fn send_message(
         store.set_message_meta(&user_message.id, &meta)?;
         store.get_message(&conversation_id, &user_message.id)?
     };
-    // A conversation with a team (Guru), unless a model was picked by hand.
+    answer_turn(&app, &state, conversation_id, user_message, model, &send).await
+}
+
+/// The text of a message the person sends (or edits): trimmed, not empty
+/// (files alone get a default text), not too long.
+pub fn message_text(text: &str, has_files: bool) -> CmdResult<String> {
+    let mut text = text.trim().to_string();
+    if text.is_empty() && has_files {
+        text = "Veja o que eu anexei.".to_string();
+    }
+    if text.is_empty() {
+        return Err(CommandError::invalid("Mensagem vazia."));
+    }
+    if text.chars().count() > MAX_INPUT_CHARS {
+        return Err(CommandError::invalid("Mensagem muito longa."));
+    }
+    Ok(text)
+}
+
+/// Answers a stored user message: the conversation's team (Guru), unless a
+/// model was picked by hand, or the normal pipeline. Used by `send_message`
+/// and by "Regenerar" / "Editar" (`commands::history`).
+pub async fn answer_turn(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    conversation_id: String,
+    user_message: Message,
+    model: Option<String>,
+    send: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<()> {
     if model.is_none() {
         if let Some(done) =
-            crate::guru::run_turn(&app, &state, &conversation_id, user_message.clone(), &send).await
+            crate::guru::run_turn(app, state, &conversation_id, user_message.clone(), send).await
         {
             return done;
         }
     }
-    orchestrate(&app, &state, conversation_id, user_message, model, &send).await
+    orchestrate(app, state, conversation_id, user_message, model, send).await
 }
 
 /// Capabilities BURO can install on demand and then resume the request.

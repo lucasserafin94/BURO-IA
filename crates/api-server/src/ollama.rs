@@ -45,19 +45,88 @@ pub struct Translated {
     pub load_only: bool,
     /// `keep_alive: 0`: the client wants the model out of memory.
     pub unload: bool,
+    /// `keep_alive` as sent (see [`KeepAlive`]).
+    pub keep_alive: KeepAlive,
+    /// `options.num_ctx`: the context the client wants the model loaded with.
+    pub num_ctx: Option<u32>,
 }
 
-/// `keep_alive` of zero (`0`, `"0"`, `"0s"`, `"0m"`…): unload now.
-fn keep_alive_zero(req: &Value) -> bool {
-    match req.get("keep_alive") {
-        Some(Value::Number(n)) => n.as_f64() == Some(0.0),
-        Some(Value::String(s)) => s
-            .trim()
-            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-            .parse::<f64>()
-            .is_ok_and(|n| n == 0.0),
-        _ => false,
+/// Ollama's `keep_alive`: how long the model stays loaded after the answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KeepAlive {
+    /// Not sent (or not understood): BURO's own rule ("Liberar a placa").
+    Default,
+    /// Zero: out of memory right after the answer.
+    Unload,
+    /// A duration (`"5m"`, `"1h30m"`, `300`): kept loaded.
+    For(Duration),
+    /// Negative: kept loaded.
+    Forever,
+}
+
+impl KeepAlive {
+    /// Numbers are seconds; texts are Go durations (`"10m"`, `"1h30m"`,
+    /// `"45s"`, `"-1"`) or plain seconds.
+    pub fn parse(v: Option<&Value>) -> Self {
+        let secs = match v {
+            Some(Value::Number(n)) => n.as_f64(),
+            Some(Value::String(s)) => go_duration_secs(s.trim()),
+            _ => None,
+        };
+        match secs {
+            None => KeepAlive::Default,
+            Some(0.0) => KeepAlive::Unload,
+            Some(s) if s < 0.0 => KeepAlive::Forever,
+            Some(s) => KeepAlive::For(Duration::from_secs_f64(s.min(1e12))),
+        }
     }
+}
+
+/// `"1h30m"`, `"5m"`, `"0.5s"`, `"-1"`, `"300"`: seconds (`None` if not one).
+fn go_duration_secs(s: &str) -> Option<f64> {
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<f64>() {
+        return n.is_finite().then_some(n);
+    }
+    let (sign, mut rest) = match s.strip_prefix('-') {
+        Some(r) => (-1.0, r),
+        None => (1.0, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut total = 0.0;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let n: f64 = rest.get(..num_end)?.parse().ok()?;
+        rest = rest.get(num_end..)?;
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let scale = match rest.get(..unit_end)? {
+            "h" => 3600.0,
+            "m" => 60.0,
+            "s" => 1.0,
+            "ms" => 1e-3,
+            "us" | "µs" => 1e-6,
+            "ns" => 1e-9,
+            _ => return None,
+        };
+        total += n * scale;
+        rest = rest.get(unit_end..)?;
+    }
+    Some(sign * total)
+}
+
+/// `options.num_ctx` (or a top-level `num_ctx`) when it is a positive
+/// whole number.
+pub fn num_ctx(req: &Value) -> Option<u32> {
+    req.pointer("/options/num_ctx")
+        .or_else(|| req.get("num_ctx"))
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
 fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -208,9 +277,12 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
         body.insert("tools".into(), tools.clone());
     }
     apply_options(req, &mut body);
+    let keep_alive = KeepAlive::parse(req.get("keep_alive"));
     Ok(Translated {
         load_only: body["messages"].as_array().is_some_and(Vec::is_empty),
-        unload: keep_alive_zero(req),
+        unload: keep_alive == KeepAlive::Unload,
+        keep_alive,
+        num_ctx: num_ctx(req),
         target: Target::Chat,
         model,
         stream,
@@ -260,9 +332,12 @@ pub fn generate_request(req: &Value) -> Result<Translated, String> {
         // Without a chat template there is no thinking to turn on or off.
         body.remove("chat_template_kwargs");
     }
+    let keep_alive = KeepAlive::parse(req.get("keep_alive"));
     Ok(Translated {
         load_only: prompt.trim().is_empty() && req.get("images").is_none() && suffix.is_none(),
-        unload: keep_alive_zero(req),
+        unload: keep_alive == KeepAlive::Unload,
+        keep_alive,
+        num_ctx: num_ctx(req),
         target,
         model,
         stream,
@@ -601,6 +676,40 @@ mod tests {
             let t = generate_request(&json!({ "model": "m", "keep_alive": k })).unwrap();
             assert!(!t.unload, "{k}");
         }
+    }
+
+    #[test]
+    fn keep_alive_and_num_ctx_are_parsed() {
+        let p = |v: Value| KeepAlive::parse(Some(&v));
+        assert_eq!(KeepAlive::parse(None), KeepAlive::Default);
+        assert_eq!(p(json!(null)), KeepAlive::Default);
+        assert_eq!(p(json!("sempre")), KeepAlive::Default);
+        assert_eq!(p(json!(0)), KeepAlive::Unload);
+        assert_eq!(p(json!("0m")), KeepAlive::Unload);
+        assert_eq!(p(json!(-1)), KeepAlive::Forever);
+        assert_eq!(p(json!("-1m")), KeepAlive::Forever);
+        assert_eq!(p(json!("5m")), KeepAlive::For(Duration::from_secs(300)));
+        assert_eq!(p(json!("1h30m")), KeepAlive::For(Duration::from_secs(5400)));
+        assert_eq!(p(json!(45)), KeepAlive::For(Duration::from_secs(45)));
+        assert_eq!(p(json!("90")), KeepAlive::For(Duration::from_secs(90)));
+        assert_eq!(
+            p(json!("1.5s")),
+            KeepAlive::For(Duration::from_millis(1500))
+        );
+        assert_eq!(p(json!("5x")), KeepAlive::Default);
+
+        let t = chat_request(
+            &json!({ "model": "m", "messages": [{ "role": "user", "content": "oi" }],
+            "keep_alive": 0, "options": { "num_ctx": 16384 } }),
+        )
+        .unwrap();
+        assert_eq!(t.num_ctx, Some(16384));
+        assert!(t.unload && !t.load_only, "answer first, then unload");
+        let t =
+            generate_request(&json!({ "model": "m", "prompt": "oi", "options": { "num_ctx": 0 } }))
+                .unwrap();
+        assert_eq!(t.num_ctx, None);
+        assert_eq!(t.keep_alive, KeepAlive::Default);
     }
 
     #[test]

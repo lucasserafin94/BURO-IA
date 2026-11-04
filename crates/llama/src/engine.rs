@@ -161,13 +161,24 @@ pub struct LoadOverrides {
     /// `-fa on` / `-fa off`.
     pub flash_attention: Option<bool>,
     /// A built-in template (see [`BUILTIN_CHAT_TEMPLATES`]) instead of the
-    /// GGUF's. Without `--jinja`: llama-server would read the name as a
-    /// Jinja template, so the model loses tool calls with it.
+    /// GGUF's. Runs with `--no-jinja` (Jinja is on by default and would
+    /// read the name as template source), so the model loses tool calls.
     pub chat_template: Option<&'static str>,
     /// `-ngl` chosen by the person ([`ALL_GPU_LAYERS`] = all).
     pub gpu_layers: Option<u32>,
     /// KV cache type chosen by the person (replaces the plan's).
     pub kv_cache: Option<KvCacheType>,
+}
+
+impl LoadOverrides {
+    /// Without flash attention forced on: the safe start must not pass
+    /// `-fa on` again when that may be what failed. "Desligado" stays.
+    fn safe(self) -> Self {
+        Self {
+            flash_attention: self.flash_attention.filter(|on| !on),
+            ..self
+        }
+    }
 }
 
 /// How a server was started; a request with other settings restarts it.
@@ -229,6 +240,7 @@ impl LaunchSettings {
             flash_attention: false,
             mtp: false,
             direct_load: false,
+            overrides: self.overrides.safe(),
             ..self
         }
     }
@@ -612,12 +624,35 @@ impl LlamaEngine {
         self.needs_safe.lock().is_ok_and(|n| n.contains(reference))
     }
 
+    /// The load settings a start of `reference` uses: the person's, made
+    /// safe for a model that only starts that way (as [`Self::launch_tuning`]),
+    /// or the running safe server would never match the request.
+    fn launch_overrides(&self, reference: &str) -> LoadOverrides {
+        self.effective_overrides(reference, self.overrides_for(reference))
+    }
+
+    /// `overrides` as a start of `reference` would run them (without flash
+    /// attention forced on for a model that only starts the safe way): what
+    /// a running server of it is compared with.
+    pub fn effective_overrides(&self, reference: &str, overrides: LoadOverrides) -> LoadOverrides {
+        if self.needs_safe(reference) {
+            overrides.safe()
+        } else {
+            overrides
+        }
+    }
+
     /// The tuning a start of `reference` uses: the memory connector's, made
     /// safe for a model that only starts that way.
     fn launch_tuning(&self, reference: &str) -> Tuning {
         let mut t = self.tuning_for(reference);
-        if let Some(cache) = self.overrides_for(reference).kv_cache {
+        let overrides = self.overrides_for(reference);
+        if let Some(cache) = overrides.kv_cache {
             t.cache = cache;
+        }
+        // llama.cpp refuses a quantized V cache without flash attention.
+        if overrides.flash_attention == Some(false) {
+            t.cache = KvCacheType::F16;
         }
         if self.needs_safe(reference) {
             t.safe()
@@ -1080,7 +1115,11 @@ impl LlamaEngine {
         ];
         match settings.overrides.chat_template {
             // Only allowlisted names: never a path or text from the UI.
+            // Jinja is on by default in llama-server: with it, the name
+            // would be read as Jinja source (the prompt becomes the word).
+            // `--no-jinja` first makes it pick the built-in template.
             Some(t) if builtin_chat_template(t).is_some() => {
+                a.push("--no-jinja".into());
                 a.push("--chat-template".into());
                 a.push(t.into());
             }
@@ -1165,7 +1204,7 @@ impl LlamaEngine {
                 return Err(RuntimeError::Cancelled);
             }
             let tuning = self.launch_tuning(reference);
-            let overrides = self.overrides_for(reference);
+            let overrides = self.launch_overrides(reference);
             let mut guard = self.server.lock().await;
             if let Some(s) = guard.as_mut() {
                 if s.model == reference
@@ -1200,7 +1239,7 @@ impl LlamaEngine {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        let overrides = self.overrides_for(reference);
+        let overrides = self.launch_overrides(reference);
         // A restart for changed load settings starts from them, not from
         // the layers the old server had.
         let keep = guard
@@ -1276,7 +1315,7 @@ impl LlamaEngine {
         context: Option<u32>,
     ) -> bool {
         let tuning = self.launch_tuning(reference);
-        let overrides = self.overrides_for(reference);
+        let overrides = self.launch_overrides(reference);
         let Ok(mut guard) = self.server.try_lock() else {
             return false;
         };
@@ -2532,8 +2571,24 @@ mod tests {
             ..base
         };
         let a = args(chatml);
-        assert!(a.contains("--chat-template chatml"));
-        assert!(!a.contains("--jinja"));
+        assert!(a.contains("--no-jinja --chat-template chatml"));
+        assert!(!a.contains(" --jinja"));
+        // Any built-in name, not only chatml (the one llama.cpp special-
+        // cases): `--no-jinja` before `--chat-template`, or Jinja (on by
+        // default) would read "llama3" as template source.
+        let llama3 = LaunchSettings {
+            overrides: LoadOverrides {
+                chat_template: builtin_chat_template("llama3"),
+                ..LoadOverrides::default()
+            },
+            ..base
+        };
+        let a = args(llama3);
+        let no_jinja = a.find("--no-jinja");
+        let template = a.find("--chat-template llama3");
+        assert!(no_jinja.is_some() && template.is_some());
+        assert!(no_jinja < template);
+        assert!(!a.contains(" --jinja"));
         // Changing a load setting is a different server.
         assert!(base.serves(
             None,
@@ -2592,6 +2647,76 @@ mod tests {
         assert_eq!(safe.tuning.cpu_moe_layers, Some(4));
         assert_eq!(safe.gpu_layers, Some(30));
         assert!(!LaunchSettings::basic(None, 8192).accelerated());
+    }
+
+    #[test]
+    fn the_safe_start_drops_flash_attention_the_person_forced_on() {
+        let forced = LaunchSettings {
+            overrides: LoadOverrides {
+                flash_attention: Some(true),
+                ..LoadOverrides::default()
+            },
+            ..LaunchSettings::basic(None, 8192)
+        };
+        // BURO's own flag is off, yet the retry still has something to drop.
+        assert!(forced.accelerated());
+        let safe = forced.conservative();
+        assert!(!args(safe).contains("-fa on"));
+        assert_eq!(forced.retry_after("bad flag"), Some(safe));
+        // "Desligado" is already safe and stays.
+        let off = LaunchSettings {
+            overrides: LoadOverrides {
+                flash_attention: Some(false),
+                ..LoadOverrides::default()
+            },
+            ..LaunchSettings::basic(None, 8192)
+        };
+        assert!(args(off.conservative()).contains("-fa off"));
+    }
+
+    #[test]
+    fn flash_attention_forced_off_keeps_the_cache_in_f16() {
+        let (_dir, engine) = engine();
+        let r = "llamacpp:m/v";
+        engine.set_tuning(
+            r,
+            Tuning {
+                cache: KvCacheType::Q8_0,
+                ..Tuning::default()
+            },
+        );
+        engine.set_overrides(
+            r,
+            LoadOverrides {
+                flash_attention: Some(false),
+                kv_cache: Some(KvCacheType::Q8_0),
+                ..LoadOverrides::default()
+            },
+        );
+        assert_eq!(engine.launch_tuning(r).cache, KvCacheType::F16);
+    }
+
+    #[test]
+    fn a_safe_model_matches_its_running_server_with_forced_flash() {
+        let (_dir, engine) = engine();
+        let r = "llamacpp:m/v";
+        let forced = LoadOverrides {
+            flash_attention: Some(true),
+            ..LoadOverrides::default()
+        };
+        engine.set_overrides(r, forced);
+        assert_eq!(engine.launch_overrides(r), forced);
+        engine.needs_safe.lock().unwrap().insert(r.to_string());
+        let o = engine.launch_overrides(r);
+        assert_eq!(o.flash_attention, None);
+        // What the safe start ran with serves the next request.
+        let running = LaunchSettings {
+            tuning: engine.launch_tuning(r),
+            overrides: forced,
+            ..LaunchSettings::basic(None, 8192)
+        }
+        .conservative();
+        assert!(running.serves(None, Some(8192), engine.launch_tuning(r), o));
     }
 
     #[test]

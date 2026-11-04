@@ -20,6 +20,24 @@ pub fn default_client() -> Client {
         .unwrap_or_default()
 }
 
+/// Parses `raw` and accepts it only when `allow` accepts the URL.
+///
+/// The predicate sees the parsed URL, so a host check is exact
+/// (`example.com` does not match `example.com.evil.com`) and includes the
+/// port when the caller compares one.
+pub fn url_if_origin(raw: &str, allow: impl Fn(&reqwest::Url) -> bool) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    url.host().is_some() && allow(&url)
+}
+
+/// Parsed host, compared case-insensitively. Not a string prefix.
+pub fn host_is(url: &reqwest::Url, expected: &str) -> bool {
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case(expected))
+}
+
 pub fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -50,6 +68,15 @@ fn io(e: std::io::Error) -> RuntimeError {
     RuntimeError::Remote(format!("erro de disco: {e}"))
 }
 
+/// HTTPS to any host, or plain HTTP only to the loopback address itself.
+fn download_url_allowed(url: &str) -> bool {
+    url_if_origin(url, |u| match u.scheme() {
+        "https" => true,
+        "http" => host_is(u, "127.0.0.1"),
+        _ => false,
+    })
+}
+
 fn part_path(dest: &Path) -> std::path::PathBuf {
     let mut name = dest
         .file_name()
@@ -73,8 +100,7 @@ pub async fn download_file(
     on_progress: &(dyn Fn(u64, u64) + Send + Sync),
     cancel: &CancellationToken,
 ) -> RuntimeResult<()> {
-    let lower = url.to_ascii_lowercase();
-    if !(lower.starts_with("https://") || lower.starts_with("http://127.0.0.1")) {
+    if !download_url_allowed(url) {
         return Err(RuntimeError::Remote(format!(
             "download sem HTTPS recusado: {url}"
         )));
@@ -302,5 +328,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, RuntimeError::Remote(_)));
+    }
+
+    #[test]
+    fn origin_allowlist_compares_parsed_host_and_port() {
+        let pinned = |raw: &str| {
+            url_if_origin(raw, |u| {
+                u.scheme() == "https"
+                    && host_is(u, "example.com")
+                    && u.port_or_known_default() == Some(443)
+            })
+        };
+        assert!(pinned("https://example.com/models.json"));
+        assert!(pinned("https://EXAMPLE.COM/a"));
+        assert!(!pinned("https://example.com.evil.com/"));
+        assert!(!pinned("https://example.com.evil.com:443/"));
+        assert!(!pinned("https://evil.com/example.com"));
+        assert!(!pinned("https://example.com:8443/a"));
+        assert!(!pinned("https://example.com@evil.com/"));
+        assert!(!pinned("not a url"));
+
+        assert!(download_url_allowed("https://example.com/w.bin"));
+        assert!(download_url_allowed("http://127.0.0.1:9/f.bin"));
+        assert!(!download_url_allowed("http://127.0.0.1.evil.com/f.bin"));
+        assert!(!download_url_allowed("http://localhost/f.bin"));
+        assert!(!download_url_allowed("http://example.com/f.bin"));
+        assert!(!download_url_allowed("file:///etc/passwd"));
     }
 }

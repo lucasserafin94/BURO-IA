@@ -89,17 +89,25 @@ impl Default for AppSettings {
     }
 }
 
+/// HTTPS anywhere, or HTTP only when the parsed host is this machine.
+fn searxng_url_allowed(raw: &str) -> bool {
+    buro_model_manager::http::url_if_origin(raw, |url| match url.scheme() {
+        "https" => true,
+        "http" => {
+            buro_model_manager::http::host_is(url, "localhost")
+                || buro_model_manager::http::host_is(url, "127.0.0.1")
+        }
+        _ => false,
+    })
+}
+
 impl AppSettings {
     pub fn validate(&self) -> Result<(), String> {
         if !CONTEXT_WINDOW_RANGE.contains(&self.context_window) {
             return Err("A janela de contexto deve ficar entre 2.048 e 131.072 tokens.".into());
         }
         if let Some(u) = self.searxng_url.as_deref().filter(|u| !u.trim().is_empty()) {
-            let l = u.trim().to_ascii_lowercase();
-            if !(l.starts_with("https://")
-                || l.starts_with("http://localhost")
-                || l.starts_with("http://127.0.0.1"))
-            {
+            if !searxng_url_allowed(u.trim()) {
                 return Err(
                     "O SearXNG precisa usar HTTPS ou rodar neste computador (localhost).".into(),
                 );
@@ -134,6 +142,30 @@ mod tests {
             ..Default::default()
         };
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn searxng_url_is_an_origin_allowlist() {
+        let mut s = AppSettings::default();
+        s.searxng_url = Some("http://localhost:8888".into());
+        assert!(s.validate().is_ok());
+        s.searxng_url = Some("https://searx.example".into());
+        assert!(s.validate().is_ok());
+        s.searxng_url = Some("http://127.0.0.1:8888".into());
+        assert!(s.validate().is_ok());
+        for bad in [
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://example.com",
+            "file:///etc/passwd",
+        ] {
+            s.searxng_url = Some(bad.into());
+            assert!(s.validate().is_err(), "{bad} must be refused");
+        }
+        // A different HTTPS host is allowed; the prefix bug is the
+        // `localhost.evil.com` / `127.0.0.1.evil.com` cases above.
+        s.searxng_url = Some("https://example.com.evil.com".into());
+        assert!(s.validate().is_ok());
     }
 
     #[test]

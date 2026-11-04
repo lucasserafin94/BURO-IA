@@ -70,6 +70,10 @@ describe('ModelPresets', () => {
     await userEvent.selectOptions(screen.getByLabelText('Camadas na placa de vídeo'), 'all');
     await userEvent.selectOptions(screen.getByLabelText('Memória do contexto'), 'q8_0');
     await userEvent.selectOptions(screen.getByLabelText('Flash attention'), 'off');
+    // The 8-bit cache needs flash attention: blocked with the reason.
+    expect(screen.getByText(/8 bits precisa do flash attention/)).toBeTruthy();
+    expect((screen.getByText('Salvar ajustes') as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.selectOptions(screen.getByLabelText('Flash attention'), 'on');
     await screen.findByRole('option', { name: 'chatml' });
     await userEvent.selectOptions(screen.getByLabelText('Modelo de conversa'), 'chatml');
     await userEvent.click(screen.getByText('Salvar ajustes'));
@@ -81,7 +85,7 @@ describe('ModelPresets', () => {
           contextLength: 16384,
           gpuLayers: 'all',
           kvCache: 'q8_0',
-          flashAttention: false,
+          flashAttention: true,
           chatTemplate: 'chatml',
         },
       },

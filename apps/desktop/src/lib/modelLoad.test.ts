@@ -9,7 +9,7 @@ describe('validateLoad', () => {
     expect(validateLoad(EMPTY_LOAD, info)).toBeNull();
     expect(
       validateLoad(
-        { contextLength: 16_384, gpuLayers: 20, kvCache: 'q8_0', flashAttention: false, chatTemplate: 'chatml' },
+        { contextLength: 16_384, gpuLayers: 20, kvCache: 'q8_0', flashAttention: true, chatTemplate: 'chatml' },
         info,
       ),
     ).toBeNull();
@@ -31,6 +31,14 @@ describe('validateLoad', () => {
   it('only accepts the built-in templates the backend lists', () => {
     expect(validateLoad({ ...EMPTY_LOAD, chatTemplate: 'C:\\t.jinja' }, info)).toMatch(/desconhecido/);
     expect(validateLoad({ ...EMPTY_LOAD, chatTemplate: 'llama3' }, info)).toBeNull();
+  });
+});
+
+describe('validateLoad with flash attention off', () => {
+  it('refuses the 8-bit context memory, which needs flash attention', () => {
+    expect(validateLoad({ ...EMPTY_LOAD, kvCache: 'q8_0', flashAttention: false }, info)).toMatch(/8 bits/);
+    expect(validateLoad({ ...EMPTY_LOAD, kvCache: 'f16', flashAttention: false }, info)).toBeNull();
+    expect(validateLoad({ ...EMPTY_LOAD, kvCache: 'q8_0', flashAttention: null }, info)).toBeNull();
   });
 });
 

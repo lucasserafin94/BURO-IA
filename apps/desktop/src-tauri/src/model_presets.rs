@@ -77,6 +77,10 @@ impl LoadSettings {
         {
             return Err("Modelo de conversa desconhecido.".into());
         }
+        // llama.cpp refuses a quantized V cache without flash attention.
+        if self.kv_cache == Some(KvCacheChoice::Q8_0) && self.flash_attention == Some(false) {
+            return Err("A memória do contexto em 8 bits precisa do flash attention.".into());
+        }
         Ok(())
     }
 
@@ -95,6 +99,14 @@ impl LoadSettings {
         })
     }
 
+    /// The cache type the memory plan must use: the person's, else f16 when
+    /// flash attention is forced off (llama.cpp only quantizes the cache
+    /// with it), else `None` (the plan chooses).
+    pub fn planned_cache(&self) -> Option<KvCacheType> {
+        self.forced_cache()
+            .or_else(|| (self.flash_attention == Some(false)).then_some(KvCacheType::F16))
+    }
+
     /// What the engine needs to start the model this way.
     pub fn engine_overrides(&self) -> LoadOverrides {
         LoadOverrides {
@@ -110,7 +122,11 @@ impl LoadSettings {
 
     /// Whether a setting changes how much memory the model takes.
     pub fn affects_memory(&self) -> bool {
-        self.context_length.is_some() || self.gpu_layers.is_some() || self.kv_cache.is_some()
+        self.context_length.is_some()
+            || self.gpu_layers.is_some()
+            || self.kv_cache.is_some()
+            // Off keeps the cache in f16 (twice the 8-bit size).
+            || self.flash_attention == Some(false)
     }
 
     /// The context window: the override clamped to the model's maximum,
@@ -377,10 +393,16 @@ mod tests {
             context_length: Some(32_768),
             gpu_layers: Some(GpuLayers::Count(20)),
             kv_cache: Some(KvCacheChoice::Q8_0),
-            flash_attention: Some(false),
+            flash_attention: Some(true),
             chat_template: Some("chatml".into()),
         };
         assert!(with_load(ok).validate().is_ok());
+        let f16_off = LoadSettings {
+            kv_cache: Some(KvCacheChoice::F16),
+            flash_attention: Some(false),
+            ..LoadSettings::default()
+        };
+        assert!(with_load(f16_off).validate().is_ok());
         for bad in [
             LoadSettings {
                 context_length: Some(100),
@@ -401,6 +423,12 @@ mod tests {
             },
             LoadSettings {
                 chat_template: Some("{{ messages }}".into()),
+                ..LoadSettings::default()
+            },
+            // llama.cpp would refuse to start: the 8-bit cache needs flash.
+            LoadSettings {
+                kv_cache: Some(KvCacheChoice::Q8_0),
+                flash_attention: Some(false),
                 ..LoadSettings::default()
             },
         ] {
@@ -444,11 +472,20 @@ mod tests {
             LoadSettings::default().engine_overrides(),
             LoadOverrides::default()
         );
-        let flash_only = LoadSettings {
+        let flash_on = LoadSettings {
+            flash_attention: Some(true),
+            ..LoadSettings::default()
+        };
+        assert!(!flash_on.affects_memory());
+        assert_eq!(flash_on.planned_cache(), None);
+        // Flash off: the plan may not pick the 8-bit cache by itself.
+        let flash_off = LoadSettings {
             flash_attention: Some(false),
             ..LoadSettings::default()
         };
-        assert!(!flash_only.affects_memory());
+        assert!(flash_off.affects_memory());
+        assert_eq!(flash_off.planned_cache(), Some(KvCacheType::F16));
+        assert_eq!(all.planned_cache(), Some(KvCacheType::F16));
     }
 
     #[test]

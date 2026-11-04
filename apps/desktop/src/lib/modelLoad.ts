@@ -45,6 +45,10 @@ export function validateLoad(load: LoadSettings, info: ModelLoadInfo | null): st
   if (load.chatTemplate !== null && info !== null && !info.templates.includes(load.chatTemplate)) {
     return 'Modelo de conversa desconhecido.';
   }
+  // llama.cpp refuses a quantized V cache without flash attention.
+  if (load.kvCache === 'q8_0' && load.flashAttention === false) {
+    return 'A memória do contexto em 8 bits precisa do flash attention.';
+  }
   return null;
 }
 

@@ -11,6 +11,8 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 pub const USER_AGENT: &str = concat!(
@@ -19,11 +21,15 @@ pub const USER_AGENT: &str = concat!(
     " (https://github.com/lucasserafin94/BURO-IA)"
 );
 const MAX_PAGE_BYTES: usize = 1_500_000;
+/// Redirects followed while reading a page. Each hop is checked again.
+const MAX_REDIRECTS: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
     #[error("network error: {0}")]
     Network(#[from] reqwest::Error),
+    #[error("network error: {0}")]
+    Resolve(String),
     #[error("blocked URL: {0}")]
     Blocked(String),
     #[error("unexpected response: {0}")]
@@ -304,8 +310,53 @@ impl SearchProvider for SearxngProvider {
 
 // ----------------------------------------------------------- page fetch
 
-/// Only http(s) URLs to public hosts. Loopback and private ranges are
-/// refused so web content cannot be used to probe the user's network.
+fn is_cgnat(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    // 100.64.0.0/10
+    a == 100 && (b & 0xc0) == 0x40
+}
+
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || is_cgnat(ip)
+}
+
+fn is_ula(ip: Ipv6Addr) -> bool {
+    // fc00::/7 (includes fd00::/8). `is_unique_local` is the same check.
+    ip.is_unique_local()
+}
+
+/// Addresses a fetched page must never contact: private, loopback,
+/// link-local, CGNAT, multicast, IPv6 ULA and IPv4-mapped forms of those.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_v4(v4);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula(v6)
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4().is_some_and(is_blocked_v4)
+        }
+    }
+}
+
+fn hostname_blocked(host: &str) -> bool {
+    let d = host.trim_end_matches('.').to_ascii_lowercase();
+    d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local")
+}
+
+/// Only http(s) URLs whose literal address or hostname is not obviously
+/// local. Name resolution is enforced by [`fetch_page_text`].
 pub fn is_public_http_url(url: &str) -> bool {
     let Ok(u) = reqwest::Url::parse(url) else {
         return false;
@@ -314,16 +365,80 @@ pub fn is_public_http_url(url: &str) -> bool {
         return false;
     }
     match u.host() {
-        Some(url::Host::Domain(d)) => {
-            let d = d.to_ascii_lowercase();
-            !(d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local"))
-        }
-        Some(url::Host::Ipv4(ip)) => {
-            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified())
-        }
-        Some(url::Host::Ipv6(ip)) => !(ip.is_loopback() || ip.is_unspecified()),
+        Some(url::Host::Domain(d)) => !hostname_blocked(d),
+        Some(url::Host::Ipv4(ip)) => !is_blocked_ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => !is_blocked_ip(IpAddr::V6(ip)),
         None => false,
     }
+}
+
+fn vet_resolved(url: &reqwest::Url, resolved: &[IpAddr]) -> Result<Vec<SocketAddr>, WebError> {
+    if !is_public_http_url(url.as_str()) {
+        return Err(WebError::Blocked(url.to_string()));
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| WebError::Blocked(url.to_string()))?;
+    match url.host() {
+        Some(url::Host::Domain(_)) => {
+            if resolved.is_empty() || resolved.iter().copied().any(is_blocked_ip) {
+                return Err(WebError::Blocked(url.to_string()));
+            }
+            Ok(resolved
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, port))
+                .collect())
+        }
+        Some(url::Host::Ipv4(ip)) => Ok(vec![SocketAddr::new(IpAddr::V4(ip), port)]),
+        Some(url::Host::Ipv6(ip)) => Ok(vec![SocketAddr::new(IpAddr::V6(ip), port)]),
+        None => Err(WebError::Blocked(url.to_string())),
+    }
+}
+
+async fn system_lookup(host: String, port: u16) -> Result<Vec<IpAddr>, WebError> {
+    let joined = tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        (host.as_str(), port).to_socket_addrs().map(|iter| {
+            let mut ips = Vec::new();
+            for addr in iter {
+                let ip = addr.ip();
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+            ips
+        })
+    })
+    .await
+    .map_err(|e| WebError::Resolve(e.to_string()))?
+    .map_err(|e| WebError::Resolve(e.to_string()))?;
+    Ok(joined)
+}
+
+fn page_client(host: Option<&str>, addrs: &[SocketAddr]) -> Result<reqwest::Client, WebError> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(8))
+        .read_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(host) = host {
+        for addr in addrs {
+            builder = builder.resolve(host, *addr);
+        }
+    }
+    builder.build().map_err(WebError::Network)
+}
+
+fn is_redirect(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::MOVED_PERMANENTLY
+            | reqwest::StatusCode::FOUND
+            | reqwest::StatusCode::SEE_OTHER
+            | reqwest::StatusCode::TEMPORARY_REDIRECT
+            | reqwest::StatusCode::PERMANENT_REDIRECT
+    )
 }
 
 /// Extracts readable text from an HTML page: drops scripts, styles and
@@ -378,40 +493,86 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 /// Downloads a page (size-capped) and returns its readable text.
-pub async fn fetch_page_text(
-    client: &reqwest::Client,
+///
+/// The host is resolved first and every address must be public. Redirects
+/// are followed one hop at a time (at most [`MAX_REDIRECTS`]), and each hop
+/// is resolved and checked again. The connection is pinned to the addresses
+/// that passed the check.
+pub async fn fetch_page_text(url: &str, max_chars: usize) -> Result<String, WebError> {
+    fetch_page_text_with(url, max_chars, system_lookup, None).await
+}
+
+async fn fetch_page_text_with<L, Fut>(
     url: &str,
     max_chars: usize,
-) -> Result<String, WebError> {
+    lookup: L,
+    connect_override: Option<SocketAddr>,
+) -> Result<String, WebError>
+where
+    L: Fn(String, u16) -> Fut,
+    Fut: Future<Output = Result<Vec<IpAddr>, WebError>>,
+{
     use futures_util::StreamExt;
-    if !is_public_http_url(url) {
-        return Err(WebError::Blocked(url.to_string()));
-    }
-    let resp = client.get(url).send().await?.error_for_status()?;
-    if !is_public_http_url(resp.url().as_str()) {
-        return Err(WebError::Blocked(resp.url().to_string()));
-    }
-    let is_html = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_none_or(|ct| ct.contains("html") || ct.contains("text"));
-    if !is_html {
-        return Err(WebError::Protocol(
-            "conteúdo não é uma página de texto".into(),
-        ));
-    }
-    let mut body = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_PAGE_BYTES {
-            break;
+    let mut current = reqwest::Url::parse(url).map_err(|_| WebError::Blocked(url.to_string()))?;
+    let mut hop = 0;
+    loop {
+        let resolved = match current.host() {
+            Some(url::Host::Domain(host)) => {
+                let port = current.port_or_known_default().unwrap_or(0);
+                lookup(host.to_string(), port).await?
+            }
+            Some(url::Host::Ipv4(ip)) => vec![IpAddr::V4(ip)],
+            Some(url::Host::Ipv6(ip)) => vec![IpAddr::V6(ip)],
+            None => return Err(WebError::Blocked(current.to_string())),
+        };
+        let vetted = vet_resolved(&current, &resolved)?;
+        let pin = connect_override.map(|addr| vec![addr]).unwrap_or(vetted);
+        let client = match current.host() {
+            Some(url::Host::Domain(host)) => page_client(Some(host), &pin)?,
+            Some(_) => page_client(None, &[])?,
+            None => return Err(WebError::Blocked(current.to_string())),
+        };
+        let resp = client.get(current.clone()).send().await?;
+        if is_redirect(resp.status()) {
+            if hop == MAX_REDIRECTS {
+                return Err(WebError::Blocked("muitos redirecionamentos".into()));
+            }
+            hop += 1;
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .ok_or_else(|| WebError::Protocol("redirecionamento sem destino".into()))?;
+            current = current
+                .join(loc)
+                .map_err(|_| WebError::Protocol("redirecionamento inválido".into()))?;
+            continue;
         }
+        let resp = resp.error_for_status()?;
+        let is_html = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|ct| ct.contains("html") || ct.contains("text"));
+        if !is_html {
+            return Err(WebError::Protocol(
+                "conteúdo não é uma página de texto".into(),
+            ));
+        }
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_PAGE_BYTES {
+                break;
+            }
+        }
+        let text = html_to_text(&String::from_utf8_lossy(&body));
+        return Ok(text.chars().take(max_chars).collect());
     }
-    let text = html_to_text(&String::from_utf8_lossy(&body));
-    Ok(text.chars().take(max_chars).collect())
 }
 
 #[cfg(test)]
@@ -441,14 +602,46 @@ mod tests {
         assert!(!t.contains("menu"));
     }
 
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
     #[test]
     fn blocks_private_and_non_http_urls() {
         assert!(is_public_http_url("https://pt.wikipedia.org/wiki/X"));
         assert!(!is_public_http_url("http://localhost:11434/api/tags"));
         assert!(!is_public_http_url("http://192.168.0.1/admin"));
         assert!(!is_public_http_url("http://127.0.0.1/"));
+        assert!(!is_public_http_url("http://169.254.169.254/"));
+        assert!(!is_public_http_url("http://100.64.0.1/"));
+        assert!(!is_public_http_url("http://224.0.0.1/"));
+        assert!(!is_public_http_url("http://[fd00::1]/"));
+        assert!(!is_public_http_url("http://[fe80::1]/"));
+        assert!(!is_public_http_url("http://[::ffff:127.0.0.1]/"));
+        assert!(!is_public_http_url("http://[::ffff:10.0.0.1]/"));
+        assert!(is_public_http_url("http://[2001:4860:4860::8888]/"));
         assert!(!is_public_http_url("file:///etc/passwd"));
         assert!(!is_public_http_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn blocked_ranges_include_cgnat_multicast_ula_and_mapped() {
+        assert!(is_blocked_ip(v4(10, 1, 2, 3)));
+        assert!(is_blocked_ip(v4(127, 0, 0, 2)));
+        assert!(is_blocked_ip(v4(169, 254, 1, 1)));
+        assert!(is_blocked_ip(v4(100, 64, 0, 1)));
+        assert!(is_blocked_ip(v4(100, 127, 255, 255)));
+        assert!(!is_blocked_ip(v4(100, 128, 0, 1)));
+        assert!(is_blocked_ip(v4(224, 0, 0, 1)));
+        assert!(is_blocked_ip(v4(255, 255, 255, 255)));
+        assert!(is_blocked_ip("fc00::1".parse().unwrap()));
+        assert!(is_blocked_ip("fd12:3456::1".parse().unwrap()));
+        assert!(is_blocked_ip("fe80::1".parse().unwrap()));
+        assert!(is_blocked_ip("ff02::1".parse().unwrap()));
+        assert!(is_blocked_ip("::ffff:192.168.1.1".parse().unwrap()));
+        assert!(is_blocked_ip("::ffff:100.64.1.1".parse().unwrap()));
+        assert!(!is_blocked_ip(v4(1, 1, 1, 1)));
+        assert!(!is_blocked_ip("2001:4860:4860::8888".parse().unwrap()));
     }
 
     #[tokio::test]
@@ -509,5 +702,110 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(e, WebError::Protocol(_)));
+    }
+
+    fn ready_ips(
+        ips: Vec<IpAddr>,
+    ) -> impl Fn(String, u16) -> std::future::Ready<Result<Vec<IpAddr>, WebError>> {
+        move |_host: String, _port: u16| std::future::ready(Ok(ips.clone()))
+    }
+
+    fn mock_addr(server: &MockServer) -> SocketAddr {
+        let url = reqwest::Url::parse(&server.uri()).unwrap();
+        let ip = match url.host().unwrap() {
+            url::Host::Ipv4(ip) => IpAddr::V4(ip),
+            url::Host::Ipv6(ip) => IpAddr::V6(ip),
+            url::Host::Domain(host) => panic!("unexpected mock host {host}"),
+        };
+        SocketAddr::new(ip, url.port().unwrap())
+    }
+
+    #[tokio::test]
+    async fn fetch_blocks_private_targets_before_connecting() {
+        let err = fetch_page_text("http://127.0.0.1/secret", 100)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WebError::Blocked(_)));
+
+        let err = fetch_page_text_with(
+            "http://evil.test/x",
+            100,
+            ready_ips(vec![v4(10, 0, 0, 1), v4(1, 1, 1, 1)]),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, WebError::Blocked(_)));
+
+        let mapped: IpAddr = "::ffff:192.168.0.8".parse().unwrap();
+        let err = fetch_page_text_with("http://mapped.test/x", 100, ready_ips(vec![mapped]), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WebError::Blocked(_)));
+    }
+
+    #[tokio::test]
+    async fn fetch_checks_redirect_hops_and_limits_them() {
+        let s = MockServer::start().await;
+        let port = mock_addr(&s).port();
+        Mock::given(method("GET"))
+            .and(path("/start"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", "http://127.0.0.1/secret"),
+            )
+            .mount(&s)
+            .await;
+        let err = fetch_page_text_with(
+            &format!("http://public.test:{port}/start"),
+            200,
+            ready_ips(vec![v4(1, 1, 1, 1)]),
+            Some(mock_addr(&s)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, WebError::Blocked(ref m) if m.contains("127.0.0.1")));
+        assert_eq!(s.received_requests().await.unwrap().len(), 1);
+
+        let s2 = MockServer::start().await;
+        let port2 = mock_addr(&s2).port();
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/again"))
+            .expect(6)
+            .mount(&s2)
+            .await;
+        let err = fetch_page_text_with(
+            &format!("http://public.test:{port2}/loop"),
+            100,
+            ready_ips(vec![v4(1, 1, 1, 1)]),
+            Some(mock_addr(&s2)),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, WebError::Blocked(ref m) if m.contains("redirecion")));
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_a_public_page_after_dns_pinning() {
+        let s = MockServer::start().await;
+        let port = mock_addr(&s).port();
+        let html = "<html><body><p>Parágrafo público longo o bastante para o filtro de texto.</p></body></html>";
+        Mock::given(method("GET"))
+            .and(path("/page"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(html)
+                    .insert_header("content-type", "text/html; charset=utf-8"),
+            )
+            .mount(&s)
+            .await;
+        let text = fetch_page_text_with(
+            &format!("http://public.test:{port}/page"),
+            500,
+            ready_ips(vec![v4(1, 1, 1, 1)]),
+            Some(mock_addr(&s)),
+        )
+        .await
+        .unwrap();
+        assert!(text.contains("Parágrafo público"));
     }
 }

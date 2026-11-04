@@ -129,14 +129,13 @@ pub async fn research(
     let mut page_text: Vec<Option<String>> = vec![None; results.len()];
     if settings.internet == InternetAccess::Full {
         on_status("Lendo as páginas encontradas");
-        let client = buro_web::client();
         let mut read = 0;
         for (i, r) in results.iter().enumerate() {
             if read >= PAGES_TO_READ || r.source.starts_with("Wikipedia") {
                 continue;
             }
             read += 1;
-            match fetch_page_text(&client, &r.url, PAGE_CHARS).await {
+            match fetch_page_text(&r.url, PAGE_CHARS).await {
                 Ok(t) if !t.trim().is_empty() => page_text[i] = Some(t),
                 Ok(_) => {}
                 Err(e) => tracing::debug!(url = %r.url, error = %e, "page fetch failed"),

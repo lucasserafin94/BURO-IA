@@ -57,7 +57,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Seletor Desligada / Limitada / Total | ✅ | No composer e em Privacidade; padrão desligada |
 | Pesquisa Wikipedia (pt, en) | ✅ | Validada ao vivo |
 | SearXNG local (opcional) | ✅ | Bloqueia resultados de rede privada |
-| Leitura das páginas encontradas (Total) | ✅ | Só hosts públicos, limite de tamanho, texto puro |
+| Leitura das páginas encontradas (Total) | ✅ | Hosts públicos depois do DNS e em cada redirect (bloqueia privado, loopback, link-local, CGNAT, multicast, ULA e IPv4 mapeado); limite de tamanho, de redirects e texto puro |
 | Fontes numeradas na resposta | ✅ | |
 | Proteção contra prompt injection | 🟡 | Resultados delimitados como dados não confiáveis; não há filtro de conteúdo |
 | Brave / Mojeek (chave do usuário no keychain) | ⏳ | DuckDuckGo HTML não é usado: os termos proíbem |

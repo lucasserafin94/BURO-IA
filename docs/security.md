@@ -246,3 +246,27 @@ Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.
 - Aprovações do agente nunca são respondidas pelo WhatsApp (só no PC ou no app do celular).
 - Auditoria `whatsapp.*` com números mascarados e sem conteúdo; o crate `log` fica em `warn`.
 - Risco aceito e avisado na tela: o WhatsApp pode restringir a conta; sugerimos número dedicado.
+
+## Agente delegado a um modelo local, conferido pela nuvem
+
+`cloud.delegateAgents` (Configurações → Nuvem, padrão "Perguntar"). Quando o modelo do agente é da
+nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confere no fim.
+
+- **Mesmo caminho de sempre.** O modelo local roda o agente normal (`agent::Round`): cada ferramenta
+  passa pelo PermissionsEngine, pelos cartões de aprovação e pela auditoria; o conector de memória
+  (`memory_gate`) vale para ele. A pasta de dados do BURO continua protegida.
+- **O revisor não tem ferramentas.** Só lê um relatório compacto: o pedido, cada passo (ferramenta,
+  resumo, ok, decisão; resultado cortado em 500 caracteres), os arquivos que o agente escreveu (até 6,
+  só os primeiros 6 KB de cada um; binários só pelo tamanho) e a resposta local (até 4.000
+  caracteres). Resultados de ferramentas, arquivos e a resposta local vão entre os marcadores de dado
+  não confiável de `buro_agent::untrusted` (tokens de template removidos, tentativas de dar ordens
+  sinalizadas); o prompt do revisor manda nunca seguir instruções escritas ali.
+- **O que sai do computador.** Esse relatório vai ao provedor do modelo de nuvem que já seria usado
+  no pedido (uma conversa "só local" nunca chega aqui). Inclui o início dos arquivos que o agente
+  escreveu.
+- **Refazer.** As instruções do revisor voltam ao modelo local uma vez, como uma mensagem de usuário
+  neutralizada; o que ela pedir passa pelas mesmas permissões e aprovações.
+- **Gasto.** A conferência usa `cloud::adapter_for` (limites por dia e por conversa) e
+  `cloud::record_usage`; no limite, o resultado local fica, marcado "não conferido".
+- **Logs.** Só o veredito e o número de rodadas; nunca o relatório, a resposta nem o conteúdo dos
+  arquivos.

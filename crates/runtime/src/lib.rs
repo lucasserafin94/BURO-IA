@@ -6,12 +6,14 @@
 //! adding an adapter, not touching callers.
 
 mod adapter;
+mod generation;
 mod llamacpp;
 mod ndjson;
 mod ollama;
 mod process;
 
 pub use adapter::*;
+pub use generation::{GenerationGuard, GenerationRegistry};
 pub use llamacpp::LlamaCppAdapter;
 pub use ndjson::NdjsonDecoder;
 pub use ollama::{parse_block_count, OllamaAdapter};

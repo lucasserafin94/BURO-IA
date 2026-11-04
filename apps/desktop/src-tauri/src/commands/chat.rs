@@ -16,7 +16,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::State;
-use tokio_util::sync::CancellationToken;
 
 const MAX_INPUT_CHARS: usize = 100_000;
 const PERSIST_INTERVAL: Duration = Duration::from_millis(1500);
@@ -530,6 +529,11 @@ pub async fn orchestrate(
     model: Option<String>,
     send: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
+    // Registered before the first await so stop cannot miss this request,
+    // and dropped only after this request finishes so it cannot clear a
+    // newer one.
+    let generation = state.generations.start(&conversation_id);
+    let cancel = generation.token();
     let text = user_message.content.clone();
     let history = state.store()?.list_messages(&conversation_id)?;
     let files = crate::attachments::load_for_message(state, &user_message.id)?;
@@ -583,25 +587,18 @@ pub async fn orchestrate(
         return Ok(());
     }
     if exec_plan.primary == Capability::ImageGeneration {
-        let token = CancellationToken::new();
-        if let Ok(mut g) = state.generations.lock() {
-            if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
-                prev.cancel();
-            }
+        if cancel.is_cancelled() {
+            return Ok(());
         }
-        let res = crate::image::run_image_generation(
+        return crate::image::run_image_generation(
             state,
             &conversation_id,
             user_message,
             &exec_plan,
             send,
-            token,
+            cancel.clone(),
         )
         .await;
-        if let Ok(mut g) = state.generations.lock() {
-            g.remove(&conversation_id);
-        }
-        return res;
     }
 
     let web_only_missing = exec_plan.intent == Intent::CurrentInformation
@@ -685,19 +682,16 @@ pub async fn orchestrate(
             }
         };
 
-    // 4. Assistant placeholder + generation token.
+    // 4. Assistant placeholder. The generation token was registered above.
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
     let assistant = state.store()?.add_message(
         &conversation_id,
         Role::Assistant,
         "",
         MessageStatus::Streaming,
     )?;
-    let token = CancellationToken::new();
-    if let Ok(mut g) = state.generations.lock() {
-        if let Some(prev) = g.insert(conversation_id.clone(), token.clone()) {
-            prev.cancel();
-        }
-    }
     send(ChatEvent::Started {
         user_message,
         assistant_message_id: assistant.id.clone(),
@@ -720,7 +714,7 @@ pub async fn orchestrate(
                 total: None,
             })
         };
-        let r = crate::web::research(state, &settings, &text, &status).await;
+        let r = crate::web::research(state, &settings, &text, &status, &cancel).await;
         if let Ok(store) = state.store() {
             let _ = store.audit(
                 "agent",
@@ -881,17 +875,16 @@ pub async fn orchestrate(
         }
     };
     let mut result = adapter
-        .chat_stream(request.clone(), &on_delta, token.clone())
+        .chat_stream(request.clone(), &on_delta, cancel.clone())
         .await;
     // Runtime failure recovery: if the server went away, restart once and retry.
     if matches!(result, Err(RuntimeError::NotRunning)) && chosen.runtime == RuntimeKind::Ollama {
         tracing::warn!("ollama not reachable mid-chat; restarting and retrying once");
         if adapter.start().await.is_ok() {
-            result = adapter.chat_stream(request, &on_delta, token.clone()).await;
+            result = adapter
+                .chat_stream(request, &on_delta, cancel.clone())
+                .await;
         }
-    }
-    if let Ok(mut g) = state.generations.lock() {
-        g.remove(&conversation_id);
     }
     let latency_ms = started.elapsed().as_millis() as i64;
     let first_token_ms = first_token
@@ -1045,18 +1038,7 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
 
 #[tauri::command]
 pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> CmdResult<bool> {
-    let token = state
-        .generations
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&conversation_id).cloned());
-    Ok(match token {
-        Some(t) => {
-            t.cancel();
-            true
-        }
-        None => false,
-    })
+    Ok(state.generations.cancel(&conversation_id))
 }
 
 #[cfg(test)]

@@ -34,7 +34,12 @@ pub struct Research {
 }
 
 /// Asks the chat model for a short search query; falls back to the text.
-async fn search_query(state: &AppState, settings: &AppSettings, text: &str) -> String {
+async fn search_query(
+    state: &AppState,
+    settings: &AppSettings,
+    text: &str,
+    cancel: &CancellationToken,
+) -> String {
     let fallback: String = text.chars().take(200).collect();
     let installed = state.installed_models().await;
     let Some(model) = resolve_model(state, Capability::Chat, settings, None, &installed) else {
@@ -64,7 +69,7 @@ async fn search_query(state: &AppState, settings: &AppSettings, text: &str) -> S
         images: Vec::new(),
         num_gpu: None,
     };
-    let fut = adapter.chat_stream(req, &|_| {}, CancellationToken::new());
+    let fut = adapter.chat_stream(req, &|_| {}, cancel.clone());
     match tokio::time::timeout(Duration::from_secs(20), fut).await {
         Ok(Ok(o)) => {
             let q = strip_thinking(&o.content)
@@ -105,13 +110,25 @@ pub async fn research(
     settings: &AppSettings,
     text: &str,
     on_status: &(dyn Fn(&str) + Send + Sync),
+    cancel: &CancellationToken,
 ) -> Research {
     on_status("Preparando a pesquisa");
-    let query = search_query(state, settings, text).await;
+    let query = search_query(state, settings, text, cancel).await;
+    if cancel.is_cancelled() {
+        return Research {
+            query,
+            sources: Vec::new(),
+            context: String::new(),
+            errors: Vec::new(),
+        };
+    }
     on_status("Pesquisando na web");
     let mut results: Vec<SearchResult> = Vec::new();
     let mut errors = Vec::new();
     for p in providers(settings) {
+        if cancel.is_cancelled() {
+            break;
+        }
         match p.search(&query, MAX_RESULTS).await {
             Ok(r) => results.extend(r),
             Err(e) => {
@@ -135,7 +152,12 @@ pub async fn research(
                 continue;
             }
             read += 1;
-            match fetch_page_text(&r.url, PAGE_CHARS).await {
+            let fetched = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = fetch_page_text(&r.url, PAGE_CHARS) => r,
+            };
+            match fetched {
                 Ok(t) if !t.trim().is_empty() => page_text[i] = Some(t),
                 Ok(_) => {}
                 Err(e) => tracing::debug!(url = %r.url, error = %e, "page fetch failed"),

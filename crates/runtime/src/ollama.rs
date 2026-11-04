@@ -448,7 +448,11 @@ impl RuntimeAdapter for OllamaAdapter {
         on_progress: &(dyn Fn(PullProgress) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<()> {
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
         let resp = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
             r = self.post_ndjson("/api/pull", json!({ "model": model, "stream": true })) => r?,
         };
@@ -457,6 +461,7 @@ impl RuntimeAdapter for OllamaAdapter {
         let mut success = false;
         loop {
             let chunk = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
                 next = stream.next() => next,
             };
@@ -585,7 +590,12 @@ impl RuntimeAdapter for OllamaAdapter {
             obj.insert("think".into(), json!(think));
         }
         let mut out = ChatOutcome::default();
+        if cancel.is_cancelled() {
+            out.cancelled = true;
+            return Ok(out);
+        }
         let resp = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 out.cancelled = true;
                 return Ok(out);
@@ -602,6 +612,7 @@ impl RuntimeAdapter for OllamaAdapter {
 
         loop {
             let next = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {
                     if in_thinking { emit("</think>", &mut out); }
                     out.cancelled = true;
@@ -697,6 +708,38 @@ fn process_pull_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    fn chat_req() -> ChatRequest {
+        ChatRequest {
+            model: "m".into(),
+            messages: vec![],
+            temperature: None,
+            num_ctx: None,
+            think: None,
+            images: vec![],
+            num_gpu: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn already_cancelled_chat_does_not_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let adapter = OllamaAdapter::new(format!("http://{addr}"));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(1),
+            adapter.chat_stream(chat_req(), &|_| {}, cancel),
+        )
+        .await
+        .expect("cancel must return without waiting for the server")
+        .unwrap();
+        assert!(out.cancelled);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
 
     #[test]
     fn host_normalization() {

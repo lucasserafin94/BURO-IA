@@ -40,14 +40,7 @@ pub fn rename_conversation(state: State<'_, AppState>, id: String, title: String
 
 #[tauri::command]
 pub fn delete_conversation(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    if let Some(t) = state
-        .generations
-        .lock()
-        .ok()
-        .and_then(|mut g| g.remove(&id))
-    {
-        t.cancel();
-    }
+    state.generations.cancel_and_detach(&id);
     let store = state.store()?;
     store.delete_conversation(&id)?;
     store.audit("user", "conversation.delete", Some(&id), "allowed", None)?;

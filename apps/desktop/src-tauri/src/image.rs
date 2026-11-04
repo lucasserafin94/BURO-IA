@@ -521,17 +521,13 @@ pub async fn resume_pending(app: AppHandle) {
             attachments: &[],
             available: &state.available_capabilities(&state.installed_models().await),
         });
-        let token = CancellationToken::new();
-        if let Ok(mut g) = state.generations.lock() {
-            g.insert(cid.clone(), token.clone());
-        }
+        let generation = state.generations.start(&cid);
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| emit_global(&app_for_emit, &cid_for_emit, ev);
-        let res = run_image_generation(&state, &cid, user_message, &plan, &emit, token).await;
-        if let Ok(mut g) = state.generations.lock() {
-            g.remove(&cid);
-        }
+        let res =
+            run_image_generation(&state, &cid, user_message, &plan, &emit, generation.token())
+                .await;
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {

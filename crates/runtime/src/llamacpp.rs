@@ -209,19 +209,26 @@ impl RuntimeAdapter for LlamaCppAdapter {
             "temperature": request.temperature,
             "stream_options": { "include_usage": true },
         });
-        let resp = self
-            .client
-            .post(self.url("/v1/chat/completions"))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_connect() {
-                    RuntimeError::NotRunning
-                } else {
-                    RuntimeError::Network(e)
-                }
-            })?;
+        let mut out = ChatOutcome::default();
+        if cancel.is_cancelled() {
+            out.cancelled = true;
+            return Ok(out);
+        }
+        let sent = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                out.cancelled = true;
+                return Ok(out);
+            }
+            r = self.client.post(self.url("/v1/chat/completions")).json(&body).send() => r,
+        };
+        let resp = sent.map_err(|e| {
+            if e.is_connect() {
+                RuntimeError::NotRunning
+            } else {
+                RuntimeError::Network(e)
+            }
+        })?;
         if !resp.status().is_success() {
             let s = resp.status();
             return Err(RuntimeError::Remote(format!(
@@ -231,10 +238,10 @@ impl RuntimeAdapter for LlamaCppAdapter {
         }
         let mut stream = resp.bytes_stream();
         let mut decoder = NdjsonDecoder::new();
-        let mut out = ChatOutcome::default();
         let mut in_thinking = false;
         loop {
             let next = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
                 n = stream.next() => n,
             };
@@ -287,5 +294,42 @@ impl RuntimeAdapter for LlamaCppAdapter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn chat_req() -> ChatRequest {
+        ChatRequest {
+            model: "m".into(),
+            messages: vec![],
+            temperature: None,
+            num_ctx: None,
+            think: None,
+            images: vec![],
+            num_gpu: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn already_cancelled_chat_does_not_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let adapter = LlamaCppAdapter::new(format!("http://{addr}"));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            Duration::from_secs(1),
+            adapter.chat_stream(chat_req(), &|_| {}, cancel),
+        )
+        .await
+        .expect("cancel must return without waiting for the server")
+        .unwrap();
+        assert!(out.cancelled);
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

@@ -324,6 +324,11 @@ export const api = {
   setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
   // Group D: per-model load settings ("Carregamento")
   getModelLoadInfo: (model: string) => invoke<ModelLoadInfo>('get_model_load_info', { model }),
+  // Group O: "Conectar com OpenRouter" (OAuth PKCE in the system browser)
+  /** Opens the browser, waits (up to 5 min) for the authorization and saves the key. */
+  openrouterConnect: (enableCloud: boolean) => invoke<CloudStatus>('openrouter_connect', { enableCloud }),
+  /** Cancels the connection in progress, if any. */
+  openrouterConnectCancel: () => invoke<null>('openrouter_connect_cancel'),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

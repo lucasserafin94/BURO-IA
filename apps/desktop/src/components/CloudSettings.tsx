@@ -5,7 +5,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AppSettings, CloudModelView, CloudProvider, CloudProviderStatus } from '@buro/shared-types';
-import { api, errorMessage } from '../lib/ipc';
+import { api, errorMessage, isCommandError } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { contextLabel, formatUsd, sizeLabel } from '../lib/cloud';
 
@@ -251,13 +251,24 @@ function ProviderRow({
     ...onStatus,
   });
   const refresh = useMutation({ mutationFn: (id: CloudProvider) => api.refreshCloudModels(id), ...onStatus });
+  // "Conectar com OpenRouter": started here, so it also turns cloud models on.
+  const connect = useMutation({
+    mutationFn: () => api.openrouterConnect(true),
+    onSuccess: (s: Awaited<ReturnType<typeof api.cloudStatus>>) => {
+      onStatus.onSuccess(s);
+      void qc.invalidateQueries({ queryKey: qk.settings });
+    },
+  });
+  const connectError =
+    connect.error && !(isCommandError(connect.error) && connect.error.code === 'cancelled') ? connect.error : null;
+  const oauth = p.id === 'openrouter';
   const ready = p.baseUrl !== null && (p.hasKey || !p.requiresKey);
   const help = PROVIDER_HELP[p.id];
   return (
     <div className="field cloud-provider">
       <div>
         <div className="field-label">
-          {p.label} {p.hasKey && <span className="badge local">chave salva</span>}
+          {p.label} {p.hasKey && !oauth && <span className="badge local">chave salva</span>}
         </div>
         <div className="field-help">
           {help}
@@ -268,6 +279,13 @@ function ProviderRow({
             ? ` ${p.modelCount} modelos na lista (atualizada em ${new Date(p.fetchedAt).toLocaleDateString('pt-BR')}).`
             : ''}
         </div>
+        {oauth && (
+          <p className="field-help">
+            Com o OpenRouter você usa Claude, GPT, Gemini e outros com uma conta só; o gasto sai dos seus créditos no
+            OpenRouter e respeita os limites do BURO. &quot;Conectar com OpenRouter&quot; abre o navegador para você
+            autorizar e liga os modelos de nuvem; a conversa só sai deste computador quando um modelo ☁ responde.
+          </p>
+        )}
         {p.id === 'custom' && (
           <input
             className="text-input"
@@ -280,6 +298,21 @@ function ProviderRow({
         )}
       </div>
       <div className="cloud-provider-actions">
+        {oauth && p.hasKey && <span className="badge local">Conectado</span>}
+        {oauth && !p.hasKey && connect.isPending && (
+          <div className="oauth-wait" role="status">
+            <span className="oauth-spinner" aria-hidden="true" />
+            Aguardando autorização no navegador…
+            <button type="button" className="ghost-btn small" onClick={() => void api.openrouterConnectCancel()}>
+              Cancelar
+            </button>
+          </div>
+        )}
+        {oauth && !p.hasKey && !connect.isPending && (
+          <button type="button" className="primary-btn small" onClick={() => connect.mutate()}>
+            Conectar com OpenRouter
+          </button>
+        )}
         {p.hasKey ? (
           <button
             type="button"
@@ -287,7 +320,7 @@ function ProviderRow({
             disabled={saveKey.isPending}
             onClick={() => saveKey.mutate(null)}
           >
-            Remover a chave
+            {oauth ? 'Desconectar' : 'Remover a chave'}
           </button>
         ) : (
           <form
@@ -300,7 +333,7 @@ function ProviderRow({
             <input
               type="password"
               className="text-input"
-              placeholder="Chave da API"
+              placeholder={oauth ? 'Ou cole uma chave da API' : 'Chave da API'}
               value={key}
               autoComplete="off"
               onChange={(e) => setKey(e.target.value)}
@@ -321,8 +354,8 @@ function ProviderRow({
           {refresh.isPending ? 'Buscando…' : 'Atualizar lista de modelos'}
         </button>
       </div>
-      {(saveKey.error || refresh.error) && (
-        <div className="error-text">{errorMessage(saveKey.error ?? refresh.error)}</div>
+      {(saveKey.error ?? refresh.error ?? connectError) && (
+        <div className="error-text">{errorMessage(saveKey.error ?? refresh.error ?? connectError)}</div>
       )}
     </div>
   );

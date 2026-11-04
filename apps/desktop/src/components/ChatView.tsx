@@ -6,6 +6,7 @@ import { api, errorMessage } from '../lib/ipc';
 import { qk, sendChat } from '../lib/chat';
 import { useChat, useComposerFiles, useUi } from '../store/ui';
 import { Composer } from './Composer';
+import { DocumentsBar } from './DocumentsBar';
 import { Activity } from './Activity';
 import { MessageItem } from './MessageItem';
 import { Icon, Logo } from './Icon';
@@ -264,6 +265,16 @@ export function ChatView() {
 
       {dragging && <div className="drop-hint">Solte para anexar</div>}
       <div className="composer-wrap">
+        <DocumentsBar
+          conversationId={activeId}
+          disabled={busy}
+          onNeedConversation={async () => {
+            const c = await create.mutateAsync();
+            setActive(c.id);
+            qc.setQueryData<Message[]>(qk.messages(c.id), []);
+            return c.id;
+          }}
+        />
         <Composer
           busy={busy}
           onSend={(t, files) => void send(t, files)}

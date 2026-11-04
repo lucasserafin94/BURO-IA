@@ -18,7 +18,7 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'advanced', label: 'Avançado' },
 ];
 
-/** Discover categories. Only text categories run in this build. */
+/** Discover categories. Embeddings index conversation documents locally. */
 const CATEGORIES: { cap: Capability; label: string; runnable: boolean }[] = [
   { cap: 'CHAT', label: 'Conversa', runnable: true },
   { cap: 'REASONING', label: 'Raciocínio', runnable: true },
@@ -27,7 +27,7 @@ const CATEGORIES: { cap: Capability; label: string; runnable: boolean }[] = [
   { cap: 'IMAGE_GENERATION', label: 'Imagem', runnable: true },
   { cap: 'SPEECH_TO_TEXT', label: 'Áudio', runnable: false },
   { cap: 'VIDEO_GENERATION', label: 'Vídeo', runnable: false },
-  { cap: 'EMBEDDINGS', label: 'Embeddings', runnable: false },
+  { cap: 'EMBEDDINGS', label: 'Embeddings', runnable: true },
 ];
 
 function useSettingsMutation() {

@@ -4,6 +4,7 @@
 mod attachments;
 mod commands;
 mod dialogs;
+mod documents;
 mod error;
 mod image;
 mod memory;
@@ -65,6 +66,10 @@ pub fn run() {
             if recovered > 0 {
                 tracing::warn!(recovered, "marked interrupted generations as cancelled");
             }
+            let stalled_documents = store.fail_interrupted_documents()?;
+            if stalled_documents > 0 {
+                tracing::warn!(stalled_documents, "marked interrupted document indexing as failed");
+            }
             let registry = ModelRegistry::load(Some(paths.registry_cache.clone()))?;
             let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
             app.manage(AppState::new(paths, store, registry, installed_tx));
@@ -113,6 +118,10 @@ pub fn run() {
             speech::get_speech_status,
             speech::prepare_speech,
             speech::transcribe_audio,
+            documents::pick_documents,
+            documents::list_documents,
+            documents::remove_document,
+            documents::cancel_document,
         ])
         .build(tauri::generate_context!());
 

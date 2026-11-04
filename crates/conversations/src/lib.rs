@@ -823,6 +823,289 @@ impl Store {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+
+    // ------------------------------------------------------- document index
+
+    pub fn insert_document(&self, doc: NewDocument) -> StoreResult<DocumentRecord> {
+        let created = now();
+        self.conn.execute(
+            "INSERT INTO conversation_documents
+                (id, conversation_id, name, kind, path, size, status, chunk_count, truncated, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0, ?8)",
+            params![
+                doc.id,
+                doc.conversation_id,
+                doc.name,
+                doc.kind,
+                doc.path,
+                doc.size as i64,
+                doc.status,
+                created,
+            ],
+        )?;
+        self.get_document(&doc.id)
+    }
+
+    pub fn get_document(&self, id: &str) -> StoreResult<DocumentRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, conversation_id, name, kind, path, size, status, error, chunk_count,
+                        embed_model, embed_runtime, embed_dim, truncated, created_at
+                 FROM conversation_documents WHERE id = ?1",
+                params![id],
+                map_document,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("document {id}")))
+    }
+
+    pub fn list_documents(&self, conversation_id: &str) -> StoreResult<Vec<DocumentRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, conversation_id, name, kind, path, size, status, error, chunk_count,
+                    embed_model, embed_runtime, embed_dim, truncated, created_at
+             FROM conversation_documents WHERE conversation_id = ?1 ORDER BY created_at",
+        )?;
+        let rows = st.query_map(params![conversation_id], map_document)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn list_documents_with_status(&self, status: &str) -> StoreResult<Vec<DocumentRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, conversation_id, name, kind, path, size, status, error, chunk_count,
+                    embed_model, embed_runtime, embed_dim, truncated, created_at
+             FROM conversation_documents WHERE status = ?1 ORDER BY created_at",
+        )?;
+        let rows = st.query_map(params![status], map_document)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn count_documents(&self, conversation_id: &str) -> StoreResult<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM conversation_documents WHERE conversation_id = ?1",
+            params![conversation_id],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    pub fn update_document(&self, id: &str, update: &DocumentUpdate) -> StoreResult<()> {
+        let n = self.conn.execute(
+            "UPDATE conversation_documents
+             SET status = ?2, error = ?3, chunk_count = ?4, embed_model = ?5, embed_runtime = ?6,
+                 embed_dim = ?7, truncated = ?8
+             WHERE id = ?1",
+            params![
+                id,
+                update.status,
+                update.error,
+                update.chunk_count,
+                update.embed_model,
+                update.embed_runtime,
+                update.embed_dim,
+                i64::from(update.truncated),
+            ],
+        )?;
+        if n == 0 {
+            return Err(StoreError::NotFound(format!("document {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn delete_document(&self, id: &str) -> StoreResult<Option<String>> {
+        let path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT path FROM conversation_documents WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if path.is_some() {
+            self.conn.execute(
+                "DELETE FROM conversation_documents WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        Ok(path)
+    }
+
+    /// Replaces every chunk of a document. Embeddings are stored as
+    /// little-endian `f32` bytes.
+    pub fn replace_chunks(
+        &self,
+        document_id: &str,
+        conversation_id: &str,
+        chunks: &[(i64, String, Vec<f32>)],
+    ) -> StoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM document_chunks WHERE document_id = ?1",
+            params![document_id],
+        )?;
+        for (ordinal, text, embedding) in chunks {
+            tx.execute(
+                "INSERT INTO document_chunks
+                    (id, document_id, conversation_id, ordinal, text, embedding, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    new_id(),
+                    document_id,
+                    conversation_id,
+                    ordinal,
+                    text,
+                    encode_f32(embedding),
+                    now(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_ready_chunks(&self, conversation_id: &str) -> StoreResult<Vec<ChunkRecord>> {
+        let mut st = self.conn.prepare(
+            "SELECT c.document_id, d.name, c.ordinal, c.text, c.embedding, d.embed_model, d.embed_runtime
+             FROM document_chunks c
+             JOIN conversation_documents d ON d.id = c.document_id
+             WHERE c.conversation_id = ?1 AND d.status = 'ready'
+             ORDER BY d.created_at, c.ordinal",
+        )?;
+        let rows = st.query_map(params![conversation_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (document_id, document_name, ordinal, text, blob, model, runtime) = row?;
+            let (Some(embed_model), Some(embed_runtime)) = (model, runtime) else {
+                continue;
+            };
+            let Some(embedding) = decode_f32(&blob) else {
+                continue;
+            };
+            out.push(ChunkRecord {
+                document_id,
+                document_name,
+                ordinal,
+                text,
+                embedding,
+                embed_model,
+                embed_runtime,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Indexing that was in progress when the process died cannot be resumed
+    /// safely (the embedding call was not finished). Mark it so the UI can
+    /// say what happened.
+    pub fn fail_interrupted_documents(&self) -> StoreResult<usize> {
+        let n = self.conn.execute(
+            "UPDATE conversation_documents
+             SET status = 'error',
+                 error = 'A indexação parou porque o aplicativo foi fechado. Remova o documento e anexe de novo.'
+             WHERE status = 'indexing'",
+            [],
+        )?;
+        Ok(n)
+    }
+}
+
+fn map_document(r: &Row<'_>) -> rusqlite::Result<DocumentRecord> {
+    Ok(DocumentRecord {
+        id: r.get(0)?,
+        conversation_id: r.get(1)?,
+        name: r.get(2)?,
+        kind: r.get(3)?,
+        path: r.get(4)?,
+        size: r.get::<_, i64>(5)?.max(0) as u64,
+        status: r.get(6)?,
+        error: r.get(7)?,
+        chunk_count: r.get(8)?,
+        embed_model: r.get(9)?,
+        embed_runtime: r.get(10)?,
+        embed_dim: r.get(11)?,
+        truncated: r.get::<_, i64>(12)? != 0,
+        created_at: ts(r.get(13)?),
+    })
+}
+
+fn encode_f32(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn decode_f32(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub size: u64,
+    pub status: String,
+    pub error: Option<String>,
+    pub chunk_count: i64,
+    pub embed_model: Option<String>,
+    pub embed_runtime: Option<String>,
+    pub embed_dim: Option<i64>,
+    pub truncated: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewDocument {
+    pub id: String,
+    pub conversation_id: String,
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub size: u64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentUpdate {
+    pub status: String,
+    pub error: Option<String>,
+    pub chunk_count: i64,
+    pub embed_model: Option<String>,
+    pub embed_runtime: Option<String>,
+    pub embed_dim: Option<i64>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkRecord {
+    pub document_id: String,
+    pub document_name: String,
+    pub ordinal: i64,
+    pub text: String,
+    pub embedding: Vec<f32>,
+    pub embed_model: String,
+    pub embed_runtime: String,
 }
 
 #[cfg(test)]
@@ -1040,5 +1323,51 @@ mod tests {
         let log = s.list_audit(10).unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].decision, "denied");
+    }
+
+    #[test]
+    fn document_chunks_roundtrip_and_follow_the_conversation() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("Docs").unwrap();
+        let doc = s
+            .insert_document(NewDocument {
+                id: "doc-1".into(),
+                conversation_id: c.id.clone(),
+                name: "nota.txt".into(),
+                kind: "txt".into(),
+                path: "/tmp/buro/nota.txt".into(),
+                size: 12,
+                status: "indexing".into(),
+            })
+            .unwrap();
+        s.fail_interrupted_documents().unwrap();
+        let stalled = s.get_document(&doc.id).unwrap();
+        assert_eq!(stalled.status, "error");
+        assert!(stalled.error.unwrap().contains("fechado"));
+
+        s.update_document(
+            &doc.id,
+            &DocumentUpdate {
+                status: "ready".into(),
+                error: None,
+                chunk_count: 1,
+                embed_model: Some("nomic-embed-text:latest".into()),
+                embed_runtime: Some("ollama".into()),
+                embed_dim: Some(2),
+                truncated: false,
+            },
+        )
+        .unwrap();
+        s.replace_chunks(&doc.id, &c.id, &[(0, "olá".into(), vec![1.0, 0.0])])
+            .unwrap();
+        let chunks = s.list_ready_chunks(&c.id).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].embedding, vec![1.0, 0.0]);
+        assert_eq!(chunks[0].text, "olá");
+
+        let path = s.delete_document(&doc.id).unwrap();
+        assert_eq!(path.as_deref(), Some("/tmp/buro/nota.txt"));
+        assert!(s.list_ready_chunks(&c.id).unwrap().is_empty());
+        assert!(s.list_documents(&c.id).unwrap().is_empty());
     }
 }

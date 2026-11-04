@@ -255,6 +255,31 @@ export interface WebSource {
   provider: string;
 }
 
+/** A passage quoted from a document indexed in the conversation. */
+export interface DocumentCitation {
+  index: number;
+  name: string;
+  chunk: number;
+  excerpt: string;
+}
+
+export type DocumentStatus = 'indexing' | 'ready' | 'error' | 'cancelled' | 'waiting_model';
+
+export interface ConversationDocument {
+  id: string;
+  conversationId: string;
+  name: string;
+  kind: string;
+  size: number;
+  status: DocumentStatus | string;
+  error: string | null;
+  chunkCount: number;
+  truncated: boolean;
+  embedModel: string | null;
+  progressCurrent?: number;
+  progressTotal?: number;
+}
+
 export interface AppInfo {
   version: string;
   dataDir: string;
@@ -324,7 +349,14 @@ export type MessageMeta =
       freedModels?: string[];
       error?: string;
     }
-  | { type: 'answer'; web: boolean; query: string; sources: WebSource[]; searchErrors: string[] }
+  | {
+      type: 'answer';
+      web: boolean;
+      query: string;
+      sources: WebSource[];
+      searchErrors: string[];
+      documents?: DocumentCitation[];
+    }
   | { type: 'attachments'; items: StagedAttachment[] }
   | {
       type: 'memorySplit';

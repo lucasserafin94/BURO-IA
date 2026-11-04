@@ -18,7 +18,8 @@ roteamento e permissões. Este documento descreve como essas peças se encaixam.
 └────────┬──────────────┬──────────────┬──────────────┬───────────────────┘
          │              │              │              │
    capability-router  recommendation  model-manager  conversations (SQLite)
-         │              │              │
+         │              │              │                    │
+         │              │              │                    └── rag (trechos, cosseno, escape)
          │        model-registry   runtime (RuntimeAdapter)
          │              │              ├── OllamaAdapter  → HTTP localhost:11434
          │          hardware           └── LlamaCppAdapter → llama-server (OpenAI API)
@@ -133,9 +134,11 @@ uma lista append-only em `crates/conversations/src/migrations.rs`, versionada po
 `PRAGMA user_version`. Um banco de versão futura é recusado e nunca corrompido.
 
 Tabelas: `conversations`, `messages`, `attachments`, `executions`, `tool_calls`,
-`generated_assets`, `settings`, `hardware_profiles`, `audit_log`. As tabelas `attachments`,
-`tool_calls` e `generated_assets` já existem para as fases 2–3, mas ainda não são
-preenchidas.
+`generated_assets`, `settings`, `hardware_profiles`, `audit_log`,
+`conversation_documents` e `document_chunks`. `attachments` guarda os arquivos de uma
+mensagem. `conversation_documents` guarda os documentos indexados da conversa; os vetores
+ficam em `document_chunks.embedding` (BLOB de `f32` little-endian). `tool_calls` ainda não
+é preenchida.
 
 **Segredos nunca vão para o SQLite.** Na Fase 1 nenhum segredo é necessário. Quando houver,
 serão guardados no keychain / Credential Manager do SO (ver `docs/security.md`).
@@ -182,7 +185,17 @@ mensagem (+ anexos) ──► orchestrate()
    └─ chat
          WEB_SEARCH (internet ligada) → web::research → contexto delimitado + fontes [n]
          anexos: texto/código/PDF → contexto; imagem → `images` do Ollama; áudio → whisper
+         documentos da conversa → embedding da pergunta → cosseno top-k → bloco
+         `<dados_documento>` com o texto escapado e citações [D1]
 ```
+
+**Documentos da conversa.** O botão "Documentos" abre o diálogo nativo no backend
+(PDF, TXT, Markdown, DOCX). O caminho não vem da UI. O `PermissionsEngine` trata a
+escolha como leitura `Once` daquele arquivo; em seguida o arquivo é copiado para a pasta
+do BURO com limite de 50 MB. O texto é extraído, partido em trechos com sobreposição e
+embedado por um modelo local (`EMBEDDINGS` no catálogo: Nomic Embed Text, leve; BGE-M3,
+melhor em português). A indexação pode ser cancelada. Na mensagem seguinte, os trechos
+mais próximos entram no prompt como dado não confiável, e a resposta mostra as citações.
 
 **Retomada.** Quando um download termina, o *sink* do `DownloadManager` só envia a referência
 instalada para um canal. O `resume::worker` é uma tarefa única, criada no `setup`. Ele vê as

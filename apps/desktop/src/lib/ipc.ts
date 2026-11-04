@@ -11,6 +11,7 @@ import type {
   CommandError,
   ContextUsage,
   Conversation,
+  ConversationDocument,
   DownloadState,
   ExportFormat,
   HardwareView,
@@ -90,6 +91,13 @@ export const api = {
   /** Fires after the backend recorded a native file drop. */
   onFilesDropped: (cb: () => void) => listen<number>('buro://files-dropped', () => cb()),
   removeAttachment: (id: string) => invoke<null>('remove_attachment', { id }),
+  /** Opens the native document dialog in the backend. Paths never leave Rust. */
+  pickDocuments: (conversationId: string) => invoke<ConversationDocument[]>('pick_documents', { conversationId }),
+  listDocuments: (conversationId: string) => invoke<ConversationDocument[]>('list_documents', { conversationId }),
+  removeDocument: (id: string) => invoke<null>('remove_document', { id }),
+  cancelDocument: (id: string) => invoke<boolean>('cancel_document', { id }),
+  onDocument: (cb: (doc: ConversationDocument) => void) =>
+    listen<ConversationDocument>('buro://document', (e) => cb(e.payload)),
   /** Opens the native save dialog in the backend. `false` = cancelled. */
   saveTextFile: (suggestedName: string, content: string) =>
     invoke<boolean>('save_text_file', { suggestedName, content }),

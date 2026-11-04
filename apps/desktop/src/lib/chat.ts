@@ -16,6 +16,7 @@ export const qk = {
   memory: ['memory'] as const,
   context: (id: string, model: string | null) => ['context', id, model] as const,
   outputs: (id: string) => ['outputs', id] as const,
+  documents: (id: string) => ['documents', id] as const,
 };
 
 function upsertMessage(list: Message[] | undefined, m: Message): Message[] {

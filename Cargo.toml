@@ -19,6 +19,7 @@ buro-model-manager = { path = "crates/model-manager" }
 buro-capability-router = { path = "crates/capability-router" }
 buro-conversations = { path = "crates/conversations" }
 buro-permissions = { path = "crates/permissions" }
+buro-rag = { path = "crates/rag" }
 buro-image = { path = "crates/image" }
 buro-web = { path = "crates/web" }
 buro-speech = { path = "crates/speech" }

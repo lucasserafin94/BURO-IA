@@ -43,6 +43,22 @@ pub async fn save_path(
     picked.map(to_path).transpose()
 }
 
+/// Asks the user to pick PDF, text, Markdown or Word files. `None` when cancelled.
+pub async fn open_document_paths(app: &AppHandle) -> CmdResult<Option<Vec<PathBuf>>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    builder(app)
+        .add_filter("Documentos", &["pdf", "txt", "md", "markdown", "docx"])
+        .pick_files(move |p| {
+            let _ = tx.send(p);
+        });
+    let picked = rx
+        .await
+        .map_err(|_| CommandError::internal("open dialog closed"))?;
+    picked
+        .map(|v| v.into_iter().map(to_path).collect::<CmdResult<Vec<_>>>())
+        .transpose()
+}
+
 /// Asks the user to pick one or more files. `None` when cancelled.
 pub async fn open_paths(app: &AppHandle) -> CmdResult<Option<Vec<PathBuf>>> {
     let (tx, rx) = tokio::sync::oneshot::channel();

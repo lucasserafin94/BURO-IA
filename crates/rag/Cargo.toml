@@ -1,0 +1,19 @@
+[package]
+name = "buro-rag"
+description = "Local document retrieval: extraction, chunking, cosine search and prompt escaping"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+pdf-extract = "0.12"
+serde.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

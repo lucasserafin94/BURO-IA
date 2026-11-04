@@ -6,10 +6,12 @@ use buro_hardware::{HardwareProfile, HardwareProfiler};
 use buro_image::SdCppEngine;
 use buro_model_manager::DownloadManager;
 use buro_model_registry::ModelRegistry;
+use buro_permissions::PermissionsEngine;
 use buro_runtime::{InstalledModel, LlamaCppAdapter, OllamaAdapter, RuntimeAdapter};
 use buro_speech::WhisperEngine;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +44,13 @@ pub struct AppState {
     pub staged: Mutex<HashMap<String, crate::attachments::StagedAttachment>>,
     /// Last native file drop, claimable once by the UI.
     pub dropped: crate::attachments::PendingDrop,
+    /// User grants for actions this process performs. File reads for
+    /// documents are granted once, for the path the dialog returned.
+    pub permissions: Mutex<PermissionsEngine>,
+    /// In-flight document indexing jobs, keyed by document id.
+    /// The generation distinguishes a replacement job from the one that just finished.
+    pub index_jobs: Mutex<HashMap<String, (u64, CancellationToken)>>,
+    pub index_seq: AtomicU64,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -89,6 +98,9 @@ impl AppState {
             generations: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
             dropped: crate::attachments::PendingDrop::default(),
+            permissions: Mutex::new(PermissionsEngine::new()),
+            index_jobs: Mutex::new(HashMap::new()),
+            index_seq: AtomicU64::new(1),
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))

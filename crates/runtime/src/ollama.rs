@@ -317,6 +317,7 @@ impl RuntimeAdapter for OllamaAdapter {
             can_stream_chat: true,
             can_report_memory: true,
             can_unload: true,
+            can_embed: true,
         }
     }
 
@@ -545,6 +546,51 @@ impl RuntimeAdapter for OllamaAdapter {
             .await?;
         let _ = resp.bytes().await?;
         Ok(())
+    }
+
+    async fn embed(
+        &self,
+        model: &str,
+        input: &[String],
+        cancel: CancellationToken,
+    ) -> RuntimeResult<Vec<Vec<f32>>> {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        #[derive(Deserialize)]
+        struct EmbedResponse {
+            embeddings: Vec<Vec<f32>>,
+        }
+        let pending = self
+            .client
+            .post(self.url("/api/embed"))
+            .json(&json!({ "model": model, "input": input }))
+            .send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+            r = pending => r,
+        };
+        let resp = resp.map_err(|e| {
+            if e.is_connect() {
+                RuntimeError::NotRunning
+            } else {
+                RuntimeError::Network(e)
+            }
+        })?;
+        if !resp.status().is_success() {
+            return Err(RuntimeError::Remote(format!(
+                "embeddings HTTP {}",
+                resp.status()
+            )));
+        }
+        let parsed: EmbedResponse = resp
+            .json()
+            .await
+            .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+        validate_embeddings(&parsed.embeddings, input.len())
     }
 
     async fn chat_stream(

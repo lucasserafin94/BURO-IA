@@ -156,6 +156,23 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream 
           </ol>
         </div>
       )}
+      {meta?.type === 'answer' && (meta.documents?.length ?? 0) > 0 && !streaming && (
+        <div className="sources doc-sources">
+          <div className="sources-title">
+            <Icon name="file" size={13} /> Documentos
+          </div>
+          <ol>
+            {(meta.documents ?? []).map((d) => (
+              <li key={d.index} title={d.excerpt}>
+                <span className="source-idx">D{d.index}</span>
+                <span className="source-title">{d.name}</span>
+                <span className="source-host">trecho {d.chunk}</span>
+                {d.excerpt && <span className="source-excerpt">{d.excerpt}</span>}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
       {showDetails && !streaming && <Details message={message} />}
     </div>
   );

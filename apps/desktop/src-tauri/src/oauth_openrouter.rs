@@ -24,6 +24,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use buro_runtime::CloudProvider;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -47,6 +48,9 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 16;
 /// Longest code accepted from the callback.
 const MAX_CODE_LEN: usize = 2048;
+/// Ports tried when another program already holds `[::1]` on the port the
+/// OS gave for `127.0.0.1`.
+const BIND_ATTEMPTS: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
@@ -313,7 +317,11 @@ async fn serve(mut stream: TcpStream, path: Arc<str>) -> Option<Outcome> {
     let (status, body, outcome) = match parse_request(&head, &path) {
         Callback::Code(code) => (
             "200 OK",
-            page("Conectado!", "Pode voltar ao BURO."),
+            // Neutral: the exchange has not run yet and may still fail.
+            page(
+                "Autorização recebida",
+                "Volte ao BURO para concluir a conexão.",
+            ),
             Some(Ok(code)),
         ),
         Callback::Denied(reason) => (
@@ -343,21 +351,74 @@ async fn serve(mut stream: TcpStream, path: Arc<str>) -> Option<Outcome> {
 /// The loopback listener of one flow.
 pub struct Listener {
     v4: TcpListener,
-    /// The same port on `::1`, when available: some browsers resolve
-    /// `localhost` to IPv6 first.
+    /// The same port on `::1`: some browsers resolve `localhost` to IPv6
+    /// first. `None` only when this computer has no IPv6 loopback.
     v6: Option<TcpListener>,
     port: u16,
     path: Arc<str>,
 }
 
+/// What a failed `[::1]` bind on the IPv4 port means.
+#[derive(Debug, PartialEq, Eq)]
+enum V6Bind {
+    /// Someone else holds `[::1]:<port>`: a browser that tries IPv6 first
+    /// would send the callback there. Try another port.
+    Taken,
+    /// No IPv6 loopback here (address family missing): IPv4 alone is safe,
+    /// since nothing else can listen on `[::1]` either.
+    Unavailable,
+}
+
+fn classify_v6_error(e: &std::io::Error) -> V6Bind {
+    use std::io::ErrorKind;
+    match e.kind() {
+        // Windows reports a port held exclusively by another socket as
+        // WSAEACCES (PermissionDenied).
+        ErrorKind::AddrInUse | ErrorKind::PermissionDenied => V6Bind::Taken,
+        _ => V6Bind::Unavailable,
+    }
+}
+
+/// Why `Listener::pair` failed.
+enum PairError {
+    Taken(std::io::Error),
+    Fatal(OAuthError),
+}
+
 impl Listener {
+    /// Binds `127.0.0.1` and `[::1]` on the same OS-picked port. If another
+    /// program holds `[::1]` on that port, picks another port (up to
+    /// `BIND_ATTEMPTS` times) instead of leaving `localhost` half-owned.
     pub async fn bind() -> Result<Self, OAuthError> {
-        let v4 = TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .map_err(OAuthError::Listen)?;
-        let port = v4.local_addr().map_err(OAuthError::Listen)?.port();
-        let v6 = TcpListener::bind(("::1", port)).await.ok();
-        let nonce = random_bytes::<16>()?
+        let mut last = None;
+        for _ in 0..BIND_ATTEMPTS {
+            let v4 = TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(OAuthError::Listen)?;
+            match Self::pair(v4).await {
+                Ok(l) => return Ok(l),
+                Err(PairError::Taken(e)) => last = Some(e),
+                Err(PairError::Fatal(e)) => return Err(e),
+            }
+        }
+        Err(OAuthError::Listen(last.unwrap_or_else(|| {
+            std::io::Error::from(std::io::ErrorKind::AddrInUse)
+        })))
+    }
+
+    /// Adds the `[::1]` listener on `v4`'s port.
+    async fn pair(v4: TcpListener) -> Result<Self, PairError> {
+        let port = v4
+            .local_addr()
+            .map_err(|e| PairError::Fatal(OAuthError::Listen(e)))?
+            .port();
+        let v6 = match TcpListener::bind(("::1", port)).await {
+            Ok(v6) => Some(v6),
+            Err(e) if classify_v6_error(&e) == V6Bind::Taken => return Err(PairError::Taken(e)),
+            Err(_) => None,
+        };
+        let nonce = random_bytes::<16>()
+            .map_err(PairError::Fatal)?
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
@@ -470,36 +531,102 @@ pub async fn exchange(
 
 // ---------------------------------------------------------------- commands
 
-/// The cancel token of the flow in progress (one at a time).
-static FLOW: Mutex<Option<CancellationToken>> = Mutex::new(None);
+/// The flow in progress (one at a time).
+struct Flow {
+    id: u64,
+    token: CancellationToken,
+    /// Past the point of no return: the key is being saved, so "Cancelar"
+    /// no longer applies.
+    committed: bool,
+}
 
-/// Frees the flow slot when the flow ends, however it ends.
-struct FlowGuard;
+static FLOW: Mutex<Option<Flow>> = Mutex::new(None);
+static NEXT_FLOW: AtomicU64 = AtomicU64::new(1);
+
+/// Owns the flow slot; frees it when the flow ends, however it ends.
+struct FlowGuard {
+    id: u64,
+    token: CancellationToken,
+}
 
 impl FlowGuard {
-    fn acquire() -> Result<(Self, CancellationToken), OAuthError> {
+    /// Takes the slot. A previous flow (for example one left running when
+    /// Configurações was closed) is cancelled and replaced, so the person is
+    /// never stuck behind a flow they cannot see.
+    fn acquire() -> Result<Self, OAuthError> {
         let mut slot = FLOW.lock().map_err(|_| OAuthError::Busy)?;
-        if slot.is_some() {
-            return Err(OAuthError::Busy);
+        if let Some(old) = slot.take() {
+            old.token.cancel();
         }
+        let id = NEXT_FLOW.fetch_add(1, Ordering::Relaxed);
         let token = CancellationToken::new();
-        *slot = Some(token.clone());
-        Ok((Self, token))
+        *slot = Some(Flow {
+            id,
+            token: token.clone(),
+            committed: false,
+        });
+        Ok(Self { id, token })
+    }
+
+    /// The point of no return, right before the key is saved: fails with
+    /// `Cancelled` if this flow was cancelled or replaced. Atomic with
+    /// `cancel_flow`, so a cancel either stops the save or reports that it
+    /// came too late.
+    fn commit(&self) -> Result<(), OAuthError> {
+        let mut slot = FLOW.lock().map_err(|_| OAuthError::Cancelled)?;
+        match slot.as_mut() {
+            Some(f) if f.id == self.id && !f.token.is_cancelled() => {
+                f.committed = true;
+                Ok(())
+            }
+            _ => Err(OAuthError::Cancelled),
+        }
     }
 }
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
         if let Ok(mut slot) = FLOW.lock() {
-            *slot = None;
+            // A newer flow may have replaced this one: leave it alone.
+            if slot.as_ref().is_some_and(|f| f.id == self.id) {
+                *slot = None;
+            }
         }
     }
 }
 
+/// Cancels the flow in progress. `false`: there was none, or it is already
+/// saving the key.
+fn cancel_flow() -> bool {
+    match FLOW.lock() {
+        Ok(slot) => match slot.as_ref() {
+            Some(f) if !f.committed => {
+                f.token.cancel();
+                true
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Checked again after the (up to 5 minutes) wait, right before the code
+/// leaves for openrouter.ai: the internet switch or "Cancelar" may have
+/// changed meanwhile.
+fn may_exchange(internet: InternetAccess, cancel: &CancellationToken) -> Result<(), OAuthError> {
+    if cancel.is_cancelled() {
+        return Err(OAuthError::Cancelled);
+    }
+    if internet == InternetAccess::Off {
+        return Err(OAuthError::InternetOff);
+    }
+    Ok(())
+}
+
 /// Connects OpenRouter with one click: opens the browser, waits for the
 /// authorization, stores the key and refreshes the model list. With
-/// `enable_cloud` (the flow was started from Configurações → Nuvem), it
-/// also turns cloud models on.
+/// `enable_cloud` (the person accepted the cloud notice in Configurações →
+/// Nuvem), it also turns cloud models on.
 #[tauri::command]
 pub async fn openrouter_connect(
     app: tauri::AppHandle,
@@ -511,7 +638,8 @@ pub async fn openrouter_connect(
     if state.settings()?.internet == InternetAccess::Off {
         return Err(OAuthError::InternetOff.into());
     }
-    let (_guard, cancel) = FlowGuard::acquire()?;
+    let guard = FlowGuard::acquire()?;
+    let cancel = guard.token.clone();
     let pkce = Pkce::new()?;
     let listener = Listener::bind().await?;
     let url = auth_url(&listener.callback_url(), &pkce.challenge);
@@ -520,10 +648,12 @@ pub async fn openrouter_connect(
         .map_err(|e| OAuthError::Browser(e.to_string()))?;
     tracing::info!("openrouter connect: waiting for the browser");
     let code = listener.wait(cancel.clone(), FLOW_TIMEOUT).await?;
+    may_exchange(state.settings()?.internet, &cancel)?;
     let key = tokio::select! {
         _ = cancel.cancelled() => return Err(OAuthError::Cancelled.into()),
         k = exchange(EXCHANGE_BASE, true, &code, &pkce.verifier) => k?,
     };
+    guard.commit()?;
     crate::cloud::store_key(&state, CloudProvider::OpenRouter, Some(&key), "user")?;
     if enable_cloud.unwrap_or(false) {
         let mut settings = state.settings()?;
@@ -543,15 +673,11 @@ pub async fn openrouter_connect(
     crate::cloud::status(&state, &state.settings()?, None)
 }
 
-/// Cancels the flow in progress, if any.
+/// Cancels the flow in progress. Returns `false` when there was none or
+/// when it was already saving the key (too late to cancel).
 #[tauri::command]
-pub fn openrouter_connect_cancel() -> CmdResult<()> {
-    if let Ok(slot) = FLOW.lock() {
-        if let Some(token) = slot.as_ref() {
-            token.cancel();
-        }
-    }
-    Ok(())
+pub fn openrouter_connect_cancel() -> CmdResult<bool> {
+    Ok(cancel_flow())
 }
 
 #[cfg(test)]
@@ -700,8 +826,10 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 404"), "{r}");
         let r = get(port, &format!("{path}?code=the-code")).await;
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(r.contains("Conectado!"));
-        assert!(r.contains("Pode voltar ao BURO."));
+        // Neutral wording: the exchange has not happened yet.
+        assert!(r.contains("Autorização recebida"), "{r}");
+        assert!(r.contains("Volte ao BURO para concluir"), "{r}");
+        assert!(!r.contains("Conectado"), "{r}");
         assert_eq!(task.await.unwrap().unwrap(), "the-code");
     }
 
@@ -730,14 +858,88 @@ mod tests {
         assert!(matches!(r, Err(OAuthError::TimedOut)));
     }
 
+    // One test for the whole slot: it is a process-wide static.
     #[test]
-    fn only_one_flow_at_a_time() {
-        let (guard, token) = FlowGuard::acquire().unwrap();
-        assert!(matches!(FlowGuard::acquire(), Err(OAuthError::Busy)));
-        openrouter_connect_cancel().unwrap();
-        assert!(token.is_cancelled());
-        drop(guard);
-        let (_again, _) = FlowGuard::acquire().unwrap();
+    fn flow_slot_replace_cancel_and_commit() {
+        // A new flow cancels and replaces the previous one (no Busy).
+        let first = FlowGuard::acquire().unwrap();
+        let second = FlowGuard::acquire().unwrap();
+        assert!(first.token.is_cancelled());
+        assert!(!second.token.is_cancelled());
+        assert!(matches!(first.commit(), Err(OAuthError::Cancelled)));
+        // The old flow ending does not free the new one's slot.
+        drop(first);
+        assert!(cancel_flow());
+        assert!(second.token.is_cancelled());
+        // Cancelled before the save: commit refuses.
+        assert!(matches!(second.commit(), Err(OAuthError::Cancelled)));
+        drop(second);
+        assert!(!cancel_flow(), "no flow left");
+
+        // Once committed, "Cancelar" reports that it is too late.
+        let third = FlowGuard::acquire().unwrap();
+        third.commit().unwrap();
+        assert!(!cancel_flow());
+        assert!(!third.token.is_cancelled());
+        assert!(!openrouter_connect_cancel().unwrap());
+        drop(third);
+        assert!(FLOW.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn internet_and_cancel_are_checked_before_the_exchange() {
+        let live = CancellationToken::new();
+        assert!(may_exchange(InternetAccess::Full, &live).is_ok());
+        assert!(may_exchange(InternetAccess::Limited, &live).is_ok());
+        // Switched off while the browser tab was open.
+        assert!(matches!(
+            may_exchange(InternetAccess::Off, &live),
+            Err(OAuthError::InternetOff)
+        ));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(matches!(
+            may_exchange(InternetAccess::Full, &cancelled),
+            Err(OAuthError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn a_taken_v6_port_is_retried_not_ignored() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            classify_v6_error(&Error::from(ErrorKind::AddrInUse)),
+            V6Bind::Taken
+        );
+        assert_eq!(
+            classify_v6_error(&Error::from(ErrorKind::PermissionDenied)),
+            V6Bind::Taken
+        );
+        assert_eq!(
+            classify_v6_error(&Error::from(ErrorKind::AddrNotAvailable)),
+            V6Bind::Unavailable
+        );
+        assert_eq!(
+            classify_v6_error(&Error::from(ErrorKind::Unsupported)),
+            V6Bind::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_refuses_a_port_held_on_v6_by_someone_else() {
+        // Needs an IPv6 loopback; without one there is nothing to hijack.
+        let Ok(squatter) = TcpListener::bind(("::1", 0)).await else {
+            return;
+        };
+        let port = squatter.local_addr().unwrap().port();
+        let Ok(v4) = TcpListener::bind(("127.0.0.1", port)).await else {
+            return;
+        };
+        assert!(matches!(Listener::pair(v4).await, Err(PairError::Taken(_))));
+        // A normal bind owns both sides of `localhost`.
+        let l = Listener::bind().await.unwrap();
+        assert!(l.v6.is_some());
+        assert_ne!(l.port, port);
     }
 
     #[tokio::test]

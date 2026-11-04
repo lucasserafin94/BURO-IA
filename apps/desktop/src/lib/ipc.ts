@@ -327,8 +327,8 @@ export const api = {
   // Group O: "Conectar com OpenRouter" (OAuth PKCE in the system browser)
   /** Opens the browser, waits (up to 5 min) for the authorization and saves the key. */
   openrouterConnect: (enableCloud: boolean) => invoke<CloudStatus>('openrouter_connect', { enableCloud }),
-  /** Cancels the connection in progress, if any. */
-  openrouterConnectCancel: () => invoke<null>('openrouter_connect_cancel'),
+  /** Cancels the connection in progress. `false`: none, or the key is already being saved. */
+  openrouterConnectCancel: () => invoke<boolean>('openrouter_connect_cancel'),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

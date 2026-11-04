@@ -3687,3 +3687,16 @@ svg.flip {
   border-radius: 50%;
   animation: activity-spin 0.8s linear infinite;
 }
+
+/* Small time under each message ("14:32", "14:32 · 12 s" on answers). */
+.msg-time {
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.msg.user .msg-time {
+  text-align: right;
+}

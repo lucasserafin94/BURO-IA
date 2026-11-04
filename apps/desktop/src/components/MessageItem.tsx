@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
 import { formatUsd } from '../lib/cloud';
 import { Markdown } from './Markdown';
-import { Activity, formatElapsed } from './Activity';
+import { Activity, formatElapsed, messageTime } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
 import { DelegateLocalCard, DelegationBadge } from './Delegation';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
@@ -363,6 +363,7 @@ function UserMessage({
           <HistoryActions busy={busy} onFork={onFork} />
         </div>
       )}
+      {!editing && <MessageTime message={message} />}
     </div>
   );
 }
@@ -838,7 +839,24 @@ export function MessageItem({
       ) : (
         history && <div className="answer-actions">{history}</div>
       )}
+      {!streaming && <MessageTime message={message} />}
       {showDetails && !streaming && <Details message={message} />}
+    </div>
+  );
+}
+
+/** "14:32" under your message; "14:32 · 12 s" (time to answer) under an answer. */
+function MessageTime({ message }: { message: Message }) {
+  const latency = message.role === 'assistant' ? message.execution?.latencyMs : null;
+  const text = messageTime(message.createdAt, latency);
+  if (!text) return null;
+  const full = new Date(message.createdAt).toLocaleString('pt-BR');
+  return (
+    <div
+      className="msg-time"
+      title={latency != null ? `Enviada em ${full}; respondeu em ${formatElapsed(latency)}` : full}
+    >
+      {text}
     </div>
   );
 }

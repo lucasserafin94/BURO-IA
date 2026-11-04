@@ -60,6 +60,17 @@ export function elapsed(secs: number): string {
 }
 
 /** The conversation's context, as on the computer's panel (also what is compacted). */
+/**
+ * Small line under a message, same as the computer: when it was sent
+ * ("14:32") and, for an answer, how long it took ("14:32 · 12 s").
+ */
+export function messageTime(createdAt: string, latencyMs?: number | null): string | null {
+  const d = new Date(createdAt);
+  if (Number.isNaN(d.getTime())) return null;
+  const hm = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return latencyMs != null && latencyMs >= 0 ? `${hm} · ${elapsed(Math.floor(latencyMs / 1000))}` : hm;
+}
+
 export function contextReport(u: ContextUsage): string {
   const n = (v: number) => v.toLocaleString('pt-BR');
   const pct = (v: number) => `${Math.round((100 * v) / Math.max(1, u.contextWindow))}%`;

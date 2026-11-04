@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
 import { formatUsd } from '../lib/cloud';
 import { Markdown } from './Markdown';
@@ -236,14 +236,139 @@ function useVoice(conversationId: string, messageId: string, text: string) {
   return { state, error, click, choose, cancelChoice: () => setState('idle') };
 }
 
+/** "Regenerar" (last answer only) and "Ramificar daqui", under a message. */
+function HistoryActions({
+  busy,
+  onRegenerate,
+  onFork,
+}: {
+  busy: boolean;
+  onRegenerate?: () => void;
+  onFork?: () => void;
+}) {
+  return (
+    <>
+      {onRegenerate && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={busy}
+          onClick={onRegenerate}
+          title="Descarta esta resposta e responde de novo à sua última mensagem"
+        >
+          <Icon name="sparkle" size={13} /> Regenerar
+        </button>
+      )}
+      {onFork && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={busy}
+          onClick={onFork}
+          title="Cria uma nova conversa com as mensagens até aqui; esta fica como está"
+        >
+          <Icon name="copy" size={13} /> Ramificar daqui
+        </button>
+      )}
+    </>
+  );
+}
+
+/** A message you wrote: "Editar" sends it again (what came after it is removed). */
+function UserMessage({
+  message,
+  busy,
+  onEdit,
+  onFork,
+}: {
+  message: Message;
+  busy: boolean;
+  onEdit?: (text: string) => void;
+  onFork?: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+  const hasFiles = message.meta?.type === 'attachments' && message.meta.items.length > 0;
+  const canSend = !busy && (draft.trim() !== '' || hasFiles);
+  const submit = () => {
+    if (!canSend || !onEdit) return;
+    setEditing(false);
+    onEdit(draft);
+  };
+  return (
+    <div className="msg user">
+      {message.meta?.type === 'attachments' && (
+        <div className="file-chips sent">
+          {message.meta.items.map((f) => (
+            <span key={f.id} className={`file-chip kind-${f.kind}`} title={f.name}>
+              <Icon name={f.kind === 'audio' ? 'mic' : 'file'} size={13} />
+              <span className="file-chip-name">{f.name}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {editing ? (
+        <div className="msg-edit">
+          <textarea
+            aria-label="Editar mensagem"
+            value={draft}
+            autoFocus
+            rows={Math.min(10, Math.max(2, draft.split('\n').length))}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setEditing(false);
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+          />
+          <div className="answer-actions">
+            <button type="button" className="primary-btn small" disabled={!canSend} onClick={submit}>
+              Enviar
+            </button>
+            <button type="button" className="ghost-btn small" onClick={() => setEditing(false)}>
+              Cancelar
+            </button>
+            <span className="muted small">As mensagens depois desta serão apagadas.</span>
+          </div>
+        </div>
+      ) : (
+        <div className="bubble">{message.content}</div>
+      )}
+      {!editing && (onEdit || onFork) && (
+        <div className="answer-actions">
+          {onEdit && (
+            <button
+              type="button"
+              className="ghost-btn small"
+              disabled={busy}
+              onClick={() => {
+                setDraft(message.content);
+                setEditing(true);
+              }}
+            >
+              <Icon name="edit" size={13} /> Editar
+            </button>
+          )}
+          <HistoryActions busy={busy} onFork={onFork} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AnswerActions({
   text,
   conversationId,
   messageId,
+  children,
 }: {
   text: string;
   conversationId: string;
   messageId: string;
+  /** More actions on the same row ("Regenerar", "Ramificar daqui"). */
+  children?: ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
   const voice = useVoice(conversationId, messageId, text);
@@ -292,6 +417,7 @@ function AnswerActions({
           <div className="muted small">Você pode trocar depois em Configurações → Áudio.</div>
         </div>
       )}
+      {children}
       {voice.error && <span className="error-text">{voice.error}</span>}
     </div>
   );
@@ -390,6 +516,14 @@ interface Props {
   stream?: StreamState;
   /** Guru: which model of the team wrote this ("@qwen · Qwen3 8B · local"). */
   author?: string;
+  /** The conversation is answering: history actions wait. */
+  historyBusy?: boolean;
+  /** "Regenerar" (only on the last answer). */
+  onRegenerate?: () => void;
+  /** "Editar" (only on your messages). */
+  onEdit?: (text: string) => void;
+  /** "Ramificar daqui". */
+  onFork?: () => void;
 }
 
 function Thinking({ text, open }: { text: string; open: boolean }) {
@@ -539,8 +673,22 @@ function hostOf(url: string): string {
   }
 }
 
-export function MessageItem({ message, liveText, streaming, showDetails, stream, author }: Props) {
+export function MessageItem({
+  message,
+  liveText,
+  streaming,
+  showDetails,
+  stream,
+  author,
+  historyBusy = false,
+  onRegenerate,
+  onEdit,
+  onFork,
+}: Props) {
   const meta = message.meta;
+  const history = !streaming && (onRegenerate || onFork) && (
+    <HistoryActions busy={historyBusy} onRegenerate={onRegenerate} onFork={onFork} />
+  );
   if (meta?.type === 'memorySplit') {
     return <MemorySplitCard message={message} meta={meta} />;
   }
@@ -548,24 +696,17 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
     return <InstallCard message={message} meta={meta} />;
   }
   if (meta?.type === 'image' || meta?.type === 'video') {
-    return <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
+    const card = <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
+    if (!history || meta.status === 'generating') return card;
+    return (
+      <>
+        {card}
+        <div className="answer-actions history-row">{history}</div>
+      </>
+    );
   }
   if (message.role === 'user') {
-    return (
-      <div className="msg user">
-        {message.meta?.type === 'attachments' && (
-          <div className="file-chips sent">
-            {message.meta.items.map((f) => (
-              <span key={f.id} className={`file-chip kind-${f.kind}`} title={f.name}>
-                <Icon name={f.kind === 'audio' ? 'mic' : 'file'} size={13} />
-                <span className="file-chip-name">{f.name}</span>
-              </span>
-            ))}
-          </div>
-        )}
-        <div className="bubble">{message.content}</div>
-      </div>
-    );
+    return <UserMessage message={message} busy={historyBusy} onEdit={onEdit} onFork={onFork} />;
   }
   if (message.role === 'notice') {
     return (
@@ -590,6 +731,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
               <Icon name="globe" size={13} /> Mostrar navegador
             </button>
           )}
+          {history && <div className="answer-actions">{history}</div>}
         </div>
       </div>
     );
@@ -663,8 +805,12 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
           <Icon name="bolt" size={12} /> Skill: {meta.skill}
         </div>
       )}
-      {!streaming && answer && message.status === 'complete' && (
-        <AnswerActions text={answer} conversationId={message.conversationId} messageId={message.id} />
+      {!streaming && answer && message.status === 'complete' ? (
+        <AnswerActions text={answer} conversationId={message.conversationId} messageId={message.id}>
+          {history}
+        </AnswerActions>
+      ) : (
+        history && <div className="answer-actions">{history}</div>
       )}
       {showDetails && !streaming && <Details message={message} />}
     </div>

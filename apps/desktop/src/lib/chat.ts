@@ -96,6 +96,16 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
   }
 }
 
+/** After a turn (sent, regenerated or edited): the stored state is the truth. */
+async function afterTurn(qc: QueryClient, conversationId: string) {
+  useChat.getState().end(conversationId);
+  await qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+  await qc.invalidateQueries({ queryKey: ['conversations'] });
+  await qc.invalidateQueries({ queryKey: ['context'] });
+  await qc.invalidateQueries({ queryKey: ['loaded-models'] });
+  await qc.invalidateQueries({ queryKey: ['memory'] });
+}
+
 export async function sendChat(
   qc: QueryClient,
   conversationId: string,
@@ -110,12 +120,84 @@ export async function sendChat(
   } catch (err) {
     useChat.getState().fail(conversationId, errorMessage(err));
   } finally {
-    useChat.getState().end(conversationId);
-    await qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+    await afterTurn(qc, conversationId);
+  }
+}
+
+// ------------------------------------------------------ history controls
+
+/** The messages kept when the turn after `messageId` is redone: up to it, inclusive. */
+export function messagesThrough(list: Message[], messageId: string): Message[] {
+  const i = list.findIndex((m) => m.id === messageId);
+  return i === -1 ? list : list.slice(0, i + 1);
+}
+
+/** The answer "Regenerar" applies to: the last message, when it is not yours and follows one of yours. */
+export function lastAnswerId(list: Message[]): string | null {
+  const last = list[list.length - 1];
+  if (!last || last.role === 'user') return null;
+  return list.some((m) => m.role === 'user') ? last.id : null;
+}
+
+/** Runs a redone turn with the same live view as a sent message (no new bubble of yours). */
+async function redo(
+  qc: QueryClient,
+  conversationId: string,
+  keep: (list: Message[]) => Message[],
+  call: (onEvent: (e: ChatEvent) => void) => Promise<null>,
+): Promise<void> {
+  const chat = useChat.getState();
+  if (chat.streams[conversationId]?.pendingUserText != null || chat.streams[conversationId]?.assistantId) return;
+  chat.beginRedo(conversationId);
+  qc.setQueryData<Message[]>(qk.messages(conversationId), (old) => keep(old ?? []));
+  try {
+    await call((e) => applyChatEvent(qc, conversationId, e));
+  } catch (err) {
+    useChat.getState().fail(conversationId, errorMessage(err));
+  } finally {
+    await afterTurn(qc, conversationId);
+  }
+}
+
+/** "Regenerar": drops the last answer and answers your last message again. */
+export function regenerateChat(qc: QueryClient, conversationId: string, messageId: string, model: string | null) {
+  return redo(
+    qc,
+    conversationId,
+    (list) => {
+      const user = list.map((m) => m.role).lastIndexOf('user');
+      return user === -1 ? list : list.slice(0, user + 1);
+    },
+    (onEvent) => api.regenerateMessage(conversationId, messageId, model, onEvent),
+  );
+}
+
+/** "Editar": new text for a message of yours; what came after it goes and it is answered again. */
+export function editChat(
+  qc: QueryClient,
+  conversationId: string,
+  messageId: string,
+  text: string,
+  model: string | null,
+) {
+  return redo(
+    qc,
+    conversationId,
+    (list) => messagesThrough(list, messageId).map((m) => (m.id === messageId ? { ...m, content: text.trim() } : m)),
+    (onEvent) => api.editMessage(conversationId, messageId, text, model, onEvent),
+  );
+}
+
+/** "Ramificar daqui": a new conversation with the messages up to this one, opened right away. */
+export async function forkChat(qc: QueryClient, conversationId: string, messageId: string): Promise<string | null> {
+  try {
+    const branch = await api.forkConversation(conversationId, messageId);
     await qc.invalidateQueries({ queryKey: ['conversations'] });
-    await qc.invalidateQueries({ queryKey: ['context'] });
-    await qc.invalidateQueries({ queryKey: ['loaded-models'] });
-    await qc.invalidateQueries({ queryKey: ['memory'] });
+    useUi.getState().setActiveConversation(branch.id);
+    return branch.id;
+  } catch (err) {
+    useChat.getState().fail(conversationId, errorMessage(err));
+    return null;
   }
 }
 

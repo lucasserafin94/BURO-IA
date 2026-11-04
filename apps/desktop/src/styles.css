@@ -3604,3 +3604,31 @@ svg.flip {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+/* History controls: Editar, Regenerar, Ramificar daqui */
+.msg.user > .answer-actions {
+  justify-content: flex-end;
+  opacity: 0;
+}
+.msg.user:hover > .answer-actions,
+.msg.user > .answer-actions:focus-within {
+  opacity: 1;
+}
+.msg-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(100%, 640px);
+}
+.msg-edit textarea {
+  width: 100%;
+  resize: vertical;
+}
+.msg-edit .answer-actions {
+  justify-content: flex-end;
+  align-items: center;
+  opacity: 1;
+}
+.answer-actions.history-row {
+  margin-top: -4px;
+}

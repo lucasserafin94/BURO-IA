@@ -148,7 +148,7 @@ export const useUi = create<UiState>((set) => ({
 }));
 
 export interface StreamState {
-  /** Text the user sent, shown until the backend confirms the message. */
+  /** Text the user sent, shown until the backend confirms the message ('' = a redone turn: nothing to show). */
   pendingUserText: string | null;
   assistantId: string | null;
   model: string | null;
@@ -175,6 +175,8 @@ export interface StreamState {
 interface ChatStore {
   streams: Record<string, StreamState>;
   begin: (conversationId: string, text: string) => void;
+  /** A redone turn ("Regenerar", "Editar"): busy and "Pensando", with no new bubble of yours. */
+  beginRedo: (conversationId: string) => void;
   started: (
     conversationId: string,
     assistantId: string,
@@ -214,6 +216,8 @@ export const useChat = create<ChatStore>((set) => ({
   streams: {},
   begin: (cid, text) =>
     set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: text, startedAt: Date.now() } } })),
+  beginRedo: (cid) =>
+    set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: '', startedAt: Date.now() } } })),
   started: (cid, assistantId, model, runtime, media = null) =>
     set((s) => ({
       streams: {

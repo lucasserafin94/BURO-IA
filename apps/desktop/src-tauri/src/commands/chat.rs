@@ -1559,6 +1559,41 @@ pub async fn orchestrate(
             send(ChatEvent::Notice { message: notice });
             return Ok(());
         };
+        // A cloud tools model: a local model may do the work while the
+        // cloud model only checks it ("Economize tokens").
+        match crate::delegate::decide(
+            state,
+            &settings,
+            &conversation_id,
+            &user_message,
+            &chosen,
+            model.as_deref(),
+            &installed,
+            send,
+        )
+        .await?
+        {
+            crate::delegate::Route::Cloud => {}
+            crate::delegate::Route::Parked => return Ok(()),
+            crate::delegate::Route::Local(executor) => {
+                let Some(num_gpu) =
+                    memory_gate(state, &executor, &conversation_id, &user_message, send).await?
+                else {
+                    return Ok(());
+                };
+                return crate::agent::run_delegated(
+                    state,
+                    &conversation_id,
+                    user_message,
+                    &exec_plan,
+                    executor,
+                    num_gpu,
+                    chosen,
+                    send,
+                )
+                .await;
+            }
+        }
         let Some(num_gpu) =
             memory_gate(state, &chosen, &conversation_id, &user_message, send).await?
         else {

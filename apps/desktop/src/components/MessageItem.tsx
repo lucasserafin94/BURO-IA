@@ -4,6 +4,7 @@ import { formatUsd } from '../lib/cloud';
 import { Markdown } from './Markdown';
 import { Activity, formatElapsed } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
+import { DelegateLocalCard, DelegationBadge } from './Delegation';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
 import { selectDownloadFor, useDownloads, type StreamState } from '../store/ui';
 import { DownloadProgress } from './models';
@@ -706,6 +707,9 @@ export function MessageItem({
   if (meta?.type === 'installRequired') {
     return <InstallCard message={message} meta={meta} />;
   }
+  if (meta?.type === 'delegateLocal') {
+    return <DelegateLocalCard message={message} meta={meta} />;
+  }
   if (meta?.type === 'image' || meta?.type === 'video') {
     const card = <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
     if (!history || meta.status === 'generating') return card;
@@ -818,6 +822,9 @@ export function MessageItem({
             </span>
           ))}
         </div>
+      )}
+      {meta?.type === 'agent' && meta.delegation && meta.delegation.verdict !== 'running' && !streaming && (
+        <DelegationBadge message={message} delegation={meta.delegation} />
       )}
       {meta?.type === 'answer' && meta.skill && !streaming && (
         <div className="skill-tag muted small">

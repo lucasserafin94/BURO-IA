@@ -3644,3 +3644,27 @@ svg.flip {
 .answer-actions.history-row {
   margin-top: -4px;
 }
+/* Group L: agent work delegated to a local model, checked by the cloud. */
+.delegation-badge {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.delegation-badge.verdict-rejected {
+  border-color: var(--warn);
+}
+.delegation-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.delegation-problems {
+  margin: 0;
+  padding-left: 18px;
+}

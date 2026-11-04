@@ -9,8 +9,8 @@ use crate::settings::InternetAccess;
 use crate::state::{AppState, RuntimeModel};
 use async_trait::async_trait;
 use buro_agent::{
-    default_tools, run_agent, AgentContext, AgentEvent, ApprovalAnswer, ApprovalRequest, Approver,
-    InternetLevel, Llm, ToolContext, DEFAULT_MAX_STEPS,
+    default_tools, run_agent, AgentContext, AgentEvent, AgentRun, ApprovalAnswer, ApprovalRequest,
+    Approver, InternetLevel, Llm, StepRecord, ToolContext, DEFAULT_MAX_STEPS,
 };
 use buro_capability_router::tools::{select_tools, ToolCandidate, MAX_TOOLS};
 use buro_capability_router::ExecutionPlan;
@@ -18,11 +18,12 @@ use buro_conversations::{Execution, Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
 use buro_permissions::{GrantScope, Permission, PermissionRequest};
 use buro_runtime::{
-    AgentMessage, ChatRole, RuntimeAdapter, RuntimeResult, ToolChatOutcome, ToolChatRequest,
-    ToolSpec,
+    AgentMessage, ChatMessage, ChatRequest, ChatRole, CloudAdapter, RuntimeAdapter, RuntimeResult,
+    Sampling, ToolChatOutcome, ToolChatRequest, ToolSpec,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::State;
@@ -40,11 +41,32 @@ struct RuntimeLlm {
     model: String,
     num_ctx: u32,
     num_gpu: Option<u32>,
+    /// Prompt + answer tokens the engine reported, over all steps.
+    used: AtomicU64,
 }
 
 #[async_trait]
 impl Llm for RuntimeLlm {
     async fn step(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSpec],
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        let out = self.step_once(messages, tools, on_delta, cancel).await;
+        if let Ok(o) = &out {
+            self.used.fetch_add(
+                o.prompt_tokens.unwrap_or(0) + o.completion_tokens.unwrap_or(0),
+                Ordering::Relaxed,
+            );
+        }
+        out
+    }
+}
+
+impl RuntimeLlm {
+    async fn step_once(
         &self,
         messages: &[AgentMessage],
         tools: &[ToolSpec],
@@ -266,6 +288,258 @@ pub async fn pick_tools_model(
     None
 }
 
+/// Files produced by steps (screenshots) become assets: path → asset id.
+fn register_images(
+    state: &AppState,
+    conversation_id: &str,
+    message_id: &str,
+    assets: &Mutex<HashMap<String, String>>,
+    paths: &[String],
+) -> Vec<String> {
+    let Ok(store) = state.store() else {
+        return Vec::new();
+    };
+    let Ok(mut map) = assets.lock() else {
+        return Vec::new();
+    };
+    paths
+        .iter()
+        .filter_map(|p| {
+            if let Some(id) = map.get(p) {
+                return Some(id.clone());
+            }
+            let a = store
+                .add_asset(conversation_id, Some(message_id), "image", p)
+                .ok()?;
+            map.insert(p.clone(), a.id.clone());
+            Some(a.id)
+        })
+        .collect()
+}
+
+/// The turn's "Parar" token; it replaces (and stops) the previous one.
+fn start_generation(state: &AppState, conversation_id: &str) -> CancellationToken {
+    let token = CancellationToken::new();
+    if let Ok(mut g) = state.generations.lock() {
+        if let Some(prev) = g.insert(conversation_id.to_string(), token.clone()) {
+            prev.cancel();
+        }
+    }
+    token
+}
+
+/// Ends the turn: "Parar" has nothing left to stop, and the conversation's
+/// grants end with it.
+fn end_turn(state: &AppState, conversation_id: &str) {
+    if let Ok(mut g) = state.generations.lock() {
+        g.remove(conversation_id);
+    }
+    if let Ok(mut p) = state.permissions.lock() {
+        p.end_conversation(conversation_id);
+    }
+}
+
+/// One agent run on `chosen`, streaming its steps on `message_id`.
+struct Round<'a> {
+    state: &'a AppState,
+    settings: &'a crate::settings::AppSettings,
+    conversation_id: &'a str,
+    message_id: &'a str,
+    request_text: &'a str,
+    history: &'a [Message],
+    chosen: &'a RuntimeModel,
+    num_gpu: Option<u32>,
+    cloud: Option<&'a Arc<CloudAdapter>>,
+    assets: &'a Mutex<HashMap<String, String>>,
+    send: &'a (dyn Fn(ChatEvent) + Send + Sync),
+}
+
+impl Round<'_> {
+    /// Runs the agent through the PermissionsEngine and the approval cards.
+    /// `extra` is one more user turn (the reviewer's redo request). Also
+    /// returns the tokens the model reported.
+    async fn execute(
+        &self,
+        extra: Option<String>,
+        token: CancellationToken,
+    ) -> CmdResult<(RuntimeResult<AgentRun>, u64)> {
+        let (state, settings, conversation_id) = (self.state, self.settings, self.conversation_id);
+        let chosen = self.chosen;
+        let send = self.send;
+        let home = home_dir();
+        // The database, MCP servers and sessions are not the agent's to read or
+        // change (servers.json would start any program on the next launch).
+        buro_agent::paths::protect_app_data(&state.paths.data_dir);
+        // Same window as chat, so switching between the two never reloads.
+        let num_ctx = crate::model_presets::context_for(state, settings, &chosen.model.name);
+        let compacted =
+            crate::compaction::for_prompt(state, conversation_id, self.history.to_vec());
+        let system = system_prompt(&home, settings.internet, settings.uncensored_mode)
+            + &crate::user_memory::prompt_section(state)
+            + &crate::mcp::prompt_section(state)
+            + &compacted.section;
+        let budget = num_ctx
+            .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
+        let mut messages = vec![AgentMessage::new("system", system)];
+        messages.extend(
+            build_history(&compacted.recent, budget)
+                .into_iter()
+                .map(|m| {
+                    let role = match m.role {
+                        ChatRole::System => "system",
+                        ChatRole::User => "user",
+                        ChatRole::Assistant => "assistant",
+                    };
+                    AgentMessage::new(role, m.content)
+                }),
+        );
+        if let Some(extra) = extra {
+            messages.push(AgentMessage::new("user", extra));
+        }
+
+        // Internet on means the user already allowed searching (and, with full
+        // access, reading pages) in this app.
+        {
+            let mut p = state
+                .permissions
+                .lock()
+                .map_err(|_| CommandError::internal("permissions lock poisoned"))?;
+            let grant = |p: &mut buro_permissions::PermissionsEngine, permission| {
+                let _ = p.grant(
+                    &PermissionRequest {
+                        permission,
+                        conversation_id: Some(conversation_id.to_string()),
+                        target: String::new(),
+                    },
+                    GrantScope::Conversation,
+                );
+            };
+            if settings.internet != InternetAccess::Off {
+                grant(&mut p, Permission::NetworkInternet);
+            }
+            if settings.internet == InternetAccess::Full {
+                grant(&mut p, Permission::BrowserNavigate);
+            }
+        }
+
+        let tool_ctx = ToolContext {
+            home,
+            internet: match settings.internet {
+                InternetAccess::Off => InternetLevel::Off,
+                InternetAccess::Limited => InternetLevel::Limited,
+                InternetAccess::Full => InternetLevel::Full,
+            },
+            search: crate::web::providers(settings),
+            use_trash: true,
+            artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
+            vision: if self.cloud.is_some() {
+                state
+                    .cloud
+                    .card(&chosen.model.name)
+                    .is_some_and(|c| c.input.image)
+            } else {
+                state
+                    .llamacpp
+                    .model_capabilities(&chosen.model.name)
+                    .await
+                    .map(|c| c.iter().any(|x| x == "vision"))
+                    .unwrap_or(false)
+            },
+            browser: Some(state.browser.clone()),
+        };
+        let register = |paths: &[String]| {
+            register_images(state, conversation_id, self.message_id, self.assets, paths)
+        };
+        // One registry: BURO's tools plus the connected MCP servers'. Only the
+        // few that matter for this request are offered, so small models pick
+        // the right one.
+        let mut registry = default_tools();
+        let (mcp_tools, mcp_words) = crate::mcp::agent_tools(state).await;
+        for t in mcp_tools {
+            if let Err(e) = registry.register(Arc::new(t)) {
+                tracing::warn!(error = %e, "MCP tool not registered");
+            }
+        }
+        let infos = registry.infos();
+        let candidates: Vec<ToolCandidate<'_>> = infos
+            .iter()
+            .map(|i| ToolCandidate {
+                name: &i.name,
+                description: &i.description,
+                group: &i.group,
+                keywords: mcp_words.get(&i.group).map(Vec::as_slice).unwrap_or(&[]),
+            })
+            .collect();
+        let offered = select_tools(self.request_text, &candidates, MAX_TOOLS);
+        tracing::info!(?offered, total = registry.len(), "agent tools");
+        let tools = registry.only(&offered);
+        let approver = UiApprover {
+            pending: state.approvals.clone(),
+            auto_up_to: settings.agent_permissions.auto_up_to(),
+        };
+        let message_id = self.message_id.to_string();
+        let on_event = |e: AgentEvent| match e {
+            AgentEvent::Text { delta } => send(ChatEvent::Delta { text: delta }),
+            AgentEvent::StepCompleted {
+                step_id,
+                ok,
+                summary,
+                detail,
+                images,
+            } => send(ChatEvent::Agent {
+                message_id: message_id.clone(),
+                event: AgentEvent::StepCompleted {
+                    step_id,
+                    ok,
+                    summary,
+                    detail,
+                    images: register(&images),
+                },
+            }),
+            other => send(ChatEvent::Agent {
+                message_id: message_id.clone(),
+                event: other,
+            }),
+        };
+        let on_audit = |permission: &str, target: &str, decision: &str| {
+            if let Ok(store) = state.store() {
+                let _ = store.audit("agent", permission, Some(target), decision, None);
+            }
+        };
+        let adapter: Arc<dyn RuntimeAdapter> = match self.cloud {
+            Some(c) => c.clone(),
+            None => {
+                crate::memory::keep_only(state, &chosen.model.name).await;
+                state.llamacpp.clone()
+            }
+        };
+        let llm = RuntimeLlm {
+            adapter,
+            model: chosen.model.name.clone(),
+            num_ctx,
+            num_gpu: self.num_gpu,
+            used: AtomicU64::new(0),
+        };
+        let result = run_agent(
+            &llm,
+            AgentContext {
+                tools: &tools,
+                tool_ctx: &tool_ctx,
+                permissions: &state.permissions,
+                conversation_id,
+                approver: &approver,
+                on_event: &on_event,
+                on_audit: &on_audit,
+                max_steps: DEFAULT_MAX_STEPS,
+            },
+            messages,
+            token,
+        )
+        .await;
+        Ok((result, llm.used.load(Ordering::Relaxed)))
+    }
+}
+
 /// Runs one agent request end to end and posts the answer.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -306,12 +580,7 @@ pub async fn run(
         MessageStatus::Streaming,
         Some(serde_json::json!({ "type": "agent", "status": "running", "steps": [] })),
     )?;
-    let token = CancellationToken::new();
-    if let Ok(mut g) = state.generations.lock() {
-        if let Some(prev) = g.insert(conversation_id.to_string(), token.clone()) {
-            prev.cancel();
-        }
-    }
+    let token = start_generation(state, conversation_id);
     send(ChatEvent::Started {
         user_message,
         assistant_message_id: assistant.id.clone(),
@@ -324,198 +593,26 @@ pub async fn run(
         panel: "activity".into(),
     });
 
-    let home = home_dir();
-    // The database, MCP servers and sessions are not the agent's to read or
-    // change (servers.json would start any program on the next launch).
-    buro_agent::paths::protect_app_data(&state.paths.data_dir);
-    // Same window as chat, so switching between the two never reloads.
-    let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
-    let compacted = crate::compaction::for_prompt(state, conversation_id, history);
-    let system = system_prompt(&home, settings.internet, settings.uncensored_mode)
-        + &crate::user_memory::prompt_section(state)
-        + &crate::mcp::prompt_section(state)
-        + &compacted.section;
-    let budget = num_ctx
-        .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
-    let mut messages = vec![AgentMessage::new("system", system)];
-    messages.extend(
-        build_history(&compacted.recent, budget)
-            .into_iter()
-            .map(|m| {
-                let role = match m.role {
-                    ChatRole::System => "system",
-                    ChatRole::User => "user",
-                    ChatRole::Assistant => "assistant",
-                };
-                AgentMessage::new(role, m.content)
-            }),
-    );
-
-    // Internet on means the user already allowed searching (and, with full
-    // access, reading pages) in this app.
-    {
-        let mut p = state
-            .permissions
-            .lock()
-            .map_err(|_| CommandError::internal("permissions lock poisoned"))?;
-        let grant = |p: &mut buro_permissions::PermissionsEngine, permission| {
-            let _ = p.grant(
-                &PermissionRequest {
-                    permission,
-                    conversation_id: Some(conversation_id.to_string()),
-                    target: String::new(),
-                },
-                GrantScope::Conversation,
-            );
-        };
-        if settings.internet != InternetAccess::Off {
-            grant(&mut p, Permission::NetworkInternet);
-        }
-        if settings.internet == InternetAccess::Full {
-            grant(&mut p, Permission::BrowserNavigate);
-        }
-    }
-
-    let tool_ctx = ToolContext {
-        home,
-        internet: match settings.internet {
-            InternetAccess::Off => InternetLevel::Off,
-            InternetAccess::Limited => InternetLevel::Limited,
-            InternetAccess::Full => InternetLevel::Full,
-        },
-        search: crate::web::providers(&settings),
-        use_trash: true,
-        artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
-        vision: if cloud.is_some() {
-            state
-                .cloud
-                .card(&chosen.model.name)
-                .is_some_and(|c| c.input.image)
-        } else {
-            state
-                .llamacpp
-                .model_capabilities(&chosen.model.name)
-                .await
-                .map(|c| c.iter().any(|x| x == "vision"))
-                .unwrap_or(false)
-        },
-        browser: Some(state.browser.clone()),
-    };
-    // Files produced by steps (screenshots) become assets: path → asset id.
     let assets: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
-    let register = |paths: &[String]| -> Vec<String> {
-        let Ok(store) = state.store() else {
-            return Vec::new();
-        };
-        let Ok(mut map) = assets.lock() else {
-            return Vec::new();
-        };
-        paths
-            .iter()
-            .filter_map(|p| {
-                if let Some(id) = map.get(p) {
-                    return Some(id.clone());
-                }
-                let a = store
-                    .add_asset(conversation_id, Some(&assistant.id), "image", p)
-                    .ok()?;
-                map.insert(p.clone(), a.id.clone());
-                Some(a.id)
-            })
-            .collect()
-    };
-    // One registry: BURO's tools plus the connected MCP servers'. Only the
-    // few that matter for this request are offered, so small models pick
-    // the right one.
-    let mut registry = default_tools();
-    let (mcp_tools, mcp_words) = crate::mcp::agent_tools(state).await;
-    for t in mcp_tools {
-        if let Err(e) = registry.register(Arc::new(t)) {
-            tracing::warn!(error = %e, "MCP tool not registered");
-        }
-    }
-    let infos = registry.infos();
-    let candidates: Vec<ToolCandidate<'_>> = infos
-        .iter()
-        .map(|i| ToolCandidate {
-            name: &i.name,
-            description: &i.description,
-            group: &i.group,
-            keywords: mcp_words.get(&i.group).map(Vec::as_slice).unwrap_or(&[]),
-        })
-        .collect();
-    let offered = select_tools(&request_text, &candidates, MAX_TOOLS);
-    tracing::info!(?offered, total = registry.len(), "agent tools");
-    let tools = registry.only(&offered);
-    let approver = UiApprover {
-        pending: state.approvals.clone(),
-        auto_up_to: settings.agent_permissions.auto_up_to(),
-    };
-    let message_id = assistant.id.clone();
-    let on_event = |e: AgentEvent| match e {
-        AgentEvent::Text { delta } => send(ChatEvent::Delta { text: delta }),
-        AgentEvent::StepCompleted {
-            step_id,
-            ok,
-            summary,
-            detail,
-            images,
-        } => send(ChatEvent::Agent {
-            message_id: message_id.clone(),
-            event: AgentEvent::StepCompleted {
-                step_id,
-                ok,
-                summary,
-                detail,
-                images: register(&images),
-            },
-        }),
-        other => send(ChatEvent::Agent {
-            message_id: message_id.clone(),
-            event: other,
-        }),
-    };
-    let on_audit = |permission: &str, target: &str, decision: &str| {
-        if let Ok(store) = state.store() {
-            let _ = store.audit("agent", permission, Some(target), decision, None);
-        }
-    };
-    let adapter: Arc<dyn RuntimeAdapter> = match &cloud {
-        Some(c) => c.clone(),
-        None => {
-            crate::memory::keep_only(state, &chosen.model.name).await;
-            state.llamacpp.clone()
-        }
-    };
-    let llm = RuntimeLlm {
-        adapter,
-        model: chosen.model.name.clone(),
-        num_ctx,
+    let round = Round {
+        state,
+        settings: &settings,
+        conversation_id,
+        message_id: &assistant.id,
+        request_text: &request_text,
+        history: &history,
+        chosen: &chosen,
         num_gpu,
+        cloud: cloud.as_ref(),
+        assets: &assets,
+        send,
     };
     let started = Instant::now();
-    let result = run_agent(
-        &llm,
-        AgentContext {
-            tools: &tools,
-            tool_ctx: &tool_ctx,
-            permissions: &state.permissions,
-            conversation_id,
-            approver: &approver,
-            on_event: &on_event,
-            on_audit: &on_audit,
-            max_steps: DEFAULT_MAX_STEPS,
-        },
-        messages,
-        token.clone(),
-    )
-    .await;
-    if let Ok(mut g) = state.generations.lock() {
-        g.remove(conversation_id);
-    }
-    if let Ok(mut p) = state.permissions.lock() {
-        p.end_conversation(conversation_id);
-    }
+    let executed = round.execute(None, token.clone()).await;
+    end_turn(state, conversation_id);
+    let (result, _) = executed?;
+    let register =
+        |paths: &[String]| register_images(state, conversation_id, &assistant.id, &assets, paths);
     let latency_ms = started.elapsed().as_millis() as i64;
     let meter = cloud.as_ref().map(|c| c.meter());
     if let Some(m) = &meter {
@@ -557,15 +654,14 @@ pub async fn run(
     };
     // Files the agent wrote, and code in its answer, go to "Saídas".
     if let Ok(run) = &result {
-        let written = crate::code_outputs::written_files(
-            run.steps
-                .iter()
-                .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
+        save_outputs(
+            state,
+            conversation_id,
+            &assistant.id,
+            &[run],
+            &content,
+            status,
         );
-        crate::code_outputs::save_written(state, conversation_id, &assistant.id, &written);
-        if status == MessageStatus::Complete {
-            crate::code_outputs::save_code(state, conversation_id, &assistant.id, &content);
-        }
     }
     let final_message = {
         let store = state.store()?;
@@ -615,5 +711,391 @@ pub async fn run(
             });
         }
     }
+    Ok(())
+}
+
+/// Files the agent wrote, and code in its answer, go to "Saídas".
+fn save_outputs(
+    state: &AppState,
+    conversation_id: &str,
+    message_id: &str,
+    runs: &[&AgentRun],
+    content: &str,
+    status: MessageStatus,
+) {
+    let written = crate::code_outputs::written_files(
+        runs.iter()
+            .flat_map(|r| r.steps.iter())
+            .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
+    );
+    crate::code_outputs::save_written(state, conversation_id, message_id, &written);
+    if status == MessageStatus::Complete {
+        crate::code_outputs::save_code(state, conversation_id, message_id, content);
+    }
+}
+
+// ----------------------------------------------- delegated to a local model
+
+/// The check was skipped because of the spending limit.
+const REVIEW_LIMIT: &str = "A conferência foi pulada: o limite de gasto com a nuvem foi \
+     atingido. O resultado é do modelo local, sem conferência.";
+
+/// The delegated work on this PC: the local runs ([`Round`]) and the
+/// cloud check, with the phases on the "Atividade" panel.
+struct Delegation<'a> {
+    round: Round<'a>,
+    reviewer: &'a str,
+    reviewer_name: String,
+    executor_name: String,
+    token: CancellationToken,
+    timeline: Mutex<Vec<StepRecord>>,
+    runs: AtomicU32,
+    local_tokens: AtomicU64,
+    cloud_tokens: AtomicU64,
+}
+
+impl Delegation<'_> {
+    fn emit(&self, event: AgentEvent) {
+        (self.round.send)(ChatEvent::Agent {
+            message_id: self.round.message_id.to_string(),
+            event,
+        });
+    }
+
+    /// A phase card ("Executando no modelo local"); returns its place.
+    fn phase_start(&self, tool: &str, summary: String) -> usize {
+        let step_id = format!("delegate-{}", uuid::Uuid::new_v4());
+        self.emit(AgentEvent::StepStarted {
+            step_id: step_id.clone(),
+            tool: tool.into(),
+            summary: summary.clone(),
+        });
+        let Ok(mut t) = self.timeline.lock() else {
+            return usize::MAX;
+        };
+        t.push(StepRecord {
+            step_id,
+            tool: tool.into(),
+            summary,
+            ok: true,
+            detail: String::new(),
+            decision: String::new(),
+            images: Vec::new(),
+        });
+        t.len() - 1
+    }
+
+    fn phase_end(&self, at: usize, ok: bool, summary: String) {
+        let Ok(mut t) = self.timeline.lock() else {
+            return;
+        };
+        let Some(rec) = t.get_mut(at) else {
+            return;
+        };
+        rec.ok = ok;
+        rec.summary = summary.clone();
+        let step_id = rec.step_id.clone();
+        drop(t);
+        self.emit(AgentEvent::StepCompleted {
+            step_id,
+            ok,
+            summary,
+            detail: String::new(),
+            images: Vec::new(),
+        });
+    }
+
+    async fn review_call(&self, system: &str, prompt: &str) -> crate::delegate::ReviewCall {
+        use crate::delegate::ReviewCall;
+        let r = &self.round;
+        let adapter = match crate::cloud::adapter_for(
+            r.state,
+            r.settings,
+            self.reviewer,
+            r.conversation_id,
+        ) {
+            Ok(a) => a,
+            Err(e) if e.code == "spend_limit" => return ReviewCall::Skipped(REVIEW_LIMIT.into()),
+            Err(e) => {
+                return ReviewCall::Skipped(format!("A conferência não rodou: {}", e.message))
+            }
+        };
+        let request = ChatRequest {
+            model: self.reviewer.to_string(),
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: system.to_string(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: prompt.to_string(),
+                },
+            ],
+            temperature: Some(0.1),
+            num_ctx: None,
+            think: None,
+            images: Vec::new(),
+            num_gpu: None,
+            effort: None,
+            sampling: Sampling {
+                max_tokens: Some(2000),
+                ..Default::default()
+            },
+        };
+        let res = adapter
+            .chat_stream(request, &|_: &str| {}, self.token.clone())
+            .await;
+        let meter = adapter.meter();
+        crate::cloud::record_usage(
+            r.state,
+            r.conversation_id,
+            r.message_id,
+            self.reviewer,
+            &meter,
+        );
+        self.cloud_tokens.fetch_add(
+            meter.prompt_tokens + meter.completion_tokens,
+            Ordering::Relaxed,
+        );
+        match res {
+            Ok(o) if o.cancelled => ReviewCall::Skipped("A conferência foi interrompida.".into()),
+            Ok(_) if meter.limited => ReviewCall::Skipped(REVIEW_LIMIT.into()),
+            Ok(o) => ReviewCall::Answer(o.content),
+            Err(buro_runtime::RuntimeError::SpendLimit) => ReviewCall::Skipped(REVIEW_LIMIT.into()),
+            Err(e) => ReviewCall::Skipped(format!("A conferência falhou: {e}")),
+        }
+    }
+}
+
+#[async_trait]
+impl crate::delegate::Ops for Delegation<'_> {
+    async fn execute(&self, redo: Option<&crate::delegate::Verdict>) -> Result<AgentRun, String> {
+        let n = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
+        let verb = if n == 1 { "Executando" } else { "Refazendo" };
+        let at = self.phase_start(
+            "delegate_local",
+            format!("{verb} no modelo local ({})", self.executor_name),
+        );
+        self.emit(AgentEvent::TextReset);
+        let res = self
+            .round
+            .execute(redo.map(crate::delegate::redo_message), self.token.clone())
+            .await;
+        let res = match res {
+            Ok((r, used)) => {
+                self.local_tokens.fetch_add(used, Ordering::Relaxed);
+                r.map_err(|e| e.to_string())
+            }
+            Err(e) => Err(e.message),
+        };
+        match &res {
+            Ok(run) => {
+                self.phase_end(
+                    at,
+                    true,
+                    format!("Feito no modelo local ({})", self.executor_name),
+                );
+                if let Ok(mut t) = self.timeline.lock() {
+                    t.extend(run.steps.iter().cloned());
+                }
+            }
+            Err(_) => self.phase_end(
+                at,
+                false,
+                format!("O modelo local ({}) parou com um erro", self.executor_name),
+            ),
+        }
+        res
+    }
+
+    fn written(&self, run: &AgentRun) -> Vec<crate::delegate::WrittenFile> {
+        crate::delegate::read_written(&crate::code_outputs::written_files(
+            run.steps
+                .iter()
+                .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
+        ))
+    }
+
+    async fn review(&self, system: &str, prompt: &str) -> crate::delegate::ReviewCall {
+        use crate::delegate::ReviewCall;
+        let at = self.phase_start(
+            "delegate_review",
+            format!("Conferindo com {}", self.reviewer_name),
+        );
+        let call = self.review_call(system, prompt).await;
+        let (ok, summary) = match &call {
+            ReviewCall::Answer(_) => (true, format!("Conferido com {}", self.reviewer_name)),
+            ReviewCall::Skipped(why) => (false, why.clone()),
+        };
+        self.phase_end(at, ok, summary);
+        call
+    }
+}
+
+/// The agent's work done by `executor` (a local model) and checked by
+/// `reviewer` (the cloud model the agent would have used): one redo on the
+/// local model when the check fails. Every tool call goes through the
+/// PermissionsEngine and the approval cards, as in [`run`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_delegated(
+    state: &AppState,
+    conversation_id: &str,
+    user_message: Message,
+    plan: &ExecutionPlan,
+    executor: RuntimeModel,
+    num_gpu: Option<u32>,
+    reviewer: RuntimeModel,
+    send: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<()> {
+    let settings = state.settings()?;
+    let request_text = user_message.content.clone();
+    let user_message_id = user_message.id.clone();
+    let executor_name = crate::delegate::display_name(state, &executor.model.name);
+    let reviewer_name = crate::delegate::display_name(state, &reviewer.model.name);
+    let info = |verdict: &str| {
+        serde_json::json!({
+            "executor": executor_name,
+            "executorRef": executor.model.name,
+            "reviewer": reviewer_name,
+            "reviewerRef": reviewer.model.name,
+            "verdict": verdict,
+            "rounds": 0,
+            "localTokens": 0,
+            "cloudTokens": 0,
+            "problems": [],
+            "userMessageId": user_message_id,
+        })
+    };
+    let history = state.store()?.list_messages(conversation_id)?;
+    let assistant = state.store()?.add_message_with_meta(
+        conversation_id,
+        Role::Assistant,
+        "",
+        MessageStatus::Streaming,
+        Some(serde_json::json!({
+            "type": "agent",
+            "status": "running",
+            "steps": [],
+            "delegation": info("running"),
+        })),
+    )?;
+    let token = start_generation(state, conversation_id);
+    send(ChatEvent::Started {
+        user_message,
+        assistant_message_id: assistant.id.clone(),
+        model: executor.model.name.clone(),
+        runtime: executor.runtime,
+        plan: plan.clone(),
+    });
+    send(ChatEvent::ShowPanel {
+        panel: "activity".into(),
+    });
+    let assets: Mutex<HashMap<String, String>> = Mutex::new(HashMap::new());
+    let ops = Delegation {
+        round: Round {
+            state,
+            settings: &settings,
+            conversation_id,
+            message_id: &assistant.id,
+            request_text: &request_text,
+            history: &history,
+            chosen: &executor,
+            num_gpu,
+            cloud: None,
+            assets: &assets,
+            send,
+        },
+        reviewer: &reviewer.model.name,
+        reviewer_name: reviewer_name.clone(),
+        executor_name: executor_name.clone(),
+        token: token.clone(),
+        timeline: Mutex::new(Vec::new()),
+        runs: AtomicU32::new(0),
+        local_tokens: AtomicU64::new(0),
+        cloud_tokens: AtomicU64::new(0),
+    };
+    let started = Instant::now();
+    let done = crate::delegate::rounds(&ops, &request_text, &reviewer_name).await;
+    end_turn(state, conversation_id);
+    let latency_ms = started.elapsed().as_millis() as i64;
+    let register =
+        |paths: &[String]| register_images(state, conversation_id, &assistant.id, &assets, paths);
+    let steps: Vec<StepRecord> = ops
+        .timeline
+        .lock()
+        .map(|t| t.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut s| {
+            s.images = register(&s.images);
+            s
+        })
+        .collect();
+    let content = if done.answer.trim().is_empty() && done.runs.is_empty() {
+        format!("O {executor_name} não conseguiu fazer o pedido.")
+    } else {
+        crate::commands::chat::strip_thinking(&done.answer)
+    };
+    let status = if done.cancelled {
+        MessageStatus::Cancelled
+    } else {
+        MessageStatus::Complete
+    };
+    let mut delegation = info("");
+    delegation["verdict"] = serde_json::json!(done.outcome);
+    delegation["rounds"] = serde_json::json!(done.runs.len());
+    delegation["localTokens"] = serde_json::json!(ops.local_tokens.load(Ordering::Relaxed));
+    delegation["cloudTokens"] = serde_json::json!(ops.cloud_tokens.load(Ordering::Relaxed));
+    delegation["problems"] = serde_json::json!(done.problems);
+    if let Some(note) = &done.note {
+        delegation["note"] = serde_json::json!(note);
+    }
+    let meta = serde_json::json!({
+        "type": "agent",
+        "status": if done.cancelled { "cancelled" } else { "done" },
+        "steps": steps,
+        "stoppedReason": done.runs.last().and_then(|r| r.stopped_reason.clone()),
+        "durationMs": latency_ms,
+        "delegation": delegation,
+    });
+    let runs: Vec<&AgentRun> = done.runs.iter().collect();
+    save_outputs(
+        state,
+        conversation_id,
+        &assistant.id,
+        &runs,
+        &content,
+        status,
+    );
+    tracing::info!(
+        outcome = ?done.outcome,
+        rounds = done.runs.len(),
+        "delegated agent work finished"
+    );
+    let final_message = {
+        let store = state.store()?;
+        store.update_message(&assistant.id, &content, status)?;
+        store.set_message_meta(&assistant.id, &meta)?;
+        store.record_execution(&Execution {
+            id: uuid::Uuid::new_v4().to_string(),
+            message_id: assistant.id.clone(),
+            plan: serde_json::to_value(plan)?,
+            model: Some(executor.model.name.clone()),
+            runtime: Some(executor.runtime.to_string()),
+            locality: "LOCAL".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            latency_ms: Some(latency_ms),
+            first_token_ms: None,
+            error: None,
+            created_at: chrono::Utc::now(),
+            cost_usd: None,
+        })?;
+        store.get_message(conversation_id, &assistant.id)?
+    };
+    send(ChatEvent::Finished {
+        message: final_message,
+    });
     Ok(())
 }

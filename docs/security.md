@@ -232,6 +232,34 @@ Configurações); atualização remota do catálogo MCP (hoje só o embutido).
 - **Não implementado:** revisão externa da implementação Noise em TS (antes de produção), relay
   público com TLS (use `wss://`), push.
 
+## "Conectar com OpenRouter" (OAuth PKCE no loopback)
+
+Código em `apps/desktop/src-tauri/src/oauth_openrouter.rs`; fluxo oficial
+<https://openrouter.ai/docs/use-cases/oauth-pkce>.
+
+- **Só com a internet ligada** e só quando a pessoa clica no botão (o celular não inicia o fluxo).
+  Um fluxo por vez; "Cancelar" e um limite de 5 minutos encerram o ouvinte.
+- **PKCE S256.** O verificador são 32 bytes do gerador seguro do sistema (`getrandom`); só o desafio
+  (SHA-256, base64url) vai na URL do navegador. Um código roubado no caminho não vale nada sem o
+  verificador, que nunca sai do processo do BURO a não ser na troca por HTTPS.
+- **Ouvinte só no loopback.** `127.0.0.1` (e `::1` na mesma porta, se der) numa porta escolhida pelo
+  sistema; nada escuta na rede local. Ele só aceita `GET /buro/<nonce>`, com um nonce aleatório de
+  128 bits por fluxo, comparado sem atalho: outra página ou programa deste computador não acerta o
+  caminho para injetar um código seu. Qualquer outro caminho recebe 404, outro método 405, e o
+  fluxo continua esperando. Cada pedido tem no máximo 8 KB e 10 s; no máximo 16 conexões ao mesmo
+  tempo. A página de resposta tem `Content-Security-Policy: default-src 'none'`,
+  `Referrer-Policy: no-referrer` e `Cache-Control: no-store`, sem recursos externos.
+- **Troca do código** em `POST https://openrouter.ai/api/v1/auth/keys` com cliente `https_only` e
+  30 s de limite. Um erro devolvido pelo OpenRouter (`?error=`) é mostrado só como texto curto
+  filtrado (letras, números, `_`, `-`).
+- **A chave** é validada (ASCII visível, até 400 caracteres) e guardada pelo mesmo caminho da chave
+  colada à mão (`cloud::store_key` → cofre de senhas do sistema, `cloud-key-openrouter`), com
+  registro `cloud.key` no audit log. "Desconectar" apaga a chave e a lista de modelos.
+- **Nada secreto no log:** código, verificador, nonce, URL de volta e chave nunca são registrados;
+  os logs dizem só "waiting for the browser" e "connected".
+- Risco aceito: enquanto o fluxo espera, um programa local pode abrir conexões na porta, mas sem o
+  nonce só recebe 404; e quem já controla o navegador da pessoa poderia autorizar em nome dela.
+
 ## WhatsApp (aparelho conectado, não oficial)
 
 Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.

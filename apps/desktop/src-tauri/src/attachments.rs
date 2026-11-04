@@ -75,6 +75,11 @@ pub fn classify(path: &Path) -> (FileKind, Option<&'static str>, Option<&'static
         "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" | "srt" => {
             (FileKind::Text, None, Some("text/plain"))
         }
+        // Gettext template (an old PowerPoint template with the same
+        // extension is refused when attached, see `check_not_legacy_office`).
+        "pot" | "po" => (FileKind::Text, None, Some("text/plain")),
+        // Graphviz (same note for an old Word template).
+        "dot" | "gv" => code("dot"),
         "json" => code("json"),
         "xml" => code("xml"),
         "yaml" | "yml" => code("yaml"),
@@ -373,7 +378,7 @@ pub fn stage_file(root: &Path, src: &Path) -> CmdResult<StagedAttachment> {
     if meta.len() > MAX_FILE_BYTES {
         return Err(too_big());
     }
-    check_not_legacy_office(src)?;
+    check_not_legacy_office(src, src)?;
     let name = sanitize_name(&display_name(src));
     let (kind, _, mime) = classify(src);
     let id = uuid::Uuid::new_v4().to_string();
@@ -404,14 +409,28 @@ pub fn stage_file(root: &Path, src: &Path) -> CmdResult<StagedAttachment> {
 }
 
 /// Old binary Office files (.doc, .xls, .ppt) are refused when attached,
-/// with a message saying to save them in the current format.
-fn check_not_legacy_office(p: &Path) -> CmdResult<()> {
-    match lower_ext(p) {
-        Some(ext) if crate::office::is_legacy_ext(&ext) => Err(CommandError::invalid(
-            crate::office::legacy_message(&display_name(p)),
-        )),
-        _ => Ok(()),
+/// with a message saying to save them in the current format. `name` gives
+/// the extension; `content` is the file on disk. Only an actual OLE
+/// compound file is refused, so a Graphviz `.dot` or a gettext `.pot`
+/// (plain text with the same extensions) is still attached.
+fn check_not_legacy_office(name: &Path, content: &Path) -> CmdResult<()> {
+    let legacy_ext = lower_ext(name).is_some_and(|ext| crate::office::is_legacy_ext(&ext));
+    if legacy_ext && starts_with_ole_magic(content) {
+        return Err(CommandError::invalid(crate::office::legacy_message(
+            &display_name(name),
+        )));
     }
+    Ok(())
+}
+
+/// True when the file begins with the OLE compound file signature.
+fn starts_with_ole_magic(p: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == crate::office::OLE_MAGIC
 }
 
 /// Stages a file received from a paired phone (already on this disk),
@@ -421,7 +440,7 @@ pub fn stage_received(state: &AppState, src: &Path, name: &str) -> CmdResult<Sta
     let mut staged = stage_file(&root, src)?;
     // The temp file has a random prefix; keep the phone's file name.
     let pretty = sanitize_name(name);
-    if let Err(e) = check_not_legacy_office(Path::new(&pretty)) {
+    if let Err(e) = check_not_legacy_office(Path::new(&pretty), &staged.path) {
         discard(&staged);
         return Err(e);
     }
@@ -696,6 +715,29 @@ mod tests {
             assert!(err.contains("formato antigo"), "{err}");
         }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn text_files_with_old_office_extensions_are_still_attached() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dot = src_dir.path().join("graph.dot");
+        std::fs::write(&dot, "digraph G { a -> b }").unwrap();
+        let pot = src_dir.path().join("messages.pot");
+        std::fs::write(&pot, "msgid \"\"\nmsgstr \"\"\n").unwrap();
+        let tiny = src_dir.path().join("vazio.doc");
+        std::fs::write(&tiny, "ab").unwrap();
+        let a = stage_file(root.path(), &dot).unwrap();
+        assert_eq!(a.kind, FileKind::Code);
+        let b = stage_file(root.path(), &pot).unwrap();
+        assert_eq!(b.kind, FileKind::Text);
+        let c = stage_file(root.path(), &tiny).unwrap();
+        assert_eq!(c.kind, FileKind::Other);
+        // A real old Word template (OLE) is still refused.
+        let ole = src_dir.path().join("modelo.dot");
+        std::fs::write(&ole, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1]).unwrap();
+        let err = stage_file(root.path(), &ole).unwrap_err().to_string();
+        assert!(err.contains("formato antigo"), "{err}");
     }
 
     #[tokio::test]

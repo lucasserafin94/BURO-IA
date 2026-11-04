@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -51,15 +51,21 @@ function cloudStatus(hasKey: boolean): CloudStatus {
   };
 }
 
-function renderIt() {
-  render(
+const cloudOn = { ...settings, cloud: { ...settings.cloud, enabled: true } } as AppSettings;
+
+function renderIt(s: AppSettings = cloudOn) {
+  return render(
     <QueryClientProvider client={new QueryClient()}>
-      <CloudSettings settings={settings} />
+      <CloudSettings settings={s} />
     </QueryClientProvider>,
   );
 }
 
-afterEach(() => mocked.mockReset());
+// Unmount first: a row left waiting cancels its flow on unmount.
+afterEach(() => {
+  cleanup();
+  mocked.mockReset();
+});
 
 describe('Conectar com OpenRouter', () => {
   it('waits for the browser, can cancel, and keeps manual entry', async () => {
@@ -83,6 +89,71 @@ describe('Conectar com OpenRouter', () => {
     fail({ code: 'cancelled', message: 'A conexão com o OpenRouter foi cancelada.' });
     expect(await screen.findByRole('button', { name: 'Conectar com OpenRouter' })).toBeInTheDocument();
     expect(screen.queryByText('A conexão com o OpenRouter foi cancelada.')).not.toBeInTheDocument();
+  });
+
+  it('asks for the cloud consent first when cloud models are off', async () => {
+    mocked.mockImplementation(async (cmd: string) => {
+      if (cmd === 'cloud_status') return cloudStatus(false);
+      if (cmd === 'list_cloud_models') return { available: false, reason: null, models: [] };
+      if (cmd === 'openrouter_connect') return new Promise(() => undefined);
+      return null;
+    });
+    renderIt(settings);
+    await userEvent.click(await screen.findByRole('button', { name: 'Conectar com OpenRouter' }));
+    expect(mocked).not.toHaveBeenCalledWith('openrouter_connect', expect.anything());
+    const dialog = screen.getByRole('alertdialog', { name: 'Confirmar conexão com o OpenRouter' });
+    expect(dialog).toHaveTextContent('Antes de ligar:');
+    await userEvent.click(screen.getByRole('button', { name: 'Só conectar, sem ligar' }));
+    expect(mocked).toHaveBeenCalledWith('openrouter_connect', { enableCloud: false });
+  });
+
+  it('connects and turns cloud on only after Entendi', async () => {
+    mocked.mockImplementation(async (cmd: string) => {
+      if (cmd === 'cloud_status') return cloudStatus(false);
+      if (cmd === 'list_cloud_models') return { available: false, reason: null, models: [] };
+      if (cmd === 'openrouter_connect') return new Promise(() => undefined);
+      return null;
+    });
+    renderIt(settings);
+    await userEvent.click(await screen.findByRole('button', { name: 'Conectar com OpenRouter' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Entendi, conectar e ligar' }));
+    expect(mocked).toHaveBeenCalledWith('openrouter_connect', { enableCloud: true });
+  });
+
+  it('cancels the backend flow when the screen closes mid-flow, and can connect again', async () => {
+    mocked.mockImplementation(async (cmd: string) => {
+      if (cmd === 'cloud_status') return cloudStatus(false);
+      if (cmd === 'list_cloud_models') return { available: false, reason: null, models: [] };
+      if (cmd === 'openrouter_connect') return new Promise(() => undefined);
+      if (cmd === 'openrouter_connect_cancel') return true;
+      return null;
+    });
+    const first = renderIt();
+    await userEvent.click(await screen.findByRole('button', { name: 'Conectar com OpenRouter' }));
+    expect(await screen.findByText('Aguardando autorização no navegador…')).toBeInTheDocument();
+    expect(mocked).not.toHaveBeenCalledWith('openrouter_connect_cancel');
+    first.unmount();
+    expect(mocked).toHaveBeenCalledWith('openrouter_connect_cancel');
+
+    mocked.mockClear();
+    renderIt();
+    await userEvent.click(await screen.findByRole('button', { name: 'Conectar com OpenRouter' }));
+    expect(mocked).toHaveBeenCalledWith('openrouter_connect', { enableCloud: true });
+    expect(await screen.findByRole('button', { name: 'Cancelar' })).toBeInTheDocument();
+  });
+
+  it('says when Cancelar came too late', async () => {
+    mocked.mockImplementation(async (cmd: string) => {
+      if (cmd === 'cloud_status') return cloudStatus(false);
+      if (cmd === 'list_cloud_models') return { available: false, reason: null, models: [] };
+      if (cmd === 'openrouter_connect') return new Promise(() => undefined);
+      if (cmd === 'openrouter_connect_cancel') return false;
+      return null;
+    });
+    renderIt();
+    await userEvent.click(await screen.findByRole('button', { name: 'Conectar com OpenRouter' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Cancelar' }));
+    expect(await screen.findByText('A chave já está sendo salva; não dá mais para cancelar.')).toBeInTheDocument();
   });
 
   it('shows Conectado and Desconectar once a key exists', async () => {

@@ -238,17 +238,28 @@ Código em `apps/desktop/src-tauri/src/oauth_openrouter.rs`; fluxo oficial
 <https://openrouter.ai/docs/use-cases/oauth-pkce>.
 
 - **Só com a internet ligada** e só quando a pessoa clica no botão (o celular não inicia o fluxo).
-  Um fluxo por vez; "Cancelar" e um limite de 5 minutos encerram o ouvinte.
+  A chave da internet é lida de novo depois da espera, logo antes de o código ir ao openrouter.ai:
+  desligar o globo com a aba do navegador aberta impede a troca. Um fluxo por vez: um clique novo
+  cancela e substitui o anterior, e fechar Configurações no meio cancela o fluxo, para nenhum
+  ouvinte escondido salvar uma chave. "Cancelar" e um limite de 5 minutos encerram o ouvinte;
+  "Cancelar" vale até o instante em que a chave começa a ser salva (ponto sem volta atômico com o
+  cancelamento; depois dele a tela avisa que é tarde).
+- **Consentimento da nuvem.** Com os modelos de nuvem desligados, o botão mostra antes o mesmo
+  aviso de "Ligar…" (a conversa, o histórico e os anexos vão ao provedor); só "Entendi, conectar e
+  ligar" liga a nuvem; "Só conectar, sem ligar" salva a chave e deixa a nuvem desligada.
 - **PKCE S256.** O verificador são 32 bytes do gerador seguro do sistema (`getrandom`); só o desafio
   (SHA-256, base64url) vai na URL do navegador. Um código roubado no caminho não vale nada sem o
   verificador, que nunca sai do processo do BURO a não ser na troca por HTTPS.
-- **Ouvinte só no loopback.** `127.0.0.1` (e `::1` na mesma porta, se der) numa porta escolhida pelo
-  sistema; nada escuta na rede local. Ele só aceita `GET /buro/<nonce>`, com um nonce aleatório de
+- **Ouvinte só no loopback.** `127.0.0.1` e `::1` na mesma porta, escolhida pelo sistema; nada
+  escuta na rede local. A URL de volta usa `localhost`, e há navegadores que tentam `::1` primeiro:
+  se outro programa já ocupa `[::1]` nessa porta, o BURO troca de porta (até 8 tentativas) em vez
+  de deixar o pedido com o código chegar a ele. Só sem IPv6 no loopback o ouvinte fica só no IPv4. Ele só aceita `GET /buro/<nonce>`, com um nonce aleatório de
   128 bits por fluxo, comparado sem atalho: outra página ou programa deste computador não acerta o
   caminho para injetar um código seu. Qualquer outro caminho recebe 404, outro método 405, e o
   fluxo continua esperando. Cada pedido tem no máximo 8 KB e 10 s; no máximo 16 conexões ao mesmo
   tempo. A página de resposta tem `Content-Security-Policy: default-src 'none'`,
-  `Referrer-Policy: no-referrer` e `Cache-Control: no-store`, sem recursos externos.
+  `Referrer-Policy: no-referrer` e `Cache-Control: no-store`, sem recursos externos. Ela diz só
+  "Autorização recebida, volte ao BURO para concluir": o resultado da troca aparece no BURO.
 - **Troca do código** em `POST https://openrouter.ai/api/v1/auth/keys` com cliente `https_only` e
   30 s de limite. Um erro devolvido pelo OpenRouter (`?error=`) é mostrado só como texto curto
   filtrado (letras, números, `_`, `-`).

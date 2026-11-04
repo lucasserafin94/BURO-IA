@@ -2,7 +2,7 @@
 // Ollama Cloud, any compatible provider). Off by default; turning it on
 // first says plainly that the conversation leaves the computer.
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AppSettings, CloudModelView, CloudProvider, CloudProviderStatus } from '@buro/shared-types';
 import { api, errorMessage, isCommandError } from '../lib/ipc';
@@ -33,6 +33,18 @@ const PROVIDER_HELP: Record<CloudProvider, string> = {
   custom: 'Qualquer serviço com a API de chat da OpenAI: informe o endereço (termina em /v1) e a chave, se houver.',
 };
 const CLOUD_ALL = ['cloud-models', 'all'] as const;
+
+// The consent shown before cloud models are turned on, wherever that happens.
+function CloudNotice() {
+  return (
+    <p>
+      <b>Antes de ligar:</b> cada mensagem que você mandar para um modelo de nuvem, com o histórico da conversa e os
+      anexos, será enviada pela internet ao provedor (OpenRouter, Ollama ou o que você configurar), que cobra da sua
+      conta. Os limites de gasto abaixo cobrem chat com preço conhecido; imagens têm cobrança separada, não estimada
+      pelo BURO. O modo Automático continua só local, a menos que você permita abaixo.
+    </p>
+  );
+}
 
 function useCloudInvalidate() {
   const qc = useQueryClient();
@@ -91,12 +103,7 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
       </div>
       {confirming && !cloud.enabled && (
         <div className="cloud-confirm" role="alertdialog" aria-label="Confirmar modelos de nuvem">
-          <p>
-            <b>Antes de ligar:</b> cada mensagem que você mandar para um modelo de nuvem, com o histórico da conversa e
-            os anexos, será enviada pela internet ao provedor (OpenRouter, Ollama ou o que você configurar), que cobra
-            da sua conta. Os limites de gasto abaixo cobrem chat com preço conhecido; imagens têm cobrança separada, não
-            estimada pelo BURO. O modo Automático continua só local, a menos que você permita abaixo.
-          </p>
+          <CloudNotice />
           <div className="remote-actions">
             <button
               type="button"
@@ -251,14 +258,42 @@ function ProviderRow({
     ...onStatus,
   });
   const refresh = useMutation({ mutationFn: (id: CloudProvider) => api.refreshCloudModels(id), ...onStatus });
-  // "Conectar com OpenRouter": started here, so it also turns cloud models on.
+  // "Conectar com OpenRouter". It turns cloud models on only after the same
+  // notice as "Ligar…" (or when they are already on).
   const connect = useMutation({
-    mutationFn: () => api.openrouterConnect(true),
+    mutationFn: (enableCloud: boolean) => api.openrouterConnect(enableCloud),
+    onMutate: () => setCancelNote(null),
     onSuccess: (s: Awaited<ReturnType<typeof api.cloudStatus>>) => {
       onStatus.onSuccess(s);
       void qc.invalidateQueries({ queryKey: qk.settings });
     },
   });
+  const [confirmingConnect, setConfirmingConnect] = useState(false);
+  const [cancelNote, setCancelNote] = useState<string | null>(null);
+  const cancelConnect = () => {
+    void api
+      .openrouterConnectCancel()
+      .then((cancelled) => {
+        if (!cancelled) setCancelNote('A chave já está sendo salva; não dá mais para cancelar.');
+      })
+      .catch(() => undefined);
+  };
+  // Closing Configurações mid-flow stops the flow in the backend too, so no
+  // hidden listener is left to save a key without this screen.
+  const pending = useRef(false);
+  useEffect(() => {
+    pending.current = connect.isPending;
+  }, [connect.isPending]);
+  useEffect(
+    () => () => {
+      if (pending.current) void api.openrouterConnectCancel().catch(() => undefined);
+    },
+    [],
+  );
+  const startConnect = () => {
+    if (settings.cloud.enabled) connect.mutate(true);
+    else setConfirmingConnect(true);
+  };
   const connectError =
     connect.error && !(isCommandError(connect.error) && connect.error.code === 'cancelled') ? connect.error : null;
   const oauth = p.id === 'openrouter';
@@ -303,13 +338,13 @@ function ProviderRow({
           <div className="oauth-wait" role="status">
             <span className="oauth-spinner" aria-hidden="true" />
             Aguardando autorização no navegador…
-            <button type="button" className="ghost-btn small" onClick={() => void api.openrouterConnectCancel()}>
+            <button type="button" className="ghost-btn small" onClick={cancelConnect}>
               Cancelar
             </button>
           </div>
         )}
         {oauth && !p.hasKey && !connect.isPending && (
-          <button type="button" className="primary-btn small" onClick={() => connect.mutate()}>
+          <button type="button" className="primary-btn small" onClick={startConnect}>
             Conectar com OpenRouter
           </button>
         )}
@@ -354,6 +389,37 @@ function ProviderRow({
           {refresh.isPending ? 'Buscando…' : 'Atualizar lista de modelos'}
         </button>
       </div>
+      {oauth && confirmingConnect && !p.hasKey && !connect.isPending && (
+        <div className="cloud-confirm" role="alertdialog" aria-label="Confirmar conexão com o OpenRouter">
+          <CloudNotice />
+          <div className="remote-actions">
+            <button
+              type="button"
+              className="primary-btn small"
+              onClick={() => {
+                setConfirmingConnect(false);
+                connect.mutate(true);
+              }}
+            >
+              Entendi, conectar e ligar
+            </button>
+            <button
+              type="button"
+              className="ghost-btn small"
+              onClick={() => {
+                setConfirmingConnect(false);
+                connect.mutate(false);
+              }}
+            >
+              Só conectar, sem ligar
+            </button>
+            <button type="button" className="ghost-btn small" onClick={() => setConfirmingConnect(false)}>
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
+      {cancelNote && connect.isPending && <div className="field-help">{cancelNote}</div>}
       {(saveKey.error ?? refresh.error ?? connectError) && (
         <div className="error-text">{errorMessage(saveKey.error ?? refresh.error ?? connectError)}</div>
       )}

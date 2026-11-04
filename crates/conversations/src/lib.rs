@@ -7,10 +7,12 @@
 
 mod compaction;
 mod export;
+mod history;
 mod migrations;
 
 pub use compaction::{Compaction, MAIN_MEMBER};
 pub use export::{export_conversation, ExportFormat};
+pub use history::{ForkFile, RemovedFiles};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -894,11 +896,14 @@ impl Store {
     }
 
     /// Attachment paths of a conversation. Read before deleting it: the
-    /// cascade removes the rows, never the files.
+    /// cascade removes the rows, never the files. A file another
+    /// conversation still uses (a branch that shares it) is left out.
     pub fn conversation_attachment_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
         let mut st = self.conn.prepare(
             "SELECT a.path FROM attachments a JOIN messages m ON m.id = a.message_id
-             WHERE m.conversation_id = ?1",
+             WHERE m.conversation_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM attachments b JOIN messages n ON n.id = b.message_id
+                               WHERE b.path = a.path AND n.conversation_id != ?1)",
         )?;
         let rows = st.query_map([conversation_id], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -965,11 +970,14 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Every asset path of a conversation (no limit, unlike `list_assets`).
+    /// Every asset path of a conversation (no limit, unlike `list_assets`),
+    /// except files another conversation still uses (a branch).
     pub fn conversation_asset_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT path FROM generated_assets WHERE conversation_id = ?1")?;
+        let mut st = self.conn.prepare(
+            "SELECT path FROM generated_assets g WHERE conversation_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM generated_assets h
+                               WHERE h.path = g.path AND h.conversation_id != ?1)",
+        )?;
         let rows = st.query_map([conversation_id], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

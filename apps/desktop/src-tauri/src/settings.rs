@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 pub const SETTINGS_KEY: &str = "app_settings";
 
@@ -59,6 +60,9 @@ pub struct AppSettings {
     pub image_model: Option<String>,
     /// Preferred speech model install reference (`whisper:<model>/<variant>`).
     pub speech_model: Option<String>,
+    /// Absolute path to a user-installed `whisper-cli`. Empty uses the
+    /// binary BURO installed. PATH is never searched.
+    pub whisper_binary: Option<String>,
     pub internet: InternetAccess,
     /// Local SearXNG instance (JSON enabled), e.g. `http://localhost:8888`.
     pub searxng_url: Option<String>,
@@ -81,6 +85,7 @@ impl Default for AppSettings {
             auto_install: false,
             image_model: None,
             speech_model: None,
+            whisper_binary: None,
             internet: InternetAccess::Off,
             searxng_url: None,
             memory_mode: MemoryMode::Ask,
@@ -111,6 +116,20 @@ impl AppSettings {
                 return Err(
                     "O SearXNG precisa usar HTTPS ou rodar neste computador (localhost).".into(),
                 );
+            }
+        }
+        if let Some(raw) = self
+            .whisper_binary
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let path = Path::new(raw);
+            if !path.is_absolute() {
+                return Err("O caminho do whisper-cli precisa ser absoluto.".into());
+            }
+            if !path.is_file() {
+                return Err("O whisper-cli indicado não foi encontrado.".into());
             }
         }
         if let Some(m) = &self.chat_model {
@@ -144,28 +163,58 @@ mod tests {
         assert!(s.validate().is_err());
     }
 
+    fn with_searx(url: &str) -> AppSettings {
+        AppSettings {
+            searxng_url: Some(url.into()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn searxng_url_is_an_origin_allowlist() {
-        let mut s = AppSettings::default();
-        s.searxng_url = Some("http://localhost:8888".into());
-        assert!(s.validate().is_ok());
-        s.searxng_url = Some("https://searx.example".into());
-        assert!(s.validate().is_ok());
-        s.searxng_url = Some("http://127.0.0.1:8888".into());
-        assert!(s.validate().is_ok());
+        for ok in [
+            "http://localhost:8888",
+            "https://searx.example",
+            "http://127.0.0.1:8888",
+            // A different HTTPS host is allowed; the prefix bug is the
+            // `localhost.evil.com` / `127.0.0.1.evil.com` cases below.
+            "https://example.com.evil.com",
+        ] {
+            assert!(with_searx(ok).validate().is_ok(), "{ok} must be accepted");
+        }
         for bad in [
             "http://localhost.evil.com",
             "http://127.0.0.1.evil.com",
             "http://example.com",
             "file:///etc/passwd",
         ] {
-            s.searxng_url = Some(bad.into());
-            assert!(s.validate().is_err(), "{bad} must be refused");
+            assert!(with_searx(bad).validate().is_err(), "{bad} must be refused");
         }
-        // A different HTTPS host is allowed; the prefix bug is the
-        // `localhost.evil.com` / `127.0.0.1.evil.com` cases above.
-        s.searxng_url = Some("https://example.com.evil.com".into());
-        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn whisper_binary_must_be_an_existing_absolute_file() {
+        let missing = AppSettings {
+            whisper_binary: Some("/tmp/buro-whisper-does-not-exist".into()),
+            ..Default::default()
+        };
+        assert!(missing.validate().is_err());
+        let relative = AppSettings {
+            whisper_binary: Some("whisper-cli".into()),
+            ..Default::default()
+        };
+        assert!(relative.validate().is_err());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let ok = AppSettings {
+            whisper_binary: Some(file.path().display().to_string()),
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+        let empty = AppSettings {
+            whisper_binary: Some("  ".into()),
+            ..Default::default()
+        };
+        assert!(empty.validate().is_ok());
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Speech-to-text for BURO via whisper.cpp.
 //!
 //! BURO installs a pinned `whisper-cli` build on demand (verified by
-//! sha256) and runs transcriptions as a short-lived child process. On
-//! platforms without an official build (macOS), a `whisper-cli` already on
-//! PATH (e.g. Homebrew `whisper-cpp`) is used.
+//! sha256) and runs transcriptions as a short-lived child process. The
+//! binary is the one BURO installed, or an absolute path the user set.
+//! PATH is never searched.
 
 use buro_model_manager::http::download_file;
 use buro_model_registry::ModelFile;
@@ -104,12 +104,6 @@ fn find_in(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
         .find_map(|e| find_in(&e.path(), name, depth - 1))
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
-
 fn safe_component(s: &str) -> RuntimeResult<&str> {
     let ok = !s.is_empty()
         && s.len() <= 80
@@ -172,9 +166,26 @@ impl WhisperEngine {
         self.root.join("runtime").join(WHISPER_TAG)
     }
 
-    /// BURO-installed `whisper-cli`, or one found on PATH.
+    /// BURO-installed `whisper-cli`, if that file exists.
     pub fn binary(&self) -> Option<PathBuf> {
-        find_in(&self.runtime_dir(), binary_name(), 2).or_else(|| find_on_path(binary_name()))
+        find_in(&self.runtime_dir(), binary_name(), 2).filter(|p| p.is_file())
+    }
+
+    /// The binary to run: `configured` when it is an existing absolute
+    /// path, otherwise the app-managed install. PATH is not consulted.
+    pub fn resolve_binary(&self, configured: Option<&Path>) -> RuntimeResult<PathBuf> {
+        if let Some(path) = configured.filter(|p| !p.as_os_str().is_empty()) {
+            if !path.is_absolute() {
+                return Err(RuntimeError::Remote(
+                    "o caminho do whisper-cli precisa ser absoluto".into(),
+                ));
+            }
+            if !path.is_file() {
+                return Err(RuntimeError::NotInstalled);
+            }
+            return Ok(path.to_path_buf());
+        }
+        self.binary().ok_or(RuntimeError::NotInstalled)
     }
 
     pub fn runtime_installed(&self) -> bool {
@@ -313,8 +324,9 @@ impl WhisperEngine {
         wav: &Path,
         language: Option<&str>,
         cancel: &CancellationToken,
+        configured: Option<&Path>,
     ) -> RuntimeResult<String> {
-        let bin = self.binary().ok_or(RuntimeError::NotInstalled)?;
+        let bin = self.resolve_binary(configured)?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 16))
             .unwrap_or(4);
@@ -474,5 +486,28 @@ mod tests {
         let out = dir.path().join("out");
         extract(&tgz, &out, ArchiveKind::TarGz).unwrap();
         assert!(out.join("pkg").join("whisper-cli").is_file());
+    }
+
+    #[test]
+    fn binary_is_managed_or_an_explicit_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("speech");
+        let engine = WhisperEngine::new(root.clone());
+        assert!(engine.binary().is_none());
+        assert!(engine.resolve_binary(None).is_err());
+        assert!(engine
+            .resolve_binary(Some(Path::new("whisper-cli")))
+            .is_err());
+
+        let managed = root.join("runtime").join(WHISPER_TAG).join(binary_name());
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, b"bin").unwrap();
+        assert_eq!(engine.resolve_binary(None).unwrap(), managed);
+
+        let custom = dir.path().join("custom-whisper");
+        std::fs::write(&custom, b"bin").unwrap();
+        assert_eq!(engine.resolve_binary(Some(&custom)).unwrap(), custom);
+        let missing = dir.path().join("missing");
+        assert!(engine.resolve_binary(Some(&missing)).is_err());
     }
 }

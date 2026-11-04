@@ -44,7 +44,7 @@ async fn main() {
     };
     let t = std::time::Instant::now();
     match e
-        .transcribe(&model, PathBuf::from(&a[4]).as_path(), None, &cancel)
+        .transcribe(&model, PathBuf::from(&a[4]).as_path(), None, &cancel, None)
         .await
     {
         Ok(text) => println!("TRANSCRIPT ({} ms): {text}", t.elapsed().as_millis()),

@@ -100,7 +100,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 - ⚠️ Chat contra o Ollama real não testado automaticamente nesta máquina (o usuário testou manualmente: funciona).
 - ⚠️ Sem E2E automatizado da janela (WebDriver).
 - ⚠️ O microfone depende da permissão do WebView: no Windows o WebView2 pede autorização; no Linux (WebKitGTK) pode ser negado sem aviso.
-- ⚠️ macOS: não há binário oficial do whisper.cpp; é usado um `whisper-cli` no PATH (`brew install whisper-cpp`).
+- ⚠️ macOS: não há binário oficial do whisper.cpp. Informe o caminho absoluto do `whisper-cli` nas configurações de áudio; o PATH não é consultado.
 - Transcrição na CPU (build oficial sem GPU); suficiente para ditado, lenta para áudios muito longos.
 - A estimativa de contexto não usa o tokenizer de cada modelo.
 - O classificador de intenção é por regras; frases ambíguas caem no chat.

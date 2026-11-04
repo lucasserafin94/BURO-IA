@@ -50,6 +50,18 @@ pub struct SpeechPuller {
     pub engine: Arc<WhisperEngine>,
     pub registry: Arc<RwLock<ModelRegistry>>,
     pub asset: Option<WhisperAsset>,
+    /// Absolute whisper-cli chosen by the user, if any.
+    pub configured_binary: Option<std::path::PathBuf>,
+}
+
+fn configured_binary(state: &AppState) -> Option<std::path::PathBuf> {
+    let raw = state.settings().ok()?.whisper_binary?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(raw))
+    }
 }
 
 #[async_trait]
@@ -61,7 +73,11 @@ impl Puller for SpeechPuller {
         cancel: CancellationToken,
     ) -> RuntimeResult<()> {
         let (model_id, variant_id, _, w) = resolve(&self.registry, reference)?;
-        if !self.engine.runtime_installed() {
+        if self
+            .engine
+            .resolve_binary(self.configured_binary.as_deref())
+            .is_err()
+        {
             let asset = self.asset.ok_or(RuntimeError::Unsupported(
                 "não há motor de voz pronto para esta plataforma (instale o whisper-cpp)",
             ))?;
@@ -86,7 +102,11 @@ impl Puller for SpeechPuller {
 impl AppState {
     /// Speech models present and verified, named by install reference.
     pub fn installed_speech_models(&self) -> Vec<RuntimeModel> {
-        if !self.speech.runtime_installed() {
+        if self
+            .speech
+            .resolve_binary(configured_binary(self).as_deref())
+            .is_err()
+        {
             return Vec::new();
         }
         let Ok(reg) = self.registry.read() else {
@@ -121,7 +141,7 @@ impl AppState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeechStatus {
-    /// A whisper build exists for this platform or one is on PATH.
+    /// A whisper build exists for this platform, or the user pointed at one.
     pub supported: bool,
     pub ready: bool,
     pub installed_ref: Option<String>,
@@ -165,8 +185,12 @@ fn chosen_model(state: &AppState) -> Option<String> {
 pub async fn get_speech_status(state: State<'_, AppState>) -> CmdResult<SpeechStatus> {
     let installed_ref = chosen_model(&state);
     let rec = recommended(&state).await;
+    let have_binary = state
+        .speech
+        .resolve_binary(configured_binary(&state).as_deref())
+        .is_ok();
     Ok(SpeechStatus {
-        supported: runtime_asset().is_some() || state.speech.runtime_installed(),
+        supported: runtime_asset().is_some() || have_binary,
         ready: installed_ref.is_some(),
         installed_ref,
         recommended_ref: rec.as_ref().map(|r| r.0.clone()),
@@ -185,10 +209,15 @@ pub async fn prepare_speech(
     if chosen_model(&state).is_some() {
         return Ok(None);
     }
-    if runtime_asset().is_none() && !state.speech.runtime_installed() {
+    if runtime_asset().is_none()
+        && state
+            .speech
+            .resolve_binary(configured_binary(&state).as_deref())
+            .is_err()
+    {
         return Err(CommandError::new(
             "unsupported",
-            "Não há motor de voz pronto para este sistema. No macOS, instale com: brew install whisper-cpp",
+            "Não há motor de voz pronto para este sistema. Informe o caminho absoluto do whisper-cli nas configurações de áudio.",
         ));
     }
     let (reference, _, _) = recommended(&state)
@@ -208,7 +237,13 @@ pub async fn transcribe_path(state: &AppState, path: &std::path::Path) -> CmdRes
     let model = state.speech.model_path(&model_id, &variant_id, &w.file)?;
     Ok(state
         .speech
-        .transcribe(&model, path, None, &CancellationToken::new())
+        .transcribe(
+            &model,
+            path,
+            None,
+            &CancellationToken::new(),
+            configured_binary(state).as_deref(),
+        )
         .await?)
 }
 
@@ -244,7 +279,13 @@ pub async fn transcribe_audio(
     let started = std::time::Instant::now();
     let res = state
         .speech
-        .transcribe(&model, &wav, language.as_deref(), &CancellationToken::new())
+        .transcribe(
+            &model,
+            &wav,
+            language.as_deref(),
+            &CancellationToken::new(),
+            configured_binary(&state).as_deref(),
+        )
         .await;
     let _ = std::fs::remove_file(&wav);
     let text = res?;

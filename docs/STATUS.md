@@ -1,6 +1,6 @@
 # STATUS
 
-Última atualização: 2026-10-29 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
+Última atualização: 2026-11-04 · versão 0.2.0 (em desenvolvimento) · Fases 0, 1 e boa parte da 2.
 
 Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ problema conhecido
 
@@ -10,7 +10,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 |---|---|---|
 | Monorepo (Cargo workspace + npm workspaces) | ✅ | 12 crates + app |
 | Tauri 2 + React 19 + TS strict + Vite 7 | ✅ | |
-| SQLite com migrations | ✅ | 2 migrations (meta de mensagens, pedidos pendentes) |
+| SQLite com migrations | ✅ | 3 migrations (meta de mensagens, pedidos pendentes, índice de documentos) |
 | Logging estruturado (`tracing`, JSON) | ✅ | |
 | IPC tipado | ✅ | `shared-types` espelhado à mão |
 | CI e release workflows | 🟡 | Workflows no GitHub. No Ubuntu o pacote do Tauri 2 é `libayatana-appindicator3-dev`. O release workflow continua gerando rascunho ao publicar uma tag `v*` |
@@ -21,7 +21,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Item | Estado | Notas |
 |---|---|---|
 | HardwareProfiler | ✅ | Validado em máquina real (RTX 5090 Laptop 24 GB, CUDA CC 12.0, Vulkan) |
-| Catálogo CURATED | ✅ | 34 modelos: chat, visão, código, imagem, voz. Tags/tamanhos/licenças dos novos verificados no registro Ollama |
+| Catálogo CURATED | ✅ | Chat, visão, código, imagem, voz e embeddings (Nomic Embed Text e BGE-M3) |
 | Recomendação por hardware | ✅ | Ciente de Vulkan para motores de imagem; MoE por parâmetros ativos |
 | OllamaAdapter (chat, pull, delete, ps, load/unload, imagens) | ✅ | |
 | LlamaCppAdapter | 🟡 | Só chat via `llama-server` em execução |
@@ -44,6 +44,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Imagem no chat com Baixar / Abrir / Pasta | ✅ | Guardada no AssetStore, listada em Saídas |
 | Voz (whisper.cpp) com instalação no primeiro clique | ✅ | Validado em máquina real: 1,9 s para 5 s de áudio (Whisper Small, CPU) |
 | Anexos (texto, código, PDF, imagem, áudio) | ✅ | Arrastar e soltar; PDF via `pdf-extract` |
+| Conversar com documentos (RAG local) | ✅ | PDF, TXT, MD e DOCX pelo diálogo nativo; trechos no SQLite; embeddings locais (Ollama ou llama.cpp); citações [D1] na resposta |
 | Visão (imagem anexada → modelo com visão) | ✅ | Sem modelo de visão → cartão "Instalar e continuar" |
 | Botão "Baixar" em blocos de código | ✅ | Diálogo no backend; só extensões de texto (allowlist) |
 | Edição de imagem | ⏳ | Roteada, ainda não executada |
@@ -82,13 +83,13 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Catálogo remoto assinado (minisign) | 🟡 | Verificação pronta e testada; **chave e URL oficiais não configuradas**, então a atualização remota está desligada (fail-closed) |
 | Allowlist de `extraArgs` do sd-cli | ✅ | No registry e de novo no `sd-cli` |
 
-## Testes (2026-10-29, Windows 11 x64)
+## Testes (2026-11-04, Linux x64)
 
 | Suite | Resultado |
 |---|---|
-| `cargo test --workspace` | 154 passaram, 1 ignorado (Linux, 2026-10-29) |
+| `cargo test --workspace` | 175 passaram, 1 ignorado (chat real contra o Ollama) |
 | `cargo clippy -D warnings`, `cargo fmt --check` | ok |
-| Vitest | 23 passaram |
+| Vitest | 25 passaram |
 | ESLint, tsc, Prettier | ok |
 | Real: pesquisa Wikipedia | ok |
 | Real: instalação whisper.cpp + transcrição pt-BR | ok |
@@ -103,6 +104,8 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 - ⚠️ macOS: não há binário oficial do whisper.cpp; é usado um `whisper-cli` no PATH (`brew install whisper-cpp`).
 - Transcrição na CPU (build oficial sem GPU); suficiente para ditado, lenta para áudios muito longos.
 - A estimativa de contexto não usa o tokenizer de cada modelo.
+- A busca nos documentos compara todos os trechos da conversa na memória (no máximo 20 arquivos e 400 trechos por arquivo). Não há OCR. DOCX lê o texto de `word/document.xml`. Trechos com similaridade abaixo de 0,25 não entram no prompt. Sem um modelo de embeddings instalado, o arquivo fica aguardando e a resposta avisa que não usou o documento.
+- O llama.cpp só gera embeddings se o `llama-server` já estiver no ar e responder em `/v1/embeddings`. O BURO não baixa GGUF de embeddings sozinho; a instalação guiada é pelo Ollama (`nomic-embed-text`, `bge-m3`).
 - O classificador de intenção é por regras; frases ambíguas caem no chat.
 - Instaladores sem assinatura (SmartScreen avisa).
 - Atualização remota do catálogo desligada até o mantenedor configurar a chave minisign e a URL oficial (`docs/security.md`).

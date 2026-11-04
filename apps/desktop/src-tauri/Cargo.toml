@@ -17,6 +17,8 @@ tauri-build = { version = "2", features = [] }
 buro-capability-router.workspace = true
 buro-conversations.workspace = true
 buro-core.workspace = true
+buro-permissions.workspace = true
+buro-rag.workspace = true
 buro-hardware.workspace = true
 buro-image.workspace = true
 buro-web.workspace = true

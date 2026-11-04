@@ -100,6 +100,7 @@ impl RuntimeAdapter for LlamaCppAdapter {
             can_stream_chat: true,
             can_report_memory: false,
             can_unload: false,
+            can_embed: true,
         }
     }
 
@@ -194,6 +195,72 @@ impl RuntimeAdapter for LlamaCppAdapter {
 
     async fn unload_model(&self, _model: &str) -> RuntimeResult<()> {
         Err(RuntimeError::Unsupported("llama.cpp model unloading"))
+    }
+
+    async fn embed(
+        &self,
+        model: &str,
+        input: &[String],
+        cancel: CancellationToken,
+    ) -> RuntimeResult<Vec<Vec<f32>>> {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        #[derive(Deserialize)]
+        struct EmbItem {
+            index: usize,
+            embedding: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct EmbResponse {
+            data: Vec<EmbItem>,
+        }
+        let pending = self
+            .client
+            .post(self.url("/v1/embeddings"))
+            .json(&json!({ "model": model, "input": input }))
+            .send();
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
+            r = pending => r,
+        };
+        let resp = resp.map_err(|e| {
+            if e.is_connect() {
+                RuntimeError::NotRunning
+            } else {
+                RuntimeError::Network(e)
+            }
+        })?;
+        if !resp.status().is_success() {
+            return Err(RuntimeError::Remote(format!(
+                "embeddings HTTP {}",
+                resp.status()
+            )));
+        }
+        let parsed: EmbResponse = resp
+            .json()
+            .await
+            .map_err(|e| RuntimeError::Protocol(e.to_string()))?;
+        if parsed.data.len() != input.len() {
+            return Err(RuntimeError::Protocol("embedding count mismatch".into()));
+        }
+        let mut ordered = parsed.data;
+        ordered.sort_by_key(|item| item.index);
+        for (i, item) in ordered.iter().enumerate() {
+            if item.index != i {
+                return Err(RuntimeError::Protocol("embedding index mismatch".into()));
+            }
+        }
+        validate_embeddings(
+            &ordered
+                .into_iter()
+                .map(|item| item.embedding)
+                .collect::<Vec<_>>(),
+            input.len(),
+        )
     }
 
     async fn chat_stream(

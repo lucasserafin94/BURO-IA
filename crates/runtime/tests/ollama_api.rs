@@ -488,3 +488,42 @@ async fn num_gpu_is_sent_as_option_and_layers_are_read() {
     // Cached: the mock expects a single /api/show call.
     assert_eq!(a.layer_count("m").await.unwrap(), Some(33));
 }
+
+#[tokio::test]
+async fn embeds_a_batch_in_order() {
+    let s = server_with_version().await;
+    Mock::given(method("POST"))
+        .and(path("/api/embed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model": "nomic-embed-text",
+            "embeddings": [[1.0, 0.0], [0.0, 1.0]]
+        })))
+        .mount(&s)
+        .await;
+    let vectors = OllamaAdapter::new(s.uri())
+        .embed(
+            "nomic-embed-text",
+            &["um".into(), "dois".into()],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vectors, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+}
+
+#[tokio::test]
+async fn embed_cancel_does_not_wait_forever() {
+    let s = server_with_version().await;
+    Mock::given(method("POST"))
+        .and(path("/api/embed"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(30)))
+        .mount(&s)
+        .await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let err = OllamaAdapter::new(s.uri())
+        .embed("nomic-embed-text", &["texto".into()], cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Cancelled));
+}

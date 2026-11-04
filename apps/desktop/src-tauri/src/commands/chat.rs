@@ -743,6 +743,54 @@ pub async fn orchestrate(
         });
     }
 
+    let retrieval = crate::documents::retrieve_for_prompt(
+        app,
+        state,
+        &conversation_id,
+        &text,
+        &token,
+        &|label| {
+            send(ChatEvent::Progress {
+                message_id: assistant.id.clone(),
+                label: label.to_string(),
+                current: None,
+                total: None,
+            });
+        },
+    )
+    .await;
+    if retrieval.cancelled || token.is_cancelled() {
+        let message = {
+            let store = state.store()?;
+            store.update_message(&assistant.id, "", MessageStatus::Cancelled)?;
+            store
+                .list_messages(&conversation_id)?
+                .into_iter()
+                .find(|m| m.id == assistant.id)
+                .ok_or_else(|| CommandError::internal("assistant message vanished"))?
+        };
+        if let Ok(mut g) = state.generations.lock() {
+            g.remove(&conversation_id);
+        }
+        send(ChatEvent::Finished { message });
+        return Ok(());
+    }
+    if let Some(note) = &retrieval.notice {
+        let notice = state.store()?.add_message(
+            &conversation_id,
+            Role::Notice,
+            note,
+            MessageStatus::Complete,
+        )?;
+        send(ChatEvent::Notice { message: notice });
+    }
+    send(ChatEvent::Progress {
+        message_id: assistant.id.clone(),
+        label: String::new(),
+        current: None,
+        total: None,
+    });
+
     let num_ctx = effective_context(&settings, state.model_max_context(&chosen.model.name));
     let mut system = system_prompt_for(internet_on);
     // Tell the model what is happening in the background (installs and
@@ -820,9 +868,11 @@ pub async fn orchestrate(
         .as_ref()
         .map(|r| r.context.clone())
         .unwrap_or_default();
+    let doc_context = retrieval.context.clone();
     let budget = num_ctx.saturating_sub(
         estimate_tokens(&system)
             + estimate_tokens(&web_context)
+            + estimate_tokens(&doc_context)
             + estimate_tokens(&file_context)
             + ANSWER_RESERVE,
     );
@@ -844,6 +894,16 @@ pub async fn orchestrate(
             ChatMessage {
                 role: ChatRole::System,
                 content: web_context,
+            },
+        );
+    }
+    if !doc_context.is_empty() {
+        let at = hist.len().saturating_sub(1);
+        hist.insert(
+            at,
+            ChatMessage {
+                role: ChatRole::System,
+                content: doc_context,
             },
         );
     }
@@ -925,15 +985,16 @@ pub async fn orchestrate(
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
-        if let Some(r) = &research {
+        if research.is_some() || !retrieval.citations.is_empty() {
             store.set_message_meta(
                 &assistant.id,
                 &serde_json::json!({
                     "type": "answer",
-                    "web": true,
-                    "query": r.query,
-                    "sources": r.sources,
-                    "searchErrors": r.errors,
+                    "web": research.is_some(),
+                    "query": research.as_ref().map(|r| r.query.clone()).unwrap_or_default(),
+                    "sources": research.as_ref().map(|r| r.sources.clone()).unwrap_or_default(),
+                    "searchErrors": research.as_ref().map(|r| r.errors.clone()).unwrap_or_default(),
+                    "documents": retrieval.citations,
                 }),
             )?;
         }

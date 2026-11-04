@@ -67,6 +67,8 @@ pub struct RuntimeCapabilities {
     pub can_stream_chat: bool,
     pub can_report_memory: bool,
     pub can_unload: bool,
+    /// Local embedding endpoint (`/api/embed` or `/v1/embeddings`).
+    pub can_embed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,4 +197,37 @@ pub trait RuntimeAdapter: Send + Sync {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome>;
+
+    /// Embeds `input` with a local model. The default refuses; adapters that
+    /// expose an embedding endpoint override it. One vector per input, in
+    /// the same order. Cancellation returns [`RuntimeError::Cancelled`].
+    async fn embed(
+        &self,
+        _model: &str,
+        _input: &[String],
+        _cancel: CancellationToken,
+    ) -> RuntimeResult<Vec<Vec<f32>>> {
+        Err(RuntimeError::Unsupported("embeddings"))
+    }
+}
+
+pub(crate) fn validate_embeddings(
+    vectors: &[Vec<f32>],
+    expected: usize,
+) -> RuntimeResult<Vec<Vec<f32>>> {
+    if vectors.len() != expected {
+        return Err(RuntimeError::Protocol("embedding count mismatch".into()));
+    }
+    if expected == 0 {
+        return Ok(Vec::new());
+    }
+    let dim = vectors[0].len();
+    if dim == 0
+        || vectors
+            .iter()
+            .any(|v| v.len() != dim || v.iter().any(|x| !x.is_finite()))
+    {
+        return Err(RuntimeError::Protocol("invalid embedding".into()));
+    }
+    Ok(vectors.to_vec())
 }

@@ -104,4 +104,37 @@ pub const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_pending_capability ON pending_executions(capability, status);
     "#,
+    // 3 — local document index for retrieval
+    r#"
+    CREATE TABLE conversation_documents (
+        id               TEXT PRIMARY KEY,
+        conversation_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        name             TEXT NOT NULL,
+        kind             TEXT NOT NULL,
+        path             TEXT NOT NULL,
+        size             INTEGER NOT NULL,
+        status           TEXT NOT NULL CHECK (status IN ('indexing','ready','error','cancelled','waiting_model')),
+        error            TEXT,
+        chunk_count      INTEGER NOT NULL DEFAULT 0,
+        embed_model      TEXT,
+        embed_runtime    TEXT,
+        embed_dim        INTEGER,
+        truncated        INTEGER NOT NULL DEFAULT 0,
+        created_at       TEXT NOT NULL
+    );
+    CREATE INDEX idx_documents_conversation ON conversation_documents(conversation_id, created_at);
+    CREATE INDEX idx_documents_status ON conversation_documents(status);
+
+    CREATE TABLE document_chunks (
+        id               TEXT PRIMARY KEY,
+        document_id      TEXT NOT NULL REFERENCES conversation_documents(id) ON DELETE CASCADE,
+        conversation_id  TEXT NOT NULL,
+        ordinal          INTEGER NOT NULL,
+        text             TEXT NOT NULL,
+        embedding        BLOB NOT NULL,
+        created_at       TEXT NOT NULL
+    );
+    CREATE INDEX idx_chunks_document ON document_chunks(document_id, ordinal);
+    CREATE INDEX idx_chunks_conversation ON document_chunks(conversation_id);
+    "#,
 ];

@@ -476,6 +476,7 @@ mod tests {
                 can_stream_chat: true,
                 can_report_memory: false,
                 can_unload: false,
+                can_embed: false,
             }
         }
         async fn detect(&self) -> RuntimeStatus {

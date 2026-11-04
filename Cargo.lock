@@ -431,6 +431,8 @@ dependencies = [
  "buro-image",
  "buro-model-manager",
  "buro-model-registry",
+ "buro-permissions",
+ "buro-rag",
  "buro-recommendation",
  "buro-runtime",
  "buro-speech",
@@ -532,6 +534,17 @@ version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "buro-rag"
+version = "0.2.0"
+dependencies = [
+ "pdf-extract",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]

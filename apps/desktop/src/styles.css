@@ -1783,6 +1783,48 @@ h3 {
   color: var(--text-faint);
   white-space: nowrap;
 }
+.doc-sources li {
+  flex-wrap: wrap;
+}
+.source-excerpt {
+  flex-basis: 100%;
+  color: var(--text-faint);
+  white-space: normal;
+}
+.doc-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.doc-bar-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.doc-hint {
+  color: var(--text-faint);
+  font-size: 12px;
+  min-width: 0;
+}
+.doc-install {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.doc-install p {
+  margin: 0;
+  flex: 1 1 220px;
+}
+.doc-chip.status-error {
+  border-color: var(--danger, #c4554d);
+}
+.doc-chip.status-ready {
+  border-color: var(--accent);
+}
 
 /* ------------------------------------------------------------ voice */
 

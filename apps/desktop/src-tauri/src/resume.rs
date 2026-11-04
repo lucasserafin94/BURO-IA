@@ -38,5 +38,8 @@ pub async fn worker(app: AppHandle, mut rx: UnboundedReceiver<String>) {
                 crate::commands::chat::resume_chat_pending(app.clone(), cap).await;
             }
         }
+        if caps.contains(&Capability::Embeddings) {
+            crate::documents::resume_waiting(&app).await;
+        }
     }
 }

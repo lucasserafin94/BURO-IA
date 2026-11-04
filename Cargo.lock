@@ -583,6 +583,7 @@ name = "buro-web"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures-util",
  "reqwest 0.12.28",
  "serde",

@@ -11,7 +11,6 @@ use buro_speech::WhisperEngine;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
-use tokio_util::sync::CancellationToken;
 
 pub struct AppPaths {
     pub data_dir: PathBuf,
@@ -32,8 +31,8 @@ pub struct AppState {
     pub ollama: Arc<OllamaAdapter>,
     pub llamacpp: Arc<LlamaCppAdapter>,
     pub downloads: DownloadManager,
-    /// Cancellation tokens of in-flight generations, by conversation id.
-    pub generations: Mutex<HashMap<String, CancellationToken>>,
+    /// In-flight generations, one token per request.
+    pub generations: buro_runtime::GenerationRegistry,
     pub http: reqwest::Client,
     /// Install references of models that just finished installing; the
     /// resume worker resumes requests that were waiting for them.
@@ -86,11 +85,14 @@ impl AppState {
             ollama: Arc::new(OllamaAdapter::from_env()),
             llamacpp: Arc::new(LlamaCppAdapter::from_env()),
             downloads: DownloadManager::new(),
-            generations: Mutex::new(HashMap::new()),
+            generations: buro_runtime::GenerationRegistry::new(),
             staged: Mutex::new(HashMap::new()),
             dropped: crate::attachments::PendingDrop::default(),
             installed_tx,
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(20))
+                .timeout(std::time::Duration::from_secs(30))
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .unwrap_or_default(),

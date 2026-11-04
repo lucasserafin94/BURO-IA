@@ -57,9 +57,9 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Seletor Desligada / Limitada / Total | ✅ | No composer e em Privacidade; padrão desligada |
 | Pesquisa Wikipedia (pt, en) | ✅ | Validada ao vivo |
 | SearXNG local (opcional) | ✅ | Bloqueia resultados de rede privada |
-| Leitura das páginas encontradas (Total) | ✅ | Só hosts públicos, limite de tamanho, texto puro |
+| Leitura das páginas encontradas (Total) | ✅ | Hosts públicos depois do DNS e em cada redirect (bloqueia privado, loopback, link-local, CGNAT, multicast, ULA e IPv4 mapeado); limite de tamanho, de redirects e texto puro |
 | Fontes numeradas na resposta | ✅ | |
-| Proteção contra prompt injection | 🟡 | Resultados delimitados como dados não confiáveis; não há filtro de conteúdo |
+| Proteção contra prompt injection | 🟡 | Resultados delimitados como dados não confiáveis; ocorrências de `<dados_web>` no texto buscado são neutralizadas. Não há filtro de conteúdo |
 | Brave / Mojeek (chave do usuário no keychain) | ⏳ | DuckDuckGo HTML não é usado: os termos proíbem |
 
 ## Fases 3–5
@@ -100,7 +100,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 - ⚠️ Chat contra o Ollama real não testado automaticamente nesta máquina (o usuário testou manualmente: funciona).
 - ⚠️ Sem E2E automatizado da janela (WebDriver).
 - ⚠️ O microfone depende da permissão do WebView: no Windows o WebView2 pede autorização; no Linux (WebKitGTK) pode ser negado sem aviso.
-- ⚠️ macOS: não há binário oficial do whisper.cpp; é usado um `whisper-cli` no PATH (`brew install whisper-cpp`).
+- ⚠️ macOS: não há binário oficial do whisper.cpp. Informe o caminho absoluto do `whisper-cli` nas configurações de áudio; o PATH não é consultado.
 - Transcrição na CPU (build oficial sem GPU); suficiente para ditado, lenta para áudios muito longos.
 - A estimativa de contexto não usa o tokenizer de cada modelo.
 - O classificador de intenção é por regras; frases ambíguas caem no chat.

@@ -414,10 +414,20 @@ impl Store {
         content: &str,
         status: MessageStatus,
     ) -> StoreResult<()> {
-        self.conn.execute(
-            "UPDATE messages SET content = ?2, status = ?3 WHERE id = ?1",
-            params![id, content, status.as_str()],
-        )?;
+        // A late chunk must not turn a finished message back into streaming.
+        // Terminal transitions (complete, cancelled, error) still apply.
+        if status == MessageStatus::Streaming {
+            self.conn.execute(
+                "UPDATE messages SET content = ?2, status = ?3
+                 WHERE id = ?1 AND status = 'streaming'",
+                params![id, content, status.as_str()],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE messages SET content = ?2, status = ?3 WHERE id = ?1",
+                params![id, content, status.as_str()],
+            )?;
+        }
         Ok(())
     }
 
@@ -864,6 +874,12 @@ mod tests {
             .unwrap();
         s.update_message(&m.id, "Oi!", MessageStatus::Complete)
             .unwrap();
+        // A chunk that arrives after the message left `streaming` is ignored.
+        s.update_message(&m.id, "tarde demais", MessageStatus::Streaming)
+            .unwrap();
+        let saved = s.get_message(&c.id, &m.id).unwrap();
+        assert_eq!(saved.content, "Oi!");
+        assert_eq!(saved.status, MessageStatus::Complete);
         s.record_execution(&Execution {
             id: "e1".into(),
             message_id: m.id.clone(),

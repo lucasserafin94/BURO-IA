@@ -275,6 +275,35 @@ function Models() {
   );
 }
 
+function Audio({ settings }: { settings: AppSettings }) {
+  const save = useSettingsMutation();
+  const [path, setPath] = useState(settings.whisperBinary ?? '');
+  return (
+    <div className="settings-body">
+      <h2>Áudio</h2>
+      <div className="field">
+        <div>
+          <div className="field-label">whisper-cli (opcional)</div>
+          <div className="field-help">
+            Caminho absoluto de um whisper-cli que você instalou. Vazio usa o binário que o BURO instala. O PATH não é
+            consultado.
+          </div>
+        </div>
+        <input
+          className="text-input"
+          placeholder="/usr/local/bin/whisper-cli"
+          value={path}
+          onChange={(e) => setPath(e.target.value)}
+          onBlur={() => save.mutate({ ...settings, whisperBinary: path.trim() || null })}
+          aria-label="Caminho do whisper-cli"
+        />
+      </div>
+      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      <NotImplemented title="Leitura em voz alta">A leitura em voz alta ainda não está implementada.</NotImplemented>
+    </div>
+  );
+}
+
 function Privacy({ settings }: { settings: AppSettings }) {
   const { data: info } = useQuery({ queryKey: qk.appInfo, queryFn: api.getAppInfo });
   const save = useSettingsMutation();
@@ -595,14 +624,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
               </NotImplemented>
             </div>
           )}
-          {section === 'audio' && (
-            <div className="settings-body">
-              <h2>Áudio</h2>
-              <NotImplemented title="Voz e transcrição">
-                Transcrição (whisper.cpp) e leitura em voz alta estão planejadas para a Fase 2.
-              </NotImplemented>
-            </div>
-          )}
+          {section === 'audio' && <Audio settings={settings} />}
           {section === 'privacy' && <Privacy settings={settings} />}
           {section === 'advanced' && <Advanced settings={settings} />}
         </div>

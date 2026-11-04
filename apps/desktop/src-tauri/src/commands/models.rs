@@ -190,7 +190,14 @@ pub async fn start_download(
             )
         })?;
         let asset = crate::speech::runtime_asset();
-        let runtime_size = if state.speech.runtime_installed() {
+        let configured = state
+            .settings()
+            .ok()
+            .and_then(|s| s.whisper_binary)
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
+        let runtime_size = if state.speech.resolve_binary(configured.as_deref()).is_ok() {
             0
         } else {
             asset.map(|a| a.size).unwrap_or(0)
@@ -199,6 +206,7 @@ pub async fn start_download(
             engine: state.speech.clone(),
             registry: state.registry.clone(),
             asset,
+            configured_binary: configured,
         });
         (
             puller,

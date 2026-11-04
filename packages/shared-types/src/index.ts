@@ -213,6 +213,8 @@ export interface AppSettings {
   autoInstall: boolean;
   imageModel: string | null;
   speechModel: string | null;
+  /** Absolute path to a user-installed whisper-cli. Null uses the app binary. */
+  whisperBinary: string | null;
   internet: InternetAccess;
   searxngUrl: string | null;
   memoryMode: MemoryMode;

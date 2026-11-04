@@ -652,6 +652,43 @@ fn api_load_check(m: &Measured, free_ram: u64, gpu_only: bool) -> Result<(), Str
     Ok(())
 }
 
+/// How a model would load with the memory free right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitNow {
+    /// Whole on the GPU.
+    Gpu,
+    /// GPU and RAM together.
+    WithRam,
+    /// Not even with the RAM (or "GPU only" is on and it needs RAM).
+    No,
+}
+
+/// How `model` would load now, with the same plan [`decide`] uses, without
+/// changing anything (no tuning is applied). Cloud models count as fitting.
+pub async fn fit_now(state: &AppState, model: &RuntimeModel) -> FitNow {
+    if model.runtime != RuntimeKind::LlamaCpp {
+        return FitNow::Gpu;
+    }
+    let Ok(settings) = state.settings() else {
+        return FitNow::No;
+    };
+    let m = measure_and_plan(state, &settings, model, false, None).await;
+    let free_ram = ram_free(buro_hardware::live_ram().1, &m.loaded);
+    fit_of(&m, free_ram, settings.memory_mode == MemoryMode::GpuOnly)
+}
+
+fn fit_of(m: &Measured, free_ram: u64, gpu_only: bool) -> FitNow {
+    if m.short_of_ram(free_ram) {
+        FitNow::No
+    } else if fits_the_card(m) {
+        FitNow::Gpu
+    } else if gpu_only {
+        FitNow::No
+    } else {
+        FitNow::WithRam
+    }
+}
+
 /// Whether the plan runs the model on the GPU alone, as [`decide`] requires
 /// in the "GPU only" mode. A split the user chose counts as fitting.
 fn fits_the_card(m: &Measured) -> bool {
@@ -1089,6 +1126,23 @@ mod tests {
             plan,
             reused: false,
         }
+    }
+
+    #[test]
+    fn fit_now_follows_the_memory_free_now() {
+        // Whole on the card.
+        let small = plan_memory(3 * GB, Some(KV_8B), 8192, 22 * GB, &[], 0);
+        assert_eq!(
+            fit_of(&measured(small, 22 * GB, None), 8 * GB, false),
+            FitNow::Gpu
+        );
+        // 20 GB with only 2 GB free on the card: needs the RAM.
+        let big = plan_memory(20 * GB, None, 8192, 2 * GB, &[], 0);
+        let m = measured(big, 2 * GB, None);
+        assert_eq!(fit_of(&m, 40 * GB, false), FitNow::WithRam);
+        // "GPU only" refuses it, and so does a short RAM.
+        assert_eq!(fit_of(&m, 40 * GB, true), FitNow::No);
+        assert_eq!(fit_of(&m, 4 * GB, false), FitNow::No);
     }
 
     #[test]

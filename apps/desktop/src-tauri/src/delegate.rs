@@ -236,7 +236,26 @@ async fn candidates(state: &AppState, installed: &[RuntimeModel]) -> Vec<Candida
             });
         }
     }
-    out
+    // What is free right now decides, not only the card's size: another
+    // program (or model) may hold the GPU, and a model that cannot load
+    // now would only stop the request with a notice.
+    let mut live = Vec::with_capacity(out.len());
+    for mut c in out {
+        if c.installed {
+            let n = normalize_ollama_ref(&c.reference);
+            if let Some(m) = installed
+                .iter()
+                .find(|m| normalize_ollama_ref(&m.model.name) == n)
+            {
+                match crate::memory::fit_now(state, m).await {
+                    crate::memory::FitNow::No => continue,
+                    fit => c.on_gpu = fit == crate::memory::FitNow::Gpu,
+                }
+            }
+        }
+        live.push(c);
+    }
+    live
 }
 
 /// What the agent path does with a cloud tools model.

@@ -169,7 +169,7 @@ function EffortMenu({
         <Icon name="chevronDown" size={12} />
       </button>
       {open && (
-        <div className="menu up" role="menu" onMouseLeave={() => setOpen(false)}>
+        <div className="menu up align-end" role="menu" onMouseLeave={() => setOpen(false)}>
           <div className="menu-title">{onOff ? 'Raciocínio' : 'Esforço de raciocínio'}</div>
           {[...levels].reverse().map((l) => (
             <button

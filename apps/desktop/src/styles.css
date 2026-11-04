@@ -3224,11 +3224,21 @@ svg.flip {
   background: var(--accent-soft);
   color: var(--accent-text);
 }
-.usage-popover {
+/* Menus of the chips at the right end of the message box open to the
+   left, so they never slide under the side panel. */
+.menu.up.align-end {
+  right: 0;
+  left: auto;
+}
+/* Opens toward the chat (to the left of "Uso"), never under the side
+   panel: `.menu.up` alone aligns it to the left edge of the button. */
+.menu.up.usage-popover {
   width: 300px;
+  max-width: calc(100vw - 32px);
   padding: 10px 12px;
   right: 0;
   left: auto;
+  z-index: 40;
 }
 .usage-line {
   margin: 6px 0 10px;

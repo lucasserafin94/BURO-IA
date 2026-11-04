@@ -3,9 +3,11 @@
 //!
 //! These are zip files of XML parts. Only the parts that hold text are read,
 //! each through a size cap, so a small file that inflates to gigabytes (a
-//! "zip bomb") is refused instead of filling the memory. Nothing in the
-//! file is executed: macros, embedded objects and external links are
-//! ignored.
+//! "zip bomb") is refused instead of filling the memory. The text that
+//! comes out is capped too, while it is built: a shared string or a
+//! repeated cell copied into many cells cannot grow past the budget.
+//! Nothing in the file is executed: macros, embedded objects and external
+//! links are ignored.
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
@@ -24,6 +26,15 @@ const MAX_PARTS: usize = 1_000;
 /// Most rows read per sheet and cells per row.
 const MAX_ROWS: usize = 10_000;
 const MAX_COLS: usize = 200;
+/// Most bytes of text produced for the whole document (the caller may ask
+/// for less, see `extract`).
+pub const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Most bytes of text kept from one table or spreadsheet cell.
+const MAX_CELL_BYTES: usize = 16 * 1024;
+/// Most bytes written anywhere while walking a part (cells, repeated
+/// cells and nested tables included), so a document that keeps building
+/// and throwing away text stops early.
+const MAX_WORK_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OfficeError {
@@ -95,6 +106,10 @@ impl Format {
     }
 }
 
+/// First bytes of an OLE compound file: old binary Office (.doc, .xls,
+/// .ppt) or an encrypted OOXML document.
+pub const OLE_MAGIC: [u8; 4] = [0xD0, 0xCF, 0x11, 0xE0];
+
 /// Old binary Office formats (before 2007), which are not read.
 pub fn is_legacy_ext(ext: &str) -> bool {
     matches!(ext, "doc" | "dot" | "xls" | "xlt" | "ppt" | "pps" | "pot")
@@ -108,10 +123,26 @@ pub fn legacy_message(name: &str) -> String {
     )
 }
 
-/// Reads the text of the document at `path`.
-pub fn extract(path: &Path, format: Format) -> Result<String, OfficeError> {
+/// Text taken from a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extracted {
+    pub text: String,
+    /// True when part of the text was left out to stay within the limits.
+    pub truncated: bool,
+}
+
+/// Reads the text of the document at `path`, producing at most about
+/// `max_chars` characters (never more than `MAX_OUTPUT_BYTES` bytes).
+pub fn extract(path: &Path, format: Format, max_chars: usize) -> Result<Extracted, OfficeError> {
     let file = std::fs::File::open(path)?;
-    extract_from(std::io::BufReader::new(file), format, Limits::default())
+    let limits = Limits {
+        output_bytes: max_chars
+            .saturating_mul(4)
+            .saturating_add(1024)
+            .min(MAX_OUTPUT_BYTES),
+        ..Limits::default()
+    };
+    extract_from(std::io::BufReader::new(file), format, limits)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,6 +150,8 @@ pub struct Limits {
     pub entry_bytes: u64,
     pub total_bytes: u64,
     pub entries: usize,
+    /// Most bytes of text produced.
+    pub output_bytes: usize,
 }
 
 impl Default for Limits {
@@ -127,6 +160,7 @@ impl Default for Limits {
             entry_bytes: MAX_ENTRY_BYTES,
             total_bytes: MAX_TOTAL_BYTES,
             entries: MAX_ENTRIES,
+            output_bytes: MAX_OUTPUT_BYTES,
         }
     }
 }
@@ -136,13 +170,13 @@ pub fn extract_from<R: Read + Seek>(
     mut reader: R,
     format: Format,
     limits: Limits,
-) -> Result<String, OfficeError> {
+) -> Result<Extracted, OfficeError> {
     // An encrypted OOXML file, or a .doc renamed to .docx, is an OLE
     // compound file, not a zip.
     let mut magic = [0u8; 4];
     let n = reader.read(&mut magic)?;
     reader.seek(std::io::SeekFrom::Start(0))?;
-    if n == 4 && magic == [0xD0, 0xCF, 0x11, 0xE0] {
+    if n == 4 && magic == OLE_MAGIC {
         return Err(OfficeError::EncryptedOrLegacy);
     }
     let zip = zip::ZipArchive::new(reader).map_err(|_| OfficeError::Malformed(format.label()))?;
@@ -154,6 +188,7 @@ pub fn extract_from<R: Read + Seek>(
         read: 0,
         limits,
         format,
+        truncated: false,
     };
     let text = match format {
         Format::Docx => docx(&mut a)?,
@@ -161,7 +196,10 @@ pub fn extract_from<R: Read + Seek>(
         Format::Xlsx => xlsx(&mut a)?,
         Format::Odt | Format::Ods | Format::Odp => odf(&mut a)?,
     };
-    Ok(tidy(&text))
+    Ok(Extracted {
+        text: tidy(&text),
+        truncated: a.truncated,
+    })
 }
 
 struct Archive<R: Read + Seek> {
@@ -169,6 +207,8 @@ struct Archive<R: Read + Seek> {
     read: u64,
     limits: Limits,
     format: Format,
+    /// Set when text was left out to stay within `limits.output_bytes`.
+    truncated: bool,
 }
 
 impl<R: Read + Seek> Archive<R> {
@@ -237,6 +277,27 @@ fn tidy(text: &str) -> String {
         out.push('\n');
     }
     out.trim().to_string()
+}
+
+/// The longest prefix of `s` with at most `max` bytes, cut on a character
+/// boundary.
+fn clip(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Appends as much of `s` as fits in `cap` bytes; false when some was cut.
+fn push_capped(dst: &mut String, s: &str, cap: usize) -> bool {
+    let room = cap.saturating_sub(dst.len());
+    let part = clip(s, room);
+    dst.push_str(part);
+    part.len() == s.len()
 }
 
 fn local(name: &str) -> &str {
@@ -338,6 +399,19 @@ struct TableCtx {
     in_cell: bool,
     /// Repeats of the current ODF row/cell (`number-*-repeated`).
     cell_repeat: usize,
+    /// Rows with text written so far.
+    rows: usize,
+}
+
+/// Where a piece of text goes.
+#[derive(Clone, Copy)]
+enum Dst {
+    /// The open cell, or the document outside tables.
+    Current,
+    /// The cell that holds the innermost table, or the document.
+    Outside,
+    /// The document itself.
+    Out,
 }
 
 /// Walks one XML part and returns its text: paragraphs on their own lines,
@@ -350,10 +424,18 @@ struct Walker<'d> {
     in_para: usize,
     in_text: usize,
     skip: usize,
+    /// Most bytes `out` may hold.
+    budget: usize,
+    /// Bytes written anywhere so far (see `MAX_WORK_BYTES`).
+    work: usize,
+    /// Some text was left out.
+    truncated: bool,
+    /// The budget is spent: stop reading.
+    stop: bool,
 }
 
 impl<'d> Walker<'d> {
-    fn new(d: &'d Dialect) -> Self {
+    fn new(d: &'d Dialect, budget: usize) -> Self {
         Self {
             d,
             out: String::new(),
@@ -361,14 +443,64 @@ impl<'d> Walker<'d> {
             in_para: 0,
             in_text: 0,
             skip: 0,
+            budget,
+            work: 0,
+            truncated: false,
+            stop: false,
         }
     }
 
-    fn target(&mut self) -> &mut String {
-        match self.tables.last_mut() {
-            Some(t) if t.in_cell => &mut t.cell,
-            _ => &mut self.out,
+    fn target(&self) -> &str {
+        match self.tables.last() {
+            Some(t) if t.in_cell => &t.cell,
+            _ => &self.out,
         }
+    }
+
+    /// Counts `n` more bytes of work; false (and stops) past the limit.
+    fn spend(&mut self, n: usize) -> bool {
+        self.work = self.work.saturating_add(n);
+        if self.work > MAX_WORK_BYTES {
+            self.truncated = true;
+            self.stop = true;
+        }
+        !self.stop
+    }
+
+    /// Writes `s` to `dst`, within the cell cap or the document budget.
+    fn write_to(&mut self, dst: Dst, s: &str) {
+        if self.stop || s.is_empty() || !self.spend(s.len()) {
+            return;
+        }
+        let n = self.tables.len();
+        let cell = match dst {
+            Dst::Current if n >= 1 && self.tables[n - 1].in_cell => Some(n - 1),
+            Dst::Outside if n >= 2 && self.tables[n - 2].in_cell => Some(n - 2),
+            _ => None,
+        };
+        match cell {
+            Some(i) => {
+                if !push_capped(&mut self.tables[i].cell, s, MAX_CELL_BYTES) {
+                    self.truncated = true;
+                }
+            }
+            None => {
+                if !push_capped(&mut self.out, s, self.budget) {
+                    self.truncated = true;
+                    self.stop = true;
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, s: &str) {
+        self.write_to(Dst::Current, s);
+    }
+
+    /// Writes a header such as "Slide 2:" on its own line in the document.
+    fn header(&mut self, h: &str) {
+        let text = header_text(&self.out, h);
+        self.write_to(Dst::Out, &text);
     }
 
     fn in_cell(&self) -> bool {
@@ -385,18 +517,22 @@ impl<'d> Walker<'d> {
             return;
         }
         if self.d.collapse_ws {
-            let target = self.target();
+            let mut prev = self.target().chars().last();
+            let mut buf = String::with_capacity(s.len());
             for c in s.chars() {
                 if c.is_whitespace() {
-                    if !target.ends_with([' ', '\n', '\t']) && !target.is_empty() {
-                        target.push(' ');
+                    if prev.is_some_and(|p| !matches!(p, ' ' | '\n' | '\t')) {
+                        buf.push(' ');
+                        prev = Some(' ');
                     }
                 } else {
-                    target.push(c);
+                    buf.push(c);
+                    prev = Some(c);
                 }
             }
+            self.write(&buf);
         } else {
-            self.target().push_str(s);
+            self.write(s);
         }
     }
 
@@ -410,16 +546,16 @@ impl<'d> Walker<'d> {
             return;
         }
         if self.d.tab.contains(&name) && (self.in_para > 0 || self.in_text > 0) {
-            self.target().push('\t');
+            self.write("\t");
         } else if self.d.brk.contains(&name) && (self.in_para > 0 || self.in_text > 0) {
-            let sep = if self.in_cell() { ' ' } else { '\n' };
-            self.target().push(sep);
+            let sep = if self.in_cell() { " " } else { "\n" };
+            self.write(sep);
         } else if self.d.space == Some(name) && self.in_para > 0 {
             let n = attr(e, "c")
                 .and_then(|c| c.parse::<usize>().ok())
                 .unwrap_or(1)
                 .min(100);
-            self.target().push_str(&" ".repeat(n));
+            self.write(&" ".repeat(n));
         } else if self.d.para.contains(&name) {
             if !empty {
                 self.in_para += 1;
@@ -448,23 +584,20 @@ impl<'d> Walker<'d> {
                 t.cell_repeat = repeat;
                 t.in_cell = !empty;
                 if empty {
-                    for _ in 0..repeat {
-                        if t.row.len() < MAX_COLS {
-                            t.row.push(String::new());
-                        }
-                    }
+                    let n = repeat.min(MAX_COLS.saturating_sub(t.row.len()));
+                    t.row.extend(std::iter::repeat_n(String::new(), n));
                 }
             }
         }
     }
 
     fn end_para(&mut self) {
-        let sep = if self.in_cell() { ' ' } else { '\n' };
+        let in_cell = self.in_cell();
         let target = self.target();
         if !target.is_empty() && !target.ends_with(['\n', ' ']) {
-            target.push(sep);
-        } else if sep == '\n' && !target.ends_with('\n') {
-            target.push('\n');
+            self.write(if in_cell { " " } else { "\n" });
+        } else if !in_cell && !target.ends_with('\n') {
+            self.write("\n");
         }
     }
 
@@ -479,60 +612,52 @@ impl<'d> Walker<'d> {
         } else if self.d.text.is_some_and(|t| t.contains(&name)) {
             self.in_text = self.in_text.saturating_sub(1);
         } else if self.d.cell.contains(&name) {
-            if let Some(t) = self.tables.last_mut() {
-                let cell = t.cell.trim().to_string();
-                for _ in 0..t.cell_repeat.max(1) {
-                    if t.row.len() < MAX_COLS {
-                        t.row.push(cell.clone());
-                    }
-                }
-                t.cell.clear();
-                t.in_cell = false;
-            }
-        } else if name == self.d.row {
-            let line = match self.tables.last_mut() {
-                Some(t) => {
-                    while t.row.last().is_some_and(String::is_empty) {
-                        t.row.pop();
-                    }
-                    let line = t.row.join(" | ");
-                    t.row.clear();
-                    line
-                }
-                None => return,
+            let Some(t) = self.tables.last_mut() else {
+                return;
             };
-            if !line.is_empty() {
-                let nested = self.tables.len() > 1;
-                let target = self.target_outside_table();
-                if nested {
-                    if !target.is_empty() && !target.ends_with(' ') {
-                        target.push_str("; ");
-                    }
-                    target.push_str(&line);
-                } else {
-                    if !target.is_empty() && !target.ends_with('\n') {
-                        target.push('\n');
-                    }
-                    target.push_str(&line);
-                    target.push('\n');
-                }
+            let cell = t.cell.trim().to_string();
+            let n = t
+                .cell_repeat
+                .max(1)
+                .min(MAX_COLS.saturating_sub(t.row.len()));
+            let cost = cell.len().saturating_mul(n);
+            t.row.extend(std::iter::repeat_n(cell, n));
+            t.cell.clear();
+            t.in_cell = false;
+            self.spend(cost);
+        } else if name == self.d.row {
+            let Some(t) = self.tables.last_mut() else {
+                return;
+            };
+            while t.row.last().is_some_and(String::is_empty) {
+                t.row.pop();
             }
+            let line = t.row.join(" | ");
+            t.row.clear();
+            if line.is_empty() {
+                return;
+            }
+            if t.rows >= MAX_ROWS {
+                self.truncated = true;
+                return;
+            }
+            t.rows += 1;
+            let n = self.tables.len();
+            let outer = (n >= 2 && self.tables[n - 2].in_cell).then(|| &self.tables[n - 2].cell);
+            let text = match outer {
+                Some(c) if !c.is_empty() && !c.ends_with(' ') => format!("; {line}"),
+                Some(_) => line,
+                None if !self.out.is_empty() && !self.out.ends_with('\n') => {
+                    format!("\n{line}\n")
+                }
+                None => format!("{line}\n"),
+            };
+            self.write_to(Dst::Outside, &text);
         } else if name == self.d.table {
             self.tables.pop();
             if self.tables.is_empty() && !self.out.ends_with('\n') {
-                self.out.push('\n');
+                self.write_to(Dst::Out, "\n");
             }
-        }
-    }
-
-    /// Where a finished row goes: the cell that holds this table, or the
-    /// document when the table is not nested.
-    fn target_outside_table(&mut self) -> &mut String {
-        let n = self.tables.len();
-        if n >= 2 && self.tables[n - 2].in_cell {
-            &mut self.tables[n - 2].cell
-        } else {
-            &mut self.out
         }
     }
 }
@@ -547,11 +672,14 @@ fn walk(
 ) -> Result<(), OfficeError> {
     let mut reader = Reader::from_str(xml);
     loop {
+        if walker.stop {
+            return Ok(());
+        }
         match reader.read_event().map_err(|_| malformed())? {
             Event::Start(e) => {
                 if walker.skip == 0 {
                     if let Some(h) = hook(&e) {
-                        header(&mut walker.out, &h);
+                        walker.header(&h);
                     }
                 }
                 walker.start(&e, false);
@@ -559,7 +687,7 @@ fn walk(
             Event::Empty(e) => {
                 if walker.skip == 0 {
                     if let Some(h) = hook(&e) {
-                        header(&mut walker.out, &h);
+                        walker.header(&h);
                     }
                 }
                 walker.start(&e, true);
@@ -581,22 +709,51 @@ fn walk(
     }
 }
 
-fn header(out: &mut String, h: &str) {
+/// `h` on its own line after a blank line, given the text so far.
+fn header_text(out: &str, h: &str) -> String {
+    let mut s = String::new();
     if !out.is_empty() {
         if !out.ends_with('\n') {
-            out.push('\n');
+            s.push('\n');
         }
-        out.push('\n');
+        s.push('\n');
     }
-    out.push_str(h);
-    out.push('\n');
+    s.push_str(h);
+    s.push('\n');
+    s
+}
+
+/// Appends to the document text within the output budget; false (and the
+/// archive marked truncated) when it is spent.
+fn append<R: Read + Seek>(a: &mut Archive<R>, out: &mut String, s: &str) -> bool {
+    if push_capped(out, s, a.limits.output_bytes) {
+        true
+    } else {
+        a.truncated = true;
+        false
+    }
+}
+
+/// Bytes left in the output budget after `head` (a header that is written
+/// whole or not at all); `None`, with the archive marked truncated, when
+/// nothing would fit after it.
+fn room_after<R: Read + Seek>(a: &mut Archive<R>, out: &str, head: &str) -> Option<usize> {
+    let used = out.len().saturating_add(head.len());
+    match a.limits.output_bytes.checked_sub(used) {
+        Some(room) if room > 0 => Some(room),
+        _ => {
+            a.truncated = true;
+            None
+        }
+    }
 }
 
 fn docx<R: Read + Seek>(a: &mut Archive<R>) -> Result<String, OfficeError> {
     let xml = a.required("word/document.xml")?;
-    let mut w = Walker::new(&OOXML);
+    let mut w = Walker::new(&OOXML, a.limits.output_bytes);
     let label = a.format.label();
     walk(&xml, &mut w, |_| None, || OfficeError::Malformed(label))?;
+    a.truncated |= w.truncated;
     Ok(w.out)
 }
 
@@ -691,11 +848,18 @@ fn pptx<R: Read + Seek>(a: &mut Archive<R>) -> Result<String, OfficeError> {
         let Some(xml) = a.part(name)? else {
             continue;
         };
-        let mut w = Walker::new(&OOXML);
+        let head = header_text(&out, &format!("Slide {}:", i + 1));
+        let Some(room) = room_after(a, &out, &head) else {
+            break;
+        };
+        // One byte for the line end after the slide text.
+        let mut w = Walker::new(&OOXML, room - 1);
         walk(&xml, &mut w, |_| None, || OfficeError::Malformed(label))?;
-        header(&mut out, &format!("Slide {}:", i + 1));
-        out.push_str(w.out.trim());
-        out.push('\n');
+        a.truncated |= w.truncated;
+        let text = format!("{head}{}\n", w.out.trim());
+        if !append(a, &mut out, &text) {
+            break;
+        }
     }
     Ok(out)
 }
@@ -717,7 +881,7 @@ fn rel_id(e: &BytesStart<'_>) -> Option<String> {
 fn odf<R: Read + Seek>(a: &mut Archive<R>) -> Result<String, OfficeError> {
     let xml = a.required("content.xml")?;
     let format = a.format;
-    let mut w = Walker::new(&ODF);
+    let mut w = Walker::new(&ODF, a.limits.output_bytes);
     let mut slide = 0;
     walk(
         &xml,
@@ -737,6 +901,7 @@ fn odf<R: Read + Seek>(a: &mut Archive<R>) -> Result<String, OfficeError> {
         },
         || OfficeError::Malformed(format.label()),
     )?;
+    a.truncated |= w.truncated;
     Ok(w.out)
 }
 
@@ -820,14 +985,29 @@ fn xlsx<R: Read + Seek>(a: &mut Archive<R>) -> Result<String, OfficeError> {
         let Some(xml) = a.part(&part)? else {
             continue;
         };
-        header(&mut out, &format!("Planilha: {name}"));
-        sheet(&xml, &strings, &mut out).map_err(|_| a.malformed())?;
+        let head = header_text(&out, &format!("Planilha: {name}"));
+        if room_after(a, &out, &head).is_none() {
+            break;
+        }
+        out.push_str(&head);
+        let cap = a.limits.output_bytes;
+        let full = sheet(&xml, &strings, &mut out, cap).map_err(|_| a.malformed())?;
+        if full {
+            a.truncated = true;
+            break;
+        }
     }
     Ok(out)
 }
 
 /// Rows of one worksheet: cells joined by " | ", empty rows skipped.
-fn sheet(xml: &str, strings: &[String], out: &mut String) -> Result<(), quick_xml::Error> {
+/// Returns true when `out` reached `cap` bytes and the rest was left out.
+fn sheet(
+    xml: &str,
+    strings: &[String],
+    out: &mut String,
+    cap: usize,
+) -> Result<bool, quick_xml::Error> {
     let mut reader = Reader::from_str(xml);
     let mut row: Vec<String> = Vec::new();
     let mut rows = 0usize;
@@ -854,20 +1034,23 @@ fn sheet(xml: &str, strings: &[String], out: &mut String) -> Result<(), quick_xm
                 "v" | "t" => in_value = false,
                 "c" => {
                     next_col = col + 1;
-                    let text = match kind.as_str() {
+                    let text: &str = match kind.as_str() {
                         "s" => value
                             .trim()
                             .parse::<usize>()
                             .ok()
-                            .and_then(|i| strings.get(i).cloned())
-                            .unwrap_or_default(),
+                            .and_then(|i| strings.get(i))
+                            .map_or("", String::as_str),
                         "b" => match value.trim() {
-                            "1" => "VERDADEIRO".into(),
-                            "0" => "FALSO".into(),
-                            v => v.to_string(),
+                            "1" => "VERDADEIRO",
+                            "0" => "FALSO",
+                            v => v,
                         },
-                        _ => value.clone(),
+                        _ => &value,
                     };
+                    // Only the first bytes of a long cell are kept, so a
+                    // long shared string used in many cells stays small.
+                    let text = clip(text, MAX_CELL_BYTES);
                     if col < MAX_COLS && !text.trim().is_empty() {
                         if row.len() <= col {
                             row.resize(col + 1, String::new());
@@ -879,11 +1062,14 @@ fn sheet(xml: &str, strings: &[String], out: &mut String) -> Result<(), quick_xm
                     if row.iter().any(|c| !c.is_empty()) {
                         if rows >= MAX_ROWS {
                             truncated = true;
-                        } else {
-                            out.push_str(&row.join(" | "));
-                            out.push('\n');
-                            rows += 1;
+                            break;
                         }
+                        let mut line = row.join(" | ");
+                        line.push('\n');
+                        if !push_capped(out, &line, cap) {
+                            return Ok(true);
+                        }
+                        rows += 1;
                     }
                     row.clear();
                 }
@@ -900,11 +1086,12 @@ fn sheet(xml: &str, strings: &[String], out: &mut String) -> Result<(), quick_xm
         }
     }
     if truncated {
-        out.push_str(&format!(
-            "[… planilha cortada nas primeiras {MAX_ROWS} linhas com dados]\n"
-        ));
+        let note = format!("[… planilha cortada nas primeiras {MAX_ROWS} linhas com dados]\n");
+        if !push_capped(out, &note, cap) {
+            return Ok(true);
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -927,7 +1114,9 @@ mod tests {
     }
 
     fn read(parts: &[(&str, &str)], f: Format) -> String {
-        extract_from(build(parts), f, Limits::default()).unwrap()
+        extract_from(build(parts), f, Limits::default())
+            .unwrap()
+            .text
     }
 
     const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
@@ -1108,6 +1297,7 @@ mod tests {
             entry_bytes: 1024,
             total_bytes: 1500,
             entries: 10,
+            output_bytes: MAX_OUTPUT_BYTES,
         };
         let pres = r#"<p:presentation xmlns:p="p"/>"#;
         let parts = [
@@ -1124,6 +1314,131 @@ mod tests {
         let many: Vec<(&str, &str)> = many.iter().map(|(n, b)| (n.as_str(), *b)).collect();
         let err = extract_from(build(&many), Format::Docx, limits).unwrap_err();
         assert!(matches!(err, OfficeError::TooManyEntries), "{err:?}");
+    }
+
+    fn xlsx_with(strings: &str, sheet: &str) -> Cursor<Vec<u8>> {
+        build(&[
+            ("xl/workbook.xml", "<workbook/>"),
+            ("xl/sharedStrings.xml", strings),
+            ("xl/worksheets/sheet1.xml", sheet),
+        ])
+    }
+
+    #[test]
+    fn shared_string_bomb_stays_within_the_output_budget() {
+        // One long shared string referenced by every cell of a big sheet:
+        // without caps this would build gigabytes of text.
+        let strings = format!("<sst><si><t>{}</t></si></sst>", "x".repeat(1024 * 1024));
+        let row: String = (0..MAX_COLS).map(|_| r#"<c t="s"><v>0</v></c>"#).collect();
+        let rows: String = (0..2_000).map(|_| format!("<row>{row}</row>")).collect();
+        let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        let limits = Limits {
+            output_bytes: 2 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let doc = extract_from(xlsx_with(&strings, &sheet), Format::Xlsx, limits).unwrap();
+        assert!(doc.truncated);
+        assert!(doc.text.len() <= limits.output_bytes, "{}", doc.text.len());
+        assert!(doc.text.starts_with("Planilha: Planilha 1\nxxx"));
+
+        // With the default budget a single cell keeps at most MAX_CELL_BYTES.
+        let small =
+            "<worksheet><sheetData><row><c t=\"s\"><v>0</v></c></row></sheetData></worksheet>";
+        let doc =
+            extract_from(xlsx_with(&strings, small), Format::Xlsx, Limits::default()).unwrap();
+        assert!(doc.text.len() < MAX_CELL_BYTES + 100, "{}", doc.text.len());
+    }
+
+    #[test]
+    fn nested_repeated_odf_cells_stay_bounded() {
+        // Three nested tables, each cell repeated 200 times around 1 KB of
+        // text: 200^3 KB without caps.
+        let text = "y".repeat(1024);
+        let mut inner = format!("<text:p>{text}</text:p>");
+        for _ in 0..3 {
+            inner = format!(
+                r#"<table:table><table:table-row><table:table-cell table:number-columns-repeated="200">{inner}</table:table-cell></table:table-row></table:table>"#
+            );
+        }
+        let rows: String = (0..50)
+            .map(|_| {
+                format!(
+                    r#"<table:table-row><table:table-cell table:number-columns-repeated="200">{inner}</table:table-cell></table:table-row>"#
+                )
+            })
+            .collect();
+        let content = format!(
+            r#"<office:document-content {ODF_NS}><office:body><office:text><table:table>{rows}</table:table></office:text></office:body></office:document-content>"#
+        );
+        let limits = Limits {
+            output_bytes: 4 * 1024 * 1024,
+            ..Limits::default()
+        };
+        let doc = extract_from(build(&[("content.xml", &content)]), Format::Odt, limits).unwrap();
+        assert!(doc.truncated);
+        assert!(doc.text.len() <= limits.output_bytes, "{}", doc.text.len());
+        assert!(doc.text.contains("yyy"));
+    }
+
+    #[test]
+    fn odf_tables_stop_at_the_row_cap() {
+        let rows: String = (0..MAX_ROWS + 5)
+            .map(|i| format!("<table:table-row><table:table-cell><text:p>l{i}</text:p></table:table-cell></table:table-row>"))
+            .collect();
+        let content = format!(
+            r#"<office:document-content {ODF_NS}><office:body><office:spreadsheet><table:table table:name="A">{rows}</table:table></office:spreadsheet></office:body></office:document-content>"#
+        );
+        let doc = extract_from(
+            build(&[("content.xml", &content)]),
+            Format::Ods,
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(doc.truncated);
+        assert_eq!(doc.text.lines().count(), MAX_ROWS + 1, "header + rows");
+        assert!(doc.text.ends_with(&format!("l{}", MAX_ROWS - 1)));
+    }
+
+    #[test]
+    fn small_budget_truncates_documents_and_slides() {
+        let body = format!(
+            "<w:document {W}><w:body><w:p><w:r><w:t>{}</w:t></w:r></w:p><w:p><w:r><w:t>fim</w:t></w:r></w:p></w:body></w:document>",
+            "é".repeat(100)
+        );
+        let limits = Limits {
+            output_bytes: 51,
+            ..Limits::default()
+        };
+        let doc =
+            extract_from(build(&[("word/document.xml", &body)]), Format::Docx, limits).unwrap();
+        assert!(doc.truncated);
+        assert_eq!(doc.text, "é".repeat(25));
+        let doc = extract_from(
+            build(&[("word/document.xml", &body)]),
+            Format::Docx,
+            Limits::default(),
+        )
+        .unwrap();
+        assert!(!doc.truncated);
+
+        let s = |x: &str| {
+            format!(
+                r#"<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>{x}</a:t></a:r></a:p></p:sld>"#
+            )
+        };
+        let (a, b) = (s("um"), s("dois"));
+        let limits = Limits {
+            output_bytes: 14,
+            ..Limits::default()
+        };
+        let doc = extract_from(
+            build(&[("ppt/slides/slide1.xml", &a), ("ppt/slides/slide2.xml", &b)]),
+            Format::Pptx,
+            limits,
+        )
+        .unwrap();
+        assert!(doc.truncated);
+        assert_eq!(doc.text, "Slide 1:\num");
     }
 
     #[test]

@@ -545,27 +545,34 @@ pub fn load_for_message(state: &AppState, message_id: &str) -> CmdResult<Vec<Pre
 /// Text of a document attachment, truncated to `max_chars`.
 pub async fn extract_text(p: &Prepared, max_chars: usize) -> Result<String, String> {
     let path = p.path.clone();
-    let text = match p.kind {
+    // `cut`: the text was already shortened while it was read.
+    let (text, cut) = match p.kind {
         FileKind::Text | FileKind::Code => match crate::office::Format::from_path(&path) {
             Some(format) => {
-                tokio::task::spawn_blocking(move || crate::office::extract(&path, format))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| format!("não foi possível ler o documento ({e})"))?
+                let doc = tokio::task::spawn_blocking(move || {
+                    crate::office::extract(&path, format, max_chars)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("não foi possível ler o documento ({e})"))?;
+                (doc.text, doc.truncated)
             }
             None => {
                 let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
-                String::from_utf8_lossy(&bytes).into_owned()
+                (String::from_utf8_lossy(&bytes).into_owned(), false)
             }
         },
-        FileKind::Pdf => tokio::task::spawn_blocking(move || pdf_extract::extract_text(&path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("não foi possível ler o PDF ({e})"))?,
+        FileKind::Pdf => (
+            tokio::task::spawn_blocking(move || pdf_extract::extract_text(&path))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("não foi possível ler o PDF ({e})"))?,
+            false,
+        ),
         _ => return Err("tipo de arquivo sem texto".into()),
     };
     let mut t: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
+    if cut || text.chars().count() > max_chars {
         t.push_str("\n[… arquivo truncado para caber no contexto]");
     }
     Ok(t)

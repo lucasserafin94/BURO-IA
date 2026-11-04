@@ -746,6 +746,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "whatsapp-rust",
+ "winreg",
 ]
 
 [[package]]

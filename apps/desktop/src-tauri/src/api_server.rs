@@ -77,29 +77,110 @@ pub struct ApiServerStatus {
     pub lan_urls: Vec<String>,
 }
 
-/// This computer's name, lower case (`COMPUTERNAME` on Windows).
-fn computer_name() -> Option<String> {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
+/// A host name label: letters, digits and `-`, lower case.
+fn clean_name(n: &str) -> Option<String> {
+    let n = n.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!n.is_empty()
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+    .then_some(n)
+}
+
+/// What the system knows about this computer's names.
+#[derive(Debug, Default)]
+struct SystemNames {
+    /// The DNS host name (on Windows not cut to 15 characters, unlike
+    /// `COMPUTERNAME`).
+    dns: Option<String>,
+    /// `COMPUTERNAME` (NetBIOS) or `HOSTNAME`.
+    short: Option<String>,
+    /// DNS suffixes: the computer's own and the ones the router gave
+    /// (`lan`, `home`).
+    suffixes: Vec<String>,
+}
+
+#[cfg(windows)]
+fn system_names() -> SystemNames {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    let short = std::env::var("COMPUTERNAME").ok();
+    let params = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters")
+        .ok();
+    let read = |k: &winreg::RegKey, v: &str| k.get_value::<String, _>(v).ok();
+    let dns = params.as_ref().and_then(|k| read(k, "Hostname"));
+    let mut suffixes: Vec<String> = Vec::new();
+    if let Some(k) = &params {
+        suffixes.extend(["Domain", "DhcpDomain"].iter().filter_map(|v| read(k, v)));
+        if let Ok(ifaces) = k.open_subkey("Interfaces") {
+            for i in ifaces.enum_keys().filter_map(Result::ok) {
+                if let Ok(iface) = ifaces.open_subkey(&i) {
+                    suffixes.extend(
+                        ["Domain", "DhcpDomain"]
+                            .iter()
+                            .filter_map(|v| read(&iface, v)),
+                    );
+                }
+            }
+        }
+    }
+    SystemNames {
+        dns,
+        short,
+        suffixes,
+    }
+}
+
+#[cfg(not(windows))]
+fn system_names() -> SystemNames {
+    let dns = std::fs::read_to_string("/etc/hostname")
         .ok()
-        .map(|n| n.trim().to_ascii_lowercase())
-        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .or_else(|| std::env::var("HOSTNAME").ok());
+    SystemNames {
+        dns,
+        short: std::env::var("HOSTNAME").ok(),
+        suffixes: Vec::new(),
+    }
 }
 
-/// Names other devices on the network may use for this computer.
+/// Names other devices on the network may use for this computer, the one
+/// to show first: the DNS name, with `.local` (mDNS) and each DNS suffix,
+/// and the short Windows name.
+fn names_from(sys: &SystemNames) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |n: String| {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    let dns = sys.dns.as_deref().and_then(clean_name);
+    let short = sys.short.as_deref().and_then(clean_name);
+    for base in dns.iter().chain(short.iter()) {
+        // Already a full name: only itself.
+        if base.contains('.') {
+            add(base.clone());
+            continue;
+        }
+        add(base.clone());
+        add(format!("{base}.local"));
+        for suffix in sys.suffixes.iter().filter_map(|s| clean_name(s)) {
+            add(format!("{base}.{suffix}"));
+        }
+    }
+    out
+}
+
 fn host_names() -> Vec<String> {
-    computer_name()
-        .map(|n| vec![format!("{n}.local"), n])
-        .unwrap_or_default()
+    names_from(&system_names())
 }
 
-/// Addresses to give other devices on the network.
+/// Addresses to give other devices on the network: the IPs and the
+/// computer's DNS name, all accepted by the server's `Host` check.
 fn lan_urls(port: u16) -> Vec<String> {
     let mut out: Vec<String> = buro_api_server::lan_addresses()
         .into_iter()
         .map(|ip| format!("http://{ip}:{port}"))
         .collect();
-    if let Some(n) = computer_name() {
+    if let Some(n) = host_names().into_iter().next() {
         out.push(format!("http://{n}:{port}"));
     }
     out
@@ -243,7 +324,7 @@ impl Backend for BuroBackend {
                 .into_iter()
                 .find(|m| m.model.name == reference)
             {
-                crate::memory::apply_plan(&state, &model)
+                crate::memory::apply_plan(&state, &model, context)
                     .await
                     .map_err(|e| BackendError::Unavailable(format!("{id}: {e}")))?;
             }
@@ -540,6 +621,38 @@ mod tests {
         assert!(!c.needs_key());
         c.lan = true;
         assert!(c.needs_key(), "LAN without require_key still needs it");
+    }
+
+    #[test]
+    fn lan_names_use_the_full_dns_name_and_the_routers_suffix() {
+        let sys = SystemNames {
+            dns: Some("Escritorio-Lucas-PC".into()),
+            short: Some("ESCRITORIO-LUCA".into()),
+            suffixes: vec!["lan".into(), String::new(), "lan".into()],
+        };
+        let names = names_from(&sys);
+        assert_eq!(names[0], "escritorio-lucas-pc", "shown first");
+        for n in [
+            "escritorio-lucas-pc.local",
+            "escritorio-lucas-pc.lan",
+            "escritorio-luca",
+            "escritorio-luca.local",
+        ] {
+            assert!(names.contains(&n.to_string()), "{n}: {names:?}");
+        }
+        assert_eq!(
+            names
+                .iter()
+                .filter(|n| *n == "escritorio-lucas-pc.lan")
+                .count(),
+            1
+        );
+        // Odd characters are not names.
+        let odd = SystemNames {
+            dns: Some("pc com espaço".into()),
+            ..SystemNames::default()
+        };
+        assert!(names_from(&odd).is_empty());
     }
 
     #[test]

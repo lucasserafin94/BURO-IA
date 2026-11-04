@@ -373,18 +373,24 @@ struct Measured {
     /// GPU share the user chose for this model.
     chosen: Option<u8>,
     plan: MemoryPlan,
+    /// The server already runs this model at this context.
+    same_window: bool,
 }
 
-/// Measures the card and plans `model` on it, and gives the engine the
-/// plan's cache choices for its next start.
+/// Measures the card and plans `model` on it at `context` (BURO's own
+/// setting when `None`), and gives the engine the plan's cache choices for
+/// its next start.
 async fn measure_and_plan(
     state: &AppState,
     settings: &crate::settings::AppSettings,
     model: &RuntimeModel,
+    context: Option<u32>,
 ) -> Measured {
     let name = &model.model.name;
     let layers = state.llamacpp.layer_count(name).await.ok().flatten();
-    let num_ctx = crate::commands::chat::effective_context(settings, state.model_max_context(name));
+    let num_ctx = context.unwrap_or_else(|| {
+        crate::commands::chat::effective_context(settings, state.model_max_context(name))
+    });
     let info = state.llamacpp.model_info(name).ok();
     let kv = info.as_ref().and_then(|i| i.kv_bytes_per_token);
     let loaded = state.llamacpp.loaded_models().await.unwrap_or_default();
@@ -430,25 +436,48 @@ async fn measure_and_plan(
         expert_layers: experts.iter().filter(|b| **b > 0).count(),
         chosen,
         plan,
+        same_window,
     }
 }
 
 /// For a load that cannot ask anything (the local API for other apps):
-/// the same memory plan as the chat, so the server is not started with the
-/// defaults and then reused by the chat. `Err` with the reason in the "GPU
-/// only" mode when the model would need RAM.
-pub async fn apply_plan(state: &AppState, model: &RuntimeModel) -> Result<(), String> {
+/// the same memory plan as the chat, at the context the client asked for,
+/// so the server is not started with the defaults and then reused by the
+/// chat. `Err` with the reason when the model does not fit in the memory
+/// free now, or in the "GPU only" mode when it would need RAM.
+pub async fn apply_plan(
+    state: &AppState,
+    model: &RuntimeModel,
+    context: u32,
+) -> Result<(), String> {
     if model.runtime != RuntimeKind::LlamaCpp {
         return Ok(());
     }
     let settings = state.settings().map_err(|e| e.message)?;
-    let m = measure_and_plan(state, &settings, model).await;
-    if settings.memory_mode == MemoryMode::GpuOnly && !fits_the_card(&m) {
-        return Err(
+    let m = measure_and_plan(state, &settings, model, Some(context)).await;
+    let free_ram = ram_free(buro_hardware::live_ram().1, &m.loaded);
+    api_load_check(&m, free_ram, settings.memory_mode == MemoryMode::GpuOnly)
+}
+
+/// Whether a load for the local API may go ahead with plan `m`: the same
+/// limits as [`decide`], without asking.
+fn api_load_check(m: &Measured, free_ram: u64, gpu_only: bool) -> Result<(), String> {
+    if !m.same_window && m.plan.total.saturating_sub(m.budget) > free_ram {
+        return Err(format!(
+            "precisa de cerca de {:.1} GB com o contexto de {} mil tokens, mas agora há {:.1} GB \
+             livres na placa de vídeo e {:.1} GB na memória RAM; peça um num_ctx menor",
+            m.plan.total as f64 / 1e9,
+            m.num_ctx / 1024,
+            m.budget as f64 / 1e9,
+            free_ram as f64 / 1e9
+        ));
+    }
+    if gpu_only && !fits_the_card(m) {
+        return Err(format!(
             "o modo \"só placa de vídeo\" está ligado e este modelo não cabe inteiro na placa \
-             de vídeo agora"
-                .into(),
-        );
+             de vídeo com o contexto de {} mil tokens",
+            m.num_ctx / 1024
+        ));
     }
     Ok(())
 }
@@ -482,7 +511,8 @@ pub async fn decide(
         expert_layers,
         chosen,
         plan,
-    } = measure_and_plan(state, &settings, model).await;
+        same_window: _,
+    } = measure_and_plan(state, &settings, model, None).await;
     let already_loaded = loaded.iter().any(|m| &m.name == name);
     if let Some(pct) = chosen {
         return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
@@ -864,7 +894,31 @@ mod tests {
             expert_layers: 40,
             chosen,
             plan,
+            same_window: false,
         }
+    }
+
+    #[test]
+    fn the_api_plans_at_the_context_the_client_asked_for() {
+        // Fits at BURO's 8k context: the f16 cache, all on the card.
+        let small = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[], 0);
+        assert!(api_load_check(&measured(small, 22 * GB, None), 8 * GB, true).is_ok());
+        // A client asks for 512k on the same model: planned at 512k, it needs
+        // the RAM too, so "GPU only" refuses it.
+        let ctx = 512 * 1024;
+        let big = plan_memory(7 * GB, Some(KV_8B), ctx, 22 * GB, &[], 0);
+        assert_eq!(big.tuning.cache, KvCacheType::Q8_0);
+        let mut m = measured(big, 22 * GB, None);
+        m.num_ctx = ctx;
+        let err = api_load_check(&m, 64 * GB, true).unwrap_err();
+        assert!(err.contains("512 mil tokens"), "{err}");
+        assert!(api_load_check(&m, 64 * GB, false).is_ok());
+        // Not even with the RAM: refused in every mode.
+        let err = api_load_check(&m, GB, false).unwrap_err();
+        assert!(err.contains("num_ctx menor"), "{err}");
+        // Unless that server already runs it.
+        m.same_window = true;
+        assert!(api_load_check(&m, GB, false).is_ok());
     }
 
     #[test]

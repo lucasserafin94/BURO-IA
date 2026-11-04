@@ -90,6 +90,9 @@ impl AppState {
             dropped: crate::attachments::PendingDrop::default(),
             installed_tx,
             http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(20))
+                .timeout(std::time::Duration::from_secs(30))
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .unwrap_or_default(),

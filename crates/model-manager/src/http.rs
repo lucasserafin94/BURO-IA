@@ -10,11 +10,17 @@ use tokio_util::sync::CancellationToken;
 
 pub use reqwest::Client;
 
-/// HTTP client for model and runtime downloads (no overall timeout: files
-/// can be many gigabytes; connection setup is bounded).
+/// How long to wait for the TCP connection.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a download may go without receiving a byte before it is treated
+/// as stalled. There is no overall timeout: files can be many gigabytes.
+pub const READ_STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// HTTP client for model and runtime downloads.
 pub fn default_client() -> Client {
     Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_STALL)
         .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
         .build()
         .unwrap_or_default()
@@ -100,6 +106,30 @@ pub async fn download_file(
     on_progress: &(dyn Fn(u64, u64) + Send + Sync),
     cancel: &CancellationToken,
 ) -> RuntimeResult<()> {
+    download_file_inner(
+        client,
+        url,
+        dest,
+        expected_size,
+        expected_sha256,
+        on_progress,
+        cancel,
+        READ_STALL,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_inner(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+    cancel: &CancellationToken,
+    stall: std::time::Duration,
+) -> RuntimeResult<()> {
     if !download_url_allowed(url) {
         return Err(RuntimeError::Remote(format!(
             "download sem HTTPS recusado: {url}"
@@ -128,8 +158,18 @@ pub async fn download_file(
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
     let resp = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return Err(RuntimeError::Cancelled),
-        r = req.send() => r?,
+        r = tokio::time::timeout(stall, req.send()) => r,
+    };
+    let resp = match resp {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => return Err(err.into()),
+        Err(_) => {
+            return Err(RuntimeError::Interrupted(
+                "download parado: nenhum dado recebido".into(),
+            ));
+        }
     };
     let status = resp.status();
     if status == reqwest::StatusCode::NOT_FOUND {
@@ -165,24 +205,31 @@ pub async fn download_file(
     let mut stream = resp.bytes_stream();
     loop {
         let next = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 file.flush().await.map_err(io)?;
                 return Err(RuntimeError::Cancelled);
             }
-            n = stream.next() => n,
+            n = tokio::time::timeout(stall, stream.next()) => n,
         };
         match next {
-            Some(Ok(chunk)) => {
+            Err(_) => {
+                file.flush().await.map_err(io)?;
+                return Err(RuntimeError::Interrupted(
+                    "download parado: nenhum dado recebido".into(),
+                ));
+            }
+            Ok(Some(Ok(chunk))) => {
                 hasher.update(&chunk);
                 file.write_all(&chunk).await.map_err(io)?;
                 have += chunk.len() as u64;
                 on_progress(have, total);
             }
-            Some(Err(e)) => {
+            Ok(Some(Err(e))) => {
                 file.flush().await.map_err(io)?;
                 return Err(RuntimeError::Interrupted(e.to_string()));
             }
-            None => break,
+            Ok(None) => break,
         }
     }
     file.flush().await.map_err(io)?;
@@ -354,5 +401,42 @@ mod tests {
         assert!(!download_url_allowed("http://localhost/f.bin"));
         assert!(!download_url_allowed("http://example.com/f.bin"));
         assert!(!download_url_allowed("file:///etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn stall_keeps_the_partial_for_resume() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            sock.write_all(b"0123").unwrap();
+            sock.flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        let err = download_file_inner(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/f.bin"),
+            &dest,
+            Some(20),
+            None,
+            &|_, _| {},
+            &CancellationToken::new(),
+            std::time::Duration::from_millis(500),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.is_transient(), "{err}");
+        assert_eq!(
+            std::fs::read(dir.path().join("f.bin.part")).unwrap(),
+            b"0123"
+        );
+        assert!(!dest.exists());
     }
 }

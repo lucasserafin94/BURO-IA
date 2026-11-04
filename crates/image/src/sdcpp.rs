@@ -221,6 +221,7 @@ impl SdCppEngine {
             root,
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(30))
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .unwrap_or_default(),

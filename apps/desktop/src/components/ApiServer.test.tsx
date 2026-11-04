@@ -48,6 +48,20 @@ describe('ApiServerSettings', () => {
     vi.mocked(invoke).mockReset();
   });
 
+  it('does not offer Claude Code as a working client', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => (cmd === 'api_server_status' ? off : []));
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ApiServerSettings />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Desligado')).toBeInTheDocument();
+    expect(screen.queryByText(/ANTHROPIC_BASE_URL/)).not.toBeInTheDocument();
+    expect(screen.getByText(/o Claude Code, que sempre envia ferramentas, ainda não funciona/)).toBeInTheDocument();
+    vi.mocked(invoke).mockReset();
+  });
+
   it('explains when the port is taken', async () => {
     const { invoke } = await import('@tauri-apps/api/core');
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>

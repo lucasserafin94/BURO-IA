@@ -70,8 +70,8 @@ export function ApiServerSettings() {
       <h2>Servidor local (API)</h2>
       <p className="field-help">
         Deixa outros programas deste computador usarem os modelos instalados no BURO, do mesmo jeito que usam o Ollama
-        ou o LM Studio: VS Code (Continue, Cline), Cursor, Open WebUI, Obsidian, Claude Code, scripts em Python. A API é
-        compatível com OpenAI, com Ollama e com a API de mensagens da Anthropic.
+        ou o LM Studio: VS Code (Continue, Cline), Cursor, Open WebUI, Obsidian, scripts em Python. A API é compatível
+        com OpenAI, com Ollama e com a API de mensagens da Anthropic.
       </p>
       <ul className="agent-rules">
         <li>
@@ -192,15 +192,14 @@ export function ApiServerSettings() {
           <b>Open WebUI</b>: conexão Ollama em {base}.
         </li>
         <li>
-          <b>Claude Code e SDKs da Anthropic</b>: <code>ANTHROPIC_BASE_URL={base}</code> e{' '}
-          <code>ANTHROPIC_MODEL={sample}</code>
-          {s?.requireKey ? ', com a chave acima em ANTHROPIC_API_KEY' : ''}. Só texto e imagens: pedidos com ferramentas
-          (tools) ainda são recusados nessa API.
+          <b>SDKs da Anthropic</b>: base URL {base}, modelo {sample}
+          {s?.requireKey ? ', com a chave acima' : ''}. Só texto e imagens: pedidos com ferramentas (tools) ainda são
+          recusados nessa API, por isso o Claude Code, que sempre envia ferramentas, ainda não funciona.
         </li>
         <li>
-          Pedidos podem escolher o tamanho do contexto (<code>options.num_ctx</code>, limitado ao máximo do modelo; o
-          modelo recarrega com ele) e <code>keep_alive: 0</code> tira o modelo da memória depois da resposta. Os modelos
-          carregados aparecem em <code>/api/ps</code> (<code>ollama ps</code>).
+          Pedidos podem escolher o tamanho do contexto (<code>options.num_ctx</code>, limitado ao máximo do modelo e à
+          memória livre; o modelo recarrega com ele) e <code>keep_alive: 0</code> tira o modelo da memória depois da
+          resposta. Os modelos carregados aparecem em <code>/api/ps</code> (<code>ollama ps</code>).
         </li>
       </ul>
       <Line

@@ -16,7 +16,7 @@ Princípio: **defense-in-depth, local-first, nada silencioso.**
 | Exportação | Path traversal | O diálogo nativo é aberto pelo backend; o caminho escolhido ainda precisa ser absoluto, sem `..` e com a extensão do formato |
 | Banco local | Vazamento de segredos | Nenhum segredo no SQLite. Segredos futuros vão para o keychain do SO |
 | Conversas salvas do motor | Texto da conversa no disco fora do banco | O cache KV salvo para retomar conversas (`<dados>/llama/slots`) fica na pasta de dados do app, com nome validado (só o id da conversa e um hash); até 4 GB; apagar a conversa apaga o arquivo |
-| Servidor local (API, `crates/api-server`) | Outro programa ou uma página da web usar os modelos | **Desligado por padrão**. Escuta só em 127.0.0.1; recusa `Host` que não seja local (DNS rebinding) e `Origin` de site (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`; `null` é recusado); chave opcional no cofre do sistema (comparada em tempo constante). Só conversa: não chega ao agente, a arquivos nem ao terminal; instalar/apagar modelos respondem 501; embeddings rodam num segundo llama-server só local, com chave própria e no mesmo Job Object. Cada pedido vai ao audit log (rota e modelo, nunca o conteúdo) |
+| Servidor local (API, `crates/api-server`) | Outro programa ou uma página da web usar os modelos | **Desligado por padrão**. Escuta só em 127.0.0.1 (salvo a opção "Permitir acesso na rede local", ver [Servidor local na rede local](#servidor-local-na-rede-local)); APIs OpenAI, Ollama e Anthropic (`/v1/messages`, chave também em `x-api-key`; ferramentas recusadas com 400); recusa `Host` que não seja local (DNS rebinding) e `Origin` de site (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`; `null` é recusado); chave opcional no cofre do sistema (comparada em tempo constante). Só conversa: não chega ao agente, a arquivos nem ao terminal; instalar/apagar modelos respondem 501; embeddings rodam num segundo llama-server só local, com chave própria e no mesmo Job Object. Cada pedido vai ao audit log (rota e modelo, nunca o conteúdo) |
 | Agentes (Fase 3) | Ações destrutivas pedidas pelo LLM | `PermissionsEngine` (abaixo) |
 
 ## PermissionsEngine
@@ -125,6 +125,28 @@ só é aceito com assinatura **minisign** (Ed25519) da chave pública embutida n
 
 Os testes geram chaves efêmeras em memória (crate `minisign`, só em dev-dependencies);
 nenhuma chave, pública ou secreta, de teste fica no repositório.
+
+## Servidor local na rede local
+
+Opção "Permitir acesso na rede local" (Configurações → Servidor local), **desligada por padrão**.
+Ligada, o servidor escuta em `0.0.0.0` (todas as interfaces) em vez de `127.0.0.1`, para outros
+aparelhos da rede usarem os modelos.
+
+**Ameaças e controles**
+
+| Ameaça | Controle |
+|---|---|
+| Qualquer aparelho da rede (Wi-Fi de casa, de hotel, colega) usar a placa de vídeo e os modelos | **Chave obrigatória**: ligar a opção liga "Exigir chave" e cria uma chave (no cofre do sistema) se não houver; o backend recusa tirar a chave com a opção ligada, `apply` a exige e `buro_api_server::serve` não inicia em modo LAN sem chave (`ServeError::LanWithoutKey`). Comparação em tempo constante; `Authorization: Bearer` ou `x-api-key` |
+| DNS rebinding (um site faz o navegador da vítima, na mesma rede, falar com o BURO) | O `Host` continua verificado: além dos nomes locais, só aceita um IPv4 **literal** privado (RFC 1918) ou link-local, ou o nome deste computador (`COMPUTERNAME` e `COMPUTERNAME.local`). Rebinding precisa de um nome controlado pelo atacante, e esses não são. O navegador ainda precisaria da chave |
+| Uma página da web aberta em outro aparelho da rede usar a API | `Origin` de site continua recusado (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`); um `Origin` `http://192.168.x.x` também é recusado e não recebe CORS |
+| Alguém na mesma rede ler as perguntas, as respostas ou a chave | **Não mitigado**: a conexão é HTTP sem TLS. A tela avisa para usar só em redes de confiança. Trocar a chave ("Gerar outra") corta quem a copiou |
+| Acesso ao resto do BURO pela rede | O servidor só conversa e gera embeddings: não chega ao agente, a arquivos, ao terminal, ao MCP nem às configurações; instalar/apagar modelos responde 501. O `llama-server` continua só em 127.0.0.1 com chave própria |
+| Uso escondido | Cada pedido continua no audit log (rota e modelo, nunca o conteúdo); ligar/desligar a opção também (`api.server.lan`). A tela mostra os endereços da rede enquanto está ligado |
+| Esgotar a memória (pedidos com `num_ctx` enorme) | `num_ctx` é limitado ao máximo do modelo (e a um mínimo); corpo limitado a 64 MB |
+
+O Firewall do Windows pode perguntar se libera a porta; negar mantém o servidor só local na prática.
+Não há descoberta automática (mDNS) nem abertura de porta no roteador (UPnP): o acesso de fora da
+rede local não é objetivo desta opção.
 
 ## Ferramentas e servidores MCP (`crates/mcp`)
 

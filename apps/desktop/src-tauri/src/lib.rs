@@ -25,6 +25,7 @@ mod mcp;
 mod memory;
 mod model_controls;
 mod model_presets;
+mod oauth_openrouter;
 mod office;
 mod preload;
 mod remote;
@@ -262,6 +263,9 @@ pub fn run() {
             // Group L: agent work delegated to a local model, checked by the cloud.
             delegate::resolve_delegate_local,
             delegate::redo_agent_in_cloud,
+            // Group O: "Conectar com OpenRouter" (OAuth PKCE)
+            oauth_openrouter::openrouter_connect,
+            oauth_openrouter::openrouter_connect_cancel,
         ])
         .build(tauri::generate_context!());
 

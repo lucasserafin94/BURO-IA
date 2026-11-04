@@ -331,6 +331,11 @@ export const api = {
   /** "Refazer na nuvem" on a delegated answer the check rejected. */
   redoAgentInCloud: (conversationId: string, messageId: string) =>
     invoke<null>('redo_agent_in_cloud', { conversationId, messageId }),
+  // Group O: "Conectar com OpenRouter" (OAuth PKCE in the system browser)
+  /** Opens the browser, waits (up to 5 min) for the authorization and saves the key. */
+  openrouterConnect: (enableCloud: boolean) => invoke<CloudStatus>('openrouter_connect', { enableCloud }),
+  /** Cancels the connection in progress. `false`: none, or the key is already being saved. */
+  openrouterConnectCancel: () => invoke<boolean>('openrouter_connect_cancel'),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

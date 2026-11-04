@@ -721,6 +721,7 @@ dependencies = [
  "buro-web",
  "chrono",
  "futures-util",
+ "getrandom 0.3.4",
  "imagesize",
  "keyring",
  "log",
@@ -730,6 +731,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "symphonia",
  "tauri",
  "tauri-build",
@@ -748,6 +750,7 @@ dependencies = [
  "uuid",
  "whatsapp-rust",
  "winreg",
+ "wiremock",
  "zip",
 ]
 

@@ -58,7 +58,10 @@ tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-updater = "2"
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
+# Group O: OpenRouter OAuth PKCE (verifier from the OS CSPRNG, S256 challenge).
+getrandom = "0.3"
+sha2.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
@@ -77,6 +80,7 @@ keyring = { version = "3", features = ["linux-native"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

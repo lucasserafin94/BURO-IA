@@ -752,6 +752,8 @@ struct Delegation<'a> {
     runs: AtomicU32,
     local_tokens: AtomicU64,
     cloud_tokens: AtomicU64,
+    /// What the review calls used (and cost) on the cloud.
+    review_meter: Mutex<buro_runtime::Meter>,
 }
 
 impl Delegation<'_> {
@@ -858,6 +860,9 @@ impl Delegation<'_> {
             meter.prompt_tokens + meter.completion_tokens,
             Ordering::Relaxed,
         );
+        if let Ok(mut m) = self.review_meter.lock() {
+            crate::delegate::add_meter(&mut m, &meter);
+        }
         match res {
             Ok(o) if o.cancelled => ReviewCall::Skipped("A conferência foi interrompida.".into()),
             Ok(_) if meter.limited => ReviewCall::Skipped(REVIEW_LIMIT.into()),
@@ -870,7 +875,7 @@ impl Delegation<'_> {
 
 #[async_trait]
 impl crate::delegate::Ops for Delegation<'_> {
-    async fn execute(&self, redo: Option<&crate::delegate::Verdict>) -> Result<AgentRun, String> {
+    async fn execute(&self, redo: Option<String>) -> Result<AgentRun, String> {
         let n = self.runs.fetch_add(1, Ordering::Relaxed) + 1;
         let verb = if n == 1 { "Executando" } else { "Refazendo" };
         let at = self.phase_start(
@@ -878,10 +883,7 @@ impl crate::delegate::Ops for Delegation<'_> {
             format!("{verb} no modelo local ({})", self.executor_name),
         );
         self.emit(AgentEvent::TextReset);
-        let res = self
-            .round
-            .execute(redo.map(crate::delegate::redo_message), self.token.clone())
-            .await;
+        let res = self.round.execute(redo, self.token.clone()).await;
         let res = match res {
             Ok((r, used)) => {
                 self.local_tokens.fetch_add(used, Ordering::Relaxed);
@@ -909,10 +911,10 @@ impl crate::delegate::Ops for Delegation<'_> {
         res
     }
 
-    fn written(&self, run: &AgentRun) -> Vec<crate::delegate::WrittenFile> {
-        crate::delegate::read_written(&crate::code_outputs::written_files(
-            run.steps
-                .iter()
+    fn written(&self, runs: &[&AgentRun]) -> Vec<crate::delegate::WrittenFile> {
+        crate::delegate::read_written(&crate::delegate::review_files(
+            runs.iter()
+                .flat_map(|r| r.steps.iter())
                 .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
         ))
     }
@@ -965,6 +967,7 @@ pub async fn run_delegated(
             "cloudTokens": 0,
             "problems": [],
             "userMessageId": user_message_id,
+            "intent": crate::delegate::intent_name(plan.intent),
         })
     };
     let history = state.store()?.list_messages(conversation_id)?;
@@ -1014,9 +1017,11 @@ pub async fn run_delegated(
         runs: AtomicU32::new(0),
         local_tokens: AtomicU64::new(0),
         cloud_tokens: AtomicU64::new(0),
+        review_meter: Mutex::new(buro_runtime::Meter::default()),
     };
+    let context = crate::delegate::conversation_excerpt(&history, &user_message_id);
     let started = Instant::now();
-    let done = crate::delegate::rounds(&ops, &request_text, &reviewer_name).await;
+    let done = crate::delegate::rounds(&ops, &request_text, &context, &reviewer_name).await;
     end_turn(state, conversation_id);
     let latency_ms = started.elapsed().as_millis() as i64;
     let register =
@@ -1073,6 +1078,10 @@ pub async fn run_delegated(
         rounds = done.runs.len(),
         "delegated agent work finished"
     );
+    // The check sent the report to the cloud: the details say so, with
+    // what it cost.
+    let review = ops.review_meter.lock().map(|m| *m).unwrap_or_default();
+    let cloud = crate::delegate::review_usage(&review);
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -1083,14 +1092,14 @@ pub async fn run_delegated(
             plan: serde_json::to_value(plan)?,
             model: Some(executor.model.name.clone()),
             runtime: Some(executor.runtime.to_string()),
-            locality: "LOCAL".into(),
-            prompt_tokens: None,
-            completion_tokens: None,
+            locality: cloud.locality.into(),
+            prompt_tokens: cloud.prompt_tokens,
+            completion_tokens: cloud.completion_tokens,
             latency_ms: Some(latency_ms),
             first_token_ms: None,
             error: None,
             created_at: chrono::Utc::now(),
-            cost_usd: None,
+            cost_usd: cloud.cost_usd,
         })?;
         store.get_message(conversation_id, &assistant.id)?
     };

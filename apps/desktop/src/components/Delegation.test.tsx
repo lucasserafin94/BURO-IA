@@ -152,6 +152,25 @@ describe('delegation badge', () => {
     expect(await screen.findByText('Refazendo com o Claude Sonnet.')).toBeInTheDocument();
   });
 
+  it('a local failure is not shown as checked by the cloud', () => {
+    wrap(
+      <MessageItem
+        message={answer({
+          verdict: 'failed',
+          problems: ['O modelo local parou com um erro: sem memória'],
+          note: 'O modelo local falhou; nada foi conferido.',
+        })}
+        showDetails={false}
+      />,
+    );
+    expect(screen.getByText(/O Qwen3 8B falhou/)).toBeInTheDocument();
+    expect(screen.queryByText(/conferido por/)).not.toBeInTheDocument();
+    expect(screen.queryByText('reprovado')).not.toBeInTheDocument();
+    expect(screen.getByText('não conferido')).toBeInTheDocument();
+    expect(screen.getByText(/sem memória/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Refazer na nuvem' })).toBeInTheDocument();
+  });
+
   it('the activity panel names the phases', () => {
     expect(stepKind('delegate_local').label).toBe('Modelo local');
     expect(stepKind('delegate_review').label).toBe('Conferência');

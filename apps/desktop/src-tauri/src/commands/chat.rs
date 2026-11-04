@@ -1074,7 +1074,16 @@ pub async fn answer_turn(
             return done;
         }
     }
-    orchestrate(app, state, conversation_id, user_message, model, send).await
+    // Typed in the desktop's box: someone is here to answer a card.
+    crate::delegate::desktop_turn(orchestrate(
+        app,
+        state,
+        conversation_id,
+        user_message,
+        model,
+        send,
+    ))
+    .await
 }
 
 /// Capabilities BURO can install on demand and then resume the request.
@@ -1568,6 +1577,7 @@ pub async fn orchestrate(
             &user_message,
             &chosen,
             model.as_deref(),
+            exec_plan.intent,
             &installed,
             send,
         )
@@ -2773,7 +2783,7 @@ pub fn claims_action(text: &str) -> bool {
 
 /// Memory connector gate. `None` when the request was parked (the user is
 /// asked whether to use RAM) or refused; otherwise the GPU layers to use.
-async fn memory_gate(
+pub(crate) async fn memory_gate(
     state: &AppState,
     chosen: &RuntimeModel,
     conversation_id: &str,

@@ -90,6 +90,7 @@ const VERDICT: Record<AgentDelegation['verdict'], string> = {
   approved: 'aprovado',
   fixed: 'corrigido e aprovado',
   rejected: 'reprovado',
+  failed: 'não conferido',
   unchecked: 'não conferido',
 };
 
@@ -102,27 +103,37 @@ export function DelegationBadge({ message, delegation }: { message: Message; del
   });
   const d = delegation;
   const rejected = d.verdict === 'rejected';
+  const failed = d.verdict === 'failed';
+  const redoable = rejected || failed;
   return (
     <div className={`delegation-badge verdict-${d.verdict}`}>
       <div className="delegation-line small">
-        <Icon name={rejected ? 'info' : 'check'} size={13} /> Feito no {d.executor} · conferido por {d.reviewer}:{' '}
-        <b>{VERDICT[d.verdict]}</b>
+        <Icon name={redoable ? 'info' : 'check'} size={13} />{' '}
+        {failed ? (
+          <>
+            O {d.executor} falhou · <b>{VERDICT[d.verdict]}</b>
+          </>
+        ) : (
+          <>
+            Feito no {d.executor} · conferido por {d.reviewer}: <b>{VERDICT[d.verdict]}</b>
+          </>
+        )}
         {d.rounds > 1 && <span className="muted"> · {d.rounds} tentativas</span>}
       </div>
       {d.note && <div className="muted small">{d.note}</div>}
-      {rejected && d.problems.length > 0 && (
+      {redoable && d.problems.length > 0 && (
         <ul className="delegation-problems small" aria-label="Problemas encontrados">
           {d.problems.map((p, i) => (
             <li key={i}>{p}</li>
           ))}
         </ul>
       )}
-      {rejected && !d.redone && !redo.isSuccess && (
+      {redoable && !d.redone && !redo.isSuccess && (
         <button type="button" className="ghost-btn small" disabled={redo.isPending} onClick={() => redo.mutate()}>
           Refazer na nuvem
         </button>
       )}
-      {rejected && (d.redone || redo.isSuccess) && <div className="muted small">Refazendo com o {d.reviewer}.</div>}
+      {redoable && (d.redone || redo.isSuccess) && <div className="muted small">Refazendo com o {d.reviewer}.</div>}
       {error && <div className="error-text">{error}</div>}
     </div>
   );

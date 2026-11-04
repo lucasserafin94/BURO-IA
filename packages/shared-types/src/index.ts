@@ -260,7 +260,8 @@ export interface CloudSettings {
 export type DelegateAgents = 'ask' | 'local' | 'off';
 
 /** How a local model's agent work fared in the cloud model's check. */
-export type DelegationVerdict = 'running' | 'approved' | 'fixed' | 'rejected' | 'unchecked';
+/** `failed`: the local model stopped with an error before anything was checked. */
+export type DelegationVerdict = 'running' | 'approved' | 'fixed' | 'rejected' | 'failed' | 'unchecked';
 
 /** "Feito no <local> · conferido por <cloud>". */
 export interface AgentDelegation {
@@ -277,6 +278,8 @@ export interface AgentDelegation {
   /** Why the check did not happen (spending limit, unreadable answer). */
   note?: string;
   userMessageId: string;
+  /** The agent intent (`computerTask` or `browserTask`), for "Refazer na nuvem". */
+  intent?: string;
   /** "Refazer na nuvem" was used. */
   redone?: boolean;
 }
@@ -635,6 +638,10 @@ export type MessageMeta =
       reviewer: { ref: string; name: string };
       /** The cloud model was picked by hand under the message box. */
       explicit: boolean;
+      /** The model picked by hand (`null`: "Automático"), kept for the resumed request. */
+      explicitModel?: string | null;
+      /** The agent intent the turn had found (`computerTask` or `browserTask`). */
+      intent?: string;
     }
   | {
       /** Guru: the coordinator handed a part of the request to a team member. */

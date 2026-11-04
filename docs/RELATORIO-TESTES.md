@@ -370,3 +370,28 @@ Ponto aberto: nessa leitura o YouTube estava passando um anúncio e o BURO não 
 O BURO de teste estava em **"Autorizar tudo"** e internet **"Total"**, alterados pelo celular
 (auditoria: `call.updateSettings` via Redmi A5). No seu BURO do dia a dia, confira o cadeado
 abaixo da caixa de mensagem.
+
+## Delegação "a nuvem manda, o modelo local faz, a nuvem confere" (2026-11-04)
+
+Na janela do BURO de teste (pasta própria, porta 9544), sem chave de nuvem real: a "nuvem" foi
+o Qwen 3.8 27B num llama-server separado, configurado como "Outro provedor compatível", com um
+proxy que conta os tokens como a conta de um provedor. Executor escolhido pelo BURO: Qwen3 4B.
+Pedido: criar um arquivo com três itens de mercado, ler e dizer quantas linhas tem.
+
+| Caso | Como | Tempo | Tokens no PC | Tokens da nuvem | Resultado |
+|---|---|---|---|---|---|
+| A | "Perguntar": cartão na tela, clique em "Rodar no Qwen3 4B" | 45 s | 4.623 | 1.889 (só a conferência) | aprovado, arquivo com 3 linhas |
+| B | "Sempre no modelo local", sem cartão | 23 s | 4.645 | 1.274 (só a conferência) | aprovado, arquivo com 3 linhas |
+| C | Delegação desligada: a nuvem faz tudo | 22 s | 0 | 5.200 (3 pedidos) | arquivo com 3 linhas |
+
+Com a delegação, a nuvem gastou cerca de 75% menos tokens (1.274 contra 5.200) no mesmo pedido.
+Numa tentativa anterior o modelo local errou a pasta, a gravação foi negada, a nuvem reprovou e
+o refazer acertou.
+
+Problemas achados e corrigidos neste teste:
+- O executor era escolhido pelo tamanho total da placa: com o LM Studio ocupando 21 GB, o BURO
+  escolhia o Qwen 3.8 27B, que não carregava, e o pedido parava. Agora vale a memória livre.
+- A conferência não tinha limite: o revisor que pensa muito escreveu mais de 3.000 tokens e a
+  conversa parecia travada. O adaptador de nuvem ignorava o `max_tokens` do pedido; agora
+  respeita, e a conferência para em 1.200 tokens ou 2 minutos.
+- O painel "Uso" abria por baixo do painel lateral.

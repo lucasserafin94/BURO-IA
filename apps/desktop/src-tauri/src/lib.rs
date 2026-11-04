@@ -24,6 +24,7 @@ mod mcp;
 mod memory;
 mod model_controls;
 mod model_presets;
+mod office;
 mod preload;
 mod remote;
 mod resume;

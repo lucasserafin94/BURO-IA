@@ -986,6 +986,10 @@ export interface ApiServerStatus {
   /** Only when a key is required. */
   key: string | null;
   error: string | null;
+  /** "Permitir acesso na rede local" (listens on 0.0.0.0; the key is then mandatory). */
+  lan: boolean;
+  /** http://<LAN address>:<port> while running with `lan`. */
+  lanUrls: string[];
 }
 
 export interface TelegramStatus {

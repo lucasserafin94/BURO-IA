@@ -46,12 +46,13 @@ export function ApiServerSettings() {
     onSuccess: set,
   });
   const rotate = useMutation({ mutationFn: api.newApiServerKey, onSuccess: set });
+  const lan = useMutation({ mutationFn: api.setApiServerLan, onSuccess: set });
   const s = status.data;
   const [port, setPort] = useState('');
   useEffect(() => {
     if (s) setPort(String(s.port));
   }, [s?.port]); // eslint-disable-line react-hooks/exhaustive-deps
-  const err = save.error ?? rotate.error ?? status.error;
+  const err = save.error ?? rotate.error ?? lan.error ?? status.error;
   const local = (models.data ?? []).filter((m) => m.runtime === 'llamaCpp');
   const ids = local.filter((m) => m.capabilities.includes('CHAT')).map((m) => m.name.replace(/^llamacpp:/, ''));
   const embeds = local
@@ -69,13 +70,15 @@ export function ApiServerSettings() {
       <h2>Servidor local (API)</h2>
       <p className="field-help">
         Deixa outros programas deste computador usarem os modelos instalados no BURO, do mesmo jeito que usam o Ollama
-        ou o LM Studio: VS Code (Continue, Cline), Cursor, Open WebUI, Obsidian, scripts em Python. A API é compatível
-        com OpenAI e com Ollama.
+        ou o LM Studio: VS Code (Continue, Cline), Cursor, Open WebUI, Obsidian, Claude Code, scripts em Python. A API é
+        compatível com OpenAI, com Ollama e com a API de mensagens da Anthropic.
       </p>
       <ul className="agent-rules">
         <li>
-          Só este computador acessa (127.0.0.1). Páginas da web abertas no navegador são recusadas, para nenhum site
-          usar seus modelos.
+          {s?.lan
+            ? 'Este computador e os aparelhos da sua rede local (com a chave) acessam.'
+            : 'Só este computador acessa (127.0.0.1).'}{' '}
+          Páginas da web abertas no navegador são recusadas, para nenhum site usar seus modelos.
         </li>
         <li>Só conversa: a API não chega ao agente, aos arquivos nem ao terminal. Cada pedido fica na auditoria.</li>
         <li>O modelo pedido é carregado sozinho, com as mesmas otimizações de velocidade do chat do BURO.</li>
@@ -131,11 +134,36 @@ export function ApiServerSettings() {
           <input
             type="checkbox"
             checked={!!s?.requireKey}
-            disabled={!s || save.isPending}
+            disabled={!s || save.isPending || s.lan}
             onChange={(e) => apply({ requireKey: e.target.checked })}
           />
-          Exigir chave (Authorization: Bearer). Alguns programas feitos para o Ollama não enviam chave.
+          Exigir chave (Authorization: Bearer ou x-api-key). Alguns programas feitos para o Ollama não enviam chave.
+          {s?.lan ? ' Obrigatória com o acesso na rede local.' : ''}
         </label>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={!!s?.lan}
+            disabled={!s || lan.isPending}
+            onChange={(e) => lan.mutate(e.target.checked)}
+          />
+          Permitir acesso na rede local
+        </label>
+        <p className="field-help">
+          Deixa outros aparelhos do seu Wi-Fi ou da sua rede (outro computador, um servidor de casa) usarem os modelos.
+          A chave passa a ser obrigatória e é criada sozinha. Use só em redes de confiança: a conexão não é cifrada
+          (HTTP), então quem estiver na mesma rede pode ver as perguntas e a chave. O Firewall do Windows pode pedir
+          permissão.
+        </p>
+        {s?.lan && s.running && (
+          <div className="api-lan">
+            {s.lanUrls.length === 0 ? (
+              <div className="muted small">Nenhum endereço de rede local encontrado neste computador.</div>
+            ) : (
+              s.lanUrls.map((u) => <Line key={u} label="Na rede local" value={u} />)
+            )}
+          </div>
+        )}
         {s?.requireKey && s.key && (
           <div className="api-line">
             <span className="muted small">Chave</span>
@@ -151,6 +179,7 @@ export function ApiServerSettings() {
       <h3 className="sub">Como conectar</h3>
       <Line label="OpenAI (base URL)" value={`${base}/v1`} />
       <Line label="Ollama" value={base} />
+      <Line label="Anthropic (base URL)" value={base} />
       <ul className="agent-rules">
         <li>
           <b>VS Code (Continue)</b>: provedor &quot;Ollama&quot;, endereço {base}, modelo {sample}.
@@ -161,6 +190,17 @@ export function ApiServerSettings() {
         </li>
         <li>
           <b>Open WebUI</b>: conexão Ollama em {base}.
+        </li>
+        <li>
+          <b>Claude Code e SDKs da Anthropic</b>: <code>ANTHROPIC_BASE_URL={base}</code> e{' '}
+          <code>ANTHROPIC_MODEL={sample}</code>
+          {s?.requireKey ? ', com a chave acima em ANTHROPIC_API_KEY' : ''}. Só texto e imagens: pedidos com ferramentas
+          (tools) ainda são recusados nessa API.
+        </li>
+        <li>
+          Pedidos podem escolher o tamanho do contexto (<code>options.num_ctx</code>, limitado ao máximo do modelo; o
+          modelo recarrega com ele) e <code>keep_alive: 0</code> tira o modelo da memória depois da resposta. Os modelos
+          carregados aparecem em <code>/api/ps</code> (<code>ollama ps</code>).
         </li>
       </ul>
       <Line

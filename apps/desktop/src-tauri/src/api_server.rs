@@ -1,11 +1,15 @@
 //! "Servidor local": the chat models installed in BURO, for editors and
-//! other apps on this computer, through an OpenAI- and Ollama-compatible
-//! API (`crates/api-server`). Off by default; 127.0.0.1 only; chat only.
+//! other apps on this computer, through an OpenAI-, Ollama- and
+//! Anthropic-compatible API (`crates/api-server`). Off by default;
+//! 127.0.0.1 only unless "Permitir acesso na rede local" is on (then the
+//! key is mandatory); chat only.
 
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use async_trait::async_trait;
-use buro_api_server::{Backend, BackendError, Config, ModelInfo, Upstream};
+use buro_api_server::{
+    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, Upstream,
+};
 use buro_core::{Capability, RuntimeKind};
 use buro_runtime::RuntimeAdapter;
 use serde::{Deserialize, Serialize};
@@ -25,6 +29,9 @@ pub struct ApiServerConfig {
     pub port: u16,
     /// Clients must send `Authorization: Bearer <key>`.
     pub require_key: bool,
+    /// "Permitir acesso na rede local": listens on 0.0.0.0. Always with
+    /// the key (set together; [`apply`] enforces it too).
+    pub lan: bool,
 }
 
 impl Default for ApiServerConfig {
@@ -33,7 +40,15 @@ impl Default for ApiServerConfig {
             enabled: false,
             port: DEFAULT_PORT,
             require_key: false,
+            lan: false,
         }
+    }
+}
+
+impl ApiServerConfig {
+    /// The LAN option never runs without a key.
+    fn needs_key(&self) -> bool {
+        self.require_key || self.lan
     }
 }
 
@@ -55,6 +70,53 @@ pub struct ApiServerStatus {
     /// Shown only when a key is required.
     pub key: Option<String>,
     pub error: Option<String>,
+    /// "Permitir acesso na rede local" is on.
+    pub lan: bool,
+    /// `http://<this computer's LAN address>:<port>` while running with
+    /// `lan` (empty when no local network address was found).
+    pub lan_urls: Vec<String>,
+}
+
+/// This computer's name, lower case (`COMPUTERNAME` on Windows).
+fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+/// Names other devices on the network may use for this computer.
+fn host_names() -> Vec<String> {
+    computer_name()
+        .map(|n| vec![format!("{n}.local"), n])
+        .unwrap_or_default()
+}
+
+/// Addresses to give other devices on the network.
+fn lan_urls(port: u16) -> Vec<String> {
+    let mut out: Vec<String> = buro_api_server::lan_addresses()
+        .into_iter()
+        .map(|ip| format!("http://{ip}:{port}"))
+        .collect();
+    if let Some(n) = computer_name() {
+        out.push(format!("http://{n}:{port}"));
+    }
+    out
+}
+
+/// The context a load uses: what the client asked for (`num_ctx`), within
+/// the model's maximum, or BURO's own setting (`default`).
+fn context_for(default: u32, model_max: Option<u32>, requested: Option<u32>) -> u32 {
+    /// Same floor as the chat's.
+    const MIN: u32 = 2048;
+    match requested {
+        Some(c) => {
+            let c = c.max(MIN);
+            model_max.map_or(c, |m| c.min(m.max(MIN)))
+        }
+        None => default,
+    }
 }
 
 fn config(state: &AppState) -> ApiServerConfig {
@@ -139,14 +201,22 @@ impl Backend for BuroBackend {
     }
 
     async fn load(&self, id: &str) -> Result<Upstream, BackendError> {
+        self.load_with(id, &LoadOptions::default()).await
+    }
+
+    async fn load_with(&self, id: &str, opts: &LoadOptions) -> Result<Upstream, BackendError> {
         let state = self.app.state::<AppState>();
         let reference = format!("{PREFIX}{id}");
         let settings = state
             .settings()
             .map_err(|e| BackendError::Unavailable(e.message))?;
-        let context = crate::commands::chat::effective_context(
-            &settings,
-            state.model_max_context(&reference),
+        let model_max = state.model_max_context(&reference);
+        // A `num_ctx` other than the running one restarts the model with it,
+        // as Ollama does.
+        let context = context_for(
+            crate::commands::chat::effective_context(&settings, model_max),
+            model_max,
+            opts.context,
         );
         let embedding = state
             .capabilities_of(&reference)
@@ -204,6 +274,43 @@ impl Backend for BuroBackend {
             .map_err(|e| BackendError::Unavailable(format!("{id}: {e}")))
     }
 
+    async fn loaded(&self) -> Vec<LoadedModel> {
+        let state = self.app.state::<AppState>();
+        // "Liberar a placa depois de N minutos parado": the time is counted
+        // from now, the closest this can tell without waiting on the engine.
+        let minutes = state
+            .settings()
+            .map(|s| s.free_gpu_after_minutes)
+            .unwrap_or(0);
+        let expires_at = (minutes > 0).then(|| {
+            (chrono::Utc::now() + chrono::Duration::minutes(i64::from(minutes))).to_rfc3339()
+        });
+        let mut out = Vec::new();
+        if let Some((reference, launch)) = state.llamacpp.current_model() {
+            if let Some(id) = reference.strip_prefix(PREFIX) {
+                out.push(LoadedModel {
+                    id: id.to_string(),
+                    context_length: Some(launch.context),
+                    // `-ngl 0`: all in RAM. Otherwise llama.cpp fits what the
+                    // card holds; shown as the whole model.
+                    size_vram: (launch.gpu_layers == Some(0)).then_some(0),
+                    expires_at: expires_at.clone(),
+                });
+            }
+        }
+        if let Some(reference) = state.llamacpp.embedding_model() {
+            if let Some(id) = reference.strip_prefix(PREFIX) {
+                out.push(LoadedModel {
+                    id: id.to_string(),
+                    context_length: None,
+                    size_vram: None,
+                    expires_at,
+                });
+            }
+        }
+        out
+    }
+
     fn record(&self, route: &str, model: &str, ok: bool) {
         let state = self.app.state::<AppState>();
         let decision = if ok { "allowed" } else { "failed" };
@@ -236,23 +343,30 @@ pub async fn apply(app: &AppHandle) {
     if !cfg.enabled {
         return;
     }
-    let api_key = match key(cfg.require_key) {
-        Ok(k) if cfg.require_key => k,
+    let api_key = match key(cfg.needs_key()) {
+        Ok(k) if cfg.needs_key() => k,
         Ok(_) => None,
         Err(e) => {
             set_error(&state, Some(e.message));
             return;
         }
     };
+    if cfg.lan && api_key.is_none() {
+        set_error(
+            &state,
+            Some("O acesso na rede local exige uma chave, e ela não pôde ser criada.".into()),
+        );
+        return;
+    }
     // The server just stopped may still hold the port for a moment: a
     // change of key or port must not read as "port in use".
-    let mut bound = buro_api_server::bind(cfg.port).await;
+    let mut bound = buro_api_server::bind_on(cfg.port, cfg.lan).await;
     for _ in 0..10 {
         if bound.is_ok() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        bound = buro_api_server::bind(cfg.port).await;
+        bound = buro_api_server::bind_on(cfg.port, cfg.lan).await;
     }
     let listener = match bound {
         Ok(l) => l,
@@ -274,14 +388,20 @@ pub async fn apply(app: &AppHandle) {
     }
     tracing::info!(
         port = cfg.port,
-        require_key = cfg.require_key,
+        require_key = cfg.needs_key(),
+        lan = cfg.lan,
         "local API server on"
     );
     let backend: Arc<dyn Backend> = Arc::new(BuroBackend { app: app.clone() });
     let app = app.clone();
+    let server_cfg = Config {
+        api_key,
+        lan: cfg.lan,
+        host_names: if cfg.lan { host_names() } else { Vec::new() },
+    };
     tauri::async_runtime::spawn(async move {
         let mine = token.clone();
-        let res = buro_api_server::serve(listener, backend, Config { api_key }, token).await;
+        let res = buro_api_server::serve(listener, backend, server_cfg, token).await;
         let state = app.state::<AppState>();
         if let Err(e) = res {
             tracing::warn!(error = %e, "local API server stopped");
@@ -315,9 +435,14 @@ fn status_of(state: &AppState) -> CmdResult<ApiServerStatus> {
         running: running.is_some(),
         port: cfg.port,
         url: running.map(|p| format!("http://127.0.0.1:{p}")),
-        require_key: cfg.require_key,
-        key: if cfg.require_key { key(false)? } else { None },
+        require_key: cfg.needs_key(),
+        key: if cfg.needs_key() { key(false)? } else { None },
         error: state.api_server.error.lock().ok().and_then(|e| e.clone()),
+        lan: cfg.lan,
+        lan_urls: match running {
+            Some(p) if cfg.lan => lan_urls(p),
+            _ => Vec::new(),
+        },
     })
 }
 
@@ -337,10 +462,17 @@ pub async fn set_api_server(
         return Err(CommandError::invalid("Use uma porta entre 1024 e 65535."));
     }
     let state = app.state::<AppState>();
+    let lan = config(&state).lan;
+    if lan && !require_key {
+        return Err(CommandError::invalid(
+            "Com o acesso na rede local ligado a chave é obrigatória. Desligue o acesso na rede local primeiro.",
+        ));
+    }
     let cfg = ApiServerConfig {
         enabled,
         port,
         require_key,
+        lan,
     };
     state.store()?.set_setting(SETTING_KEY, &cfg)?;
     let _ = state.store()?.audit(
@@ -363,6 +495,30 @@ pub async fn new_api_server_key(app: AppHandle) -> CmdResult<ApiServerStatus> {
     status_of(&app.state::<AppState>())
 }
 
+/// "Permitir acesso na rede local". Turning it on also turns the key on
+/// (creating one when there is none); turning it off keeps the key.
+#[tauri::command]
+pub async fn set_api_server_lan(app: AppHandle, enabled: bool) -> CmdResult<ApiServerStatus> {
+    let state = app.state::<AppState>();
+    let mut cfg = config(&state);
+    if enabled {
+        // Refused without a key: it is made before the option is saved.
+        key(true)?;
+        cfg.require_key = true;
+    }
+    cfg.lan = enabled;
+    state.store()?.set_setting(SETTING_KEY, &cfg)?;
+    let _ = state.store()?.audit(
+        "user",
+        "api.server.lan",
+        Some(&format!("porta {}", cfg.port)),
+        if enabled { "enabled" } else { "disabled" },
+        None,
+    );
+    apply(&app).await;
+    status_of(&state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +531,22 @@ mod tests {
         assert!(!c.require_key);
         let old: ApiServerConfig = serde_json::from_str("{\"enabled\":true}").unwrap();
         assert_eq!(old.port, DEFAULT_PORT);
+        assert!(!old.lan, "the LAN option is off for saved configurations");
+    }
+
+    #[test]
+    fn the_lan_option_always_needs_the_key() {
+        let mut c = ApiServerConfig::default();
+        assert!(!c.needs_key());
+        c.lan = true;
+        assert!(c.needs_key(), "LAN without require_key still needs it");
+    }
+
+    #[test]
+    fn requested_contexts_stay_within_the_model() {
+        assert_eq!(context_for(8192, Some(131_072), None), 8192);
+        assert_eq!(context_for(8192, Some(131_072), Some(32_768)), 32_768);
+        assert_eq!(context_for(8192, Some(16_384), Some(1_000_000)), 16_384);
+        assert_eq!(context_for(8192, None, Some(100)), 2048);
     }
 }

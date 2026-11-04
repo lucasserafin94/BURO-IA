@@ -249,6 +249,8 @@ pub fn run() {
             mcp::mcp_set_tool_policy,
             mcp::mcp_set_secret,
             mcp::mcp_remove,
+            // Group B: local API server on the local network
+            api_server::set_api_server_lan,
         ])
         .build(tauri::generate_context!());
 

@@ -291,6 +291,9 @@ export const api = {
   prepareSpeech: () => invoke<DownloadState | null>('prepare_speech'),
   transcribeAudio: (wavBase64: string, language: string | null) =>
     invoke<string>('transcribe_audio', { wavBase64, language }),
+
+  // Group B: local API server on the local network
+  setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

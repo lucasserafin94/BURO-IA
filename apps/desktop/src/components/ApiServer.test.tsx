@@ -19,6 +19,8 @@ const off = {
   requireKey: false,
   key: null,
   error: null,
+  lan: false,
+  lanUrls: [] as string[],
 };
 
 describe('ApiServerSettings', () => {
@@ -60,6 +62,38 @@ describe('ApiServerSettings', () => {
     );
     expect(await screen.findByText(/já está em uso/)).toBeInTheDocument();
     expect(screen.getByText('Não iniciou')).toBeInTheDocument();
+    vi.mocked(invoke).mockReset();
+  });
+
+  it('opens to the local network with the key and shows the LAN addresses', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const on = { ...off, enabled: true, running: true, url: 'http://127.0.0.1:11434' };
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === 'api_server_status') return on;
+      if (cmd === 'set_api_server_lan')
+        return {
+          ...on,
+          lan: true,
+          requireKey: true,
+          key: 'buro-abc',
+          lanUrls: ['http://192.168.0.10:11434', 'http://meu-pc:11434'],
+        };
+      return [];
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ApiServerSettings />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(/Só este computador acessa/)).toBeInTheDocument();
+    await userEvent.click(screen.getByLabelText('Permitir acesso na rede local'));
+    expect(invoke).toHaveBeenCalledWith('set_api_server_lan', { enabled: true });
+    expect(await screen.findByText('http://192.168.0.10:11434')).toBeInTheDocument();
+    expect(screen.getByText('http://meu-pc:11434')).toBeInTheDocument();
+    expect(screen.getByText('buro-abc')).toBeInTheDocument();
+    expect(screen.getByText(/aparelhos da sua rede local/)).toBeInTheDocument();
+    // The key cannot be turned off while the network can reach the server.
+    expect(screen.getByLabelText(/Exigir chave/)).toBeDisabled();
     vi.mocked(invoke).mockReset();
   });
 });

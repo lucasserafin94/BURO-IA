@@ -252,6 +252,36 @@ export interface CloudSettings {
   customUrl: string | null;
   /** Cloud model references shown in the picker besides the curated ones. */
   pinned: string[];
+  /** Agent work of a cloud model done by a local model, then checked by the cloud. */
+  delegateAgents: DelegateAgents;
+}
+
+/** `ask`: a card each time; `local`: an installed local model without asking; `off`: never. */
+export type DelegateAgents = 'ask' | 'local' | 'off';
+
+/** How a local model's agent work fared in the cloud model's check. */
+/** `failed`: the local model stopped with an error before anything was checked. */
+export type DelegationVerdict = 'running' | 'approved' | 'fixed' | 'rejected' | 'failed' | 'unchecked';
+
+/** "Feito no <local> · conferido por <cloud>". */
+export interface AgentDelegation {
+  executor: string;
+  executorRef: string;
+  reviewer: string;
+  reviewerRef: string;
+  verdict: DelegationVerdict;
+  /** Local runs (1, or 2 after a redo). */
+  rounds: number;
+  localTokens: number;
+  cloudTokens: number;
+  problems: string[];
+  /** Why the check did not happen (spending limit, unreadable answer). */
+  note?: string;
+  userMessageId: string;
+  /** The agent intent (`computerTask` or `browserTask`), for "Refazer na nuvem". */
+  intent?: string;
+  /** "Refazer na nuvem" was used. */
+  redone?: boolean;
 }
 
 // ---------------------------------------------------------------- cloud
@@ -518,6 +548,8 @@ export type MessageMeta =
       steps: AgentStep[];
       durationMs?: number;
       error?: string;
+      /** The work was done by a local model and checked by a cloud one. */
+      delegation?: AgentDelegation;
     }
   | {
       type: 'answer';
@@ -589,6 +621,27 @@ export type MessageMeta =
       autoInstall: boolean;
       installRef?: string;
       modelName?: string;
+    }
+  | {
+      /** "Rodar no modelo local?": a cloud model's agent work offered to a local model. */
+      type: 'delegateLocal';
+      pendingId: string;
+      /** `cloud`: the person chose the cloud; `branched`: a copy in a branch (no `pendingId`). */
+      status: 'waiting' | 'downloading' | 'resumed' | 'cloud' | 'branched';
+      executor: {
+        ref: string;
+        name: string;
+        modelId: string | null;
+        installed: boolean;
+        downloadSize: number;
+      };
+      reviewer: { ref: string; name: string };
+      /** The cloud model was picked by hand under the message box. */
+      explicit: boolean;
+      /** The model picked by hand (`null`: "Automático"), kept for the resumed request. */
+      explicitModel?: string | null;
+      /** The agent intent the turn had found (`computerTask` or `browserTask`). */
+      intent?: string;
     }
   | {
       /** Guru: the coordinator handed a part of the request to a team member. */

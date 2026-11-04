@@ -11,6 +11,8 @@ import { StepImage } from './MessageItem';
 
 /** What kind of work a tool does, for the icon and the label. */
 export function stepKind(tool: string): { icon: IconName; label: string } {
+  if (tool === 'delegate_local') return { icon: 'chip', label: 'Modelo local' };
+  if (tool === 'delegate_review') return { icon: 'check', label: 'Conferência' };
   if (tool === 'shell_run') return { icon: 'chip', label: 'Terminal' };
   if (tool === 'app_search' || tool === 'app_install') return { icon: 'download', label: 'Programa' };
   if (tool === 'fs_delete') return { icon: 'trash', label: 'Apagar' };

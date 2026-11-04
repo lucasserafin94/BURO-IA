@@ -30,6 +30,8 @@ pub async fn worker(app: AppHandle, mut rx: UnboundedReceiver<String>) {
             &format!("{name} foi instalado e está pronto."),
         );
         tracing::info!(%model_ref, ?caps, "model installed; resuming waiting requests");
+        // Agent work the person chose to run on this model once downloaded.
+        crate::delegate::resume_downloaded(app.clone(), &model_ref).await;
         for media in [crate::image::Media::Image, crate::image::Media::Video] {
             if caps.contains(&media.capability()) {
                 crate::image::resume_pending(app.clone(), media).await;

@@ -324,6 +324,13 @@ export const api = {
   setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
   // Group D: per-model load settings ("Carregamento")
   getModelLoadInfo: (model: string) => invoke<ModelLoadInfo>('get_model_load_info', { model }),
+  // Group L: agent work delegated to a local model, checked by the cloud
+  /** Answer to the "Rodar no modelo local?" card; `remember` saves it as the policy. */
+  resolveDelegateLocal: (pendingId: string, choice: 'local' | 'cloud', remember: boolean) =>
+    invoke<null>('resolve_delegate_local', { pendingId, choice, remember }),
+  /** "Refazer na nuvem" on a delegated answer the check rejected. */
+  redoAgentInCloud: (conversationId: string, messageId: string) =>
+    invoke<null>('redo_agent_in_cloud', { conversationId, messageId }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

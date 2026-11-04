@@ -4,7 +4,13 @@
 
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { AppSettings, CloudModelView, CloudProvider, CloudProviderStatus } from '@buro/shared-types';
+import type {
+  AppSettings,
+  CloudModelView,
+  CloudProvider,
+  CloudProviderStatus,
+  DelegateAgents,
+} from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { contextLabel, formatUsd, sizeLabel } from '../lib/cloud';
@@ -160,6 +166,28 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
           />
           Permitir
         </label>
+      </div>
+
+      <div className="field">
+        <div>
+          <div className="field-label">Economize tokens no agente</div>
+          <div className="field-help">
+            Economize tokens: o modelo da nuvem planeja e confere, um modelo deste computador executa. Quando um pedido
+            age no computador (arquivos, terminal, sites) com um modelo ☁, um modelo local com ferramentas faz o
+            trabalho, com as mesmas autorizações de sempre, e o modelo da nuvem só lê um resumo no fim e diz se ficou
+            certo.
+          </div>
+        </div>
+        <select
+          aria-label="Economize tokens no agente"
+          value={cloud.delegateAgents}
+          disabled={!cloud.enabled}
+          onChange={(e) => set({ delegateAgents: e.target.value as DelegateAgents })}
+        >
+          <option value="ask">Perguntar</option>
+          <option value="local">Sempre no modelo local</option>
+          <option value="off">Nunca (a nuvem faz tudo)</option>
+        </select>
       </div>
 
       <Limits settings={settings} onSave={set} />

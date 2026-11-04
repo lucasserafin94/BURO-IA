@@ -14,6 +14,7 @@ mod code_outputs;
 mod commands;
 mod compaction;
 mod custom_models;
+mod delegate;
 mod dialogs;
 mod error;
 mod escalation;
@@ -258,6 +259,9 @@ pub fn run() {
             api_server::set_api_server_lan,
             // Group D: per-model load settings.
             model_presets::get_model_load_info,
+            // Group L: agent work delegated to a local model, checked by the cloud.
+            delegate::resolve_delegate_local,
+            delegate::redo_agent_in_cloud,
         ])
         .build(tauri::generate_context!());
 

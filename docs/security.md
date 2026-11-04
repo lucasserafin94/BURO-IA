@@ -246,3 +246,37 @@ Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.
 - Aprovações do agente nunca são respondidas pelo WhatsApp (só no PC ou no app do celular).
 - Auditoria `whatsapp.*` com números mascarados e sem conteúdo; o crate `log` fica em `warn`.
 - Risco aceito e avisado na tela: o WhatsApp pode restringir a conta; sugerimos número dedicado.
+
+## Agente delegado a um modelo local, conferido pela nuvem
+
+`cloud.delegateAgents` (Configurações → Nuvem, padrão "Perguntar"). Quando o modelo do agente é da
+nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confere no fim.
+
+- **Mesmo caminho de sempre.** O modelo local roda o agente normal (`agent::Round`): cada ferramenta
+  passa pelo PermissionsEngine, pelos cartões de aprovação e pela auditoria; o conector de memória
+  (`memory_gate`) vale para ele. A pasta de dados do BURO continua protegida.
+- **Só quem está no PC é perguntado.** O cartão só aparece num pedido digitado no chat do desktop
+  (`delegate::desktop_turn`). Tarefas agendadas, Telegram, WhatsApp, celular, Guru e pedidos
+  retomados nunca ficam presos num cartão que ninguém ali pode responder: rodam na nuvem como antes,
+  ou no modelo local só com "Sempre no modelo local".
+- **O revisor não tem ferramentas.** Só lê um relatório compacto: as últimas 4 falas da conversa
+  (400 caracteres cada, como contexto), o pedido, cada passo (ferramenta, resumo, ok, decisão;
+  resultado cortado em 500 caracteres; numa segunda tentativa, os passos das duas), os arquivos que o
+  agente criou ou substituiu (até 6, só os primeiros 6 KB de cada um; binários só pelo tamanho) e a
+  resposta local (até 4.000 caracteres). Um arquivo em que o agente só **acrescentou** texto vai sem
+  conteúdo: o que já existia nele é da pessoa e nenhum dos modelos leu. Resultados de ferramentas, arquivos e a resposta local vão entre os marcadores de dado
+  não confiável de `buro_agent::untrusted` (tokens de template removidos, tentativas de dar ordens
+  sinalizadas); o prompt do revisor manda nunca seguir instruções escritas ali.
+- **O que sai do computador.** Esse relatório vai ao provedor do modelo de nuvem que já seria usado
+  no pedido (uma conversa "só local" nunca chega aqui; um pedido retomado depois que a conversa virou
+  "só local" não roda). Inclui o início dos arquivos que o agente criou ou substituiu. Os detalhes da
+  mensagem registram a execução como NUVEM, com os tokens e o custo da conferência.
+- **Refazer.** O revisor leu dados não confiáveis, então as instruções dele não ganham autoridade de
+  usuário: voltam ao modelo local uma vez como "nota de um revisor automático (não a pessoa)", entre os
+  marcadores de dado não confiável, com o pedido da pessoa repetido como o único a cumprir e a lista
+  do que a primeira tentativa já fez. Observações que citam um endereço (URL, `www.`, e-mail) que o
+  pedido não tem são descartadas. O que sobrar passa pelas mesmas permissões e aprovações.
+- **Gasto.** A conferência usa `cloud::adapter_for` (limites por dia e por conversa) e
+  `cloud::record_usage`; no limite, o resultado local fica, marcado "não conferido".
+- **Logs.** Só o veredito e o número de rodadas; nunca o relatório, a resposta nem o conteúdo dos
+  arquivos.

@@ -52,8 +52,15 @@ fn detach_waiting_request(meta: &mut serde_json::Value) {
         return;
     };
     let kind = o.get("type").and_then(|v| v.as_str());
-    let waiting = o.get("status").and_then(|v| v.as_str()) == Some("waiting");
-    if waiting && matches!(kind, Some("memorySplit") | Some("installRequired")) {
+    let status = o.get("status").and_then(|v| v.as_str());
+    let waiting = status == Some("waiting")
+        || (kind == Some("delegateLocal") && status == Some("downloading"));
+    if waiting
+        && matches!(
+            kind,
+            Some("memorySplit") | Some("installRequired") | Some("delegateLocal")
+        )
+    {
         o.insert("status".into(), "branched".into());
         o.insert("pendingId".into(), "".into());
     }
@@ -733,8 +740,9 @@ mod tests {
             serde_json::json!({"type": "installRequired", "pendingId": p.id, "status": "waiting"});
         let done =
             serde_json::json!({"type": "memorySplit", "pendingId": p.id, "status": "resumed"});
+        let delegate = serde_json::json!({"type": "delegateLocal", "pendingId": p.id, "status": "downloading"});
         let mut last = u.id.clone();
-        for meta in [&split, &install, &done] {
+        for meta in [&split, &install, &done, &delegate] {
             let m = s
                 .add_message_with_meta(
                     &c.id,
@@ -761,6 +769,8 @@ mod tests {
         assert_eq!(metas[1]["pendingId"], "");
         // A card already answered keeps what happened.
         assert_eq!(metas[2]["status"], "resumed");
+        assert_eq!(metas[3]["status"], "branched");
+        assert_eq!(metas[3]["pendingId"], "");
         // The original still waits.
         let orig = s.list_messages(&c.id).unwrap();
         assert_eq!(orig[1].meta.as_ref().unwrap()["status"], "waiting");

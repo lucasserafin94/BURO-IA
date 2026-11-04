@@ -74,6 +74,20 @@ pub enum Theme {
     Dark,
 }
 
+/// Who does the agent's work when the agent's model is in the cloud:
+/// "Economize tokens" (the cloud model checks a local model's work).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DelegateAgents {
+    /// Ask on a card each time a local model could do the work.
+    #[default]
+    Ask,
+    /// Use an installed local model without asking (a download still asks).
+    Local,
+    /// Never: the cloud model does the work itself.
+    Off,
+}
+
 /// Cloud models with the user's own key (OpenRouter, Ollama Cloud, any
 /// compatible provider). Off by default; the keys live in the OS
 /// credential store, never here.
@@ -96,6 +110,8 @@ pub struct CloudSettings {
     pub custom_url: Option<String>,
     /// Cloud models shown in the model picker besides BURO's curated ones.
     pub pinned: Vec<String>,
+    /// Agent work of a cloud model done by a local one, then checked.
+    pub delegate_agents: DelegateAgents,
 }
 
 /// Largest spending limit accepted (US$ 1.000).
@@ -111,6 +127,7 @@ impl Default for CloudSettings {
             conversation_limit_cents: 50,
             custom_url: None,
             pinned: Vec::new(),
+            delegate_agents: DelegateAgents::Ask,
         }
     }
 }
@@ -320,6 +337,9 @@ mod tests {
         let s: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!s.cloud.enabled && !s.cloud.use_in_auto);
         assert_eq!(s.cloud.daily_limit_cents, 100);
+        assert_eq!(s.cloud.delegate_agents, DelegateAgents::Ask);
+        let local: CloudSettings = serde_json::from_str(r#"{"delegateAgents":"local"}"#).unwrap();
+        assert_eq!(local.delegate_agents, DelegateAgents::Local);
         let mut s = AppSettings::default();
         s.cloud.custom_url = Some("http://example.com/v1".into());
         assert!(s.validate().is_err(), "plain http to another host");

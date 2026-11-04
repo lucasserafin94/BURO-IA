@@ -43,6 +43,8 @@ pub fn at_launch(app: &AppHandle) {
             return;
         };
         let state = state.inner();
+        // The engine learns each model's load settings (template, layers).
+        crate::model_presets::sync_all(state).await;
         let Ok(settings) = state.settings() else {
             return;
         };
@@ -62,8 +64,7 @@ pub fn at_launch(app: &AppHandle) {
             tracing::info!(model = %name, "not preloading: the first message decides how to fit it");
             return;
         };
-        let num_ctx =
-            crate::commands::chat::effective_context(&settings, state.model_max_context(&name));
+        let num_ctx = crate::model_presets::context_for(state, &settings, &name);
         let started = std::time::Instant::now();
         match state
             .llamacpp

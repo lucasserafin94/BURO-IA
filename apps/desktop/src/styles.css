@@ -3485,6 +3485,18 @@ svg.flip {
   gap: 8px;
   margin-top: 10px;
 }
+.presets-section {
+  margin: 14px 0 4px;
+  font-weight: 600;
+}
+.presets .field select {
+  margin: 0;
+}
+.presets-load-warning {
+  margin-top: 8px;
+  color: var(--danger, #c0392b);
+  font-size: 13px;
+}
 
 /* Atividade do agente (painel ao vivo) */
 .activity-panel {

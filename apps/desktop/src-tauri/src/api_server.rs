@@ -292,10 +292,10 @@ impl Backend for BuroBackend {
             .settings()
             .map_err(|e| BackendError::Unavailable(e.message))?;
         let model_max = state.model_max_context(&reference);
-        // A `num_ctx` other than the running one restarts the model with it,
-        // as Ollama does.
+        // The model's own load setting, unless the client asks for a
+        // `num_ctx`: another one restarts the model with it, as Ollama does.
         let context = context_for(
-            crate::commands::chat::effective_context(&settings, model_max),
+            crate::model_presets::context_for(&state, &settings, &reference),
             model_max,
             opts.context,
         );

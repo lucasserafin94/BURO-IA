@@ -972,11 +972,33 @@ export interface Sampling {
   seed: number | null;
 }
 
+/** How a local model is loaded (null = automatic, BURO's memory plan). */
+export interface LoadSettings {
+  /** Context window in tokens, clamped to the model's maximum. */
+  contextLength: number | null;
+  /** A number of layers or 'all'. */
+  gpuLayers: number | 'all' | null;
+  kvCache: 'f16' | 'q8_0' | null;
+  flashAttention: boolean | null;
+  /** A built-in llama-server template name; null = the GGUF's own. */
+  chatTemplate: string | null;
+}
+
 /** "Ajustes" of a local model (Configurações → Modelos). */
 export interface ModelPreset {
   temperature: number | null;
   sampling: Sampling;
   instructions: string | null;
+  load: LoadSettings;
+}
+
+/** What the "Carregamento" form needs for a model. */
+export interface ModelLoadInfo {
+  maxContext: number | null;
+  layers: number | null;
+  templates: string[];
+  /** The saved load settings likely do not fit the memory free now. */
+  warning: string | null;
 }
 
 /** "Servidor local": BURO's models for other apps (OpenAI/Ollama API). */

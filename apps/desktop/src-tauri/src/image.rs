@@ -576,7 +576,7 @@ async fn restore_models(state: &AppState, freed: &[(String, u64)]) {
         let num_ctx = state
             .settings()
             .ok()
-            .map(|s| crate::commands::chat::effective_context(&s, state.model_max_context(name)));
+            .map(|s| crate::model_presets::context_for(state, &s, name));
         plan.push((
             adapter,
             name.clone(),

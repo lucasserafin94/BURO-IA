@@ -6,6 +6,7 @@ import { listen } from '@tauri-apps/api/event';
 import type {
   ApiServerStatus,
   ModelPreset,
+  ModelLoadInfo,
   AppInfo,
   CustomModelAdded,
   HfFile,
@@ -321,6 +322,8 @@ export const api = {
     invoke<Conversation>('fork_conversation', { conversationId, messageId }),
   // Group B: local API server on the local network
   setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
+  // Group D: per-model load settings ("Carregamento")
+  getModelLoadInfo: (model: string) => invoke<ModelLoadInfo>('get_model_load_info', { model }),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';

@@ -6,11 +6,12 @@
 
 use crate::commands::chat::ChatEvent;
 use crate::error::{CmdResult, CommandError};
+use crate::model_presets::LoadSettings;
 use crate::settings::MemoryMode;
 use crate::state::{AppState, RuntimeModel};
 use buro_conversations::{Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
-use buro_llama::Tuning;
+use buro_llama::{LaunchSettings, LoadOverrides, Tuning, ALL_GPU_LAYERS};
 use buro_runtime::{KvCacheType, LoadedModel, RuntimeAdapter};
 use serde::Serialize;
 use std::time::Duration;
@@ -149,6 +150,7 @@ pub struct MemoryPlan {
 ///
 /// Dense models that still do not fit are split by layers as before.
 /// `budget == 0` (no GPU) changes nothing.
+#[cfg(test)]
 pub fn plan_memory(
     base: u64,
     kv_per_token: Option<u64>,
@@ -157,12 +159,37 @@ pub fn plan_memory(
     expert_bytes: &[u64],
     projector: u64,
 ) -> MemoryPlan {
+    plan_memory_with(
+        base,
+        kv_per_token,
+        num_ctx,
+        budget,
+        expert_bytes,
+        projector,
+        None,
+    )
+}
+
+/// [`plan_memory`] with the KV cache type the person chose for the model
+/// (`forced_cache`): the cache step is skipped, the other steps (projector,
+/// experts in RAM) still make it fit.
+pub fn plan_memory_with(
+    base: u64,
+    kv_per_token: Option<u64>,
+    num_ctx: u32,
+    budget: u64,
+    expert_bytes: &[u64],
+    projector: u64,
+    forced_cache: Option<KvCacheType>,
+) -> MemoryPlan {
     let with = |cache| base + context_bytes(kv_per_token, num_ctx, cache);
     let roomy = |vram: u64| budget > 0 && vram + BIG_BATCH_ROOM <= budget;
-    let f16 = with(KvCacheType::F16);
+    let first = forced_cache.unwrap_or(KvCacheType::F16);
+    let f16 = with(first);
     if budget == 0 || f16 <= budget {
         return MemoryPlan {
             tuning: Tuning {
+                cache: first,
                 // The bigger compute buffer needs real room; never on CPU.
                 big_batch: roomy(f16),
                 whole_on_gpu: budget > 0,
@@ -179,6 +206,7 @@ pub fn plan_memory(
         let vram = f16 - projector;
         return MemoryPlan {
             tuning: Tuning {
+                cache: first,
                 projector_on_cpu: true,
                 whole_on_gpu: true,
                 big_batch: roomy(vram),
@@ -188,14 +216,15 @@ pub fn plan_memory(
             total: f16,
         };
     }
-    let q8 = with(KvCacheType::Q8_0);
+    let cache = forced_cache.unwrap_or(KvCacheType::Q8_0);
+    let q8 = with(cache);
     let mut plan = MemoryPlan {
         tuning: Tuning {
-            cache: KvCacheType::Q8_0,
+            cache,
             projector_on_cpu: projector > 0,
             ..Tuning::default()
         },
-        vram: q8 - projector,
+        vram: q8.saturating_sub(projector),
         total: q8,
     };
     if plan.vram <= budget {
@@ -218,6 +247,52 @@ pub fn plan_memory(
     plan.tuning.cpu_moe_layers = Some(layers);
     plan.vram = plan.vram.saturating_sub(moved);
     plan
+}
+
+/// GPU memory a load with `forced_layers` of `total_layers` on the GPU
+/// takes (the plan's own estimate without them). `None` when the share
+/// cannot be told (layer count unknown).
+pub fn override_vram(
+    plan: &MemoryPlan,
+    forced_layers: Option<u32>,
+    total_layers: Option<u32>,
+) -> Option<u64> {
+    match (forced_layers, total_layers) {
+        (None, _) => Some(plan.vram),
+        (Some(n), _) if n >= ALL_GPU_LAYERS => Some(plan.total),
+        (Some(n), Some(t)) if t > 0 => {
+            Some((u128::from(plan.total) * u128::from(n.min(t)) / u128::from(t)) as u64)
+        }
+        _ => None,
+    }
+}
+
+/// The warning shown when the person's load settings likely do not fit
+/// the GPU memory free now (`None` when they fit or there is no GPU). The
+/// model is still loaded as asked: the person chose it.
+pub fn override_warning(needed_vram: u64, budget: u64) -> Option<String> {
+    (budget > 0 && needed_vram > budget).then(|| {
+        format!(
+            "Os ajustes de carregamento deste modelo (Configurações → Modelos) provavelmente não \
+             cabem na placa de vídeo: pedem cerca de {} e há {} livres. O BURO carrega assim \
+             mesmo, mas pode ficar lento ou falhar; se acontecer, volte os campos de carregamento \
+             para \"Automático\".",
+            format_gb(needed_vram),
+            format_gb(budget)
+        )
+    })
+}
+
+/// Whether the running server already runs `name` as asked (context and
+/// the person's load settings), so it keeps its memory choices. A changed
+/// load setting gets a new plan and the model loads again.
+pub fn keeps_running(
+    running: Option<&(String, LaunchSettings)>,
+    name: &str,
+    num_ctx: u32,
+    overrides: LoadOverrides,
+) -> bool {
+    running.is_some_and(|(m, s)| m == name && s.context == num_ctx && s.overrides == overrides)
 }
 
 /// VRAM `model` can use right now: what the drivers report free plus what
@@ -285,8 +360,15 @@ pub fn layers_for(percent: u8, total_layers: u32) -> u32 {
     ((total_layers as f64) * f64::from(percent) / 100.0).round() as u32
 }
 
-/// GPU layers the user chose for a model (`None` = runtime default).
+/// GPU layers the user chose for a model (`None` = runtime default): its
+/// load setting first, else the share chosen in the memory panel.
 pub async fn gpu_layers_for(state: &AppState, name: &str) -> Option<u32> {
+    if let Some(n) = crate::model_presets::preset_for(state, name)
+        .load
+        .gpu_layer_count()
+    {
+        return Some(n);
+    }
     let pct = state
         .settings()
         .ok()?
@@ -326,8 +408,9 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
     if static_budget == 0 {
         return None;
     }
-    let num_ctx =
-        crate::commands::chat::effective_context(&settings, state.model_max_context(name));
+    let load = crate::model_presets::preset_for(state, name).load;
+    crate::model_presets::sync_engine(state, name, &load);
+    let num_ctx = crate::model_presets::context_for(state, &settings, name);
     let info = state.llamacpp.model_info(name).ok();
     let kv = info.as_ref().and_then(|i| i.kv_bytes_per_token);
     let loaded = state.llamacpp.loaded_models().await.unwrap_or_default();
@@ -342,18 +425,29 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
     let mtp = info.as_ref().is_some_and(|i| i.mtp_layers > 0);
     let base = base_bytes(state, model, kv, mtp);
     let chosen = settings.model_gpu_percent.get(name).copied();
-    let plan = plan_memory(
+    let forced = load.gpu_layer_count();
+    let plan = plan_memory_with(
         base,
         kv,
         num_ctx,
         budget,
-        if chosen.is_some() { &[] } else { experts },
+        if chosen.is_some() || forced.is_some() {
+            &[]
+        } else {
+            experts
+        },
         state.llamacpp.projector_bytes(name),
+        load.planned_cache(),
     );
-    let split = match chosen {
-        Some(pct) => Some(layers.map(|l| layers_for(pct, l))),
-        None if fitting_percent(plan.vram, budget) >= 100 => Some(None),
-        None => None,
+    // Load settings that may not fit wait for the first message, which
+    // tells the person why.
+    let split = match (forced, chosen) {
+        (Some(n), _) => override_vram(&plan, Some(n), layers)
+            .is_some_and(|v| override_warning(v, budget).is_none())
+            .then_some(Some(n)),
+        (None, Some(pct)) => Some(layers.map(|l| layers_for(pct, l))),
+        (None, None) if fitting_percent(plan.vram, budget) >= 100 => Some(None),
+        (None, None) => None,
     };
     if split.is_some() {
         state.llamacpp.set_tuning(name, plan.tuning);
@@ -372,25 +466,66 @@ struct Measured {
     expert_layers: usize,
     /// GPU share the user chose for this model.
     chosen: Option<u8>,
+    /// GPU layers of the model's load settings.
+    forced_layers: Option<u32>,
+    /// The model's load settings.
+    load: LoadSettings,
     plan: MemoryPlan,
-    /// The server already runs this model at this context.
-    same_window: bool,
+    /// The running server keeps serving this model as it is (same context
+    /// and load settings): no load, so nothing to refuse or warn about. A
+    /// loaded model whose settings changed loads again and is checked.
+    reused: bool,
 }
 
-/// Measures the card and plans `model` on it at `context` (BURO's own
-/// setting when `None`), and gives the engine the plan's cache choices for
-/// its next start.
+impl Measured {
+    /// RAM the load needs: what does not go to the GPU. With GPU layers
+    /// the person set, the GPU holds their share (all of it with 0 layers
+    /// in RAM), not the whole budget.
+    fn ram_needed(&self) -> u64 {
+        let on_gpu = match self.forced_layers {
+            Some(_) => override_vram(&self.plan, self.forced_layers, self.layers)
+                .map_or(self.budget, |v| v.min(self.budget)),
+            None => self.budget,
+        };
+        self.plan.total.saturating_sub(on_gpu)
+    }
+
+    /// Whether a load with these settings would not fit the GPU and the RAM
+    /// together (not for a running model kept as it is).
+    fn short_of_ram(&self, free_ram: u64) -> bool {
+        !self.reused && self.ram_needed() > free_ram
+    }
+}
+
+/// The decision a model with GPU layers the person set gets: run as asked,
+/// with a warning when they likely do not fit (only before a load).
+fn forced_layers_decision(m: &Measured, n: u32) -> Decision {
+    let warning =
+        override_vram(&m.plan, Some(n), m.layers).and_then(|v| override_warning(v, m.budget));
+    match warning {
+        Some(w) if !m.reused => Decision::RunWithNotice(Some(n), w),
+        _ => Decision::Run(Some(n)),
+    }
+}
+
+/// Measures the card and plans `model` on it with its load settings at
+/// `context` (its own setting when `None`), and (`apply`) gives the engine
+/// the plan's cache choices for its next start.
 async fn measure_and_plan(
     state: &AppState,
     settings: &crate::settings::AppSettings,
     model: &RuntimeModel,
+    apply: bool,
     context: Option<u32>,
 ) -> Measured {
     let name = &model.model.name;
+    let load = crate::model_presets::preset_for(state, name).load;
+    if apply {
+        crate::model_presets::sync_engine(state, name, &load);
+    }
     let layers = state.llamacpp.layer_count(name).await.ok().flatten();
-    let num_ctx = context.unwrap_or_else(|| {
-        crate::commands::chat::effective_context(settings, state.model_max_context(name))
-    });
+    let num_ctx =
+        context.unwrap_or_else(|| crate::model_presets::context_for(state, settings, name));
     let info = state.llamacpp.model_info(name).ok();
     let kv = info.as_ref().and_then(|i| i.kv_bytes_per_token);
     let loaded = state.llamacpp.loaded_models().await.unwrap_or_default();
@@ -408,23 +543,30 @@ async fn measure_and_plan(
     // A model the user split by hand keeps its layers; only the cache type
     // is chosen for it.
     let chosen = settings.model_gpu_percent.get(name).copied();
-    let plan = plan_memory(
+    let forced_layers = load.gpu_layer_count();
+    let plan = plan_memory_with(
         base,
         kv,
         num_ctx,
         budget,
-        if chosen.is_some() { &[] } else { experts },
+        if chosen.is_some() || forced_layers.is_some() {
+            &[]
+        } else {
+            experts
+        },
         state.llamacpp.projector_bytes(name),
+        load.planned_cache(),
     );
-    // A server already running this model at this context keeps its
-    // choices: free VRAM moves with what it holds, and a restart costs
-    // more than it saves.
+    // A server already running this model at this context, with these load
+    // settings, keeps its choices: free VRAM moves with what it holds, and
+    // a restart costs more than it saves.
     // Not `active_model`: it waits for a load in progress (minutes).
     let running = state.llamacpp.current_model();
-    let same_window = running
-        .as_ref()
-        .is_some_and(|(m, s)| m == name && s.context == num_ctx);
-    if !same_window {
+    let overrides = state
+        .llamacpp
+        .effective_overrides(name, load.engine_overrides());
+    let reused = keeps_running(running.as_ref(), name, num_ctx, overrides);
+    if apply && !reused {
         state.llamacpp.set_tuning(name, plan.tuning);
     }
     Measured {
@@ -435,9 +577,39 @@ async fn measure_and_plan(
         budget,
         expert_layers: experts.iter().filter(|b| **b > 0).count(),
         chosen,
+        forced_layers,
+        load,
         plan,
-        same_window,
+        reused,
     }
+}
+
+/// The warning for `name`'s saved load settings with the memory free now
+/// (the "Carregamento" form shows it), `None` when they likely fit.
+pub async fn load_warning(state: &AppState, name: &str) -> Option<String> {
+    let load = crate::model_presets::preset_for(state, name).load;
+    if !load.affects_memory() {
+        return None;
+    }
+    let installed = state.llamacpp.list_models().await.ok()?;
+    let model = RuntimeModel {
+        runtime: RuntimeKind::LlamaCpp,
+        model: installed.into_iter().find(|m| m.name == name)?,
+    };
+    let settings = state.settings().ok()?;
+    let m = measure_and_plan(state, &settings, &model, false, None).await;
+    let free_ram = ram_free(buro_hardware::live_ram().1, &m.loaded);
+    if m.short_of_ram(free_ram) {
+        return Some(format!(
+            "Com estes ajustes de carregamento o modelo precisa de cerca de {}, mais do que a \
+             placa de vídeo ({} livres) e a memória RAM ({} livres) juntas: ele não vai \
+             carregar. Diminua o contexto ou volte os campos para \"Automático\".",
+            format_gb(m.plan.total),
+            format_gb(m.budget),
+            format_gb(free_ram)
+        ));
+    }
+    override_vram(&m.plan, m.forced_layers, m.layers).and_then(|v| override_warning(v, m.budget))
 }
 
 /// For a load that cannot ask anything (the local API for other apps):
@@ -454,7 +626,7 @@ pub async fn apply_plan(
         return Ok(());
     }
     let settings = state.settings().map_err(|e| e.message)?;
-    let m = measure_and_plan(state, &settings, model, Some(context)).await;
+    let m = measure_and_plan(state, &settings, model, true, Some(context)).await;
     let free_ram = ram_free(buro_hardware::live_ram().1, &m.loaded);
     api_load_check(&m, free_ram, settings.memory_mode == MemoryMode::GpuOnly)
 }
@@ -462,10 +634,9 @@ pub async fn apply_plan(
 /// Whether a load for the local API may go ahead with plan `m`: the same
 /// limits as [`decide`], without asking.
 fn api_load_check(m: &Measured, free_ram: u64, gpu_only: bool) -> Result<(), String> {
-    if !m.same_window && m.plan.total.saturating_sub(m.budget) > free_ram {
+    if m.short_of_ram(free_ram) {
         return Err(format!(
-            "precisa de cerca de {:.1} GB com o contexto de {} mil tokens, mas agora há {:.1} GB \
-             livres na placa de vídeo e {:.1} GB na memória RAM; peça um num_ctx menor",
+            "precisa de cerca de {:.1} GB com o contexto de {} mil tokens, mas agora há {:.1} GB              livres na placa de vídeo e {:.1} GB na memória RAM; peça um num_ctx menor",
             m.plan.total as f64 / 1e9,
             m.num_ctx / 1024,
             m.budget as f64 / 1e9,
@@ -474,8 +645,7 @@ fn api_load_check(m: &Measured, free_ram: u64, gpu_only: bool) -> Result<(), Str
     }
     if gpu_only && !fits_the_card(m) {
         return Err(format!(
-            "o modo \"só placa de vídeo\" está ligado e este modelo não cabe inteiro na placa \
-             de vídeo com o contexto de {} mil tokens",
+            "o modo \"só placa de vídeo\" está ligado e este modelo não cabe inteiro na placa              de vídeo com o contexto de {} mil tokens",
             m.num_ctx / 1024
         ));
     }
@@ -486,6 +656,7 @@ fn api_load_check(m: &Measured, free_ram: u64, gpu_only: bool) -> Result<(), Str
 /// in the "GPU only" mode. A split the user chose counts as fitting.
 fn fits_the_card(m: &Measured) -> bool {
     m.chosen.is_some()
+        || m.forced_layers.is_some()
         || m.static_budget == 0
         || (fitting_percent(m.plan.vram, m.budget) >= 100 && m.plan.tuning.cpu_moe_layers.is_none())
 }
@@ -501,35 +672,51 @@ pub async fn decide(
         return Ok(Decision::Run(None));
     }
     let settings = state.settings()?;
-    let name = &model.model.name;
+    let measured = measure_and_plan(state, &settings, model, true, None).await;
+    let free_ram = ram_free(buro_hardware::live_ram().1, &measured.loaded);
+    let short_of_ram = measured.short_of_ram(free_ram);
     let Measured {
         num_ctx,
         layers,
-        loaded,
         static_budget,
         budget,
         expert_layers,
         chosen,
-        plan,
-        same_window: _,
-    } = measure_and_plan(state, &settings, model, None).await;
-    let already_loaded = loaded.iter().any(|m| &m.name == name);
-    if let Some(pct) = chosen {
-        return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
-    }
+        forced_layers,
+        ref load,
+        ref plan,
+        reused,
+        ..
+    } = measured;
+    // Kept running as it is: no load, so no refusal or notice. A loaded
+    // model whose load settings changed loads again and is checked.
+    let already_loaded = reused;
+    let custom = load.affects_memory();
     let needed = plan.total;
-
-    let free_ram = ram_free(buro_hardware::live_ram().1, &loaded);
-    if !already_loaded && needed.saturating_sub(budget) > free_ram {
+    if short_of_ram && chosen.is_none() {
+        let fix = if custom {
+            "diminua o contexto ou volte os ajustes de carregamento para \"Automático\" em \
+             Configurações → Modelos"
+        } else {
+            "diminua o contexto em Configurações → Avançado"
+        };
         return Ok(Decision::Refused(format!(
             "O modelo precisa de cerca de {:.1} GB com o contexto de {} mil tokens, mas agora há \
              {:.1} GB livres na placa de vídeo e {:.1} GB na memória RAM. Feche programas pesados, \
-             diminua o contexto em Configurações → Avançado ou escolha um modelo menor.",
+             {fix} ou escolha um modelo menor.",
             needed as f64 / 1e9,
             num_ctx / 1024,
             budget as f64 / 1e9,
             free_ram as f64 / 1e9
         )));
+    }
+    // GPU layers the person set for this model: used as asked, with a
+    // warning when they likely do not fit.
+    if let Some(n) = forced_layers {
+        return Ok(forced_layers_decision(&measured, n));
+    }
+    if let Some(pct) = chosen {
+        return Ok(Decision::Run(layers.map(|l| layers_for(pct, l))));
     }
 
     let needed = plan.vram;
@@ -579,7 +766,11 @@ pub async fn decide(
         });
     }
     match settings.memory_mode {
-        MemoryMode::AllowRam => Ok(Decision::Run(None)),
+        MemoryMode::AllowRam => Ok(match override_warning(needed, budget) {
+            // The person's context or cache does not fit: they are told.
+            Some(w) if custom && !already_loaded => Decision::RunWithNotice(None, w),
+            _ => Decision::Run(None),
+        }),
         MemoryMode::GpuOnly => Ok(Decision::Refused(format!(
             "O modelo precisa de cerca de {:.1} GB, mas a placa de vídeo tem {:.1} GB livres para modelos. \
              Ative \"usar memória RAM\" em Configurações → Avançado ou escolha um modelo menor.",
@@ -703,7 +894,7 @@ pub async fn set_model_gpu_split(
         let num_ctx = state
             .settings()
             .ok()
-            .map(|s| crate::commands::chat::effective_context(&s, state.model_max_context(&model)));
+            .map(|s| crate::model_presets::context_for(&state, &s, &model));
         adapter.load_model_with(&model, num_gpu, num_ctx).await?;
     }
     state.store()?.audit(
@@ -893,8 +1084,10 @@ mod tests {
             budget,
             expert_layers: 40,
             chosen,
+            forced_layers: None,
+            load: LoadSettings::default(),
             plan,
-            same_window: false,
+            reused: false,
         }
     }
 
@@ -916,9 +1109,52 @@ mod tests {
         // Not even with the RAM: refused in every mode.
         let err = api_load_check(&m, GB, false).unwrap_err();
         assert!(err.contains("num_ctx menor"), "{err}");
-        // Unless that server already runs it.
-        m.same_window = true;
+        // Unless that server already runs it as it is.
+        m.reused = true;
         assert!(api_load_check(&m, GB, false).is_ok());
+    }
+
+    #[test]
+    fn a_loaded_model_whose_load_settings_changed_is_checked_again() {
+        // 20 GB at a big context on a 16 GB card, 2 GB of RAM free.
+        let big = plan_memory(20 * GB, None, 131_072, 16 * GB, &[], 0);
+        let mut m = measured(big, 16 * GB, None);
+        m.layers = Some(40);
+        assert!(m.short_of_ram(2 * GB));
+        // Kept running as it is: nothing to refuse.
+        m.reused = true;
+        assert!(!m.short_of_ram(2 * GB));
+        // The notice for GPU layers that do not fit: only before a load.
+        m.forced_layers = Some(ALL_GPU_LAYERS);
+        assert!(matches!(
+            forced_layers_decision(&m, ALL_GPU_LAYERS),
+            Decision::Run(Some(ALL_GPU_LAYERS))
+        ));
+        m.reused = false;
+        assert!(matches!(
+            forced_layers_decision(&m, ALL_GPU_LAYERS),
+            Decision::RunWithNotice(Some(ALL_GPU_LAYERS), _)
+        ));
+    }
+
+    #[test]
+    fn gpu_layers_the_person_set_move_the_rest_to_ram() {
+        // 20 GB model, 16 GB card, 8 GB of RAM free.
+        let plan = plan_memory(20 * GB, None, 8192, 16 * GB, &[], 0);
+        let mut m = measured(plan, 16 * GB, None);
+        m.layers = Some(40);
+        assert!(!m.short_of_ram(8 * GB), "automatic: 4 GB in RAM");
+        // CPU only: the whole model goes to RAM.
+        m.forced_layers = Some(0);
+        assert_eq!(m.ram_needed(), m.plan.total);
+        assert!(m.short_of_ram(8 * GB));
+        // Half the layers: half the model in RAM.
+        m.forced_layers = Some(20);
+        assert_eq!(m.ram_needed(), m.plan.total - m.plan.total / 2);
+        assert!(m.short_of_ram(8 * GB));
+        // All of them: the GPU holds what fits (the VRAM warning covers it).
+        m.forced_layers = Some(ALL_GPU_LAYERS);
+        assert!(!m.short_of_ram(8 * GB));
     }
 
     #[test]
@@ -1108,6 +1344,133 @@ mod tests {
             live_vram_budget(22 * GB, &[gpu(24 * GB)], &[]),
             Some(22 * GB)
         );
+    }
+
+    #[test]
+    fn a_chosen_cache_type_is_kept_and_the_other_steps_still_apply() {
+        // Fits in f16, but the person asked for q8_0: less memory, kept.
+        let q8 = plan_memory_with(
+            7 * GB,
+            Some(KV_8B),
+            8192,
+            22 * GB,
+            &[],
+            0,
+            Some(KvCacheType::Q8_0),
+        );
+        assert_eq!(q8.tuning.cache, KvCacheType::Q8_0);
+        assert!(q8.tuning.whole_on_gpu);
+        assert_eq!(q8.vram, 7 * GB + 78_336 * 4096);
+        // 128k tokens in f16 does not fit: the plan would pick q8_0, but the
+        // person's f16 stays and the estimate says it is too big.
+        let f16 = plan_memory_with(
+            7 * GB,
+            Some(KV_8B),
+            131_072,
+            22 * GB,
+            &[],
+            0,
+            Some(KvCacheType::F16),
+        );
+        assert_eq!(f16.tuning.cache, KvCacheType::F16);
+        assert!(f16.vram > 22 * GB);
+        assert!(override_warning(f16.vram, 22 * GB).is_some());
+        // A MoE model still moves experts to RAM around the chosen cache.
+        let moe = plan_memory_with(
+            28_700_000_000,
+            Some(20_480),
+            8192,
+            22 * GB,
+            &[GB / 2; 40],
+            0,
+            Some(KvCacheType::F16),
+        );
+        assert_eq!(moe.tuning.cache, KvCacheType::F16);
+        assert!(moe.tuning.cpu_moe_layers.is_some());
+        // Without a choice it is the automatic plan.
+        assert_eq!(
+            plan_memory_with(7 * GB, Some(KV_8B), 131_072, 22 * GB, &[], 0, None),
+            plan_memory(7 * GB, Some(KV_8B), 131_072, 22 * GB, &[], 0)
+        );
+    }
+
+    #[test]
+    fn chosen_gpu_layers_are_checked_against_the_free_vram() {
+        let plan = plan_memory(20 * GB, Some(KV_8B), 8192, 10 * GB, &[], 0);
+        // Half of 40 layers of a ~20.6 GB model: about 10.3 GB.
+        let half = override_vram(&plan, Some(20), Some(40)).expect("estimate");
+        assert_eq!(half, plan.total / 2);
+        assert!(override_warning(half, 10 * GB).is_some());
+        assert!(override_warning(half, 12 * GB).is_none());
+        // "All" is the whole model.
+        assert_eq!(
+            override_vram(&plan, Some(ALL_GPU_LAYERS), None),
+            Some(plan.total)
+        );
+        // More than the model has is all of it; unknown layer count: no guess.
+        assert_eq!(override_vram(&plan, Some(80), Some(40)), Some(plan.total));
+        assert_eq!(override_vram(&plan, Some(10), None), None);
+        // No GPU: nothing to warn about.
+        assert!(override_warning(50 * GB, 0).is_none());
+        let w = override_warning(12 * GB, 10 * GB).expect("warning");
+        assert!(w.contains("12,0 GB") && w.contains("10,0 GB") && w.contains("Automático"));
+    }
+
+    #[test]
+    fn a_changed_load_setting_reloads_the_running_model() {
+        let running = (
+            "llamacpp:m/q4".to_string(),
+            LaunchSettings::basic(None, 8192),
+        );
+        let none = LoadOverrides::default();
+        assert!(keeps_running(Some(&running), "llamacpp:m/q4", 8192, none));
+        assert!(!keeps_running(None, "llamacpp:m/q4", 8192, none));
+        assert!(!keeps_running(Some(&running), "llamacpp:x/q4", 8192, none));
+        // Another context (the override changed it): new plan.
+        assert!(!keeps_running(
+            Some(&running),
+            "llamacpp:m/q4",
+            16_384,
+            none
+        ));
+        let cache = LoadOverrides {
+            kv_cache: Some(KvCacheType::Q8_0),
+            ..LoadOverrides::default()
+        };
+        assert!(!keeps_running(Some(&running), "llamacpp:m/q4", 8192, cache));
+        let flash_off = LoadOverrides {
+            flash_attention: Some(false),
+            ..LoadOverrides::default()
+        };
+        let with_flash_off = (
+            running.0.clone(),
+            LaunchSettings {
+                overrides: flash_off,
+                ..running.1
+            },
+        );
+        assert!(keeps_running(
+            Some(&with_flash_off),
+            "llamacpp:m/q4",
+            8192,
+            flash_off
+        ));
+        // Back to automatic: loads again without it.
+        assert!(!keeps_running(
+            Some(&with_flash_off),
+            "llamacpp:m/q4",
+            8192,
+            none
+        ));
+    }
+
+    #[test]
+    fn gpu_only_accepts_the_layers_the_person_set() {
+        let dense = plan_memory(30 * GB, Some(20_480), 4096, 21 * GB, &[], 0);
+        let mut m = measured(dense, 21 * GB, None);
+        assert!(!fits_the_card(&m));
+        m.forced_layers = Some(20);
+        assert!(fits_the_card(&m));
     }
 
     #[test]

@@ -369,7 +369,7 @@ export function Composer({
             className="icon-btn"
             onClick={() => void pickFiles()}
             disabled={disabled}
-            title="Anexar arquivos (código, texto, PDF, imagens, áudio)"
+            title="Anexar arquivos (código, texto, PDF, Word, Excel, PowerPoint, OpenDocument, imagens, áudio)"
             aria-label="Anexar arquivos"
           >
             <Icon name="paperclip" />

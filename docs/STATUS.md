@@ -73,6 +73,7 @@ Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ pr
 | Respostas presas em loop | ✅ | Paradas quando os últimos 1.500 caracteres repetem o mesmo trecho (real: 9 s em vez de 2,5 min) |
 | Voz (whisper.cpp) com instalação no primeiro clique | ✅ | Validado em máquina real: 1,9 s para 5 s de áudio (Whisper Small, CPU) |
 | Anexos (texto, código, PDF, imagem, áudio) | ✅ | Arrastar e soltar; PDF via `pdf-extract` |
+| Anexos do Office (.docx, .xlsx, .pptx, .odt, .ods, .odp) | ✅ | Texto extraído no PC (`office.rs`, zip + quick-xml): parágrafos e tabelas, planilhas por aba (até 10 mil linhas e 200 colunas), slides em ordem; limite de 20 MB por parte e 60 MB descompactados (contra zip-bomba) e texto de saída limitado enquanto é montado (16 KB por célula, até o limite do contexto); .doc/.xls/.ppt antigos (assinatura OLE) recusados com aviso para salvar no formato novo |
 | Visão (imagem anexada → modelo com visão) | ✅ | Sem modelo de visão → cartão "Instalar e continuar" |
 | Botão "Baixar" em blocos de código | ✅ | Diálogo no backend; só extensões de texto (allowlist) |
 | Edição de imagem (img2img) | ✅ | Imagem anexada + pedido ("coloque uma capa nele") → modelo de imagem com `-i`/`--strength 0.65`, mantendo a proporção. Validado em máquina real: 12,8 s (Z-Image Turbo). O prompt é escrito pelo modelo de chat sem ver a foto |

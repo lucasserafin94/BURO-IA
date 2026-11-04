@@ -1,7 +1,7 @@
 //! File attachments: staged on pick (copied into BURO's own storage), then
 //! bound to the user message on send. Each kind is routed to the right
-//! capability: text/code/PDF become context, images go to a vision model,
-//! audio is transcribed.
+//! capability: text/code/PDF/Office documents become context, images go to
+//! a vision model, audio is transcribed.
 
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
@@ -61,7 +61,9 @@ impl FileKind {
 }
 
 /// Classifies by extension; returns the kind and, for code, the fence
-/// language used when the file is quoted to the model.
+/// language used when the file is quoted to the model. Office documents
+/// (Word, Excel, PowerPoint, OpenDocument) are `Text`: what reaches the
+/// model is their extracted text (see `extract_text`).
 pub fn classify(path: &Path) -> (FileKind, Option<&'static str>, Option<&'static str>) {
     let ext = path
         .extension()
@@ -73,6 +75,11 @@ pub fn classify(path: &Path) -> (FileKind, Option<&'static str>, Option<&'static
         "txt" | "md" | "markdown" | "log" | "csv" | "tsv" | "ini" | "cfg" | "conf" | "srt" => {
             (FileKind::Text, None, Some("text/plain"))
         }
+        // Gettext template (an old PowerPoint template with the same
+        // extension is refused when attached, see `check_not_legacy_office`).
+        "pot" | "po" => (FileKind::Text, None, Some("text/plain")),
+        // Graphviz (same note for an old Word template).
+        "dot" | "gv" => code("dot"),
         "json" => code("json"),
         "xml" => code("xml"),
         "yaml" | "yml" => code("yaml"),
@@ -113,7 +120,10 @@ pub fn classify(path: &Path) -> (FileKind, Option<&'static str>, Option<&'static
         "mp3" => (FileKind::Audio, None, Some("audio/mpeg")),
         "flac" => (FileKind::Audio, None, Some("audio/flac")),
         "ogg" => (FileKind::Audio, None, Some("audio/ogg")),
-        _ => (FileKind::Other, None, None),
+        other => match crate::office::Format::from_ext(other) {
+            Some(f) => (FileKind::Text, None, Some(f.mime())),
+            None => (FileKind::Other, None, None),
+        },
     }
 }
 
@@ -378,6 +388,7 @@ pub fn stage_file(root: &Path, src: &Path) -> CmdResult<StagedAttachment> {
     if meta.len() > MAX_FILE_BYTES {
         return Err(too_big());
     }
+    check_not_legacy_office(src, src)?;
     let name = sanitize_name(&display_name(src));
     let (kind, _, mime) = classify(src);
     let id = uuid::Uuid::new_v4().to_string();
@@ -407,6 +418,31 @@ pub fn stage_file(root: &Path, src: &Path) -> CmdResult<StagedAttachment> {
     })
 }
 
+/// Old binary Office files (.doc, .xls, .ppt) are refused when attached,
+/// with a message saying to save them in the current format. `name` gives
+/// the extension; `content` is the file on disk. Only an actual OLE
+/// compound file is refused, so a Graphviz `.dot` or a gettext `.pot`
+/// (plain text with the same extensions) is still attached.
+fn check_not_legacy_office(name: &Path, content: &Path) -> CmdResult<()> {
+    let legacy_ext = lower_ext(name).is_some_and(|ext| crate::office::is_legacy_ext(&ext));
+    if legacy_ext && starts_with_ole_magic(content) {
+        return Err(CommandError::invalid(crate::office::legacy_message(
+            &display_name(name),
+        )));
+    }
+    Ok(())
+}
+
+/// True when the file begins with the OLE compound file signature.
+fn starts_with_ole_magic(p: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 4];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && magic == crate::office::OLE_MAGIC
+}
+
 /// Stages a file received from a paired phone (already on this disk),
 /// with the same limits and kinds as a file picked on the computer.
 pub fn stage_received(state: &AppState, src: &Path, name: &str) -> CmdResult<StagedAttachment> {
@@ -414,6 +450,10 @@ pub fn stage_received(state: &AppState, src: &Path, name: &str) -> CmdResult<Sta
     let mut staged = stage_file(&root, src)?;
     // The temp file has a random prefix; keep the phone's file name.
     let pretty = sanitize_name(name);
+    if let Err(e) = check_not_legacy_office(Path::new(&pretty), &staged.path) {
+        discard(&staged);
+        return Err(e);
+    }
     let dest = staged.path.with_file_name(&pretty);
     if std::fs::rename(&staged.path, &dest).is_ok() {
         staged.path = dest;
@@ -534,19 +574,34 @@ pub fn load_for_message(state: &AppState, message_id: &str) -> CmdResult<Vec<Pre
 /// Text of a document attachment, truncated to `max_chars`.
 pub async fn extract_text(p: &Prepared, max_chars: usize) -> Result<String, String> {
     let path = p.path.clone();
-    let text = match p.kind {
-        FileKind::Text | FileKind::Code => {
-            let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
-            String::from_utf8_lossy(&bytes).into_owned()
-        }
-        FileKind::Pdf => tokio::task::spawn_blocking(move || pdf_extract::extract_text(&path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("não foi possível ler o PDF ({e})"))?,
+    // `cut`: the text was already shortened while it was read.
+    let (text, cut) = match p.kind {
+        FileKind::Text | FileKind::Code => match crate::office::Format::from_path(&path) {
+            Some(format) => {
+                let doc = tokio::task::spawn_blocking(move || {
+                    crate::office::extract(&path, format, max_chars)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("não foi possível ler o documento ({e})"))?;
+                (doc.text, doc.truncated)
+            }
+            None => {
+                let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+                (String::from_utf8_lossy(&bytes).into_owned(), false)
+            }
+        },
+        FileKind::Pdf => (
+            tokio::task::spawn_blocking(move || pdf_extract::extract_text(&path))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("não foi possível ler o PDF ({e})"))?,
+            false,
+        ),
         _ => return Err("tipo de arquivo sem texto".into()),
     };
     let mut t: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
+    if cut || text.chars().count() > max_chars {
         t.push_str("\n[… arquivo truncado para caber no contexto]");
     }
     Ok(t)
@@ -651,6 +706,78 @@ mod tests {
         assert_eq!(classify(Path::new("v.mp3")).0, FileKind::Audio);
         assert_eq!(classify(Path::new("x.bin")).0, FileKind::Other);
         assert_eq!(FileKind::Pdf.router_kind(), Some(AttachmentKind::Document));
+        for office in ["a.docx", "b.XLSX", "c.pptx", "d.odt", "e.ods", "f.odp"] {
+            assert_eq!(classify(Path::new(office)).0, FileKind::Text, "{office}");
+        }
+        assert!(classify(Path::new("a.docx"))
+            .2
+            .is_some_and(|m| m.contains("wordprocessingml")));
+    }
+
+    #[test]
+    fn legacy_office_files_are_refused_with_a_clear_message() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for name in ["velho.doc", "contas.XLS", "aula.ppt"] {
+            let src = src_dir.path().join(name);
+            std::fs::write(&src, [0xD0, 0xCF, 0x11, 0xE0]).unwrap();
+            let err = stage_file(root.path(), &src).unwrap_err().to_string();
+            assert!(err.contains("formato antigo"), "{err}");
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn text_files_with_old_office_extensions_are_still_attached() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dot = src_dir.path().join("graph.dot");
+        std::fs::write(&dot, "digraph G { a -> b }").unwrap();
+        let pot = src_dir.path().join("messages.pot");
+        std::fs::write(&pot, "msgid \"\"\nmsgstr \"\"\n").unwrap();
+        let tiny = src_dir.path().join("vazio.doc");
+        std::fs::write(&tiny, "ab").unwrap();
+        let a = stage_file(root.path(), &dot).unwrap();
+        assert_eq!(a.kind, FileKind::Code);
+        let b = stage_file(root.path(), &pot).unwrap();
+        assert_eq!(b.kind, FileKind::Text);
+        let c = stage_file(root.path(), &tiny).unwrap();
+        assert_eq!(c.kind, FileKind::Other);
+        // A real old Word template (OLE) is still refused.
+        let ole = src_dir.path().join("modelo.dot");
+        std::fs::write(&ole, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1]).unwrap();
+        let err = stage_file(root.path(), &ole).unwrap_err().to_string();
+        assert!(err.contains("formato antigo"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn office_documents_reach_the_model_as_text() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relatorio.docx");
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        w.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        w.write_all(
+            br#"<w:document xmlns:w="w"><w:body><w:p><w:r><w:t>Meta do trimestre</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        w.finish().unwrap();
+        let p = Prepared {
+            name: "relatorio.docx".into(),
+            kind: classify(&path).0,
+            path: path.clone(),
+        };
+        assert_eq!(extract_text(&p, 1000).await.unwrap(), "Meta do trimestre");
+        assert!(extract_text(&p, 4).await.unwrap().contains("truncado"));
+
+        // A broken document gives a message, not a crash.
+        std::fs::write(&path, "não é zip").unwrap();
+        let err = extract_text(&p, 1000).await.unwrap_err();
+        assert!(err.contains("não foi possível ler o documento"), "{err}");
     }
 
     #[test]

@@ -211,6 +211,20 @@ pub(crate) struct Cap {
     pub(crate) by_budget: bool,
 }
 
+impl Cap {
+    /// Also keeps the answer within what the request asked for
+    /// (`Sampling::max_tokens`): a short check never writes 3000 tokens.
+    pub(crate) fn within(self, requested: Option<u32>) -> Self {
+        match requested.map(u64::from) {
+            Some(r) if self.max_tokens.is_none_or(|m| r < m) => Cap {
+                max_tokens: Some(r),
+                by_budget: false,
+            },
+            _ => self,
+        }
+    }
+}
+
 pub(crate) fn estimate_tokens_of(chars: usize) -> u64 {
     (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
 }
@@ -546,7 +560,9 @@ impl CloudAdapter {
             })
             .collect();
         let prompt_est = estimate_prompt(&messages, request.images.len());
-        let cap = self.answer_cap(prompt_est)?;
+        let cap = self
+            .answer_cap(prompt_est)?
+            .within(request.sampling.max_tokens);
         let effort = request.effort.or(self.effort).or(match request.think {
             Some(true) => Some(Effort::On),
             Some(false) => Some(Effort::Off),
@@ -1096,6 +1112,15 @@ mod tests {
         // 1000 prompt tokens cost $0.001; $0.009 left buys 900 answer tokens.
         let cap = a.answer_cap(1000).unwrap();
         assert_eq!(cap.max_tokens, Some(900));
+        // A shorter limit asked by the request wins, and is not "by budget".
+        let short = a.answer_cap(1000).unwrap().within(Some(200));
+        assert_eq!(short.max_tokens, Some(200));
+        assert!(!short.by_budget);
+        // A larger one does not lift the budget cap.
+        assert_eq!(
+            a.answer_cap(1000).unwrap().within(Some(5000)).max_tokens,
+            Some(900)
+        );
         assert!(cap.by_budget);
         // A model limit below what the budget buys wins.
         let cap = a

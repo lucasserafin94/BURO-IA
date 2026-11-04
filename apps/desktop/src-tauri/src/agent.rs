@@ -740,6 +740,14 @@ fn save_outputs(
 const REVIEW_LIMIT: &str = "A conferência foi pulada: o limite de gasto com a nuvem foi \
      atingido. O resultado é do modelo local, sem conferência.";
 
+/// Longest a check may take: a model that thinks without end would keep
+/// the conversation busy (and, in the cloud, spend) with nothing to show.
+const REVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// The verdict is a short JSON: this is plenty, reasoning included.
+const REVIEW_MAX_TOKENS: u32 = 1200;
+const REVIEW_SLOW: &str = "A conferência passou de 2 minutos e foi interrompida. O resultado é \
+     do modelo local, sem conferência.";
+
 /// The delegated work on this PC: the local runs ([`Round`]) and the
 /// cloud check, with the phases on the "Atividade" panel.
 struct Delegation<'a> {
@@ -841,13 +849,24 @@ impl Delegation<'_> {
             num_gpu: None,
             effort: None,
             sampling: Sampling {
-                max_tokens: Some(2000),
+                max_tokens: Some(REVIEW_MAX_TOKENS),
                 ..Default::default()
             },
         };
-        let res = adapter
-            .chat_stream(request, &|_: &str| {}, self.token.clone())
-            .await;
+        // Its own token: stopping a slow check must not stop the turn.
+        let check = self.token.child_token();
+        let res = match tokio::time::timeout(
+            REVIEW_TIMEOUT,
+            adapter.chat_stream(request, &|_: &str| {}, check.clone()),
+        )
+        .await
+        {
+            Ok(r) => Some(r),
+            Err(_) => {
+                check.cancel();
+                None
+            }
+        };
         let meter = adapter.meter();
         crate::cloud::record_usage(
             r.state,
@@ -863,6 +882,9 @@ impl Delegation<'_> {
         if let Ok(mut m) = self.review_meter.lock() {
             crate::delegate::add_meter(&mut m, &meter);
         }
+        let Some(res) = res else {
+            return ReviewCall::Skipped(REVIEW_SLOW.into());
+        };
         match res {
             Ok(o) if o.cancelled => ReviewCall::Skipped("A conferência foi interrompida.".into()),
             Ok(_) if meter.limited => ReviewCall::Skipped(REVIEW_LIMIT.into()),

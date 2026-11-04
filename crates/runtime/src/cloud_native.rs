@@ -519,11 +519,12 @@ impl CloudAdapter {
         tools: &[ToolSpec],
         effort: Option<Effort>,
         show_reasoning: bool,
+        limit: Option<u32>,
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: &CancellationToken,
     ) -> RuntimeResult<Option<Step>> {
         let prompt_est = prompt_estimate(messages, tools);
-        let cap = self.answer_cap(prompt_est)?;
+        let cap = self.answer_cap(prompt_est)?.within(limit);
         let (path, body, handler): (&str, Value, EventHandler) = match self.provider.dialect() {
             Dialect::Messages => (
                 "/messages",
@@ -627,6 +628,7 @@ impl CloudAdapter {
                 &[],
                 effort,
                 true,
+                request.sampling.max_tokens,
                 on_delta,
                 &cancel,
             )
@@ -666,6 +668,7 @@ impl CloudAdapter {
                 &request.tools,
                 self.effort,
                 false,
+                None,
                 on_delta,
                 &cancel,
             )

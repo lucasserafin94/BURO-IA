@@ -24,6 +24,7 @@ mod mcp;
 mod memory;
 mod model_controls;
 mod model_presets;
+mod oauth_openrouter;
 mod office;
 mod preload;
 mod remote;
@@ -258,6 +259,9 @@ pub fn run() {
             api_server::set_api_server_lan,
             // Group D: per-model load settings.
             model_presets::get_model_load_info,
+            // Group O: "Conectar com OpenRouter" (OAuth PKCE)
+            oauth_openrouter::openrouter_connect,
+            oauth_openrouter::openrouter_connect_cancel,
         ])
         .build(tauri::generate_context!());
 

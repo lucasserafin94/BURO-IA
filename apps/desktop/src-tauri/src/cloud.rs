@@ -513,7 +513,19 @@ pub fn set_cloud_key(
     key: Option<String>,
 ) -> CmdResult<CloudStatus> {
     let p = provider_arg(&provider)?;
-    match key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+    store_key(&state, p, key.as_deref(), "user")?;
+    status(&state, &state.settings()?, None)
+}
+
+/// Saves (or, with `None`, removes) a provider's key and audits it. Shared
+/// by the manual key entry and "Conectar com OpenRouter".
+pub(crate) fn store_key(
+    state: &AppState,
+    p: CloudProvider,
+    key: Option<&str>,
+    actor: &str,
+) -> CmdResult<()> {
+    match key.map(str::trim).filter(|k| !k.is_empty()) {
         Some(k) => {
             if k.len() > 400 || !k.chars().all(|c| c.is_ascii_graphic()) {
                 return Err(CommandError::invalid("Essa chave não parece válida."));
@@ -528,14 +540,14 @@ pub fn set_cloud_key(
     let on = self::key(p).is_some();
     let _ = state.store().map(|s| {
         s.audit(
-            "user",
+            actor,
             "cloud.key",
             Some(p.label()),
             if on { "allowed" } else { "removed" },
             None,
         )
     });
-    status(&state, &state.settings()?, None)
+    Ok(())
 }
 
 /// Downloads a provider's model list (`/models`) and caches it. Only with
@@ -546,6 +558,13 @@ pub async fn refresh_cloud_models(
     provider: String,
 ) -> CmdResult<CloudStatus> {
     let p = provider_arg(&provider)?;
+    refresh_models(&state, p).await?;
+    status(&state, &state.settings()?, None)
+}
+
+/// Downloads a provider's model list and caches it (see
+/// `refresh_cloud_models`).
+pub(crate) async fn refresh_models(state: &AppState, p: CloudProvider) -> CmdResult<()> {
     let settings = state.settings()?;
     if settings.internet == InternetAccess::Off {
         return Err(CommandError::new(
@@ -589,7 +608,7 @@ pub async fn refresh_cloud_models(
             Some(&format!("{count} modelos")),
         )
     });
-    status(&state, &state.settings()?, None)
+    Ok(())
 }
 
 /// The usage popover of the composer: BURO's own limits (always) and what

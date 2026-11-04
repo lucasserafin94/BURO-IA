@@ -17,6 +17,8 @@ struct Fake {
     unloaded: Mutex<Vec<String>>,
     /// The context each load asked for.
     contexts: Mutex<Vec<Option<u32>>>,
+    /// Freeing a model takes this long (stopping llama-server).
+    unload_delay: Mutex<std::time::Duration>,
 }
 
 #[async_trait]
@@ -63,6 +65,8 @@ impl Backend for Fake {
         self.load(id).await
     }
     async fn unload(&self, id: &str) -> Result<(), BackendError> {
+        let delay = *self.unload_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         self.unloaded.lock().unwrap().push(id.to_string());
         Ok(())
     }
@@ -98,6 +102,7 @@ async fn start(cfg: Config) -> (String, MockServer, Arc<Fake>, CancellationToken
         loaded: Mutex::new(Vec::new()),
         unloaded: Mutex::new(Vec::new()),
         contexts: Mutex::new(Vec::new()),
+        unload_delay: Mutex::new(std::time::Duration::ZERO),
     });
     let listener = buro_api_server::bind(0).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -753,7 +758,10 @@ async fn anthropic_token_count_uses_the_models_template() {
         .await;
     Mock::given(method("POST"))
         .and(path("/tokenize"))
-        .and(body_partial_json(json!({ "content": "<s>s oi" })))
+        // The template wrote BOS already: not added a second time.
+        .and(body_partial_json(
+            json!({ "content": "<s>s oi", "add_special": false }),
+        ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tokens": [1, 2, 3, 4] })))
         .mount(&mock)
         .await;
@@ -855,7 +863,10 @@ async fn num_ctx_reaches_the_load_and_keep_alive_zero_frees_after_the_answer() {
     }
     assert!(fake.unloaded.lock().unwrap().is_empty());
 
-    // keep_alive 0 with a question: answered, then freed.
+    // keep_alive 0 with a question: answered without waiting for the
+    // engine to stop, then freed.
+    *fake.unload_delay.lock().unwrap() = std::time::Duration::from_secs(3);
+    let asked = std::time::Instant::now();
     let r: Value = http
         .post(format!("{base}/api/chat"))
         .json(&json!({ "model": "gemma3-12b", "messages": msgs, "stream": false, "keep_alive": 0 }))
@@ -866,10 +877,22 @@ async fn num_ctx_reaches_the_load_and_keep_alive_zero_frees_after_the_answer() {
         .await
         .unwrap();
     assert_eq!(r["message"]["content"], "ok");
+    assert!(
+        asked.elapsed() < std::time::Duration::from_secs(2),
+        "the answer waited for the unload"
+    );
+    assert!(fake.unloaded.lock().unwrap().is_empty());
+    for _ in 0..100 {
+        if !fake.unloaded.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(
         fake.unloaded.lock().unwrap().as_slice(),
         ["gemma3-12b/q4_k_m"]
     );
+    *fake.unload_delay.lock().unwrap() = std::time::Duration::ZERO;
     // A duration or forever keeps it.
     for keep in [json!("5m"), json!(-1)] {
         http.post(format!("{base}/api/chat"))
@@ -893,6 +916,7 @@ async fn lan_mode_needs_a_key_and_accepts_lan_hosts() {
         loaded: Mutex::new(Vec::new()),
         unloaded: Mutex::new(Vec::new()),
         contexts: Mutex::new(Vec::new()),
+        unload_delay: Mutex::new(std::time::Duration::ZERO),
     });
     let res = buro_api_server::serve(
         listener,
@@ -956,4 +980,80 @@ async fn lan_mode_needs_a_key_and_accepts_lan_hosts() {
         .await
         .unwrap();
     assert_eq!(r.status(), 403);
+}
+
+/// A llama-server that reasons forever, one chunk every 50 ms, and tells
+/// when its connection was closed.
+async fn endless_reasoning() -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = closed.clone();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 65_536];
+        let _ = sock.read(&mut buf).await;
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                    transfer-encoding: chunked\r\n\r\n";
+        if sock.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let data = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm \"}}]}\n\n";
+        let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+        for _ in 0..400 {
+            if sock.write_all(chunk.as_bytes()).await.is_err() || sock.flush().await.is_err() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    });
+    (format!("http://{addr}"), closed)
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_while_the_model_reasons_stops_the_generation() {
+    let (upstream, closed) = endless_reasoning().await;
+    let fake = Arc::new(Fake {
+        upstream,
+        loaded: Mutex::new(Vec::new()),
+        unloaded: Mutex::new(Vec::new()),
+        contexts: Mutex::new(Vec::new()),
+        unload_delay: Mutex::new(std::time::Duration::ZERO),
+    });
+    let listener = buro_api_server::bind(0).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    tokio::spawn(buro_api_server::serve(
+        listener,
+        fake,
+        Config::default(),
+        stop.clone(),
+    ));
+    // Streamed, without `thinking`: the reasoning sends nothing.
+    let mut r = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/messages"))
+        .json(&json!({
+            "model": "gemma3-12b", "max_tokens": 64, "stream": true,
+            "messages": [{ "role": "user", "content": "oi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let first = r.chunk().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("message_start"));
+    drop(r);
+    for _ in 0..60 {
+        if closed.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        closed.load(std::sync::atomic::Ordering::SeqCst),
+        "llama-server kept generating for a client that left"
+    );
+    stop.cancel();
 }

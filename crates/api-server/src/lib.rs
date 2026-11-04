@@ -549,7 +549,8 @@ async fn open(
 }
 
 /// `keep_alive: 0` on a request that was answered: frees the model once
-/// the answer is out. Best effort, the answer already went.
+/// the answer is out. Best effort: callers run it after the answer went
+/// (in the streaming task, or spawned for a whole answer).
 async fn unload_after(ctx: &Ctx, id: &str, keep: KeepAlive) {
     if keep != KeepAlive::Unload {
         return;
@@ -592,6 +593,23 @@ fn sse_values(resp: reqwest::Response) -> impl futures_util::Stream<Item = Value
 }
 
 /// A response body fed from a channel.
+/// The next upstream value, or `None` at its end or as soon as the client
+/// went away (`tx` closed). Watching `tx` matters while nothing is sent,
+/// as when the model reasons and the client did not ask to see it: a
+/// failed send would notice only at the first text.
+async fn next_unless_gone<S>(
+    values: &mut S,
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> Option<Value>
+where
+    S: futures_util::Stream<Item = Value> + Unpin,
+{
+    tokio::select! {
+        v = values.next() => v,
+        () = tx.closed() => None,
+    }
+}
+
 fn channel_body(
     rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     content_type: &'static str,
@@ -947,7 +965,12 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
         };
         // Released first: the model is not freed while a request holds it.
         drop(up);
-        unload_after(&ctx, &id, keep).await;
+        if keep == KeepAlive::Unload {
+            // The client gets the answer without waiting for the engine to
+            // stop.
+            let ctx = ctx.clone();
+            tokio::spawn(async move { unload_after(&ctx, &id, keep).await });
+        }
         return answer;
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
@@ -959,8 +982,8 @@ async fn ollama_pass(State(ctx): Shared, headers: HeaderMap, body: Bytes, kind: 
         let mut tr = translator();
         let mut values = Box::pin(sse_values(resp));
         let sent = async {
-            // Stops when the client goes away (send fails).
-            while let Some(v) = values.next().await {
+            // Stops when the client goes away.
+            while let Some(v) = next_unless_gone(&mut values, &tx).await {
                 if let Some(e) = v.get("error") {
                     let msg = e
                         .get("message")
@@ -1168,8 +1191,8 @@ async fn anthropic_messages(State(ctx): Shared, headers: HeaderMap, body: Bytes)
             }
         }
         let mut values = Box::pin(sse_values(resp));
-        // Stops when the client goes away (send fails).
-        while let Some(v) = values.next().await {
+        // Stops when the client goes away, even while nothing is sent.
+        while let Some(v) = next_unless_gone(&mut values, &tx).await {
             if let Some(e) = v.get("error") {
                 let message = e
                     .get("message")
@@ -1226,7 +1249,10 @@ async fn anthropic_count_tokens(State(ctx): Shared, headers: HeaderMap, body: By
             &ctx,
             &up,
             "/tokenize",
-            json!({ "content": prompt, "add_special": true }),
+            // The template already wrote BOS and the other special tokens
+            // (as text, which /tokenize parses): adding them again counts
+            // one too many.
+            json!({ "content": prompt, "add_special": false }),
         )
         .await?
         .json()

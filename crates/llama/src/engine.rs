@@ -166,6 +166,8 @@ pub struct LoadOverrides {
     pub chat_template: Option<&'static str>,
     /// `-ngl` chosen by the person ([`ALL_GPU_LAYERS`] = all).
     pub gpu_layers: Option<u32>,
+    /// KV cache type chosen by the person (replaces the plan's).
+    pub kv_cache: Option<KvCacheType>,
 }
 
 /// How a server was started; a request with other settings restarts it.
@@ -613,7 +615,10 @@ impl LlamaEngine {
     /// The tuning a start of `reference` uses: the memory connector's, made
     /// safe for a model that only starts that way.
     fn launch_tuning(&self, reference: &str) -> Tuning {
-        let t = self.tuning_for(reference);
+        let mut t = self.tuning_for(reference);
+        if let Some(cache) = self.overrides_for(reference).kv_cache {
+            t.cache = cache;
+        }
         if self.needs_safe(reference) {
             t.safe()
         } else {

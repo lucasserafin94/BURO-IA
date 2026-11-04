@@ -83,6 +83,24 @@ pub fn strip_tags(s: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
+fn wait_after_429(headers: &reqwest::header::HeaderMap, backoff: Duration) -> Duration {
+    const CAP: Duration = Duration::from_secs(60);
+    retry_after(headers).unwrap_or(backoff).min(CAP)
+}
+
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = when.signed_duration_since(chrono::Utc::now());
+    Some(wait.to_std().unwrap_or(Duration::ZERO))
+}
+
 fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -141,6 +159,32 @@ impl WikipediaProvider {
         self
     }
 
+    async fn send(
+        &self,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, WebError> {
+        const ATTEMPTS: u32 = 4;
+        let mut backoff = Duration::from_secs(1);
+        for attempt in 1..=ATTEMPTS {
+            let resp = build()
+                .header(reqwest::header::USER_AGENT, USER_AGENT)
+                .send()
+                .await?;
+            if resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Ok(resp);
+            }
+            if attempt == ATTEMPTS {
+                break;
+            }
+            let wait = wait_after_429(resp.headers(), backoff);
+            tokio::time::sleep(wait).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        }
+        Err(WebError::Protocol(
+            "Wikipedia limitou os pedidos (HTTP 429)".into(),
+        ))
+    }
+
     fn api(&self, lang: &str) -> String {
         match &self.base {
             Some(b) => format!("{b}/{lang}/w/api.php"),
@@ -177,24 +221,21 @@ impl WikipediaProvider {
             query: Option<Query>,
         }
         let joined = titles.join("|");
-        let resp: Resp = self
-            .client
-            .get(self.api(lang))
-            .query(&[
-                ("action", "query"),
-                ("prop", "extracts"),
-                ("explaintext", "1"),
-                ("exintro", "1"),
-                ("exlimit", "max"),
-                ("redirects", "1"),
-                ("format", "json"),
-                ("titles", joined.as_str()),
-            ])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let resp = self
+            .send(|| {
+                self.client.get(self.api(lang)).query(&[
+                    ("action", "query"),
+                    ("prop", "extracts"),
+                    ("explaintext", "1"),
+                    ("exintro", "1"),
+                    ("exlimit", "max"),
+                    ("redirects", "1"),
+                    ("format", "json"),
+                    ("titles", joined.as_str()),
+                ])
+            })
             .await?;
+        let resp: Resp = resp.error_for_status()?.json().await?;
         Ok(resp
             .query
             .map(|q| {
@@ -231,22 +272,19 @@ impl SearchProvider for WikipediaProvider {
         }
         let limit_s = limit.clamp(1, 10).to_string();
         for lang in &self.langs {
-            let resp: Resp = self
-                .client
-                .get(self.api(lang))
-                .query(&[
-                    ("action", "query"),
-                    ("list", "search"),
-                    ("srsearch", query),
-                    ("srlimit", limit_s.as_str()),
-                    ("format", "json"),
-                    ("utf8", "1"),
-                ])
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
+            let resp = self
+                .send(|| {
+                    self.client.get(self.api(lang)).query(&[
+                        ("action", "query"),
+                        ("list", "search"),
+                        ("srsearch", query),
+                        ("srlimit", limit_s.as_str()),
+                        ("format", "json"),
+                        ("utf8", "1"),
+                    ])
+                })
                 .await?;
+            let resp: Resp = resp.error_for_status()?.json().await?;
             let hits = resp.query.map(|q| q.search).unwrap_or_default();
             if hits.is_empty() {
                 continue;
@@ -609,8 +647,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{method, path, query_param};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    /// First search is rate-limited; the retry receives the result.
+    #[derive(Default)]
+    struct SearchThenOk {
+        hits: AtomicUsize,
+    }
+
+    impl Respond for SearchThenOk {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            if self.hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("retry-after", "0")
+            } else {
+                ResponseTemplate::new(200).set_body_string(
+                    r#"{"query":{"search":[{"title":"Brasil","snippet":"país"}]}}"#,
+                )
+            }
+        }
+    }
 
     #[test]
     fn neutralizes_web_fence_tags() {
@@ -693,12 +750,14 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/pt/w/api.php"))
             .and(query_param("list", "search"))
+            .and(header("user-agent", USER_AGENT))
             .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"query":{"search":[]}}"#))
             .mount(&s)
             .await;
         Mock::given(method("GET"))
             .and(path("/en/w/api.php"))
             .and(query_param("list", "search"))
+            .and(header("user-agent", USER_AGENT))
             .respond_with(ResponseTemplate::new(200).set_body_string(
                 r#"{"query":{"search":[{"title":"GeForce 50 series","snippet":"<span>RTX</span> 5090"}]}}"#,
             ))
@@ -707,6 +766,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/en/w/api.php"))
             .and(query_param("prop", "extracts"))
+            .and(header("user-agent", USER_AGENT))
             .respond_with(ResponseTemplate::new(200).set_body_string(
                 r#"{"query":{"pages":{"1":{"title":"GeForce 50 series","extract":"The GeForce 50 series is a family of GPUs."}}}}"#,
             ))
@@ -718,6 +778,70 @@ mod tests {
         assert_eq!(r[0].url, "https://en.wikipedia.org/wiki/GeForce_50_series");
         assert!(r[0].snippet.contains("family of GPUs"));
         assert_eq!(r[0].source, "Wikipedia (en)");
+        assert!(USER_AGENT.contains("BURO-AI/"));
+        assert!(USER_AGENT.contains("https://github.com/lucasserafin94/BURO-IA"));
+    }
+
+    #[test]
+    fn retry_after_reads_delay_and_http_date() {
+        use reqwest::header::{HeaderMap, RETRY_AFTER};
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(
+            wait_after_429(&headers, Duration::from_secs(5)),
+            Duration::ZERO
+        );
+        headers.insert(RETRY_AFTER, "99999".parse().unwrap());
+        assert_eq!(
+            wait_after_429(&headers, Duration::from_secs(1)),
+            Duration::from_secs(60)
+        );
+        let when = chrono::Utc::now() + chrono::Duration::seconds(30);
+        headers.insert(RETRY_AFTER, when.to_rfc2822().parse().unwrap());
+        let wait = wait_after_429(&headers, Duration::from_secs(1));
+        assert!(
+            wait >= Duration::from_secs(15) && wait <= Duration::from_secs(45),
+            "{wait:?}"
+        );
+        headers.remove(RETRY_AFTER);
+        assert_eq!(
+            wait_after_429(&headers, Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn wikipedia_retries_429_using_retry_after() {
+        let s = MockServer::start().await;
+        // One responder, so another mounted mock cannot win the race.
+        Mock::given(method("GET"))
+            .and(path("/pt/w/api.php"))
+            .and(query_param("list", "search"))
+            .and(header("user-agent", USER_AGENT))
+            .respond_with(SearchThenOk::default())
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pt/w/api.php"))
+            .and(query_param("prop", "extracts"))
+            .and(header("user-agent", USER_AGENT))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"query":{"pages":{"1":{"title":"Brasil","extract":"O Brasil é um país da América do Sul."}}}}"#,
+            ))
+            .mount(&s)
+            .await;
+        let w = WikipediaProvider::new(vec!["pt".into()]).with_base(s.uri());
+        let r = w.search("Brasil", 1).await.unwrap();
+        assert_eq!(r.len(), 1);
+        assert!(r[0].snippet.contains("América do Sul"));
+        let searches = s
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|req| req.url.query().unwrap_or("").contains("list=search"))
+            .count();
+        assert_eq!(searches, 2, "the 429 response must be retried");
     }
 
     #[tokio::test]

@@ -74,31 +74,61 @@ pub struct RouterInput<'a> {
     pub available: &'a BTreeSet<Capability>,
 }
 
+fn strip_accent(c: char) -> char {
+    match c {
+        'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+        'é' | 'ê' | 'è' | 'ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        other => other,
+    }
+}
+
 /// Lowercase without Portuguese accents, for phrase matching.
 pub fn normalize(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
-            'é' | 'ê' | 'è' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            other => other,
-        })
-        .collect()
+    s.to_lowercase().chars().map(strip_accent).collect()
+}
+
+/// [`normalize`], with the byte offset in `s` of each byte of the result,
+/// so a match in the normalized text can be cut from the original.
+fn normalize_mapped(s: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(s.len());
+    let mut map = Vec::with_capacity(s.len());
+    for (i, c) in s.char_indices() {
+        for lc in c.to_lowercase() {
+            let m = strip_accent(lc);
+            out.push(m);
+            map.extend(std::iter::repeat_n(i, m.len_utf8()));
+        }
+    }
+    (out, map)
 }
 
 /// A needle matches only where a word starts ("edita" is not in
 /// "acreditar", "revisa" is not in "previsao").
 fn any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| {
-        text.match_indices(n).any(|(i, _)| {
-            n.starts_with(|c: char| !c.is_alphanumeric())
-                || !text[..i].ends_with(|c: char| c.is_alphanumeric())
+    !word_matches(text, needles).is_empty()
+}
+
+/// Byte offsets and lengths where a needle matches at a word start, in
+/// text order.
+fn word_matches(text: &str, needles: &[&str]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = needles
+        .iter()
+        .flat_map(|n| {
+            text.match_indices(n)
+                .filter(|(i, _)| {
+                    n.starts_with(|c: char| !c.is_alphanumeric())
+                        || !text[..*i].ends_with(|c: char| c.is_alphanumeric())
+                })
+                .map(|(i, m)| (i, m.len()))
+                .collect::<Vec<_>>()
         })
-    })
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 const CREATE_VERBS: &[&str] = &[
@@ -328,77 +358,392 @@ const REASONING: &[&str] = &[
     "puzzle",
 ];
 
+/// Edit words that, with an attached photo, ask to change it.
+const EDIT_WORDS: &[&str] = &[
+    "edite",
+    "edita",
+    "remova o fundo",
+    "coloque",
+    "coloca",
+    "adicione",
+    "transforme",
+    "transforma",
+    "deixe ela",
+    "deixe ele",
+    "mude ",
+    "troque",
+    "edit ",
+    "remove the background",
+    "make it",
+    "turn it into",
+    "add a",
+];
+
+/// The intent with how sure the rules are and, for images and videos,
+/// what to make.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Classification {
+    pub intent: Intent,
+    /// 0..1. Media requests: at least [`HIGH_CONFIDENCE`] only for a short,
+    /// direct request with a subject ("crie um vídeo de um gato").
+    pub confidence: f32,
+    /// The subject of a media request ("de um gato pulando"), or the
+    /// trimmed message when no subject was found. `None` for other intents.
+    pub extracted_prompt: Option<String>,
+}
+
+/// A short, direct media request.
+pub const HIGH_CONFIDENCE: f32 = 0.9;
+/// Below this, a media intent is checked again by the model (when one is
+/// loaded) before the confirmation card.
+pub const CHECK_BELOW: f32 = 0.8;
+/// Polite questions, conditionals, longer messages: still a request, but
+/// worded so that the card asks instead of announcing.
+const ASK_CONFIDENCE: f32 = 0.65;
+/// Rules for anything else are as sure as they were before scoring.
+const DEFAULT_CONFIDENCE: f32 = 0.9;
+/// Longest extracted prompt, in chars.
+const PROMPT_CHARS: usize = 300;
+
+/// Images, image edits and videos: costly actions that are confirmed.
+pub fn is_media(intent: Intent) -> bool {
+    matches!(
+        intent,
+        Intent::ImageGeneration | Intent::ImageEditing | Intent::VideoGeneration
+    )
+}
+
+/// Whether a media intent the rules found should be checked by the model.
+pub fn needs_media_check(c: &Classification) -> bool {
+    is_media(c.intent) && c.confidence < CHECK_BELOW
+}
+
 /// Classifies the primary intent of a message.
 pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
+    classify_scored(message, attachments).intent
+}
+
+/// [`classify`] with a confidence and, for media, the extracted prompt.
+pub fn classify_scored(message: &str, attachments: &[AttachmentKind]) -> Classification {
+    scored(message, attachments).0
+}
+
+/// The classification, and whether media words were read as talk.
+fn scored(message: &str, attachments: &[AttachmentKind]) -> (Classification, bool) {
     let t = format!(" {} ", normalize(message));
     let has_image = attachments.contains(&AttachmentKind::Image);
     let has_audio = attachments.contains(&AttachmentKind::Audio);
-    let creating = any(&t, CREATE_VERBS);
+    let plain = |intent| Classification {
+        intent,
+        confidence: DEFAULT_CONFIDENCE,
+        extracted_prompt: None,
+    };
 
     if has_audio && t.trim().is_empty() {
-        return Intent::AudioTranscription;
+        return (plain(Intent::AudioTranscription), false);
     }
-    if (creating && any(&t, VIDEO_NOUNS)) || any(&t, VIDEO_REQUEST) {
-        return Intent::VideoGeneration;
+    let mut guarded = false;
+    if let Some(intent) = media_intent(&t, has_image) {
+        match media_verdict(message, &t, intent) {
+            Some((confidence, prompt)) => {
+                return (
+                    Classification {
+                        intent,
+                        confidence,
+                        extracted_prompt: Some(prompt),
+                    },
+                    false,
+                )
+            }
+            // Talk about images or videos: the other rules decide, but
+            // never an action on the computer or in the browser.
+            None => guarded = true,
+        }
     }
-    if creating && any(&t, IMAGE_NOUNS) {
-        return if has_image {
+    let intent = if any(&t, SPEECH_OUT) {
+        Intent::SpeechSynthesis
+    } else if !guarded && any(&t, COMPUTER) {
+        Intent::ComputerTask
+    } else if !guarded
+        && (any(&t, BROWSER) || (t.contains("http") && any(&t, &["abra", "acesse", "open"])))
+    {
+        Intent::BrowserTask
+    } else if any(&t, CURRENT_INFO) {
+        Intent::CurrentInformation
+    } else if has_image {
+        Intent::ImageUnderstanding
+    } else if has_audio {
+        Intent::AudioTranscription
+    } else if any(&t, CODING) {
+        Intent::Coding
+    } else if any(&t, REASONING) {
+        Intent::Reasoning
+    } else {
+        Intent::Conversation
+    };
+    (plain(intent), guarded)
+}
+
+/// The media intent the words point at, before any judgment of the
+/// wording (the rules as they were before scoring).
+fn media_intent(t: &str, has_image: bool) -> Option<Intent> {
+    let creating = any(t, CREATE_VERBS);
+    if (creating && any(t, VIDEO_NOUNS)) || any(t, VIDEO_REQUEST) {
+        return Some(Intent::VideoGeneration);
+    }
+    if creating && any(t, IMAGE_NOUNS) {
+        return Some(if has_image {
             Intent::ImageEditing
         } else {
             Intent::ImageGeneration
-        };
+        });
     }
-    if has_image
-        && any(
-            &t,
-            &[
-                "edite",
-                "edita",
-                "remova o fundo",
-                "coloque",
-                "coloca",
-                "adicione",
-                "transforme",
-                "transforma",
-                "deixe ela",
-                "deixe ele",
-                "mude ",
-                "troque",
-                "edit ",
-                "remove the background",
-                "make it",
-                "turn it into",
-                "add a",
-            ],
-        )
-    {
-        return Intent::ImageEditing;
+    (has_image && any(t, EDIT_WORDS)).then_some(Intent::ImageEditing)
+}
+
+/// Statements about BURO, the app or its abilities, in the third person.
+const DESCRIPTIVE: &[&str] = &[
+    " o buro ",
+    " do buro",
+    " no buro",
+    " pelo buro",
+    " ao buro",
+    " o app ",
+    " do app",
+    " no app",
+    " o aplicativo",
+    " do aplicativo",
+    " no aplicativo",
+    " o programa ",
+    " o sistema ",
+    " o assistente",
+    " a ferramenta",
+    " a ideia e",
+    " a ideia eh",
+    " minha ideia",
+    " a funcao",
+    " as funcoes",
+    " essa funcao",
+    " esta funcao",
+    " os recursos",
+    " ele cria",
+    " ele gera",
+    " ele pode",
+    " ele consegue",
+    " ele vai",
+    " ele faz",
+    " ele tem ",
+    " ela cria",
+    " ela gera",
+    " ela pode",
+    " ela consegue",
+    " the app ",
+    " the assistant",
+    " buro can",
+    " it can ",
+];
+
+/// How-to questions: about using the feature, never a request.
+const HOW_TO: &[&str] = &[
+    " como faco",
+    " como eu faco",
+    " como posso",
+    " como eu posso",
+    " como consigo",
+    " como crio",
+    " como gero",
+    " como se faz",
+    " como se cria",
+    " como se gera",
+    " como funciona",
+    " como peco",
+    " how do i ",
+    " how can i ",
+    " how to ",
+];
+
+/// Polite or ability questions ("pode criar…?", "dá para…?").
+const POLITE: &[&str] = &[
+    " pode ",
+    " poderia",
+    " consegue ",
+    " conseguiria",
+    " da para ",
+    " da pra ",
+    " tem como ",
+    " e possivel",
+    " seria possivel",
+    " sera que",
+    " can you",
+    " could you",
+    " would you",
+    " is it possible",
+];
+
+/// Conditionals ("se der, cria um vídeo").
+const CONDITIONAL: &[&str] = &[
+    " se der",
+    " se puder",
+    " se possivel",
+    " se voce puder",
+    " se for possivel",
+    " talvez",
+    " quem sabe",
+    " if you can",
+    " maybe",
+];
+
+/// Wanting it, in the first person ("quero gerar", "me faz").
+const WANTS: &[&str] = &[
+    " quero ",
+    " queria ",
+    " preciso ",
+    " me gera",
+    " me cria",
+    " me faz",
+    " me faca",
+    " me desenha",
+    " faz pra mim",
+    " i want ",
+    " i need ",
+];
+
+/// Infinitives: alone they describe ("criar imagens") rather than ask.
+const INFINITIVES: &[&str] = &["gerar ", "criar "];
+
+const NEGATIONS: &[&str] = &["nao", "nunca", "jamais", "nem", "dont", "don", "not", "never"];
+
+/// Words of a create or edit request that can be negated.
+const TRIGGERS: &[&[&str]] = &[CREATE_VERBS, VIDEO_REQUEST, EDIT_WORDS];
+
+/// Capability families, for long messages that list what the app does.
+const FAMILIES: &[&[&str]] = &[
+    &["imag", "foto", "desenh", "ilustr", "picture", "photo"],
+    &["video", "vide", "anim"],
+    &["codigo", "program", "script", "code"],
+    &["musica", "music", "audio"],
+    &["convers", "chat"],
+    &["modelo", "model"],
+    &["internet", "nuvem", "pesquis", "cloud", "web"],
+    &["arquivo", "pasta", "file", "folder"],
+];
+
+/// Short words that do not say what to make.
+const FILLER: &[&str] = &[
+    "pra", "para", "mim", "me", "agora", "ai", "aqui", "ja", "por", "favor", "pf", "pfv", "so",
+    "um", "uma", "isso", "algo", "now", "please", "for", "me", "it",
+];
+
+/// A media request's confidence and prompt; `None` when the words are talk
+/// about images or videos (a description, a negated or how-to request, a
+/// long message listing abilities).
+fn media_verdict(message: &str, t: &str, intent: Intent) -> Option<(f32, String)> {
+    if any(t, DESCRIPTIVE) || any(t, HOW_TO) || negated(t) {
+        return None;
     }
-    if any(&t, SPEECH_OUT) {
-        return Intent::SpeechSynthesis;
+    let sentences = message
+        .split(['.', '!', '?', '\n'])
+        .filter(|s| s.chars().filter(|c| c.is_alphanumeric()).count() >= 2)
+        .count();
+    let chars = message.chars().count();
+    let long = chars > 280 || sentences > 2;
+    let families = FAMILIES.iter().filter(|f| any(t, f)).count();
+    let first = message.split(['.', '!', '?', '\n']).next().unwrap_or("");
+    let first_t = format!(" {} ", normalize(first));
+    // A long message that lists abilities is a description, unless it
+    // opens with the request itself ("Crie um vídeo de um gato. Com
+    // música. …").
+    if long && families >= 2 && !direct(&first_t) {
+        return None;
     }
-    if any(&t, COMPUTER) {
-        return Intent::ComputerTask;
+    let question = message.contains('?') || any(t, POLITE);
+    let mut subject = extract_subject(message, intent);
+    if subject.is_none() && intent == Intent::ImageEditing {
+        // "coloque uma capa vermelha nele": the whole message says what to do.
+        subject = Some(cap_prompt(message));
     }
-    if any(&t, BROWSER) || (t.contains("http") && any(&t, &["abra", "acesse", "open"])) {
-        return Intent::BrowserTask;
+    if question && subject.is_none() {
+        // "dá para criar vídeo?": a question about the ability.
+        return None;
     }
-    if any(&t, CURRENT_INFO) {
-        return Intent::CurrentInformation;
+    let confident = !question
+        && !any(t, CONDITIONAL)
+        && direct(t)
+        && subject.is_some()
+        && chars <= 160
+        && sentences <= 2;
+    let confidence = if confident {
+        0.92
+    } else if subject.is_none() && !question {
+        0.7
+    } else {
+        ASK_CONFIDENCE
+    };
+    Some((confidence, subject.unwrap_or_else(|| cap_prompt(message))))
+}
+
+/// An imperative ("crie", "gera", "edite") or a first-person want ("quero
+/// gerar"); an infinitive alone ("criar imagens") is not direct.
+fn direct(t: &str) -> bool {
+    let imperative = word_matches(t, CREATE_VERBS)
+        .iter()
+        .any(|&(i, n)| !INFINITIVES.contains(&&t[i..i + n]));
+    imperative || any(t, EDIT_WORDS) || any(t, VIDEO_REQUEST) || any(t, WANTS)
+}
+
+/// Every create or edit word is negated ("não crie", "não quero que você
+/// gere", "never make"). "Crie um vídeo sem som" is not.
+fn negated(t: &str) -> bool {
+    let hits: Vec<(usize, usize)> = TRIGGERS.iter().flat_map(|w| word_matches(t, w)).collect();
+    !hits.is_empty()
+        && hits.iter().all(|&(i, _)| {
+            t[..i]
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .rev()
+                .take(4)
+                .any(|w| NEGATIONS.contains(&w))
+        })
+}
+
+/// What comes after the media noun ("um vídeo **de um gato pulando**"),
+/// from the original text. `None` when nothing that says what to make
+/// follows it.
+fn extract_subject(message: &str, intent: Intent) -> Option<String> {
+    let (n, map) = normalize_mapped(message);
+    let nouns: &[&str] = match intent {
+        Intent::VideoGeneration => VIDEO_NOUNS,
+        _ => IMAGE_NOUNS,
+    };
+    let &(i, len) = word_matches(&n, nouns).first()?;
+    // To the end of the noun's word ("vídeo" in "vídeos").
+    let mut end = i + len;
+    end += n[end..]
+        .find(|c: char| !c.is_alphanumeric())
+        .unwrap_or(n.len() - end);
+    let start = map.get(end).copied().unwrap_or(message.len());
+    let mut rest = message[start..]
+        .trim()
+        .trim_start_matches([',', ':', ';', '-', '.'])
+        .trim_end_matches(['?', '!', '.', ',', ';', ' '])
+        .trim();
+    for tail in [", por favor", " por favor", " pra mim", " para mim", " please"] {
+        let cut = rest.len().saturating_sub(tail.len());
+        if let (Some(head), Some(end)) = (rest.get(..cut), rest.get(cut..)) {
+            if normalize(end) == tail {
+                rest = head.trim_end_matches([',', ' ']);
+            }
+        }
     }
-    if has_image {
-        return Intent::ImageUnderstanding;
-    }
-    if has_audio {
-        return Intent::AudioTranscription;
-    }
-    if any(&t, CODING) {
-        return Intent::Coding;
-    }
-    if any(&t, REASONING) {
-        return Intent::Reasoning;
-    }
-    Intent::Conversation
+    let says_what = normalize(rest)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| !w.is_empty() && !FILLER.contains(&w));
+    says_what.then(|| cap_prompt(rest))
+}
+
+fn cap_prompt(s: &str) -> String {
+    s.trim().chars().take(PROMPT_CHARS).collect::<String>().trim().to_string()
 }
 
 /// Capability pipeline for an intent, in execution order.
@@ -486,7 +831,10 @@ pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool 
     if !attachments.is_empty() || message.chars().count() > 400 {
         return false;
     }
-    if classify(message, attachments) != Intent::Conversation {
+    // Media words the rules already read as talk (a description of the
+    // app, a negated or how-to request) are not sent to be upgraded.
+    let (c, guarded) = scored(message, attachments);
+    if c.intent != Intent::Conversation || guarded {
         return false;
     }
     let t = format!(" {} ", normalize(message));

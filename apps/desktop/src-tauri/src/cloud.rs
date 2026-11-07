@@ -431,6 +431,90 @@ pub fn runs_on(card: Option<&CloudModelCard>, reference: &str) -> String {
     )
 }
 
+/// A prompt this large (tokens) gets a cost notice before it is sent.
+const BIG_PROMPT_TOKENS: u64 = 50_000;
+/// A request estimated to cost this much (US$) gets a cost notice.
+const BIG_PROMPT_USD: f64 = 0.10;
+/// Higher costs (US$) that each get one more notice in a conversation.
+const COST_STEPS_USD: [f64; 3] = [0.50, 2.0, 10.0];
+
+/// What sending `prompt_tokens` to a model priced `price` should cost (the
+/// prompt only: the answer is not known yet).
+pub fn prompt_cost(price: &buro_runtime::Pricing, prompt_tokens: u64) -> f64 {
+    price.cost(prompt_tokens, 0)
+}
+
+/// How expensive a request is: 0 = no notice, 1 = large (over
+/// [`BIG_PROMPT_TOKENS`] or [`BIG_PROMPT_USD`]), one more for each of
+/// [`COST_STEPS_USD`] it passes. Free models never get a notice.
+pub fn cost_level(price: &buro_runtime::Pricing, prompt_tokens: u64) -> u8 {
+    if price.is_free() {
+        return 0;
+    }
+    let cost = prompt_cost(price, prompt_tokens);
+    if prompt_tokens <= BIG_PROMPT_TOKENS && cost <= BIG_PROMPT_USD {
+        return 0;
+    }
+    1 + COST_STEPS_USD.iter().filter(|s| cost > **s).count() as u8
+}
+
+/// "Este envio deve custar cerca de US$ 0,32 (105 mil tokens de contexto)."
+pub fn cost_notice_text(cost: f64, prompt_tokens: u64) -> String {
+    let price = if cost < 0.01 {
+        "menos de US$ 0,01".to_string()
+    } else {
+        format!("cerca de {}", usd(cost))
+    };
+    format!(
+        "Este envio deve custar {price} ({} mil tokens de contexto). Para gastar menos, compacte a \
+         conversa ou diminua o contexto em Configurações → Avançado.",
+        prompt_tokens.div_ceil(1000)
+    )
+}
+
+/// Highest cost level already told, per conversation (kept while the app
+/// runs).
+static COST_TOLD: std::sync::Mutex<BTreeMap<String, u8>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Whether a request at `level` gets a notice in `conversation_id`: only
+/// when it is higher than the last one told there (once per threshold, not
+/// every turn). Records it.
+pub fn should_tell_cost(conversation_id: &str, level: u8) -> bool {
+    if level == 0 {
+        return false;
+    }
+    let Ok(mut told) = COST_TOLD.lock() else {
+        return false;
+    };
+    let last = told.get(conversation_id).copied().unwrap_or(0);
+    if level <= last {
+        return false;
+    }
+    told.insert(conversation_id.to_string(), level);
+    true
+}
+
+/// The cost notice for sending `prompt_tokens` to the cloud model
+/// `reference` in this conversation, when it is large and not told yet.
+/// Uses the price of this request (fast mode costs twice as much).
+pub fn cost_notice(
+    state: &AppState,
+    conversation_id: &str,
+    reference: &str,
+    prompt_tokens: u64,
+) -> Option<String> {
+    let mut price = state.cloud.card(reference)?.pricing?;
+    let fast = crate::model_controls::cloud_choice(state, conversation_id, reference)
+        .is_some_and(|c| c.fast);
+    if fast && parse_cloud_ref(reference).is_some_and(|(p, _)| p == CloudProvider::Anthropic) {
+        price.input_per_million *= 2.0;
+        price.output_per_million *= 2.0;
+    }
+    let level = cost_level(&price, prompt_tokens);
+    should_tell_cost(conversation_id, level)
+        .then(|| cost_notice_text(prompt_cost(&price, prompt_tokens), prompt_tokens))
+}
+
 // ------------------------------------------------------------------ commands
 
 #[derive(Serialize)]
@@ -777,6 +861,59 @@ pub fn list_cloud_models(
 mod tests {
     use super::*;
     use buro_runtime::{Modalities, Pricing};
+
+    #[test]
+    fn big_prompts_get_a_cost_estimate() {
+        // Claude Sonnet-like: US$ 3 per million input tokens.
+        let sonnet = Pricing {
+            input_per_million: 3.0,
+            output_per_million: 15.0,
+        };
+        assert!((prompt_cost(&sonnet, 100_000) - 0.30).abs() < 1e-9);
+        // Small prompts: nothing to say.
+        assert_eq!(cost_level(&sonnet, 20_000), 0);
+        // Over 50k tokens, or over US$ 0,10.
+        assert_eq!(cost_level(&sonnet, 60_000), 1);
+        let opus = Pricing {
+            input_per_million: 15.0,
+            output_per_million: 75.0,
+        };
+        assert_eq!(cost_level(&opus, 10_000), 1); // US$ 0,15
+        assert_eq!(cost_level(&opus, 150_000), 3); // US$ 2,25
+                                                   // Free models never get a notice.
+        let free = Pricing {
+            input_per_million: 0.0,
+            output_per_million: 0.0,
+        };
+        assert_eq!(cost_level(&free, 500_000), 0);
+        let t = cost_notice_text(prompt_cost(&sonnet, 110_000), 110_000);
+        assert!(
+            t.starts_with("Este envio deve custar cerca de US$ 0,33 (110 mil tokens de contexto)."),
+            "{t}"
+        );
+        // A big prompt on a cheap model.
+        let cheap = Pricing {
+            input_per_million: 0.05,
+            output_per_million: 0.1,
+        };
+        assert!(cost_notice_text(prompt_cost(&cheap, 60_000), 60_000).contains("menos de US$ 0,01"));
+    }
+
+    #[test]
+    fn the_cost_notice_comes_once_per_threshold() {
+        let conv = "conv-cost-once";
+        assert!(!should_tell_cost(conv, 0));
+        assert!(should_tell_cost(conv, 1));
+        // The next turns at the same level: no notice.
+        assert!(!should_tell_cost(conv, 1));
+        assert!(!should_tell_cost(conv, 1));
+        // A higher cost crosses a new threshold: told once more.
+        assert!(should_tell_cost(conv, 3));
+        assert!(!should_tell_cost(conv, 2));
+        assert!(!should_tell_cost(conv, 3));
+        // Another conversation is told on its own.
+        assert!(should_tell_cost("conv-cost-other", 1));
+    }
 
     fn card(reference: &str, image: bool) -> CloudModelCard {
         let (provider, id) = parse_cloud_ref(reference).unwrap();

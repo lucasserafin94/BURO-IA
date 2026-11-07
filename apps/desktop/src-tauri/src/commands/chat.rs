@@ -2280,6 +2280,29 @@ Instruções do usuário para este modelo (siga-as):
             .and_then(|c| c.effort),
         sampling: preset.sampling.clone(),
     };
+    // A large prompt to a paid cloud model: its estimated cost, once per
+    // conversation per threshold.
+    if cloud.is_some() {
+        let tokens: u32 = request
+            .messages
+            .iter()
+            .map(|m| estimate_tokens(&m.content))
+            .sum();
+        if let Some(text) = crate::cloud::cost_notice(
+            state,
+            &conversation_id,
+            &chosen.model.name,
+            u64::from(tokens),
+        ) {
+            let m = state.store()?.add_message(
+                &conversation_id,
+                Role::Notice,
+                &text,
+                MessageStatus::Complete,
+            )?;
+            send(ChatEvent::Notice { message: m });
+        }
+    }
 
     // 5. Stream, persisting partial output periodically so a crash loses
     // at most a second or two of text.

@@ -200,6 +200,21 @@ export function Composer({
   const recording = voice.phase === 'recording';
   const transcribing = voice.phase === 'transcribing';
 
+  // After a recording the box comes back: focus it with the cursor at the
+  // end, so the dictated text can be checked and edited before sending.
+  const wasListening = useRef(false);
+  useEffect(() => {
+    const listening = recording || transcribing;
+    if (wasListening.current && !listening) {
+      const el = ref.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }
+    wasListening.current = listening;
+  }, [recording, transcribing]);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -257,9 +272,15 @@ export function Composer({
       if (await asFile(text.trim())) setText('');
       return;
     }
+    // Send (or Enter) while recording: stop and put the text in the box to
+    // review; the next press sends it.
+    if (recording) {
+      await voice.toggle();
+      return;
+    }
     if (busy) {
       const t = text.trim();
-      if ((!t && files.length === 0) || recording) return;
+      if (!t && files.length === 0) return;
       // A second message while one waits joins it (Enter used to do nothing).
       setQueued((q) => ({
         key,
@@ -270,13 +291,7 @@ export function Composer({
       clearFiles();
       return;
     }
-    let t = text.trim();
-    // Sending while recording: stop, transcribe and send it all at once.
-    if (recording) {
-      const spoken = await voice.finish();
-      if (!spoken && !t && files.length === 0) return;
-      t = [t, spoken ?? ''].filter(Boolean).join(' ');
-    }
+    const t = text.trim();
     if (!t && files.length === 0) return;
     onSend(
       t,
@@ -294,7 +309,16 @@ export function Composer({
   };
 
   return (
-    <div className="composer">
+    <div
+      className="composer"
+      onKeyDown={(e) => {
+        // The box is hidden while recording: Enter stops and fills it.
+        if (recording && e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          void submit();
+        }
+      }}
+    >
       {files.length > 0 && (
         <div className="file-chips">
           {files.map((f) => (
@@ -402,8 +426,8 @@ export function Composer({
             className="send-btn"
             onClick={() => void submit()}
             disabled={(!text.trim() && files.length === 0 && !recording) || transcribing || disabled}
-            aria-label={recording ? 'Parar e enviar' : 'Enviar'}
-            title={recording ? 'Parar a gravação e enviar' : 'Enviar'}
+            aria-label={recording ? 'Parar e revisar' : 'Enviar'}
+            title={recording ? 'Parar a gravação e colocar o texto na caixa para revisar' : 'Enviar'}
           >
             <Icon name="send" size={18} />
           </button>

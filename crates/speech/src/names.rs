@@ -117,10 +117,33 @@ fn word_distance(a: &[String], b: &[String]) -> usize {
     prev[b.len()]
 }
 
+/// Words a name fix may bring in (lowercase). Any other new word means
+/// the model rewrote or answered instead of fixing a name.
+const NAME_WORDS: &[&str] = &[
+    "buro",
+    "ia",
+    "claude",
+    "code",
+    "api",
+    "apis",
+    "llm",
+    "llms",
+    "chatgpt",
+    "gpt",
+    "skill",
+    "skills",
+    "plugin",
+    "plugins",
+    "ollama",
+    "limitação",
+    "limitações",
+];
+
 /// Whether a model's correction of `original` only fixed a few names: it
 /// may change at most 40% of the words (at least 3, enough for
-/// "Chat de Petri" → "ChatGPT"), and its length stays within 30%.
-/// Anything else (a rewrite, an answer, a translation) is refused.
+/// "Chat de Petri" → "ChatGPT"), its length stays within 30%, and every
+/// word it adds is a technical name. Anything else (a rewrite, an answer,
+/// a translation, even a short one) is refused.
 pub fn accept_correction(original: &str, corrected: &str) -> bool {
     let (a, b) = (words(original), words(corrected));
     if a.is_empty() || b.is_empty() {
@@ -132,6 +155,17 @@ pub fn accept_correction(original: &str, corrected: &str) -> bool {
     );
     if lb < la * 0.7 || lb > la * 1.3 + 4.0 {
         return false;
+    }
+    // Words of the correction not in the original (counting repeats).
+    let mut pool = a.clone();
+    for w in &b {
+        match pool.iter().position(|x| x == w) {
+            Some(i) => {
+                pool.swap_remove(i);
+            }
+            None if NAME_WORDS.contains(&w.as_str()) => {}
+            None => return false,
+        }
     }
     word_distance(&a, &b) <= (a.len() * 2 / 5).max(3)
 }
@@ -225,5 +259,31 @@ mod tests {
             "explain how the Claude API works for sending messages"
         ));
         assert!(!accept_correction(original, "API Claude"));
+    }
+
+    #[test]
+    fn refuses_short_rewrites() {
+        for (said, reply) in [
+            ("abre o navegador", "Abrindo o navegador"),
+            ("abre o navegador", "Claro, já abro"),
+            ("toca uma música", "toca outra música"),
+            ("que horas são agora", "agora são três horas"),
+            ("manda pro cloud", "manda pro Cloudflare"),
+        ] {
+            assert!(!accept_correction(said, reply), "{said} → {reply}");
+        }
+    }
+
+    #[test]
+    fn accepts_short_name_fixes() {
+        assert!(accept_correction(
+            "abre o chat de petri agora",
+            "abre o ChatGPT agora"
+        ));
+        assert!(accept_correction(
+            "usa a peri do cloud",
+            "usa a API do Claude"
+        ));
+        assert!(accept_correction("abre o yuburuya", "abre o BURO IA"));
     }
 }

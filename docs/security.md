@@ -316,6 +316,32 @@ Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.
 - Auditoria `whatsapp.*` com números mascarados e sem conteúdo; o crate `log` fica em `warn`.
 - Risco aceito e avisado na tela: o WhatsApp pode restringir a conta; sugerimos número dedicado.
 
+## Voz e confirmações por WhatsApp/Telegram (2026-11-07)
+
+- **Áudio recebido** é decodificado em Rust puro (`opus-pure`, sem C/FFI) dentro de
+  `spawn_blocking`, com limites antes e durante a decodificação: 5 min e 16 MB (o tamanho e a
+  duração declarados são checados antes de baixar; o download do Telegram é cortado em 16 MB; a
+  decodificação para ao passar de 5 min). O WAV temporário fica em `<dados>/tmp` e é apagado logo
+  depois da transcrição. Transcrição só local (whisper). O log registra só duração e número de
+  caracteres, nunca o texto ou o áudio; erros de decodificação não carregam conteúdo.
+- **Notas de voz enviadas** pelo BURO são guardadas pelo sha256 do upload (em memória, últimas
+  256): a cópia que volta no self-chat é ignorada, porque não tem o prefixo `[BURO]`.
+- **Instalação automática** (reconhecimento de voz, voz natural) só para o dono — o self-chat do
+  WhatsApp e os chats pareados do Telegram —, só desses componentes e pelo mesmo
+  `start_download` da tela Modelos (release fixado, sha256, espaço em disco, `model.download` no
+  log). Segue a chave "Instalar automaticamente o que faltar"; com ela desligada nada é instalado.
+  Cada instalação iniciada por mensagem também grava `component.auto_install` (canal + referência
+  do modelo). Convidados nunca instalam nada. Programas (software) continuam pedindo sempre no
+  computador ou no app do celular; nada disso é instalável por mensagem.
+- **SIM/NÃO remoto** para um cartão de imagem/vídeo: só o dono, só na mesma conversa, só a
+  resposta inteira curta ("sim", "pode", "confirmo"… / "não", "cancela"…; "não, faça outra coisa"
+  é uma mensagem nova), só em até 10 min, e uma vez (a pergunta sai da memória ao ser respondida).
+  Roda o mesmo cartão pelas mesmas verificações do botão Gerar (`claim`: cartão esperando, não
+  ocupado, tipo e prompt guardados no cartão, sem rotear de novo). Auditoria
+  `media.confirm_remote` com o canal, o tipo (imagem/vídeo) e a decisão, sem o prompt. A pergunta
+  fica só na memória do processo: depois de reiniciar o app, "sim" vira uma mensagem comum e o
+  cartão continua no computador. Aprovações do agente continuam fora do WhatsApp.
+
 ## Chat com ferramentas para modelos de nuvem (P4)
 
 Um modelo de nuvem com suporte a ferramentas recebe as ferramentas do BURO também nas respostas de

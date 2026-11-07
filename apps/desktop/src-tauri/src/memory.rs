@@ -1395,7 +1395,10 @@ mod tests {
             11_000_000_000,
             30_000_000_000,
             64,
-            TurnOptions { chat_only: true },
+            TurnOptions {
+                chat_only: true,
+                ..Default::default()
+            },
         );
         assert_eq!(meta["type"], "memorySplit");
         assert_eq!(meta["pendingId"], "p1");

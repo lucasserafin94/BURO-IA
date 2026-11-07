@@ -8,6 +8,7 @@ mod apps;
 mod arbiter;
 mod attachments;
 mod browser_panel;
+mod channel_media;
 mod cloud;
 mod cloud_image;
 mod code_outputs;

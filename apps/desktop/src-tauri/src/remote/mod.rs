@@ -8,7 +8,7 @@
 //!   `conversation_events` so a phone resumes with `Resume { after_seq }`.
 //! - `host`: relay connection, handshakes, sessions, device commands.
 
-mod audio;
+pub(crate) mod audio;
 pub mod bus;
 mod calls;
 mod host;

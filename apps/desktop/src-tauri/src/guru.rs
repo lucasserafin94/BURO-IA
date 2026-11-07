@@ -628,7 +628,10 @@ async fn team_turn(
         emit(ev);
     };
     let plain = TurnOptions::default();
-    let chat_only = TurnOptions { chat_only: true };
+    let chat_only = TurnOptions {
+        chat_only: true,
+        ..Default::default()
+    };
 
     // "@alias": the person chose who answers.
     let named = mentions(&user_message.content, team);

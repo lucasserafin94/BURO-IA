@@ -176,10 +176,36 @@ fn chosen_model(state: &AppState) -> Option<String> {
 
 #[tauri::command]
 pub async fn get_speech_status(state: State<'_, AppState>) -> CmdResult<SpeechStatus> {
-    let installed_ref = chosen_model(&state);
-    let rec = recommended(&state).await;
+    status(&state).await
+}
+
+/// A speech model is installed and ready to transcribe.
+pub fn is_ready(state: &AppState) -> bool {
+    chosen_model(state).is_some()
+}
+
+/// A whisper build exists for this platform or one is installed.
+pub fn is_supported(state: &AppState) -> bool {
+    runtime_asset().is_some() || state.speech.runtime_installed()
+}
+
+/// What installing speech recognition takes: the recommended model's
+/// reference, name and download size (with the engine, when missing).
+pub async fn install_offer(state: &AppState) -> Option<(String, String, u64)> {
+    let (reference, name, size) = recommended(state).await?;
+    let runtime = if state.speech.runtime_installed() {
+        0
+    } else {
+        runtime_asset().map(|a| a.size).unwrap_or(0)
+    };
+    Some((reference, name, size + runtime))
+}
+
+async fn status(state: &AppState) -> CmdResult<SpeechStatus> {
+    let installed_ref = chosen_model(state);
+    let rec = recommended(state).await;
     Ok(SpeechStatus {
-        supported: runtime_asset().is_some() || state.speech.runtime_installed(),
+        supported: is_supported(state),
         ready: installed_ref.is_some(),
         installed_ref,
         recommended_ref: rec.as_ref().map(|r| r.0.clone()),

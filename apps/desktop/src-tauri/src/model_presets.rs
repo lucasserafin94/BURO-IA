@@ -227,12 +227,17 @@ pub fn preset_for(state: &AppState, model: &str) -> ModelPreset {
 }
 
 /// Context window for `model`: its load override (clamped to the model's
-/// maximum) or the app-wide setting.
+/// maximum) or the app-wide setting ("Automático": BURO's pick for this
+/// model, see [`crate::context_auto`]).
 pub fn context_for(state: &AppState, settings: &AppSettings, model: &str) -> u32 {
     let max = state.model_max_context(model);
-    preset_for(state, model)
-        .load
-        .context(crate::commands::chat::effective_context(settings, max), max)
+    let load = preset_for(state, model).load;
+    let automatic = if settings.context_auto() {
+        crate::context_auto::auto_context(state, settings, model, max, &load)
+    } else {
+        crate::commands::chat::effective_context(settings, max)
+    };
+    load.context(automatic, max)
 }
 
 /// Gives the engine the person's load settings for `model`.

@@ -13,6 +13,7 @@ mod cloud_image;
 mod code_outputs;
 mod commands;
 mod compaction;
+mod context_auto;
 mod custom_models;
 mod delegate;
 mod dialogs;

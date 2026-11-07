@@ -608,7 +608,8 @@ function Advanced({ settings }: { settings: AppSettings }) {
           <div className="field-label">Janela de contexto</div>
           <div className="field-help">
             Quanto da conversa o modelo enxerga de uma vez. Janelas maiores lembram mais, mas usam mais memória da placa
-            de vídeo. Limitada ao máximo de cada modelo.
+            de vídeo. Limitada ao máximo de cada modelo. No automático, o BURO usa a janela do modelo na nuvem (até 200
+            mil tokens) e, neste computador, a maior que cabe na placa de vídeo.
           </div>
         </div>
         <select
@@ -619,9 +620,10 @@ function Advanced({ settings }: { settings: AppSettings }) {
           }}
           aria-label="Janela de contexto"
         >
+          <option value={0}>Automático (recomendado)</option>
           {[4096, 8192, 16384, 32768, 65536, 131072].map((n) => (
             <option key={n} value={n}>
-              {(n / 1024).toFixed(0)}k tokens{n === 8192 ? ' (padrão)' : ''}
+              {(n / 1024).toFixed(0)}k tokens
             </option>
           ))}
         </select>

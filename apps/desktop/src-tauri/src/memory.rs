@@ -110,6 +110,87 @@ fn base_bytes(state: &AppState, model: &RuntimeModel, kv_per_token: Option<u64>,
     catalog.min(files_estimate(model.model.size, kv_per_token, mtp))
 }
 
+/// The "Automático" context of a local llama.cpp model: the largest window
+/// (see [`crate::context_auto::local_search`]) whose plan keeps the whole
+/// model on the GPU's static budget (less the reserve kept free while it
+/// runs), not what is free right now, so it is the same every turn and the
+/// model is not reloaded. With "usar memória RAM" on, a model that does not
+/// fit the GPU even at the smallest window may also count the RAM free at
+/// detection. A model split by hand, no GPU, or an unknown cache size keep
+/// [`crate::context_auto::LOCAL_AUTO_FALLBACK`].
+pub fn auto_context_local(
+    state: &AppState,
+    settings: &crate::settings::AppSettings,
+    name: &str,
+    model_max: Option<u32>,
+    load: &LoadSettings,
+) -> u32 {
+    use crate::context_auto::{cached, local_search, LocalKey, LOCAL_AUTO_FALLBACK};
+    let info = state.llamacpp.model_info(name).ok();
+    let max = model_max
+        .or_else(|| info.as_ref().and_then(|i| i.context_length))
+        .unwrap_or(LOCAL_AUTO_FALLBACK);
+    let fallback = LOCAL_AUTO_FALLBACK.min(max);
+    let split_by_hand =
+        settings.model_gpu_percent.contains_key(name) || load.gpu_layer_count().is_some();
+    let budget = vram_budget(state).saturating_sub(LIVE_VRAM_RESERVE);
+    let (Some(info), Some(size)) = (info, state.llamacpp.model_size(name)) else {
+        return fallback;
+    };
+    let Some(kv) = info.kv_bytes_per_token.filter(|k| *k > 0) else {
+        return fallback;
+    };
+    if split_by_hand || budget == 0 {
+        return fallback;
+    }
+    let ram = match settings.memory_mode {
+        MemoryMode::AllowRam => state.cached_hardware().map_or(0, |h| h.ram_available),
+        _ => 0,
+    };
+    let cache = load.planned_cache();
+    let key = LocalKey {
+        max,
+        budget,
+        ram,
+        size,
+        cache,
+    };
+    cached(name, key, || {
+        let model = RuntimeModel {
+            runtime: RuntimeKind::LlamaCpp,
+            model: buro_runtime::InstalledModel {
+                name: name.to_string(),
+                size,
+                digest: None,
+                family: None,
+                parameter_size: None,
+                quantization: None,
+                modified_at: None,
+            },
+        };
+        let base = base_bytes(state, &model, Some(kv), info.mtp_layers > 0);
+        let projector = state.llamacpp.projector_bytes(name);
+        let plan = |ctx: u32| {
+            plan_memory_with(
+                base,
+                Some(kv),
+                ctx,
+                budget,
+                &info.expert_bytes,
+                projector,
+                cache,
+            )
+        };
+        local_search(max, |c| plan(c).tuning.whole_on_gpu)
+            .or_else(|| {
+                (ram > 0)
+                    .then(|| local_search(max, |c| plan(c).total <= budget + ram))
+                    .flatten()
+            })
+            .unwrap_or(fallback)
+    })
+}
+
 /// Memory at [`CATALOG_CONTEXT`] from the installed files (weights and
 /// vision projector), the f16 cache and the compute buffers. The catalog
 /// rounds up a lot for some models (Qwen 3.6 35B: 28.7 GB listed, about

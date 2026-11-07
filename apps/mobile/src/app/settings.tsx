@@ -160,9 +160,9 @@ export default function Settings() {
               <Segmented<string>
                 value={String(s.contextWindow)}
                 onChange={(v) => void update({ contextWindow: Number(v) })}
-                options={['4096', '8192', '16384', '32768', '65536', '131072'].map((v) => ({
+                options={['0', '4096', '8192', '16384', '32768', '65536', '131072'].map((v) => ({
                   value: v,
-                  label: `${Number(v) / 1024}k`,
+                  label: v === '0' ? 'Auto' : `${Number(v) / 1024}k`,
                 }))}
               />
             </Row>

@@ -45,8 +45,13 @@ function Row({
   );
 }
 
-const fmtTokens = (n: number) =>
-  n >= 1000 ? `${(n / 1000).toFixed(1).replace('.', ',').replace(',0', '')}k` : String(n);
+/** 950 → "950", 8192 → "8,2k", 200000 → "200k", 1048576 → "1M", 1200000 → "1,2M". */
+export const fmtTokens = (n: number) => {
+  const short = (v: number, unit: string) => `${v.toFixed(1).replace('.', ',').replace(/,0$/, '')}${unit}`;
+  if (n >= 999_950) return short(n / 1_000_000, 'M');
+  if (n >= 1000) return short(n / 1000, 'k');
+  return String(n);
+};
 
 /** Segments of the context bar, in display order. */
 export function contextSegments(u: ContextUsage) {
@@ -191,8 +196,9 @@ function ContextMember({
       {titled && <div className="ip-member-name">{u.modelName ?? u.model ?? 'Modelo'}</div>}
       <div className="ip-ctx-top">
         <strong>{pct}% usado</strong>
-        <span>
+        <span title={u.contextAuto ? 'Janela de contexto automática: o BURO escolhe pelo modelo' : undefined}>
           {fmtTokens(used)} / {fmtTokens(u.contextWindow)}
+          {u.contextAuto ? ' · Automático' : ''}
         </span>
       </div>
       <div className="ip-bar" role="img" aria-label={`Contexto ${pct}% usado`}>

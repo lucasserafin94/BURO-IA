@@ -16,6 +16,7 @@ describe('contextReport', () => {
     modelName: 'Llama 3.2 3B',
     runtime: 'llamaCpp' as const,
     contextWindow: 8192,
+    contextAuto: false,
     modelMaxContext: 131072,
     systemTokens: 800,
     messageTokens: 1500,

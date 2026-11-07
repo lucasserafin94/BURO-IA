@@ -215,7 +215,10 @@ export interface AppSettings {
   chatModel: string | null;
   theme: Theme;
   showDetails: boolean;
+  /** Tokens; 0 = "Automático" (BURO picks per model). */
   contextWindow: number;
+  /** Set by the desktop when it saves (an explicit 8192 is not the old default). */
+  contextMigrated?: boolean;
   autoInstall: boolean;
   /** "Modo sem censura": regras de prompt relaxadas e respostas mesmo com capacidade pendente. */
   uncensoredMode: boolean;
@@ -752,6 +755,8 @@ export interface ContextUsage {
   modelName: string | null;
   runtime: RuntimeKind | null;
   contextWindow: number;
+  /** The setting is "Automático": `contextWindow` is BURO's pick for this model. */
+  contextAuto: boolean;
   modelMaxContext: number | null;
   systemTokens: number;
   messageTokens: number;

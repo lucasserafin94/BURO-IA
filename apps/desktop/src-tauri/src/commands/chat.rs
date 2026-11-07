@@ -82,8 +82,14 @@ fn load_label(size: u64, uses_ram: bool) -> String {
 /// Stage between the model being ready and its first word.
 const READING_LABEL: &str = "Lendo a conversa";
 
+/// The setting capped by the model's maximum ("Automático" here is the old
+/// default: runtimes BURO cannot plan for, see [`crate::context_auto`]).
 pub fn effective_context(settings: &AppSettings, model_max: Option<u32>) -> u32 {
-    let wanted = settings.context_window.max(MIN_CONTEXT);
+    let wanted = if settings.context_auto() {
+        crate::context_auto::LOCAL_AUTO_FALLBACK
+    } else {
+        settings.context_window.max(MIN_CONTEXT)
+    };
     model_max.map_or(wanted, |m| wanted.min(m.max(MIN_CONTEXT)))
 }
 
@@ -332,8 +338,12 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          - Você pode mudar configurações do BURO pelo usuário, com a confirmação dele: diga o que mudaria e peça \
          que ele escreva o pedido, como \"ative a internet\", \"aumente o contexto\", \"autorize edições\" ou \
          \"pode usar a RAM\"; o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
-         - Estado agora: internet {internet}; ações no computador: {perms}; contexto de {} mil tokens.{missing}",
-        settings.context_window / 1024
+         - Estado agora: internet {internet}; ações no computador: {perms}; {context}.{missing}",
+        context = if settings.context_auto() {
+            "contexto automático (o BURO escolhe pelo modelo)".to_string()
+        } else {
+            format!("contexto de {} mil tokens", settings.context_window / 1024)
+        }
     )
 }
 
@@ -655,6 +665,8 @@ pub struct ContextUsage {
     pub runtime: Option<RuntimeKind>,
     /// Window requested from the runtime (`num_ctx`).
     pub context_window: u32,
+    /// The setting is "Automático" (`context_window` is BURO's pick).
+    pub context_auto: bool,
     /// Maximum the model supports, when known from the catalog.
     pub model_max_context: Option<u32>,
     pub system_tokens: u32,
@@ -761,6 +773,14 @@ pub async fn get_context_usage(
         }),
         runtime: chosen.as_ref().map(|c| c.runtime),
         context_window: window,
+        // A model's own load override wins over "Automático".
+        context_auto: settings.context_auto()
+            && chosen.as_ref().is_none_or(|c| {
+                crate::model_presets::preset_for(&state, &c.model.name)
+                    .load
+                    .context_length
+                    .is_none()
+            }),
         model_max_context: model_max,
         system_tokens,
         message_tokens,
@@ -1274,15 +1294,21 @@ async fn orchestrate_turn(
         }
         // "Ative a internet", "aumente o contexto": BURO changes its own
         // settings, after the person confirms on the card.
-        let model_max = resolve_model(
+        let for_action = resolve_model(
             state,
             Capability::Chat,
             &settings,
             model.as_deref(),
             &installed,
-        )
-        .and_then(|m| state.model_max_context(&m.model.name));
-        if let Some(action) = crate::app_actions::parse(&text, &settings, model_max) {
+        );
+        let model_max = for_action
+            .as_ref()
+            .and_then(|m| state.model_max_context(&m.model.name));
+        let current = for_action.as_ref().map_or_else(
+            || effective_context(&settings, model_max),
+            |m| crate::model_presets::context_for(state, &settings, &m.model.name),
+        );
+        if let Some(action) = crate::app_actions::parse(&text, &settings, model_max, current) {
             let m = state.store()?.add_message_with_meta(
                 &conversation_id,
                 Role::Notice,

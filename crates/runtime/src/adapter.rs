@@ -238,13 +238,76 @@ impl AgentMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolChatRequest {
     pub model: String,
     pub messages: Vec<AgentMessage>,
     pub tools: Vec<ToolSpec>,
     pub num_ctx: Option<u32>,
     pub num_gpu: Option<u32>,
+    /// Temperature the person set for the model (`None`: engine default).
+    /// Cloud adapters send it where the provider takes it.
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    /// Reasoning effort for this request; `None` keeps the adapter's.
+    #[serde(default)]
+    pub effort: Option<crate::Effort>,
+    /// Sampling the person set for the model (cloud adapters honour
+    /// `max_tokens`, like plain chat).
+    #[serde(default)]
+    pub sampling: Sampling,
+    /// Stream the model's reasoning as `<think>…</think>` text, as plain
+    /// chat does (agent steps keep it hidden).
+    #[serde(default)]
+    pub show_reasoning: bool,
+}
+
+impl ChatRequest {
+    /// The same conversation as tool-calling turns: turns normalized as the
+    /// chat path does (context in the middle folded into the next user
+    /// turn) and the images on the last user turn.
+    pub fn agent_messages(&self) -> Vec<AgentMessage> {
+        let turns = crate::llamacpp::normalize_turns(&self.messages);
+        let last_user = turns.iter().rposition(|m| m.role == ChatRole::User);
+        turns
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let role = match m.role {
+                    ChatRole::System => "system",
+                    ChatRole::User => "user",
+                    ChatRole::Assistant => "assistant",
+                };
+                let mut a = AgentMessage::new(role, m.content.clone());
+                if Some(i) == last_user {
+                    a.images = self.images.clone();
+                }
+                a
+            })
+            .collect()
+    }
+}
+
+impl ToolChatRequest {
+    /// A plain chat request with tools on offer: the same messages, images,
+    /// effort (or `think`), temperature and sampling, reasoning shown.
+    pub fn from_chat(request: &ChatRequest, tools: Vec<ToolSpec>) -> Self {
+        Self {
+            model: request.model.clone(),
+            messages: request.agent_messages(),
+            tools,
+            num_ctx: request.num_ctx,
+            num_gpu: request.num_gpu,
+            temperature: request.temperature,
+            effort: request.effort.or(match request.think {
+                Some(true) => Some(crate::Effort::On),
+                Some(false) => Some(crate::Effort::Off),
+                None => None,
+            }),
+            sampling: request.sampling.clone(),
+            show_reasoning: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

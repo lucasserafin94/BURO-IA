@@ -121,6 +121,7 @@ async fn real_tool_call_round_trip() {
         tools: tools.clone(),
         num_ctx: Some(4096),
         num_gpu: None,
+        ..Default::default()
     };
     let started = std::time::Instant::now();
     let step = engine

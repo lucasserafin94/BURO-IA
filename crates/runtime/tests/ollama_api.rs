@@ -540,6 +540,7 @@ async fn tool_calls_are_parsed_and_sent() {
                 }],
                 num_ctx: None,
                 num_gpu: None,
+                ..Default::default()
             },
             &|_| {},
             CancellationToken::new(),

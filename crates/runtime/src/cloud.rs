@@ -670,9 +670,15 @@ impl CloudAdapter {
             .collect();
         let prompt_est =
             estimate_prompt(&messages, images) + estimate_tokens_of(json!(tools).to_string().len());
-        let cap = self.answer_cap(prompt_est)?;
-        let mut body = self.base_body(&request.model, messages, &cap, self.effort);
+        let cap = self
+            .answer_cap(prompt_est)?
+            .within(request.sampling.max_tokens);
+        let effort = request.effort.or(self.effort);
+        let mut body = self.base_body(&request.model, messages, &cap, effort);
         body["tools"] = json!(tools);
+        if let Some(t) = request.temperature {
+            body["temperature"] = json!(t);
+        }
         let mut out = ToolChatOutcome::default();
         let resp = tokio::select! {
             _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
@@ -686,6 +692,7 @@ impl CloudAdapter {
         // Tool calls arrive in fragments keyed by index.
         let mut calls: Vec<(String, String)> = Vec::new();
         let mut extras: Vec<Option<serde_json::Value>> = Vec::new();
+        let mut in_thinking = false;
         let finished = read_sse(resp, &stop, |chunk| {
             if let Some(u) = chunk.usage {
                 usage = Some((u.prompt_tokens, u.completion_tokens, u.cost));
@@ -696,11 +703,26 @@ impl CloudAdapter {
                 }
                 let Some(d) = c.delta else { continue };
                 // Reasoning is not shown in agent steps, but it is paid for.
+                // A chat turn with tools on offer shows it, as plain chat.
                 if let Some(r) = d.reasoning_content.or(d.reasoning) {
                     streamed += r.chars().count();
+                    if request.show_reasoning && !r.is_empty() {
+                        if !in_thinking {
+                            out.content.push_str("<think>");
+                            on_delta("<think>");
+                            in_thinking = true;
+                        }
+                        out.content.push_str(&r);
+                        on_delta(&r);
+                    }
                 }
                 if let Some(t) = d.content.filter(|t| !t.is_empty()) {
                     streamed += t.chars().count();
+                    if in_thinking {
+                        out.content.push_str("</think>");
+                        on_delta("</think>");
+                        in_thinking = false;
+                    }
                     out.content.push_str(&t);
                     on_delta(&t);
                 }
@@ -731,6 +753,10 @@ impl CloudAdapter {
         .await;
         self.record(usage, (prompt_est, estimate_tokens_of(streamed)));
         let finished = finished?;
+        if in_thinking {
+            out.content.push_str("</think>");
+            on_delta("</think>");
+        }
         if limited || (cap.by_budget && finish.as_deref() == Some("length")) {
             self.mark_limited();
             return Err(RuntimeError::SpendLimit);

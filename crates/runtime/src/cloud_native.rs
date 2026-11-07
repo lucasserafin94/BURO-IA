@@ -15,7 +15,7 @@
 use crate::adapter::*;
 use crate::cloud::{api_model, estimate_tokens_of, CloudAdapter, Dialect, IMAGE_TOKENS};
 use crate::controls::Effort;
-use crate::llamacpp::{image_mime, normalize_turns};
+use crate::llamacpp::image_mime;
 use crate::ndjson::NdjsonDecoder;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -55,24 +55,7 @@ enum Piece {
 /// Turns a plain chat request into the agent message list both formats
 /// are built from (system turns kept, images on the last user turn).
 fn chat_messages(request: &ChatRequest) -> Vec<AgentMessage> {
-    let turns = normalize_turns(&request.messages);
-    let last_user = turns.iter().rposition(|m| m.role == ChatRole::User);
-    turns
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let role = match m.role {
-                ChatRole::System => "system",
-                ChatRole::User => "user",
-                ChatRole::Assistant => "assistant",
-            };
-            let mut a = AgentMessage::new(role, m.content.clone());
-            if Some(i) == last_user {
-                a.images = request.images.clone();
-            }
-            a
-        })
-        .collect()
+    request.agent_messages()
 }
 
 fn prompt_estimate(messages: &[AgentMessage], tools: &[ToolSpec]) -> u64 {
@@ -666,9 +649,9 @@ impl CloudAdapter {
                 &request.model,
                 &request.messages,
                 &request.tools,
-                self.effort,
-                false,
-                None,
+                request.effort.or(self.effort),
+                request.show_reasoning,
+                request.sampling.max_tokens,
                 on_delta,
                 &cancel,
             )

@@ -200,6 +200,7 @@ async fn tool_calls_arrive_in_fragments() {
                 }],
                 num_ctx: None,
                 num_gpu: None,
+                ..Default::default()
             },
             &on_delta,
             CancellationToken::new(),
@@ -405,6 +406,7 @@ async fn an_exhausted_budget_refuses_before_sending() {
                 tools: Vec::new(),
                 num_ctx: None,
                 num_gpu: None,
+                ..Default::default()
             },
             &|_| {},
             CancellationToken::new(),
@@ -439,6 +441,7 @@ async fn the_budget_spans_every_agent_step() {
         tools: Vec::new(),
         num_ctx: None,
         num_gpu: None,
+        ..Default::default()
     };
     assert_eq!(
         a.chat_tools(step(), &|_| {}, CancellationToken::new())
@@ -721,6 +724,7 @@ fn tool_request(model: &str, extra_args: serde_json::Value) -> ToolChatRequest {
         }],
         num_ctx: None,
         num_gpu: None,
+        ..Default::default()
     }
 }
 
@@ -1133,6 +1137,7 @@ async fn gemini_echoes_thought_signatures_between_agent_steps() {
         tools: vec![tool.clone()],
         num_ctx: None,
         num_gpu: None,
+        ..Default::default()
     };
     let mut history = vec![AgentMessage::new("user", "liste")];
     let out = a
@@ -1172,4 +1177,111 @@ async fn gemini_catalog_strips_the_models_prefix() {
         cards[0].curated.as_ref().unwrap().family,
         "gemini-3.8-flash"
     );
+}
+
+/// A chat turn with tools on offer keeps what plain chat sends: effort,
+/// temperature, the answer cap, the image on the last user turn, the web
+/// context folded into it; and the reasoning is shown.
+#[tokio::test]
+async fn a_chat_turn_with_tools_keeps_the_chat_settings() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["reasoning"]["effort"], "high", "{b}");
+            assert!((b["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+            assert_eq!(b["max_tokens"], 500);
+            assert_eq!(b["tools"][0]["function"]["name"], "app_open");
+            let msgs = b["messages"].as_array().unwrap();
+            assert_eq!(msgs[0]["role"], "system");
+            // The web context in the middle went into the user turn.
+            assert_eq!(msgs.len(), 2, "{b}");
+            let parts = msgs[1]["content"].as_array().unwrap();
+            assert!(parts[0]["text"].as_str().unwrap().contains("Fonte: web"));
+            assert!(parts[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,"));
+            stream_response(sse(&[
+                serde_json::json!({"choices":[{"delta":{"reasoning":"pensando"}}]}),
+                delta("Olá"),
+            ]))
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let mut chat_req = chat("cloud:openrouter/m", "o que tem na foto?");
+    chat_req.messages.insert(
+        1,
+        ChatMessage {
+            role: ChatRole::System,
+            content: "Fonte: web".into(),
+        },
+    );
+    chat_req.images = vec!["iVBORw0KGgo=".into()];
+    chat_req.effort = Some(Effort::High);
+    chat_req.temperature = Some(0.3);
+    chat_req.sampling.max_tokens = Some(500);
+    let tool = ToolSpec {
+        name: "app_open".into(),
+        description: "Abre um programa".into(),
+        parameters: serde_json::json!({"type":"object"}),
+    };
+    let req = ToolChatRequest::from_chat(&chat_req, vec![tool]);
+    assert!(req.show_reasoning);
+    let (got, on_delta) = collector();
+    let out = adapter(&s)
+        .chat_tools(req, &on_delta, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(out.tool_calls.is_empty());
+    assert_eq!(out.content, "<think>pensando</think>Olá");
+    assert_eq!(*got.lock().unwrap(), out.content);
+}
+
+#[tokio::test]
+async fn claude_chat_turn_with_tools_keeps_effort_and_image() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":10}}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hum"}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Oi!"}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(body_partial_json(serde_json::json!({
+            "output_config": {"effort": "low"},
+            "max_tokens": 700
+        })))
+        .respond_with(move |req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["tools"][0]["name"], "app_open");
+            assert_eq!(b["messages"][0]["content"][0]["type"], "image");
+            stream_response(body.clone())
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()));
+    let mut chat_req = chat("cloud:anthropic/claude-opus-5-5", "veja");
+    chat_req.images = vec!["iVBORw0KGgo=".into()];
+    chat_req.effort = Some(Effort::Low);
+    chat_req.sampling.max_tokens = Some(700);
+    let tool = ToolSpec {
+        name: "app_open".into(),
+        description: "Abre um programa".into(),
+        parameters: serde_json::json!({"type":"object"}),
+    };
+    let out = a
+        .chat_tools(
+            ToolChatRequest::from_chat(&chat_req, vec![tool]),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "<think>hum</think>Oi!");
 }

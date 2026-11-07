@@ -212,6 +212,54 @@ pub struct Task {
 
 /// Longest memory kept, in characters.
 pub const MEMORY_MAX_CHARS: usize = 500;
+
+/// Text that carries no fact: no letters at all, or mostly one repeated
+/// character ("xxxx…", "abababab", "!!!!!!"). Such a "memory" once reached
+/// every prompt as 600 "x".
+pub fn is_degenerate_memory(content: &str) -> bool {
+    let chars: Vec<char> = content
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if chars.is_empty() || !chars.iter().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    let mut counts: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    for c in &chars {
+        *counts.entry(*c).or_default() += 1;
+    }
+    let most = counts.values().copied().max().unwrap_or(0);
+    let mut run = 1;
+    let mut longest = 1;
+    for w in chars.windows(2) {
+        run = if w[0] == w[1] { run + 1 } else { 1 };
+        longest = longest.max(run);
+    }
+    (chars.len() >= 8 && (most * 2 > chars.len() || counts.len() <= 2)) || longest >= 12
+}
+
+/// Why `content` cannot be stored as a memory, in Portuguese for the user;
+/// `None` when it can.
+pub fn memory_problem(content: &str) -> Option<String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Some("Escreva o que o BURO deve lembrar.".into());
+    }
+    if content.chars().count() > MEMORY_MAX_CHARS {
+        return Some(format!(
+            "Uma memória tem até {MEMORY_MAX_CHARS} caracteres: guarde um fato curto."
+        ));
+    }
+    if is_degenerate_memory(content) {
+        return Some(
+            "Isso não parece um fato para lembrar. Escreva uma frase com palavras, por exemplo \
+             \"meu nome é Ana\"."
+                .into(),
+        );
+    }
+    None
+}
 /// Most memories kept; the oldest are dropped first.
 pub const MEMORY_MAX_ITEMS: usize = 200;
 /// Events kept per conversation (older ones are covered by `GetMessages`).
@@ -1125,16 +1173,17 @@ impl Store {
 
     // ---------------------------------------------------------------- memories
 
-    /// Stores a memory (trimmed, capped). An identical one is not duplicated.
+    /// Stores a memory (trimmed). Empty, oversized or degenerate text is
+    /// refused (see [`memory_problem`]). An identical one is not duplicated.
     pub fn add_memory(
         &self,
         content: &str,
         source_conversation_id: Option<&str>,
     ) -> StoreResult<Memory> {
-        let content: String = content.trim().chars().take(MEMORY_MAX_CHARS).collect();
-        if content.is_empty() {
-            return Err(StoreError::Invalid("memória vazia".into()));
+        if let Some(problem) = memory_problem(content) {
+            return Err(StoreError::Invalid(problem));
         }
+        let content = content.trim().to_string();
         if let Some(existing) = self
             .list_memories()?
             .into_iter()
@@ -1814,11 +1863,39 @@ mod tests {
         assert_eq!(s.list_memories().unwrap().len(), 2);
         assert_eq!(s.forget_matching("respostas").unwrap(), 1);
         assert_eq!(s.list_memories().unwrap()[0].content, "Meu nome é Lucas");
-        let long = "x".repeat(MEMORY_MAX_CHARS + 50);
-        assert_eq!(
-            s.add_memory(&long, None).unwrap().content.chars().count(),
-            MEMORY_MAX_CHARS
-        );
+        let long = "Meu nome é Lucas. ".repeat(40);
+        assert!(s.add_memory(&long, None).is_err(), "too long");
+        assert!(s.add_memory(&"x".repeat(600), None).is_err(), "degenerate");
+        assert_eq!(s.list_memories().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn degenerate_text_is_not_a_memory() {
+        for junk in [
+            "",
+            "   ",
+            "xxxxxxxxxxxxxxxxxxxx",
+            &"x".repeat(600),
+            "x x x x x x x x x x",
+            "abababababab",
+            "!!!!!!!!!!",
+            "1234567890",
+            "12/12/2024 15:30",
+            "Nome: aaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(memory_problem(junk).is_some(), "{junk:?}");
+        }
+        for fact in [
+            "Meu nome é Lucas",
+            "Prefiro respostas curtas",
+            "Moro em Curitiba desde 2019",
+            "Meu CEP é 80000-000",
+            "Uso Windows 11",
+            "Sou vegano",
+        ] {
+            assert_eq!(memory_problem(fact), None, "{fact}");
+        }
+        assert!(memory_problem(&"a".repeat(MEMORY_MAX_CHARS + 1)).is_some());
     }
 
     #[test]

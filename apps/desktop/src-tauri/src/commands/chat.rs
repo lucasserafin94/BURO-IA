@@ -1406,11 +1406,16 @@ async fn orchestrate_turn(
         let store = state.store()?;
         let content = match cmd {
             crate::user_memory::MemoryCommand::Remember(fact) => {
-                let m = store.add_memory(fact, Some(&conversation_id))?;
-                format!(
-                    "Guardei na memória: **{}**. Vale para todas as conversas; veja ou apague em **Configurações → Memória**.",
-                    m.content
-                )
+                match buro_conversations::memory_problem(fact) {
+                    Some(problem) => format!("Não guardei isso na memória. {problem}"),
+                    None => {
+                        let m = store.add_memory(fact, Some(&conversation_id))?;
+                        format!(
+                            "Guardei na memória: **{}**. Vale para todas as conversas; veja ou apague em **Configurações → Memória**.",
+                            m.content
+                        )
+                    }
+                }
             }
             crate::user_memory::MemoryCommand::Forget(what) => match store.forget_matching(what)? {
                 0 => "Não encontrei nada parecido na memória.".to_string(),

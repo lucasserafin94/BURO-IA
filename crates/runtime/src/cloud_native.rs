@@ -52,6 +52,9 @@ enum Piece {
     Thought(String),
 }
 
+/// Added to an answer the provider ended as a refusal.
+const REFUSAL_NOTE: &str = "\n\n_(O modelo recusou este pedido.)_";
+
 /// Turns a plain chat request into the agent message list both formats
 /// are built from (system turns kept, images on the last user turn).
 fn chat_messages(request: &ChatRequest) -> Vec<AgentMessage> {
@@ -624,9 +627,8 @@ impl CloudAdapter {
         out.prompt_tokens = step.acc.prompt;
         out.completion_tokens = step.acc.completion;
         if step.acc.finish.as_deref() == Some("refusal") {
-            let note = "\n\n_(O modelo recusou este pedido.)_";
-            out.content.push_str(note);
-            on_delta(note);
+            out.content.push_str(REFUSAL_NOTE);
+            on_delta(REFUSAL_NOTE);
         }
         out.done_reason = step.acc.finish;
         if step.limited {
@@ -664,6 +666,11 @@ impl CloudAdapter {
             return Err(RuntimeError::SpendLimit);
         }
         out.content = step.acc.content;
+        // As in plain chat: a refusal says so, with or without tools.
+        if step.acc.finish.as_deref() == Some("refusal") {
+            out.content.push_str(REFUSAL_NOTE);
+            on_delta(REFUSAL_NOTE);
+        }
         out.prompt_tokens = step.acc.prompt;
         out.completion_tokens = step.acc.completion;
         out.cancelled = !step.finished;

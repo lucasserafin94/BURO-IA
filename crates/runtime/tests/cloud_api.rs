@@ -1285,3 +1285,34 @@ async fn claude_chat_turn_with_tools_keeps_effort_and_image() {
         .unwrap();
     assert_eq!(out.content, "<think>hum</think>Oi!");
 }
+
+#[tokio::test]
+async fn claude_refusal_with_tools_says_so_as_plain_chat() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":10}}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Não posso."}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":3}})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(stream_response(body))
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()));
+    let (got, on_delta) = collector();
+    let out = a
+        .chat_tools(
+            ToolChatRequest::from_chat(&chat("cloud:anthropic/claude-opus-5-5", "x"), Vec::new()),
+            &on_delta,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.content,
+        "Não posso.\n\n_(O modelo recusou este pedido.)_"
+    );
+    assert_eq!(*got.lock().unwrap(), out.content);
+}

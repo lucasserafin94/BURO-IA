@@ -110,6 +110,11 @@ pub enum ChatEvent {
     Notice {
         message: Message,
     },
+    /// A stored message changed mid-turn (an attachment's transcript was
+    /// added to the user message). Not a notice: it ends nothing.
+    MessageUpdated {
+        message: Message,
+    },
     Finished {
         message: Message,
     },
@@ -2134,7 +2139,7 @@ async fn orchestrate_turn(
                             (i, files.len()),
                             t,
                         ) {
-                            send(ChatEvent::Notice { message: m });
+                            send(ChatEvent::MessageUpdated { message: m });
                         }
                     }
                     match heard {

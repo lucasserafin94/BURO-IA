@@ -850,6 +850,8 @@ export type ChatEvent =
     }
   | { event: 'delta'; data: { text: string } }
   | { event: 'notice'; data: { message: Message } }
+  /** A stored message changed mid-turn (an audio attachment's transcript). */
+  | { event: 'messageUpdated'; data: { message: Message } }
   | { event: 'finished'; data: { message: Message } }
   | { event: 'failed'; data: { code: string; error: string; message: Message | null } }
   | {

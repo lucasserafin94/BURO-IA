@@ -75,4 +75,15 @@ describe('applyChatEvent', () => {
     applyChatEvent(qc, 'c1', { event: 'notice', data: { message: msg('n1', 'notice', 'Precisa de imagem') } });
     expect(qc.getQueryData<Message[]>(qk.messages('c1'))?.[0]?.role).toBe('notice');
   });
+
+  it('updates a user message mid-turn without ending the stream', () => {
+    useChat.getState().begin('c1', 'Ouça');
+    qc.setQueryData<Message[]>(qk.messages('c1'), [msg('u1', 'user', 'Ouça')]);
+    const updated = { ...msg('u1', 'user', 'Ouça'), meta: { type: 'attachments' as const, items: [] } };
+    applyChatEvent(qc, 'c1', { event: 'messageUpdated', data: { message: updated } });
+    const list = qc.getQueryData<Message[]>(qk.messages('c1'));
+    expect(list).toHaveLength(1);
+    expect(list?.[0]?.meta?.type).toBe('attachments');
+    expect(useChat.getState().streams.c1).toBeDefined();
+  });
 });

@@ -67,6 +67,9 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
         void qc.invalidateQueries({ queryKey: ['context'] });
       }
       break;
+    case 'messageUpdated':
+      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      break;
     case 'finished':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
       void qc.invalidateQueries({ queryKey: ['outputs'] });
@@ -240,6 +243,7 @@ export function applyJobEvent(qc: QueryClient, conversationId: string, e: ChatEv
       jobs.progress(e.data.messageId, e.data.label, e.data.current, e.data.total);
       break;
     case 'notice':
+    case 'messageUpdated':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
       break;
     case 'finished':

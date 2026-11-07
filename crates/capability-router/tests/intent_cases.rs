@@ -192,6 +192,124 @@ const CASES: &[(&str, &[AttachmentKind], Intent, Band)] = &[
         ImageGeneration,
         Ask,
     ),
+    // Review findings: requests that must not become conversation.
+    (
+        "Buro gera uma imagem de um gato",
+        NONE,
+        ImageGeneration,
+        High,
+    ),
+    (
+        "crie uma imagem do sistema solar e dos planetas",
+        NONE,
+        ImageGeneration,
+        High,
+    ),
+    (
+        "gera uma imagem pro meu app que vai ser o ícone",
+        NONE,
+        ImageGeneration,
+        High,
+    ),
+    (
+        "o BURO pode gerar um vídeo de um gato pra mim?",
+        NONE,
+        VideoGeneration,
+        Ask,
+    ),
+    (
+        "crie uma imagem de um gato como se fosse um desenho animado",
+        NONE,
+        ImageGeneration,
+        High,
+    ),
+    (
+        "crie uma imagem de um gato como se fosse um quadro de Van Gogh",
+        NONE,
+        ImageGeneration,
+        High,
+    ),
+    (
+        "crie um vídeo mostrando como fazer pão",
+        NONE,
+        VideoGeneration,
+        High,
+    ),
+    (
+        "make a video showing how to tie a tie",
+        NONE,
+        VideoGeneration,
+        High,
+    ),
+    (
+        "você não pode criar uma imagem de um gato pra mim?",
+        NONE,
+        ImageGeneration,
+        Ask,
+    ),
+    (
+        "não gostei gera outra imagem de praia",
+        NONE,
+        ImageGeneration,
+        High,
+    ),
+    (
+        "crie um vídeo de uma bailarina enquanto ela faz um giro",
+        NONE,
+        VideoGeneration,
+        High,
+    ),
+    (
+        "quero sem falta que você crie um vídeo de um gato",
+        NONE,
+        VideoGeneration,
+        High,
+    ),
+    (
+        "Oi BURO. Crie um vídeo de um gato tocando piano. Coloque música suave.",
+        NONE,
+        VideoGeneration,
+        Ask,
+    ),
+    (
+        "Bom dia. Tudo certo? Gera uma imagem de uma modelo num local bonito.",
+        NONE,
+        ImageGeneration,
+        Ask,
+    ),
+    // About a video or image, not asking for one.
+    (
+        "Escreva um roteiro para um vídeo de YouTube sobre café",
+        NONE,
+        Conversation,
+        Chat,
+    ),
+    (
+        "crie uma função em Python que gera uma imagem com Pillow",
+        NONE,
+        Coding,
+        Keep,
+    ),
+    ("eu vi um vídeo de um gato ontem", NONE, Conversation, Chat),
+    // Turned down media, other intents kept.
+    (
+        "não gere imagem, liste os arquivos da pasta Downloads",
+        NONE,
+        ComputerTask,
+        Keep,
+    ),
+    (
+        "não crie imagem, escreva um código Python que lê um CSV",
+        NONE,
+        Coding,
+        Keep,
+    ),
+    (
+        "o app consegue gerar vídeos? pesquise na internet",
+        NONE,
+        CurrentInformation,
+        Keep,
+    ),
     // Not media: unchanged.
     (
         "liste os arquivos da pasta Downloads",
@@ -282,4 +400,51 @@ fn prompts_are_the_subject_of_the_request() {
     assert_eq!(p("quero gerar uma imagem de um gato"), "um gato");
     assert_eq!(p("crie um vídeo de um gato pulando"), "um gato pulando");
     assert_eq!(p("se der, cria um vídeo do pôr do sol"), "o pôr do sol");
+    // Later sentences (style, details) are kept; "foto " does not eat the
+    // next word.
+    assert_eq!(
+        p("Gere uma imagem de um gato. Estilo aquarela, cores pastel."),
+        "um gato. Estilo aquarela, cores pastel"
+    );
+    assert_eq!(
+        p("Crie um vídeo de 10 segundos. Um gato pulando no sofá."),
+        "10 segundos. Um gato pulando no sofá"
+    );
+    assert_eq!(
+        p("gere uma foto realista de um gato"),
+        "realista de um gato"
+    );
+    // An edit is the whole instruction.
+    let edit = |m: &str| classify_scored(m, IMG).extracted_prompt.unwrap_or_default();
+    assert_eq!(
+        edit("remova o fundo desta foto e coloque uma praia"),
+        "remova o fundo desta foto e coloque uma praia"
+    );
+    assert_eq!(
+        edit("edite esta foto removendo o fundo"),
+        "edite esta foto removendo o fundo"
+    );
+}
+
+#[test]
+fn turned_down_on_purpose_is_not_asked_again_unsure_is() {
+    use buro_capability_router::needs_arbitration;
+    assert!(!needs_arbitration(
+        "não crie nenhuma imagem, só me explique",
+        &[]
+    ));
+    assert!(!needs_arbitration("como faço para criar uma imagem?", &[]));
+    // Text about a video, a video someone saw, a long message: the loaded
+    // model may still find a request in it (even past 400 chars).
+    assert!(needs_arbitration(
+        "Escreva um roteiro para um vídeo de YouTube sobre café",
+        &[]
+    ));
+    assert!(needs_arbitration("eu vi um vídeo de um gato ontem", &[]));
+    let long = format!(
+        "Oi. {} Tenho pensado em música, modelos locais e em criar vídeos de gatos.",
+        "Hoje o dia foi longo e cheio de coisas. ".repeat(12)
+    );
+    assert!(long.chars().count() > 400);
+    assert!(needs_arbitration(&long, &[]));
 }

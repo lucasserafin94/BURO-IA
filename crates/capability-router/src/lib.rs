@@ -385,6 +385,22 @@ fn classify_rules(message: &str, attachments: &[AttachmentKind]) -> Intent {
     {
         return Intent::ImageEditing;
     }
+    rules_after_media(&t, has_image, has_audio)
+}
+
+/// The keyword rules without the media ones: what a message is when it is
+/// not a request for an image, an edit or a video.
+fn non_media_rules(message: &str, attachments: &[AttachmentKind]) -> Intent {
+    let t = format!(" {} ", normalize(message));
+    rules_after_media(
+        &t,
+        attachments.contains(&AttachmentKind::Image),
+        attachments.contains(&AttachmentKind::Audio),
+    )
+}
+
+fn rules_after_media(t: &str, has_image: bool, has_audio: bool) -> Intent {
+    let t = t.to_string();
     if any(&t, SPEECH_OUT) {
         return Intent::SpeechSynthesis;
     }
@@ -494,19 +510,24 @@ const ACTION_HINTS: &[&str] = &[
 /// Whether a message the rules classified as plain conversation might be
 /// a request for an action, so a model should confirm the intent.
 pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool {
-    if !attachments.is_empty() || message.chars().count() > 400 {
+    if !attachments.is_empty() {
         return false;
     }
     if classify(message, attachments) != Intent::Conversation {
         return false;
     }
-    // The rules saw a media request and turned it down on purpose (a
-    // description of the app, a "não crie"): the model is not asked again.
-    if is_media(classify_rules(message, attachments)) {
-        return false;
+    match scoring::turned_down(message, attachments) {
+        // A description of the app, a "não crie", a how-to question: the
+        // model is not asked again.
+        Some(scoring::TurnedDown::OnPurpose) => false,
+        // A long message, a script for a video, a video someone saw: the
+        // model may still find a request in it (the text sent is cut).
+        Some(scoring::TurnedDown::Unsure) => true,
+        None => {
+            let t = format!(" {} ", normalize(message));
+            message.chars().count() <= 400 && any(&t, ACTION_HINTS)
+        }
     }
-    let t = format!(" {} ", normalize(message));
-    any(&t, ACTION_HINTS)
 }
 
 /// Imperative "create" verbs. Infinitives ("criar", "fazer") are left out:

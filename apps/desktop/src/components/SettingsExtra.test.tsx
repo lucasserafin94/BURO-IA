@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
   Channel: class {
@@ -10,7 +11,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 import { invoke } from '@tauri-apps/api/core';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { AuditEntry } from '@buro/shared-types';
-import { AgentSettings, auditTarget } from './SettingsExtra';
+import { AgentSettings, AudioSettings, auditTarget } from './SettingsExtra';
 
 const mocked = vi.mocked(invoke);
 
@@ -44,5 +45,34 @@ describe('AgentSettings', () => {
     expect(screen.getByText('autorizado pelo modo')).toBeInTheDocument();
     expect(screen.getByText('campo [5]')).toBeInTheDocument();
     expect(screen.queryByText(/MinhaSenha/)).toBeNull();
+  });
+});
+
+describe('AudioSettings', () => {
+  it('saves the spoken language and the model name fix', async () => {
+    let saved: Record<string, unknown> = { speakMode: 'system', speechLanguage: 'pt', speechFixNames: false };
+    mocked.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'get_settings') return saved;
+      if (cmd === 'update_settings') {
+        saved = (args as { settings: Record<string, unknown> }).settings;
+        return saved;
+      }
+      return null;
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AudioSettings />
+      </QueryClientProvider>,
+    );
+    const language = await screen.findByLabelText('Idioma da fala');
+    expect(language).toHaveValue('pt');
+    await userEvent.selectOptions(language, 'en');
+    await waitFor(() => expect(saved.speechLanguage).toBe('en'));
+    const fix = screen.getByLabelText('Corrigir nomes técnicos com o modelo');
+    expect(fix).not.toBeChecked();
+    await userEvent.click(fix);
+    await waitFor(() => expect(saved.speechFixNames).toBe(true));
+    expect(saved.speechLanguage).toBe('en');
+    mocked.mockReset();
   });
 });

@@ -311,6 +311,15 @@ function UserMessage({
           ))}
         </div>
       )}
+      {message.meta?.type === 'attachments' &&
+        message.meta.items.map((f) =>
+          f.transcript ? (
+            <details key={`t-${f.id}`} className="file-transcript">
+              <summary>O que ouvi em {f.name}</summary>
+              <p>{f.transcript}</p>
+            </details>
+          ) : null,
+        )}
       {editing ? (
         <div className="msg-edit">
           <textarea

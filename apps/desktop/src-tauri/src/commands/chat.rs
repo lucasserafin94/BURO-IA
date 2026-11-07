@@ -1887,7 +1887,7 @@ async fn orchestrate_turn(
         MessageStatus::Streaming,
     )?;
     send(ChatEvent::Started {
-        user_message,
+        user_message: user_message.clone(),
         assistant_message_id: assistant.id.clone(),
         model: chosen.model.name.clone(),
         runtime: chosen.runtime,
@@ -2122,7 +2122,22 @@ async fn orchestrate_turn(
                     status(format!("Transcrevendo {}", f.name));
                     // A long recording is read like a long document: whole
                     // it would not fit the window and the engine refuses it.
-                    match crate::speech::transcribe_path(state, &f.path).await {
+                    let heard = crate::speech::transcribe_path(state, &f.path).await;
+                    // The person sees what was heard (under the file chip).
+                    if let (Ok(t), Some(i)) =
+                        (&heard, files.iter().position(|x| std::ptr::eq(x, f)))
+                    {
+                        if let Some(m) = crate::speech::record_transcript(
+                            state,
+                            &conversation_id,
+                            &user_message.id,
+                            (i, files.len()),
+                            t,
+                        ) {
+                            send(ChatEvent::Notice { message: m });
+                        }
+                    }
+                    match heard {
                         Ok(t) if t.chars().count() <= per_doc_chars => file_context
                             .push_str(&format!("\n\n[Transcrição do áudio {}]\n{t}", f.name)),
                         Ok(t) if crate::longtext::wants_whole(&text) => {

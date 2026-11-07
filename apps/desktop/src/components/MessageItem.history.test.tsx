@@ -40,6 +40,23 @@ describe('MessageItem history actions', () => {
     expect(screen.queryByLabelText('Editar mensagem')).not.toBeInTheDocument();
   });
 
+  it('shows what was heard in an audio attachment', async () => {
+    const m: Message = {
+      ...msg('user', 'Resuma'),
+      meta: {
+        type: 'attachments',
+        items: [
+          { id: 'a1', name: 'reuniao.m4a', kind: 'audio', size: 10, transcript: 'Falamos do Claude Code.' },
+          { id: 'a2', name: 'nota.txt', kind: 'text', size: 5 },
+        ],
+      },
+    };
+    wrap(<MessageItem message={m} showDetails={false} />);
+    await userEvent.click(screen.getByText('O que ouvi em reuniao.m4a'));
+    expect(screen.getByText('Falamos do Claude Code.')).toBeVisible();
+    expect(screen.queryByText(/O que ouvi em nota.txt/)).not.toBeInTheDocument();
+  });
+
   it('warns that tasks and memories made after the message stay', async () => {
     wrap(<MessageItem message={msg('user', 'antes')} showDetails={false} onEdit={() => {}} editKeepsEffects />);
     await userEvent.click(screen.getByRole('button', { name: /Editar/ }));

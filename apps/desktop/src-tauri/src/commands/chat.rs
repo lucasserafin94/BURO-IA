@@ -2281,7 +2281,7 @@ Instruções do usuário para este modelo (siga-as):
         sampling: preset.sampling.clone(),
     };
     // A large prompt to a paid cloud model: its estimated cost, once per
-    // conversation per threshold.
+    // conversation per threshold. Stored before the answer it is about.
     if cloud.is_some() {
         let tokens: u32 = request
             .messages
@@ -2294,8 +2294,8 @@ Instruções do usuário para este modelo (siga-as):
             &chosen.model.name,
             u64::from(tokens),
         ) {
-            let m = state.store()?.add_message(
-                &conversation_id,
+            let m = state.store()?.add_message_before(
+                &assistant,
                 Role::Notice,
                 &text,
                 MessageStatus::Complete,

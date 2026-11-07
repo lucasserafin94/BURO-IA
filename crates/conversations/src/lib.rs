@@ -507,13 +507,38 @@ impl Store {
         status: MessageStatus,
         meta: Option<serde_json::Value>,
     ) -> StoreResult<Message> {
+        self.insert_message(conversation_id, role, content, status, meta, Utc::now())
+    }
+
+    /// Adds a message listed right before `before` (a note about the answer
+    /// being written, stored once the answer already exists).
+    pub fn add_message_before(
+        &self,
+        before: &Message,
+        role: Role,
+        content: &str,
+        status: MessageStatus,
+    ) -> StoreResult<Message> {
+        let at = before.created_at - chrono::Duration::microseconds(1);
+        self.insert_message(&before.conversation_id, role, content, status, None, at)
+    }
+
+    fn insert_message(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        status: MessageStatus,
+        meta: Option<serde_json::Value>,
+        created_at: DateTime<Utc>,
+    ) -> StoreResult<Message> {
         let m = Message {
             id: new_id(),
             conversation_id: conversation_id.to_string(),
             role,
             content: content.to_string(),
             status,
-            created_at: Utc::now(),
+            created_at,
             execution: None,
             meta,
         };
@@ -1380,6 +1405,26 @@ mod tests {
             s.schema_version().unwrap(),
             migrations::MIGRATIONS.len() as i64
         );
+    }
+
+    #[test]
+    fn a_message_added_before_another_is_listed_before_it() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        s.add_message(&c.id, Role::User, "pergunta", MessageStatus::Complete)
+            .unwrap();
+        let answer = s
+            .add_message(&c.id, Role::Assistant, "", MessageStatus::Streaming)
+            .unwrap();
+        s.add_message_before(&answer, Role::Notice, "aviso", MessageStatus::Complete)
+            .unwrap();
+        let order: Vec<String> = s
+            .list_messages(&c.id)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(order, vec!["pergunta", "aviso", ""]);
     }
 
     #[test]

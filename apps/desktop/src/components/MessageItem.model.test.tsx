@@ -90,7 +90,9 @@ describe('MessageItem model line', () => {
     expect(screen.getByText(/kimi-k2/)).toBeInTheDocument();
     expect(screen.getByText('☁ NUVEM')).toBeInTheDocument();
     unmount();
-    wrap(<MessageItem message={answer(null)} showDetails={false} />);
+    const { container } = wrap(<MessageItem message={answer(null)} showDetails={false} />);
+    expect(container.querySelector('.msg-model')).toBeNull();
     expect(screen.queryByText('LOCAL')).not.toBeInTheDocument();
+    expect(screen.queryByText('☁ NUVEM')).not.toBeInTheDocument();
   });
 });

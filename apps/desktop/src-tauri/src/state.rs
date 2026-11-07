@@ -375,15 +375,26 @@ impl AppState {
 
     /// Capabilities executable right now (installed ∩ implemented).
     pub fn available_capabilities(&self, installed: &[RuntimeModel]) -> BTreeSet<Capability> {
-        let mut caps: BTreeSet<Capability> = installed
-            .iter()
-            .flat_map(|m| self.capabilities_of(&m.model.name))
-            .filter(|c| IMPLEMENTED.contains(c))
-            .collect();
-        // Every stable-diffusion.cpp image model can also edit (img2img).
-        if caps.contains(&Capability::ImageGeneration) {
-            caps.insert(Capability::ImageEditing);
-        }
-        caps
+        capabilities_available(
+            installed
+                .iter()
+                .flat_map(|m| self.capabilities_of(&m.model.name)),
+        )
     }
+}
+
+/// [`AppState::available_capabilities`] from the models' capabilities.
+pub fn capabilities_available(all: impl Iterator<Item = Capability>) -> BTreeSet<Capability> {
+    let mut caps: BTreeSet<Capability> = all.filter(|c| IMPLEMENTED.contains(c)).collect();
+    // Every stable-diffusion.cpp image model can also edit (img2img).
+    if caps.contains(&Capability::ImageGeneration) {
+        caps.insert(Capability::ImageEditing);
+    }
+    // Any text model can converse (it is what `select_model` answers
+    // with): a model listed only for code or reasoning never makes the
+    // router ask to install a chat model.
+    if caps.iter().any(|c| c.is_text_generation()) {
+        caps.insert(Capability::Chat);
+    }
+    caps
 }

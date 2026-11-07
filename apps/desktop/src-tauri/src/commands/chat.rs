@@ -956,17 +956,12 @@ pub(crate) async fn offer_install(
     } else {
         None
     };
-    let mut meta = serde_json::json!({
-        "type": "installRequired",
-        "capability": capability,
-        "pendingId": pending.id,
-        "status": "waiting",
-        "autoInstall": false,
-    });
-    if crate::delegate::is_desktop_turn() {
-        // The resumed turn runs as typed in the desktop (it can show cards).
-        meta["desktop"] = serde_json::json!(true);
-    }
+    let mut meta = install_meta(
+        capability,
+        &pending.id,
+        crate::delegate::is_desktop_turn(),
+        turn_options().chat_only,
+    );
     if let Some((media, prompt)) = confirmed {
         meta["mediaKind"] = serde_json::json!(crate::media_confirm::kind_name(media));
         meta["prompt"] = serde_json::json!(prompt);
@@ -974,7 +969,34 @@ pub(crate) async fn offer_install(
     let mut content = format!(
         "Para {label} preciso de um modelo especializado. Escolha um abaixo: assim que ele terminar de instalar, seu pedido é feito automaticamente."
     );
-    if let Some(entry) = top {
+    // A chat model already downloading (an earlier message started it):
+    // this message waits for the same one instead of "installing" again.
+    let downloading = if capability == Capability::Chat {
+        state.downloads.list().into_iter().find(|d| {
+            !d.status.is_terminal()
+                && state
+                    .capabilities_of(&d.model_ref)
+                    .iter()
+                    .any(|c| c.is_text_generation())
+        })
+    } else {
+        None
+    };
+    if let Some(d) = downloading {
+        let name = state
+            .registry
+            .read()
+            .ok()
+            .and_then(|r| {
+                r.match_install_ref(&d.model_ref)
+                    .map(|(m, _)| m.name.clone())
+            })
+            .unwrap_or_else(|| d.model_ref.clone());
+        meta["autoInstall"] = serde_json::json!(true);
+        meta["installRef"] = serde_json::json!(d.model_ref);
+        meta["modelName"] = serde_json::json!(name);
+        content = already_installing_text(&name, d.completed_bytes, d.total_bytes);
+    } else if let Some(entry) = top {
         if let Some(install_ref) = entry.recommendation.install_ref.clone() {
             match crate::commands::models::start_download(
                 app,
@@ -988,7 +1010,17 @@ pub(crate) async fn offer_install(
                     meta["autoInstall"] = serde_json::json!(true);
                     meta["installRef"] = serde_json::json!(install_ref);
                     meta["modelName"] = serde_json::json!(entry.descriptor.name);
-                    content = if capability == Capability::Chat {
+                    let engine_only = install_ref
+                        .starts_with(buro_model_registry::LLAMACPP_REF_PREFIX)
+                        && !state.llamacpp.runtime_installed()
+                        && state.llamacpp.model_installed(&install_ref);
+                    content = if capability == Capability::Chat && engine_only {
+                        // The model is on disk: only the engine is missing.
+                        format!(
+                            "O modelo **{}** já está no seu computador, mas falta o motor de IA do BURO para usá-lo. Estou instalando o motor — só desta vez. Quando terminar, respondo sua mensagem automaticamente.",
+                            entry.descriptor.name
+                        )
+                    } else if capability == Capability::Chat {
                         format!(
                             "Para conversar preciso de um modelo de IA no seu computador. Estou instalando **{}**, o recomendado para ele{} — só desta vez. Quando terminar, respondo sua mensagem automaticamente.",
                             entry.descriptor.name,
@@ -1021,6 +1053,49 @@ pub(crate) async fn offer_install(
     )?;
     store.set_pending_notice(&pending.id, &notice.id)?;
     Ok(notice)
+}
+
+/// Meta of an install card. `desktop`: the message was typed in the
+/// desktop (the resumed turn can show cards). `chat_only`: the person asked
+/// for a plain answer ("Só responder", "Responder à mensagem", a Guru step),
+/// so the resumed turn answers without routing again.
+pub fn install_meta(
+    capability: Capability,
+    pending_id: &str,
+    desktop: bool,
+    chat_only: bool,
+) -> serde_json::Value {
+    let mut meta = serde_json::json!({
+        "type": "installRequired",
+        "capability": capability,
+        "pendingId": pending_id,
+        "status": "waiting",
+        "autoInstall": false,
+    });
+    if desktop {
+        meta["desktop"] = serde_json::json!(true);
+    }
+    if chat_only {
+        meta["chatOnly"] = serde_json::json!(true);
+    }
+    meta
+}
+
+/// How a parked request runs once its model is installed: a plain answer
+/// stays a plain answer (the router and the media card never run again).
+pub fn resume_options(meta: &serde_json::Value) -> TurnOptions {
+    TurnOptions {
+        chat_only: meta.get("chatOnly").and_then(serde_json::Value::as_bool) == Some(true),
+    }
+}
+
+/// The install card of a message that waits for a chat model another
+/// message is already downloading.
+pub fn already_installing_text(name: &str, done: u64, total: u64) -> String {
+    let pct = (done * 100).checked_div(total).unwrap_or(0).min(100);
+    format!(
+        "Já estou instalando **{name}** ({pct}% concluído), o modelo de conversa. Quando terminar, respondo sua mensagem automaticamente."
+    )
 }
 
 /// Why the answer deserves a stronger model, if it does. A loop is stopped
@@ -3282,11 +3357,13 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
             }
         };
         let mut from_desktop = false;
+        let mut options = TurnOptions::default();
         if let Some(notice_id) = &p.notice_message_id {
             if let Ok(store) = state.store() {
                 if let Ok(mut n) = store.get_message(&cid, notice_id) {
                     let mut meta = n.meta.take().unwrap_or_else(|| serde_json::json!({}));
                     from_desktop = parked_on_desktop(&meta);
+                    options = resume_options(&meta);
                     meta["status"] = serde_json::json!("resumed");
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
@@ -3302,7 +3379,15 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
-        let turn = orchestrate(&app, &state, cid.clone(), user_message, None, &emit);
+        let turn = orchestrate_with(
+            options,
+            &app,
+            &state,
+            cid.clone(),
+            user_message,
+            None,
+            &emit,
+        );
         let res = if from_desktop {
             crate::delegate::desktop_turn(turn).await
         } else {
@@ -3403,6 +3488,153 @@ mod tests {
             &serde_json::json!({"type": "installRequired"})
         ));
         assert!(!parked_on_desktop(&serde_json::json!({"desktop": "sim"})));
+    }
+
+    /// Catalog capabilities of the models installed in the real test.
+    fn real_caps(n: &str) -> Vec<Capability> {
+        match n {
+            "llamacpp:qwen3.8-27b/q4_k_m" => vec![
+                Capability::Chat,
+                Capability::Reasoning,
+                Capability::Tools,
+                Capability::Vision,
+                Capability::Coding,
+            ],
+            "llamacpp:gemma3-12b/q4_k_m" => vec![Capability::Chat, Capability::Vision],
+            "llamacpp:qwen3-4b/q4_k_m" => {
+                vec![Capability::Chat, Capability::Reasoning, Capability::Tools]
+            }
+            "llamacpp:coder-only/q4_k_m" => vec![Capability::Coding],
+            _ => vec![Capability::Embeddings],
+        }
+    }
+
+    fn llama(name: &str) -> RuntimeModel {
+        let mut m = rm(name);
+        m.runtime = RuntimeKind::LlamaCpp;
+        m
+    }
+
+    #[test]
+    fn auto_mode_answers_with_an_installed_local_model() {
+        let installed = vec![
+            llama("llamacpp:gemma3-12b/q4_k_m"),
+            llama("llamacpp:qwen3-4b/q4_k_m"),
+            llama("llamacpp:qwen3.8-27b/q4_k_m"),
+        ];
+        let s = AppSettings {
+            auto_mode: true,
+            ..AppSettings::default()
+        };
+        // Chat is available, so the router never asks to install one.
+        let available = crate::state::capabilities_available(
+            installed.iter().flat_map(|m| real_caps(&m.model.name)),
+        );
+        let plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
+        assert!(plan.missing.is_empty(), "{:?}", plan.missing);
+        // Fit scores keyed like `fit_scores` (the llama.cpp install ref).
+        let scores = HashMap::from([
+            (normalize_ollama_ref("llamacpp:qwen3.8-27b/q4_k_m"), 180.0),
+            (normalize_ollama_ref("llamacpp:gemma3-12b/q4_k_m"), 150.0),
+            (normalize_ollama_ref("llamacpp:qwen3-4b/q4_k_m"), 120.0),
+        ]);
+        let m = select_model(&installed, Capability::Chat, &s, None, &real_caps, &scores)
+            .expect("a model");
+        assert_eq!(m.model.name, "llamacpp:qwen3.8-27b/q4_k_m");
+        // No hardware profile yet (no scores) or a model that does not fit
+        // the computer: still the best installed one, never none.
+        for scores in [
+            HashMap::new(),
+            HashMap::from([(normalize_ollama_ref("llamacpp:qwen3-4b/q4_k_m"), 90.0)]),
+        ] {
+            assert!(
+                select_model(&installed, Capability::Chat, &s, None, &real_caps, &scores).is_some()
+            );
+        }
+        // The same with only one of them installed.
+        for name in [
+            "llamacpp:qwen3.8-27b/q4_k_m",
+            "llamacpp:gemma3-12b/q4_k_m",
+            "llamacpp:qwen3-4b/q4_k_m",
+        ] {
+            let one = vec![llama(name)];
+            let m = select_model(
+                &one,
+                Capability::Chat,
+                &s,
+                None,
+                &real_caps,
+                &HashMap::new(),
+            )
+            .expect("a model");
+            assert_eq!(m.model.name, name);
+        }
+    }
+
+    #[test]
+    fn a_text_model_without_the_chat_tag_still_converses() {
+        let installed = vec![llama("llamacpp:coder-only/q4_k_m")];
+        let available = crate::state::capabilities_available(
+            installed.iter().flat_map(|m| real_caps(&m.model.name)),
+        );
+        assert!(available.contains(&Capability::Chat));
+        let plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
+        assert!(!plan.missing.contains(&Capability::Chat));
+        let s = AppSettings {
+            auto_mode: true,
+            ..AppSettings::default()
+        };
+        assert!(select_model(
+            &installed,
+            Capability::Chat,
+            &s,
+            None,
+            &real_caps,
+            &HashMap::new()
+        )
+        .is_some());
+        // Only an embedding model: a chat model really is missing.
+        let available = crate::state::capabilities_available(real_caps("x").into_iter());
+        assert!(!available.contains(&Capability::Chat));
+    }
+
+    #[test]
+    fn a_plain_answer_parked_for_an_install_resumes_as_a_plain_answer() {
+        // "Só responder" on the video card: desktop turn, chat only.
+        let meta = install_meta(Capability::Chat, "p1", true, true);
+        assert_eq!(meta["type"], "installRequired");
+        assert_eq!(meta["pendingId"], "p1");
+        assert!(parked_on_desktop(&meta));
+        let options = resume_options(&meta);
+        assert!(options.chat_only);
+        // So the resumed turn skips the media card and the router: the
+        // video request is answered as conversation.
+        assert_eq!(
+            crate::media_confirm::gate(Intent::VideoGeneration, options.chat_only, true),
+            crate::media_confirm::Gate::Run
+        );
+        assert!(!answers_with_tools(ToolTurn {
+            desktop_owner: true,
+            chat_only: options.chat_only,
+            skill: false,
+            memory_command: false,
+            intent: Intent::Conversation,
+            cloud_tools_model: true,
+        }));
+        // A normal message (and cards stored before the flag) routes again.
+        assert!(!resume_options(&install_meta(Capability::Chat, "p2", true, false)).chat_only);
+        assert!(!resume_options(&serde_json::json!({"type": "installRequired"})).chat_only);
+        assert!(!resume_options(&serde_json::json!({"chatOnly": "sim"})).chat_only);
+    }
+
+    #[test]
+    fn a_second_message_waits_for_the_chat_model_already_downloading() {
+        let t = already_installing_text("Qwen 3.8 27B", 8_000, 16_000);
+        assert!(t.contains("Já estou instalando **Qwen 3.8 27B** (50% concluído)"));
+        assert!(!t.contains("só desta vez"));
+        // Unknown size, or a count past the total.
+        assert!(already_installing_text("X", 5, 0).contains("(0% concluído)"));
+        assert!(already_installing_text("X", 20, 10).contains("(100% concluído)"));
     }
 
     fn msg(id: &str, role: Role, content: &str) -> Message {

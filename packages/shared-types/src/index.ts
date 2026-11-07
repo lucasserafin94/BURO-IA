@@ -524,6 +524,12 @@ export interface Message {
   meta: MessageMeta | null;
 }
 
+/** What a confirmed media request makes. */
+export type MediaKind = 'image' | 'imageEdit' | 'video';
+
+/** `stop`: the person clicked "Parar"; `newMessage`: a newer message took over; `appClosed`: the app was closed. */
+export type MediaCancelReason = 'stop' | 'newMessage' | 'appClosed';
+
 /** Structured payload of non-text messages. */
 export type MessageMeta =
   | {
@@ -541,6 +547,26 @@ export type MessageMeta =
       durationMs?: number;
       freedModels?: string[];
       error?: string;
+      /** Why a cancelled generation stopped: "Parar" or a newer message. */
+      cancelReason?: MediaCancelReason;
+      /** The message that asked for it ("Responder à mensagem" answers it). */
+      userMessageId?: string;
+    }
+  | {
+      /** "Quer que eu gere…?": every image, edit, video (or its model download) waits for a click. */
+      type: 'confirmMedia';
+      pendingId: string;
+      kind: MediaKind;
+      /** What will be made (the subject of the request). */
+      prompt: string;
+      /** The model is not installed: "Baixar e gerar" downloads it first. */
+      needsDownload?: { modelName: string; size: number } | null;
+      /** `accepted`: generating; `answered`: answered as plain chat; `branched`: a copy in a branch. */
+      status: 'waiting' | 'accepted' | 'answered' | 'declined' | 'branched';
+      /** The turn was already answered as chat (Telegram, WhatsApp, the phone, a scheduled task, a Guru team): only "Gerar". */
+      remote?: boolean;
+      /** A Guru member makes it with its own model. */
+      team?: { model: string; alias: string };
     }
   | {
       type: 'agent';
@@ -621,6 +647,9 @@ export type MessageMeta =
       autoInstall: boolean;
       installRef?: string;
       modelName?: string;
+      /** Confirmed on a "confirmMedia" card: what runs after the install, without routing again. */
+      mediaKind?: MediaKind;
+      prompt?: string;
     }
   | {
       /** "Rodar no modelo local?": a cloud model's agent work offered to a local model. */

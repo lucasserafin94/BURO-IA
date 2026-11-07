@@ -6,6 +6,7 @@ import { Activity, formatElapsed, messageTime } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
 import { DelegateLocalCard, DelegationBadge } from './Delegation';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
+import { MediaConfirmCard } from './MediaConfirm';
 import { selectDownloadFor, useDownloads, type StreamState } from '../store/ui';
 import { DownloadProgress } from './models';
 import { Icon } from './Icon';
@@ -711,8 +712,13 @@ export function MessageItem({
   if (meta?.type === 'delegateLocal') {
     return <DelegateLocalCard message={message} meta={meta} />;
   }
+  if (meta?.type === 'confirmMedia') {
+    return <MediaConfirmCard message={message} meta={meta} busy={historyBusy} />;
+  }
   if (meta?.type === 'image' || meta?.type === 'video') {
-    const card = <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
+    const card = (
+      <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} busy={historyBusy} />
+    );
     if (!history || meta.status === 'generating') return card;
     return (
       <>

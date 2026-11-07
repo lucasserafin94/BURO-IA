@@ -10,10 +10,13 @@ use buro_runtime::{CloudProvider, OpenAiImages, RuntimeError};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+/// Generates `prompt` (what the confirmation card showed) for the message
+/// `user` with the cloud image model.
 pub async fn run(
     state: &AppState,
     cid: &str,
     user: Message,
+    prompt: &str,
     plan: &ExecutionPlan,
     send: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
@@ -82,14 +85,14 @@ pub async fn run(
     }
     // Same rule as local images, in any mode: no sexual content involving
     // minors. Checked before anything (text or photo) leaves the computer.
-    if crate::image::refuses_minors(state, &user.content, &CancellationToken::new()).await {
+    if crate::image::refuses_minors(state, prompt, &CancellationToken::new()).await {
         return Err(CommandError::invalid(
             "O pedido foi recusado: o BURO não cria conteúdo sexual envolvendo menores.",
         ));
     }
     let started = std::time::Instant::now();
     let assistant = state.store()?.add_message_with_meta(cid, Role::Assistant, "", MessageStatus::Streaming,
-        Some(json!({"type":"image","status":"generating","model":format!("OpenAI · {model}"),"request":user.content})))?;
+        Some(json!({"type":"image","status":"generating","model":format!("OpenAI · {model}"),"request":prompt})))?;
     let token = CancellationToken::new();
     if let Ok(mut generations) = state.generations.lock() {
         if let Some(old) = generations.insert(cid.into(), token.clone()) {
@@ -111,7 +114,7 @@ pub async fn run(
     });
     let result = async {
         let bytes = OpenAiImages::new()?
-            .generate(&key, model, &user.content, reference, token.clone())
+            .generate(&key, model, prompt, reference, token.clone())
             .await?;
         if token.is_cancelled() {
             return Err(RuntimeError::Cancelled.into());
@@ -144,7 +147,7 @@ pub async fn run(
         Ok((asset, width, height)) => (
             MessageStatus::Complete,
             None,
-            json!({"type":"image","status":"done","assetId":asset,"model":format!("OpenAI · {model}"),"width":width,"height":height,"durationMs":started.elapsed().as_millis() as u64,"prompt":user.content}),
+            json!({"type":"image","status":"done","assetId":asset,"model":format!("OpenAI · {model}"),"width":width,"height":height,"durationMs":started.elapsed().as_millis() as u64,"prompt":prompt}),
         ),
         Err(e) => {
             let cancelled = e.code == "cancelled" || token.is_cancelled();

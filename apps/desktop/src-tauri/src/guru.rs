@@ -18,7 +18,7 @@ use buro_conversations::{Message, MessageStatus, Role, TeamMember};
 use buro_core::Capability;
 use buro_runtime::{ChatMessage, ChatRequest, ChatRole, RuntimeAdapter};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_MEMBERS: usize = 6;
@@ -507,69 +507,79 @@ fn notice(
     )?)
 }
 
-/// An image part runs in the background: the chat goes on and the window
-/// gets its progress on [`JOB_EVENT`]; "Sua imagem ficou pronta" at the end.
-fn spawn_image(
-    app: &AppHandle,
+/// An image part of the team waits for a click on a "Quer que eu gere…?"
+/// card (see `crate::media_confirm`); nothing is generated before that.
+fn offer_image(
+    state: &AppState,
     conversation_id: &str,
     original: &Message,
     member: &TeamMember,
-    task: String,
-) {
-    let app = app.clone();
-    let cid = conversation_id.to_string();
-    let mut user = original.clone();
-    user.content = task;
-    let original = original.clone();
-    let model = member.model.clone();
-    let alias = member.alias.clone();
-    tauri::async_runtime::spawn(async move {
-        let Some(state) = app.try_state::<AppState>() else {
-            return;
-        };
-        let state = state.inner();
-        let emit_job = |event: ChatEvent| {
-            let _ = app.emit(
-                JOB_EVENT,
-                JobEnvelope {
-                    conversation_id: cid.clone(),
-                    event,
-                },
-            );
-        };
-        let emit = keep_user_message(&original, &emit_job);
-        let available = {
-            let installed = state.installed_models().await;
-            state.available_capabilities(&installed)
-        };
-        let plan = buro_capability_router::plan_intent(Intent::ImageGeneration, &available);
-        let result = crate::image::with_image_model(
-            model,
-            crate::image::run_image_generation(
-                state,
-                Media::Image,
-                None,
-                &cid,
-                user,
-                &plan,
-                &emit,
-                CancellationToken::new(),
-            ),
-        )
-        .await;
-        let text = match &result {
-            Ok(()) => format!("Sua imagem ficou pronta (@{alias})."),
-            Err(e) => format!("@{alias} não conseguiu criar a imagem: {}", e.message),
-        };
-        if let Ok(m) = notice(
+    task: &str,
+) -> CmdResult<Message> {
+    let offer = crate::media_confirm::Offer::for_team(
+        task,
+        crate::media_confirm::TeamImage {
+            model: member.model.clone(),
+            alias: member.alias.clone(),
+        },
+    );
+    crate::media_confirm::park(state, conversation_id, original, &offer)
+}
+
+/// A confirmed image part: it runs with the member's model as a background
+/// job (the chat goes on; the window gets its progress on [`JOB_EVENT`]);
+/// "Sua imagem ficou pronta" at the end.
+pub async fn run_team_image(
+    app: &AppHandle,
+    state: &AppState,
+    cid: &str,
+    original: &Message,
+    team: &crate::media_confirm::TeamImage,
+    prompt: &str,
+) -> CmdResult<()> {
+    let emit_job = |event: ChatEvent| {
+        let _ = app.emit(
+            JOB_EVENT,
+            JobEnvelope {
+                conversation_id: cid.to_string(),
+                event,
+            },
+        );
+    };
+    let emit = keep_user_message(original, &emit_job);
+    let available = {
+        let installed = state.installed_models().await;
+        state.available_capabilities(&installed)
+    };
+    let plan = buro_capability_router::plan_intent(Intent::ImageGeneration, &available);
+    let result = crate::image::with_image_model(
+        team.model.clone(),
+        crate::image::run_media(
             state,
-            &cid,
-            &text,
-            serde_json::json!({ "type": "teamJob", "alias": alias, "ok": result.is_ok() }),
-        ) {
-            emit_job(ChatEvent::Notice { message: m });
-        }
-    });
+            Media::Image,
+            None,
+            cid,
+            original.clone(),
+            prompt.to_string(),
+            &plan,
+            &emit,
+            CancellationToken::new(),
+        ),
+    )
+    .await;
+    let alias = &team.alias;
+    let text = match &result {
+        Ok(()) => format!("Sua imagem ficou pronta (@{alias})."),
+        Err(e) => format!("@{alias} não conseguiu criar a imagem: {}", e.message),
+    };
+    let m = notice(
+        state,
+        cid,
+        &text,
+        serde_json::json!({ "type": "teamJob", "alias": alias, "ok": result.is_ok() }),
+    )?;
+    emit_job(ChatEvent::Notice { message: m });
+    Ok(())
 }
 
 /// Whether the person pressed "Parar" during the last step: its answer was
@@ -625,16 +635,7 @@ async fn team_turn(
     if !named.is_empty() {
         for m in named {
             if kind(m) == Kind::Image {
-                spawn_image(app, cid, &user_message, m, user_message.content.clone());
-                let n = notice(
-                    state,
-                    cid,
-                    &format!(
-                        "@{} está criando a imagem; o chat continua enquanto isso.",
-                        m.alias
-                    ),
-                    serde_json::json!({ "type": "teamJob", "alias": m.alias, "status": "running" }),
-                )?;
+                let n = offer_image(state, cid, &user_message, m, &user_message.content)?;
                 say(ChatEvent::Notice { message: n });
                 continue;
             }
@@ -759,18 +760,19 @@ async fn team_turn(
         }
         text_parts.push(format!("@{}", member.alias));
     }
-    // Images start once the local text parts are done: one GPU would make
-    // both slow. The chat is free while they run.
+    // Images wait for a click on their card (posted once the local text
+    // parts are done). The chat is free while they run.
     for (member, task) in &images {
-        spawn_image(app, cid, &user_message, member, task.clone());
+        let n = offer_image(state, cid, &user_message, member, task)?;
+        say(ChatEvent::Notice { message: n });
     }
     let mut closing = user_message.clone();
     let image_note = if images.is_empty() {
         String::new()
     } else {
         format!(
-            " A imagem está sendo criada em segundo plano por {}; diga isso em uma frase, sem \
-             dizer que você criou a imagem.",
+            " A imagem só será criada por {} depois que a pessoa confirmar no cartão da \
+             conversa; diga isso em uma frase, sem dizer que você criou a imagem.",
             images
                 .iter()
                 .map(|(m, _)| format!("@{}", m.alias))

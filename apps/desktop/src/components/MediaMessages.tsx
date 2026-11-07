@@ -9,6 +9,7 @@ import { DownloadProgress, RatingBadge } from './models';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { formatElapsed } from './Activity';
+import { AnswerInsteadButton, cancelledText } from './MediaConfirm';
 
 type InstallMeta = Extract<MessageMeta, { type: 'installRequired' }>;
 type ImageMeta = Extract<MessageMeta, { type: 'image' | 'video' }>;
@@ -252,11 +253,14 @@ export function ImageMessage({
   meta,
   stream,
   showDetails,
+  busy = false,
 }: {
   message: Message;
   meta: ImageMeta;
   stream?: StreamState;
   showDetails: boolean;
+  /** The conversation is answering: "Responder à mensagem" waits. */
+  busy?: boolean;
 }) {
   const url = useAssetUrl(meta.status === 'done' ? meta.assetId : undefined);
   const [status, setStatus] = useState<string | null>(null);
@@ -278,13 +282,18 @@ export function ImageMessage({
     );
   }
   if (meta.status !== 'done' || !meta.assetId) {
+    // Pressing "Parar" never answers by itself; this button does, on request.
+    const answerable = meta.status === 'cancelled' && !!meta.userMessageId;
     return (
       <div className="msg assistant">
         <div className="msg-flag error">
           {meta.status === 'cancelled'
-            ? `Geração de ${noun} interrompida.`
+            ? cancelledText(video, meta.cancelReason)
             : `Não foi possível criar ${video ? 'o' : 'a'} ${noun}. ${meta.error ?? ''}`}
         </div>
+        {answerable && meta.userMessageId && (
+          <AnswerInsteadButton conversationId={message.conversationId} userMessageId={meta.userMessageId} busy={busy} />
+        )}
       </div>
     );
   }

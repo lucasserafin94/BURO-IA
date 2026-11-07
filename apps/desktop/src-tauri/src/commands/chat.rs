@@ -4,7 +4,7 @@ use crate::commands::conversations::DEFAULT_TITLE;
 use crate::error::{CmdResult, CommandError};
 use crate::settings::AppSettings;
 use crate::state::{AppState, RuntimeModel};
-use buro_capability_router::{plan, AttachmentKind, ExecutionPlan, Intent, RouterInput};
+use buro_capability_router::{AttachmentKind, ExecutionPlan, Intent};
 use buro_conversations::{Execution, Message, MessageStatus, PendingStatus, Role};
 use buro_core::{Capability, RuntimeKind};
 use buro_model_registry::normalize_ollama_ref;
@@ -784,7 +784,13 @@ pub async fn get_context_usage(
 /// Parks a request that needs a missing capability and posts the install
 /// card. With auto-install on, the recommended model starts downloading
 /// right away; the request resumes when the download completes.
-async fn offer_install(
+///
+/// `confirmed`: an image, edit or video the person confirmed on a
+/// "Quer que eu gere…?" card ("Baixar e gerar"): the model downloads now,
+/// whatever auto-install says, and the card keeps the kind and the prompt
+/// so the request runs afterwards without routing again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn offer_install(
     app: &tauri::AppHandle,
     state: &AppState,
     conversation_id: &str,
@@ -792,10 +798,13 @@ async fn offer_install(
     text: &str,
     capability: Capability,
     settings: &AppSettings,
+    confirmed: Option<(crate::image::Media, &str)>,
 ) -> CmdResult<Message> {
     // Loop guard: a request that already waited for an install and still
-    // cannot run is answered honestly instead of installing again.
-    if state.store()?.pending_count_for_message(&user_message.id)? > 0 {
+    // cannot run is answered honestly instead of installing again. A
+    // confirmed card is a click on a waiting card (it parked the message
+    // once already, and runs once).
+    if confirmed.is_none() && state.store()?.pending_count_for_message(&user_message.id)? > 0 {
         tracing::error!(capability = %capability, "capability still missing after install; not installing again");
         return Ok(state.store()?.add_message(
             conversation_id,
@@ -841,7 +850,7 @@ async fn offer_install(
                 .ok()
                 .and_then(|v| v.top),
         }
-    } else if settings.auto_install {
+    } else if settings.auto_install || confirmed.is_some() {
         crate::commands::models::recommendations_for(state, capability)
             .await
             .ok()
@@ -856,6 +865,10 @@ async fn offer_install(
         "status": "waiting",
         "autoInstall": false,
     });
+    if let Some((media, prompt)) = confirmed {
+        meta["mediaKind"] = serde_json::json!(crate::media_confirm::kind_name(media));
+        meta["prompt"] = serde_json::json!(prompt);
+    }
     let mut content = format!(
         "Para {label} preciso de um modelo especializado. Escolha um abaixo: assim que ele terminar de instalar, seu pedido é feito automaticamente."
     );
@@ -1140,6 +1153,38 @@ pub async fn orchestrate(
     model: Option<String>,
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
+    // A media request from where nobody can press its card is answered as
+    // conversation; the card is posted after that answer.
+    let (res, deferred) = crate::media_confirm::with_deferred(orchestrate_turn(
+        app,
+        state,
+        conversation_id.clone(),
+        user_message,
+        model,
+        emit,
+    ))
+    .await;
+    for (offer, user_message) in deferred {
+        match crate::media_confirm::park(state, &conversation_id, &user_message, &offer) {
+            Ok(notice) => {
+                let ev = ChatEvent::Notice { message: notice };
+                crate::remote::publish(app, &conversation_id, &ev);
+                emit(ev);
+            }
+            Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
+        }
+    }
+    res
+}
+
+async fn orchestrate_turn(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    conversation_id: String,
+    user_message: Message,
+    model: Option<String>,
+    emit: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<()> {
     // Every event also goes to paired phones (no-op while remote is off).
     let remote_cid = conversation_id.clone();
     let send = move |ev: ChatEvent| {
@@ -1350,11 +1395,8 @@ pub async fn orchestrate(
             return Ok(());
         }
     }
-    let mut exec_plan = plan(&RouterInput {
-        message: &text,
-        attachments: &kinds,
-        available: &available,
-    });
+    let mut scored = buro_capability_router::classify_scored(&text, &kinds);
+    let mut exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
     // Skills are chosen by rules before anything else: they are the
     // reliable path, whatever model is installed.
     let skill = if memory_cmd.is_some() || guest || turn_options().chat_only {
@@ -1368,13 +1410,31 @@ pub async fn orchestrate(
     {
         // The rules said "conversation" but the wording suggests an action:
         // let the loaded model decide from a closed list.
-        if let Some(intent) =
+        if let Some(v) =
             crate::arbiter::arbitrate(state, &settings, &text, model.as_deref(), &installed).await
         {
-            if intent != Intent::Conversation {
+            if v.intent != Intent::Conversation {
+                // Arbitration runs without attachments: no photo to edit.
+                let intent = if v.intent == Intent::ImageEditing {
+                    Intent::ImageGeneration
+                } else {
+                    v.intent
+                };
                 exec_plan = buro_capability_router::plan_intent(intent, &available);
+                scored = buro_capability_router::Classification {
+                    intent,
+                    confidence: v.confidence,
+                    extracted_prompt: v.prompt,
+                };
             }
         }
+    } else if !turn_options().chat_only && crate::arbiter::needs_media_check(&scored) {
+        // The rules found a media request they are not sure about: the
+        // loaded local model checks it (its CHAT turns it into conversation).
+        let verdict =
+            crate::arbiter::arbitrate(state, &settings, &text, model.as_deref(), &installed).await;
+        scored = crate::arbiter::combine(&scored, verdict.as_ref());
+        exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
     }
     // A request about a connected MCP server ("quantas tabelas tem o
     // banco?") is work for the agent, even when it reads like a question.
@@ -1470,16 +1530,33 @@ pub async fn orchestrate(
         }
     }
 
-    // Missing but installable (image model, vision, voice): offer or start
-    if matches!(
-        exec_plan.primary,
-        Capability::ImageGeneration | Capability::ImageEditing
-    ) && settings.cloud.enabled
-        && !local_only
-        && settings.cloud.image_model.is_some()
-    {
-        return crate::cloud_image::run(state, &conversation_id, user_message, &exec_plan, send)
+    // An image, an edit or a video (or the model download it needs) never
+    // starts by itself, whatever "Autorizar tudo" or auto-install say: a
+    // card asks first, and its buttons run exactly what it shows (see
+    // `crate::media_confirm`). Where nobody can press the card (Telegram,
+    // WhatsApp, the phone, a scheduled task) the message is answered as
+    // conversation and the card waits in the conversation on the computer.
+    if let Some(media) = crate::media_confirm::media_of(exec_plan.intent) {
+        let gate = crate::media_confirm::gate(
+            exec_plan.intent,
+            turn_options().chat_only,
+            crate::delegate::is_desktop_turn(),
+        );
+        if gate != crate::media_confirm::Gate::Run {
+            let remote = gate == crate::media_confirm::Gate::RemoteCard;
+            let offer = crate::media_confirm::Offer::for_request(
+                state, &settings, &exec_plan, media, &scored, &text, local_only, remote,
+            )
             .await;
+            if !remote {
+                let notice =
+                    crate::media_confirm::park(state, &conversation_id, &user_message, &offer)?;
+                send(ChatEvent::Notice { message: notice });
+                return Ok(());
+            }
+            crate::media_confirm::defer(offer, &user_message);
+            exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
+        }
     }
 
     // Missing but installable (image model, vision, voice): offer or start
@@ -1504,29 +1581,11 @@ pub async fn orchestrate(
             &text,
             cap,
             &settings,
+            None,
         )
         .await?;
         send(ChatEvent::Notice { message: notice });
         return Ok(());
-    }
-    if let Some(media) = crate::image::Media::for_capability(exec_plan.primary) {
-        let generation = GenerationGuard::start(&state.generations, &conversation_id);
-        let init = files
-            .iter()
-            .find(|f| f.kind == crate::attachments::FileKind::Image)
-            .map(|f| f.path.clone());
-        let res = crate::image::run_image_generation(
-            state,
-            media,
-            init,
-            &conversation_id,
-            user_message,
-            &exec_plan,
-            send,
-            generation.token().clone(),
-        )
-        .await;
-        return res;
     }
 
     // The person chose a cloud model that cannot answer now (cloud off,
@@ -1563,6 +1622,7 @@ pub async fn orchestrate(
                     Capability::Chat
                 },
                 &settings,
+                None,
             )
             .await?;
             send(ChatEvent::Notice { message: notice });
@@ -1637,6 +1697,7 @@ pub async fn orchestrate(
             &text,
             Capability::Chat,
             &settings,
+            None,
         )
         .await?;
         send(ChatEvent::Notice { message: notice });

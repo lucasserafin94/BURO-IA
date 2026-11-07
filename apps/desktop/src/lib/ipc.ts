@@ -328,6 +328,12 @@ export const api = {
   /** Answer to the "Rodar no modelo local?" card; `remember` saves it as the policy. */
   resolveDelegateLocal: (pendingId: string, choice: 'local' | 'cloud', remember: boolean) =>
     invoke<null>('resolve_delegate_local', { pendingId, choice, remember }),
+  /** "Gerar" / "Baixar e gerar" (`generate`) or "Só responder" (`chat`) on a "confirmMedia" card. */
+  resolveMediaConfirm: (pendingId: string, choice: 'generate' | 'chat') =>
+    invoke<null>('resolve_media_confirm', { pendingId, choice }),
+  /** "Responder à mensagem": answers a message as plain chat (no image, video or action). */
+  answerAsChat: (conversationId: string, userMessageId: string) =>
+    invoke<null>('answer_as_chat', { conversationId, userMessageId }),
   /** "Refazer na nuvem" on a delegated answer the check rejected. */
   redoAgentInCloud: (conversationId: string, messageId: string) =>
     invoke<null>('redo_agent_in_cloud', { conversationId, messageId }),

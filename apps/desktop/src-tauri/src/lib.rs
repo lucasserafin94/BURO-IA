@@ -22,6 +22,7 @@ mod guru;
 mod image;
 mod longtext;
 mod mcp;
+mod media_confirm;
 mod memory;
 mod model_controls;
 mod model_presets;
@@ -262,6 +263,8 @@ pub fn run() {
             model_presets::get_model_load_info,
             // Group L: agent work delegated to a local model, checked by the cloud.
             delegate::resolve_delegate_local,
+            media_confirm::resolve_media_confirm,
+            media_confirm::answer_as_chat,
             delegate::redo_agent_in_cloud,
             // Group O: "Conectar com OpenRouter" (OAuth PKCE)
             oauth_openrouter::openrouter_connect,

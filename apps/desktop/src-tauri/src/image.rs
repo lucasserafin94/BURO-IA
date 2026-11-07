@@ -41,14 +41,6 @@ pub enum Media {
 }
 
 impl Media {
-    pub fn for_capability(c: Capability) -> Option<Self> {
-        match c {
-            Capability::ImageGeneration => Some(Self::Image),
-            Capability::ImageEditing => Some(Self::ImageEdit),
-            Capability::VideoGeneration => Some(Self::Video),
-            _ => None,
-        }
-    }
     /// Capability of the model that runs it.
     pub fn capability(self) -> Capability {
         match self {
@@ -630,15 +622,55 @@ fn random_seed() -> i64 {
     i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], 0, 0])
 }
 
-/// Runs one image or video request and posts the result into the
-/// conversation.
+/// Why a generation was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    /// The person clicked "Parar".
+    Stop,
+    /// A newer message of the conversation took over.
+    NewMessage,
+}
+
+impl CancelReason {
+    /// Stopping keeps this turn's token as the conversation's current one; a
+    /// new turn replaces it first (see `GenerationGuard::start`).
+    pub fn of(still_current: bool) -> Self {
+        if still_current {
+            Self::Stop
+        } else {
+            Self::NewMessage
+        }
+    }
+    /// `cancelReason` in the message meta (as `MediaCancelReason` in TS).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::NewMessage => "newMessage",
+        }
+    }
+}
+
+/// The cancelled card's text (the window says the same, `cancelledText`).
+pub fn cancelled_text(media: Media, reason: CancelReason) -> String {
+    let noun = media.noun();
+    match reason {
+        CancelReason::Stop => format!("Geração de {noun} cancelada porque você clicou em Parar."),
+        CancelReason::NewMessage => {
+            format!("Geração de {noun} cancelada porque chegou uma nova mensagem.")
+        }
+    }
+}
+
+/// Runs one image or video request for `request_text` (what the
+/// confirmation card showed) and posts the result into the conversation.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_image_generation(
+pub async fn run_media(
     state: &AppState,
     media: Media,
     init_image: Option<std::path::PathBuf>,
     conversation_id: &str,
     user_message: Message,
+    request_text: String,
     plan: &ExecutionPlan,
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
     cancel: CancellationToken,
@@ -653,14 +685,14 @@ pub async fn run_image_generation(
     let art = media.article();
     let (model_id, variant_id, model_name, spec, memory) =
         resolve_spec(&state.registry, &reference)?;
-    let request_text = user_message.content.clone();
+    let user_message_id = user_message.id.clone();
 
     let assistant = state.store()?.add_message_with_meta(
         conversation_id,
         Role::Assistant,
         "",
         MessageStatus::Streaming,
-        Some(json!({ "type": media.kind(), "status": "generating", "model": model_name, "request": request_text })),
+        Some(json!({ "type": media.kind(), "status": "generating", "model": model_name, "request": request_text, "userMessageId": user_message_id })),
     )?;
     emit(ChatEvent::Started {
         user_message,
@@ -804,6 +836,14 @@ pub async fn run_image_generation(
     restore_models(state, &freed).await;
     let latency_ms = started.elapsed().as_millis() as i64;
 
+    // "Parar" leaves this turn's token as the conversation's current one.
+    let reason = CancelReason::of(
+        state
+            .generations
+            .lock()
+            .map(|g| g.get(conversation_id) == Some(&cancel))
+            .unwrap_or(false),
+    );
     let store = state.store()?;
     let (status, error, meta) = match &result {
         Ok(o) => {
@@ -837,7 +877,14 @@ pub async fn run_image_generation(
         Err(RuntimeError::Cancelled) => (
             MessageStatus::Cancelled,
             Some("cancelled".to_string()),
-            json!({ "type": media.kind(), "status": "cancelled", "model": model_name }),
+            json!({
+                "type": media.kind(),
+                "status": "cancelled",
+                "model": model_name,
+                "request": request_text,
+                "cancelReason": reason.name(),
+                "userMessageId": user_message_id,
+            }),
         ),
         Err(e) => (
             MessageStatus::Error,
@@ -851,7 +898,7 @@ pub async fn run_image_generation(
             Media::ImageEdit => format!("Imagem editada: {request_text}"),
             Media::Video => format!("Vídeo criado: {request_text}"),
         },
-        MessageStatus::Cancelled => format!("Geração de {noun} interrompida."),
+        MessageStatus::Cancelled => cancelled_text(media, reason),
         _ => format!("Não foi possível criar {art} {noun}."),
     };
     store.update_message(&assistant.id, &content, status)?;
@@ -919,6 +966,14 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 continue;
             }
         };
+        // What the person confirmed on the "Quer que eu gere…?" card: it
+        // runs as confirmed, without routing the message again.
+        let confirmed = p
+            .notice_message_id
+            .as_ref()
+            .and_then(|id| state.store().ok()?.get_message(&cid, id).ok())
+            .and_then(|n| n.meta)
+            .and_then(|m| crate::media_confirm::install_resume_of(&m));
         if let Some(notice_id) = &p.notice_message_id {
             if let Ok(store) = state.store() {
                 if let Ok(mut n) = store.get_message(&cid, notice_id) {
@@ -931,6 +986,19 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 }
             }
         }
+        let Some((confirmed_media, prompt)) = confirmed else {
+            // Parked before media needed a confirmation (an auto-install
+            // started by itself): ask now instead of generating.
+            let offer = crate::media_confirm::Offer::legacy(media, &p.text);
+            match crate::media_confirm::park(&state, &cid, &user_message, &offer) {
+                Ok(m) => emit_everywhere(&app, &cid, ChatEvent::Notice { message: m }),
+                Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
+            }
+            let _ = state
+                .store()
+                .map(|s| s.set_pending_status(&p.id, PendingStatus::Done));
+            continue;
+        };
         // Tell the user in the conversation before starting.
         if let Ok(store) = state.store() {
             if let Ok(m) = store.add_message(
@@ -948,20 +1016,15 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
         // An edit request keeps its attached photo across the install.
         let files =
             crate::attachments::load_for_message(&state, &p.user_message_id).unwrap_or_default();
-        let kinds: Vec<_> = files.iter().filter_map(|f| f.kind.router_kind()).collect();
-        let plan = buro_capability_router::plan(&buro_capability_router::RouterInput {
-            message: &p.text,
-            attachments: &kinds,
-            available: &state.available_capabilities(&state.installed_models().await),
-        });
+        let plan = buro_capability_router::plan_intent(
+            crate::media_confirm::intent_of(confirmed_media),
+            &state.available_capabilities(&state.installed_models().await),
+        );
         let init = files
             .iter()
             .find(|f| f.kind == crate::attachments::FileKind::Image)
             .map(|f| f.path.clone());
-        let media = match Media::for_capability(plan.primary) {
-            Some(Media::ImageEdit) if init.is_some() && media == Media::Image => Media::ImageEdit,
-            _ => media,
-        };
+        let media = confirmed_media;
         let token = CancellationToken::new();
         if let Ok(mut g) = state.generations.lock() {
             g.insert(cid.clone(), token.clone());
@@ -969,9 +1032,18 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| emit_everywhere(&app_for_emit, &cid_for_emit, ev);
-        let res =
-            run_image_generation(&state, media, init, &cid, user_message, &plan, &emit, token)
-                .await;
+        let res = run_media(
+            &state,
+            media,
+            init,
+            &cid,
+            user_message,
+            prompt,
+            &plan,
+            &emit,
+            token,
+        )
+        .await;
         if let Ok(mut g) = state.generations.lock() {
             g.remove(&cid);
         }
@@ -999,6 +1071,26 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_generation_says_why() {
+        assert_eq!(CancelReason::of(true), CancelReason::Stop);
+        assert_eq!(CancelReason::of(false), CancelReason::NewMessage);
+        assert_eq!(CancelReason::Stop.name(), "stop");
+        assert_eq!(CancelReason::NewMessage.name(), "newMessage");
+        assert_eq!(
+            cancelled_text(Media::Video, CancelReason::Stop),
+            "Geração de vídeo cancelada porque você clicou em Parar."
+        );
+        assert_eq!(
+            cancelled_text(Media::Video, CancelReason::NewMessage),
+            "Geração de vídeo cancelada porque chegou uma nova mensagem."
+        );
+        assert_eq!(
+            cancelled_text(Media::ImageEdit, CancelReason::Stop),
+            "Geração de imagem cancelada porque você clicou em Parar."
+        );
+    }
 
     #[test]
     fn only_chat_models_up_to_60_percent_of_the_card_stay_beside_an_image() {

@@ -464,29 +464,131 @@ const STORY_QUESTIONS: &[&str] = &[
     "em que ",
 ];
 
-/// Separate numbers in the text ("8h00" counts twice: 8 and 00).
+/// Numbers the text gives as data. A clock time ("8h00", "14:30") or a
+/// decimal ("3.000", "1,5") is one number; a date ("10/11/2026",
+/// "2026-11-05") is a reference, not data, and does not count.
 fn number_count(t: &str) -> usize {
-    t.split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .count()
+    let chars: Vec<char> = t.chars().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut date = false;
+        let mut j = i;
+        while let Some(&c) = chars.get(j) {
+            let next_digit = chars.get(j + 1).is_some_and(|n| n.is_ascii_digit());
+            if c.is_ascii_digit() {
+                j += 1;
+            } else if matches!(c, '/' | '-') && next_digit {
+                date = true;
+                j += 1;
+            } else if (matches!(c, ':' | '.' | ',') && next_digit)
+                || (c == 'h' && !chars.get(j + 1).is_some_and(|n| n.is_alphabetic()))
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if !date {
+            count += 1;
+        }
+        i = j.max(i + 1);
+    }
+    count
 }
 
 /// A story that carries its own numbers and asks for a result ("Ana pinta
-/// uma cerca em 3 horas… a que horas terminam?").
+/// uma cerca em 3 horas… a que horas terminam?"). It only picks a model
+/// that reasons: it never takes a request away from a server or the agent.
 fn story_problem(t: &str) -> bool {
     let n = number_count(t);
     (n >= 2 && (any(t, REASONING) || any(t, RECHECK))) || (n >= 3 && any(t, STORY_QUESTIONS))
 }
 
-/// Whether the message is a self-contained word problem or puzzle: every
-/// number it needs is in the text, so it is reasoning, never a task for
-/// tools. Its verbs and times ("Bruno sai às 9h00", "a loja abre", "a que
-/// horas terminam?") are part of the story: they must not send it to the
-/// agent (an MCP "time" server's "que horas") or to the arbiter ("pint",
-/// "abre ").
+/// Explicit requests to reason about the text itself ("mostre o
+/// raciocínio", "passo a passo"). Topic words such as "a que horas" or
+/// "lucro" are not enough to keep a request away from a server.
+const EXPLICIT_REASONING: &[&str] = &[
+    "passo a passo",
+    "raciocine",
+    "raciocinio",
+    "prove",
+    "demonstre",
+    "resolva",
+    "justifique",
+    "enigma",
+    "charada",
+    "step by step",
+    "puzzle",
+    "riddle",
+];
+
+/// Words that name a connected server or ask it to act ("no banco",
+/// "crie a issue", "salve no Notion"): such a message is never answered
+/// from the text alone.
+const SERVER_TARGETS: &[&str] = &[
+    "no banco",
+    "do banco",
+    "na base",
+    "da base",
+    "sqlite",
+    ".db",
+    "github",
+    "notion",
+    "repositorio",
+    "na pasta",
+    "da pasta",
+    "salve",
+    "salva ",
+    "grave",
+    "insira",
+    "cadastre",
+    "registre",
+    "crie",
+    "atualize",
+];
+
+/// Whether the message is a self-contained word problem or puzzle that
+/// asks to be reasoned out: the numbers it needs are in the text and it
+/// asks for the reasoning ("mostre o raciocínio", "refaça as somas"), so
+/// no tool or server is needed. Its verbs and times ("Bruno sai às 9h00",
+/// "a que horas terminam?") are part of the story.
 pub fn word_problem(message: &str) -> bool {
     let t = format!(" {} ", normalize(message));
-    !any(&t, COMPUTER) && !any(&t, BROWSER) && story_problem(&t)
+    !any(&t, COMPUTER)
+        && !any(&t, BROWSER)
+        && !any(&t, SERVER_TARGETS)
+        && number_count(&t) >= 2
+        && (any(&t, EXPLICIT_REASONING) || any(&t, RECHECK))
+}
+
+/// Questions about when something in a story happens ("a que horas eles
+/// terminam?", "em que horário o tanque enche?"). They never ask for the
+/// current time or a conversion, which is what a time server answers
+/// ("que horas são em Tóquio?").
+const STORY_TIMES: &[&str] = &[
+    " a que horas",
+    " a que hora ",
+    " ate que horas",
+    " de que horas",
+    " em que hora ",
+    " em que horario",
+    " a que horario",
+    " ate que horario",
+];
+
+/// The normalized, space-padded text with the story time questions
+/// blanked out, for matching server keywords.
+pub(crate) fn without_story_times(text: &str) -> String {
+    let mut out = text.to_string();
+    for p in STORY_TIMES {
+        out = out.replace(p, "  ");
+    }
+    out
 }
 
 /// Words that point at the conversation itself ("a tabela da resposta
@@ -531,16 +633,63 @@ const CHECK_VERBS: &[&str] = &[
 
 /// Whether the message is about the conversation itself ("confira a tabela
 /// da resposta anterior"), not about data on the computer or a server
-/// ("tabela" is also an SQLite keyword).
+/// ("tabela" is also an SQLite keyword). A message that also names a
+/// server or asks it to act ("…já existem no banco clientes.db", "crie a
+/// issue no GitHub") is not: the server still gets it.
 pub fn about_the_chat(message: &str) -> bool {
     let t = format!(" {} ", normalize(message));
-    any(&t, ABOUT_THE_CHAT) && any(&t, CHECK_VERBS)
+    any(&t, ABOUT_THE_CHAT) && any(&t, CHECK_VERBS) && !any(&t, SERVER_TARGETS)
 }
 
 /// Whether everything the message needs is in it or in the conversation:
 /// no connected server (MCP) is asked to answer it.
 pub fn self_contained(message: &str) -> bool {
     word_problem(message) || about_the_chat(message)
+}
+
+/// Third-person verbs of a story ("Ana pinta", "Bruno sai", "a loja
+/// abre"). Said to the assistant the same words are requests ("abre o
+/// Chrome"), so they only count after a subject.
+const STORY_VERBS: &[&str] = &[
+    "pinta", "pintam", "pintou", "pintaram", "sai", "saem", "saiu", "sairam", "volta", "voltam",
+    "voltou", "abre", "abrem", "abriu", "fecha", "fecham", "fechou", "roda", "rodam", "rodou",
+    "termina", "terminam", "chega", "chegam", "chegou", "enche", "enchem", "anda", "andam",
+    "comeca", "comecam",
+];
+/// Words before a verb that make it a request to the assistant ("você
+/// abre", "me pinta", "pode abrir").
+const REQUEST_LEAD: &[&str] = &[
+    "me", "voce", "vc", "pode", "poderia", "consegue", "favor", "tu", "agora", "entao", "ai",
+];
+/// Imperatives of an action: with one of them it is a request, not a story.
+const ACTION_IMPERATIVES: &[&str] = &[
+    "abra", "apague", "apaga", "crie", "gere", "desenhe", "pinte", "faca", "liste", "instale",
+    "rode", "execute", "mova", "renomeie", "exclua", "baixe", "edite", "feche", "open", "delete",
+    "run", "draw", "create", "make", "close",
+];
+
+/// A short story question the rules left as conversation ("Ana pinta a
+/// casa de manhã e Bruno sai às 9h. Quem termina primeiro?"): a question
+/// with a number, a story verb after its subject and no imperative. Its
+/// "pinta" or "abre" must not send it to the arbiter.
+fn story_question(message: &str) -> bool {
+    if !message.contains('?') {
+        return false;
+    }
+    let t = normalize(message);
+    if number_count(&t) == 0 {
+        return false;
+    }
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|w| ACTION_IMPERATIVES.contains(w)) {
+        return false;
+    }
+    words
+        .windows(2)
+        .any(|w| STORY_VERBS.contains(&w[1]) && !REQUEST_LEAD.contains(&w[0]))
 }
 
 /// Capability pipeline for an intent, in execution order.
@@ -628,7 +777,7 @@ pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool 
     if !attachments.is_empty() {
         return false;
     }
-    if classify(message, attachments) != Intent::Conversation || word_problem(message) {
+    if classify(message, attachments) != Intent::Conversation || story_question(message) {
         return false;
     }
     match scoring::turned_down(message, attachments) {

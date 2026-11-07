@@ -258,14 +258,17 @@ pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize)
 /// such a request goes to the agent even if it reads like a question
 /// ("quantos clientes tem no banco?").
 pub fn points_at(message: &str, candidates: &[ToolCandidate<'_>]) -> bool {
-    // A word problem ("a que horas eles terminam?") or a check of the
-    // previous answer ("confira a tabela da resposta anterior") brings its
-    // own data: the "time" server's "que horas" or SQLite's "tabela" are
-    // words of the text, not a request for the server.
+    // A puzzle that asks to be reasoned out ("...mostre o raciocinio") or
+    // a check of the previous answer ("confira a tabela da resposta
+    // anterior") brings its own data: SQLite's "tabela" or the time
+    // server's "horario" are words of the text, not a request for the
+    // server.
     if crate::self_contained(message) {
         return false;
     }
-    let text = format!(" {} ", normalize(message));
+    // "A que horas eles terminam?" asks about the story, not the clock: the
+    // time server's "que horas" must not match it.
+    let text = crate::without_story_times(&format!(" {} ", normalize(message)));
     candidates
         .iter()
         .any(|c| group_score(&text, c.group, c.keywords) > 0)

@@ -490,30 +490,55 @@ const COMPUTER_TASKS: &[&str] = &[
     "mova os arquivos de 3 em 3 para a pasta Documentos",
 ];
 
+/// The servers of the real catalog with the words `mcp::route` gives them
+/// (their keywords and their name).
+fn catalog_servers() -> Vec<(String, Vec<String>)> {
+    let registry: serde_json::Value =
+        serde_json::from_str(include_str!("../../../registry/mcp-servers.json"))
+            .unwrap_or(serde_json::Value::Null);
+    let servers = registry["servers"].as_array().cloned().unwrap_or_default();
+    servers
+        .iter()
+        .map(|s| {
+            let mut words: Vec<String> = s["keywords"]
+                .as_array()
+                .map(|k| {
+                    k.iter()
+                        .filter_map(|w| w.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            words.extend(s["name"].as_str().map(str::to_string));
+            (format!("mcp:{}", s["id"].as_str().unwrap_or("")), words)
+        })
+        .collect()
+}
+
+/// Which catalog servers a message points at.
+fn servers_for(m: &str, catalog: &[(String, Vec<String>)]) -> Vec<String> {
+    use buro_capability_router::tools::{points_at, ToolCandidate};
+    catalog
+        .iter()
+        .filter(|(group, words)| {
+            points_at(
+                m,
+                &[ToolCandidate {
+                    name: "",
+                    description: "",
+                    group,
+                    keywords: words,
+                }],
+            )
+        })
+        .map(|(group, _)| group.clone())
+        .collect()
+}
+
 #[test]
 fn word_problems_are_reasoning_not_actions() {
-    use buro_capability_router::tools::{points_at, ToolCandidate};
     use buro_capability_router::{needs_arbitration, word_problem};
-    // The "time" MCP server's catalog words.
-    let time: Vec<String> = [
-        "fuso",
-        "fusos",
-        "fuso horario",
-        "horario",
-        "que horas",
-        "hora em",
-        "horas em",
-        "converter horario",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let servers = [ToolCandidate {
-        name: "",
-        description: "",
-        group: "mcp:time",
-        keywords: &time,
-    }];
+    let catalog = catalog_servers();
+    assert!(catalog.len() >= 5, "catalog not loaded");
     assert!(WORD_PROBLEMS.len() >= 11);
     for m in WORD_PROBLEMS {
         let intent = classify_scored(m, NONE).intent;
@@ -521,21 +546,19 @@ fn word_problems_are_reasoning_not_actions() {
             matches!(intent, Reasoning | Conversation),
             "{m:?}: got {intent:?}"
         );
-        assert!(word_problem(m), "{m:?}: not seen as a word problem");
         assert!(!needs_arbitration(m, NONE), "{m:?}: sent to the arbiter");
-        assert!(!points_at(m, &servers), "{m:?}: sent to an MCP server");
+        assert!(
+            servers_for(m, &catalog).is_empty(),
+            "{m:?}: sent to {:?}",
+            servers_for(m, &catalog)
+        );
         assert!(
             buro_capability_router::arithmetic(m).is_none(),
             "{m:?}: answered as plain arithmetic"
         );
     }
     assert_eq!(classify_scored(FENCE_PUZZLE, NONE).intent, Reasoning);
-    // The time server still answers time questions.
-    assert!(points_at("que horas são em Tóquio?", &servers));
-    assert!(points_at(
-        "converta 15h de Brasília para o horário de Lisboa",
-        &servers
-    ));
+    assert!(word_problem(FENCE_PUZZLE));
     for m in COMPUTER_TASKS {
         assert_eq!(classify_scored(m, NONE).intent, ComputerTask, "{m:?}");
         assert!(!word_problem(m), "{m:?}");
@@ -543,25 +566,85 @@ fn word_problems_are_reasoning_not_actions() {
 }
 
 #[test]
+fn server_requests_with_dates_and_times_keep_their_server() {
+    let catalog = catalog_servers();
+    for (m, server) in [
+        ("que horas são em Tóquio?", "mcp:time"),
+        (
+            "converta 15h de Brasília para o horário de Lisboa",
+            "mcp:time",
+        ),
+        (
+            "Se em Brasília são 14h30 do dia 5, que horas são em Tóquio?",
+            "mcp:time",
+        ),
+        (
+            "Que horas são em Lisboa quando aqui forem 9h30 do dia 10/11/2026? Explique passo a \
+             passo.",
+            "mcp:time",
+        ),
+        (
+            "quantas issues foram abertas entre 01/10/2026 e 05/10/2026?",
+            "mcp:github",
+        ),
+        (
+            "Revise sua resposta e crie a issue no GitHub com 3 tarefas e 2 prazos",
+            "mcp:github",
+        ),
+        (
+            "quantos arquivos de 2023 e 2024 tenho em Documentos com mais de 10 MB?",
+            "mcp:filesystem",
+        ),
+        (
+            "qual o status da tarefa 12 de 2026-11-05 no Notion?",
+            "mcp:notion",
+        ),
+        (
+            "Verifique se os clientes da tabela que você mandou já existem no banco clientes.db",
+            "mcp:sqlite",
+        ),
+        (
+            "quantas linhas tem a tabela clientes no banco?",
+            "mcp:sqlite",
+        ),
+        (
+            "Resolva passo a passo: quantas linhas da tabela vendas no banco passam de 100 e de \
+             200?",
+            "mcp:sqlite",
+        ),
+    ] {
+        let to = servers_for(m, &catalog);
+        assert!(to.iter().any(|s| s == server), "{m:?}: got {to:?}");
+    }
+}
+
+#[test]
+fn short_stories_are_not_sent_to_the_arbiter() {
+    use buro_capability_router::needs_arbitration;
+    for m in [
+        "Ana pinta a casa de manhã e Bruno sai às 9h. Quem termina primeiro?",
+        "A loja abre às 9h e a padaria abre às 7h. Qual abre antes?",
+        "Bruno pinta 2 quadros por dia. Quantos ele pinta numa semana?",
+    ] {
+        assert_eq!(classify_scored(m, NONE).intent, Conversation, "{m:?}");
+        assert!(!needs_arbitration(m, NONE), "{m:?}");
+    }
+    // The same verbs said to the assistant still ask the model.
+    for m in [
+        "pinta um gato laranja pra mim",
+        "você pinta 3 gatos pra mim?",
+        "abre o arquivo do relatório 2024?",
+    ] {
+        assert!(needs_arbitration(m, NONE), "{m:?}");
+    }
+}
+
+#[test]
 fn checking_the_previous_answer_stays_in_the_chat() {
-    use buro_capability_router::tools::{points_at, ToolCandidate};
+    let catalog = catalog_servers();
     let m = "Agora (você é outro modelo, continuando a mesma conversa): confira a tabela de \
              orçamento da resposta anterior, refaça as somas e diga se o total fecha em \
              R$ 3.000. Se não fechar, corrija.";
-    let sqlite: Vec<String> = ["sqlite", "banco", "tabela", "tabelas", "linhas"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let servers = [ToolCandidate {
-        name: "",
-        description: "",
-        group: "mcp:sqlite",
-        keywords: &sqlite,
-    }];
     assert_eq!(classify_scored(m, NONE).intent, Reasoning);
-    assert!(!points_at(m, &servers));
-    assert!(points_at(
-        "quantas linhas tem a tabela clientes no banco?",
-        &servers
-    ));
+    assert!(servers_for(m, &catalog).is_empty(), "{m:?}");
 }

@@ -188,50 +188,98 @@ const GENERIC_FIX: &[&str] = &[
     "verifique",
 ];
 
-/// Words of a calculation to check ("refaça as somas", "o orçamento").
+/// Words of a calculation to check ("refaça as somas", "o orçamento"),
+/// matched as whole words ("total" is not "totalmente").
 const NUMBER_WORDS: &[&str] = &[
-    " soma",
-    " somas",
-    " somar",
-    " conta ",
-    " contas",
-    " calculo",
-    " calculos",
-    " total",
-    " subtotal",
-    " orcamento",
-    " tabela",
-    " planilha",
-    " valores",
-    " r$",
-    " porcentagem",
-    " media ",
+    "soma",
+    "somas",
+    "somar",
+    "conta",
+    "contas",
+    "calculo",
+    "calculos",
+    "total",
+    "totais",
+    "subtotal",
+    "orcamento",
+    "tabela",
+    "planilha",
+    "valores",
+    "porcentagem",
+    "media",
 ];
 
 /// Words that make the object a text ("revise este texto", "corrija a
-/// ortografia"): then it is proofreading, numbers or not.
+/// ortografia", "revise meu e-mail"): then it is proofreading, numbers or
+/// not. "resposta" is left out: "confira a tabela da resposta anterior"
+/// checks numbers.
 const TEXT_WORDS: &[&str] = &[
-    " texto",
-    " ortografia",
-    " gramatica",
-    " portugues",
-    " frase",
-    " frases",
-    " redacao",
-    " paragrafo",
-    " acentuacao",
-    " pontuacao",
-    " concordancia",
-    " escrita",
+    "texto",
+    "textos",
+    "ortografia",
+    "gramatica",
+    "portugues",
+    "frase",
+    "frases",
+    "redacao",
+    "paragrafo",
+    "acentuacao",
+    "pontuacao",
+    "concordancia",
+    "escrita",
+    "mensagem",
+    "email",
+    "mail",
+    "carta",
+    "legenda",
+    "post",
 ];
 
-/// The message checks numbers (a table, sums, a budget), not a text: a
-/// bare "corrija"/"revise" must not pick a writing skill. "Confira a
-/// tabela de orçamento, refaça as somas… se não fechar, corrija" went to
-/// the proofreader.
+/// The instruction part of a message: up to the first ':' or line break
+/// after the first correction verb. What follows is usually the text to
+/// fix ("corrija: nós vai pagar a conta"), whose words say nothing about
+/// what kind of fix is asked.
+fn instruction(normalized: &str) -> &str {
+    let verb = GENERIC_FIX
+        .iter()
+        .filter_map(|v| {
+            normalized
+                .match_indices(v)
+                .find(|(i, _)| !normalized[..*i].ends_with(|c: char| c.is_alphanumeric()))
+                .map(|(i, _)| i)
+        })
+        .min()
+        .unwrap_or(0);
+    let end = normalized[verb..]
+        .find([':', '\n'])
+        .map_or(normalized.len(), |e| verb + e);
+    &normalized[..end]
+}
+
+/// An equation written out ("7 + 8 = 16"): a number on each side of '='.
+fn has_equation(text: &str) -> bool {
+    text.match_indices('=').any(|(i, _)| {
+        text[..i].trim_end().ends_with(|c: char| c.is_ascii_digit())
+            && text[i + 1..]
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// The message checks numbers (a table, sums, a budget, an equation), not
+/// a text: a bare "corrija"/"revise" must not pick a writing skill.
+/// "Confira a tabela de orçamento, refaça as somas… se não fechar,
+/// corrija" went to the proofreader.
 fn checks_numbers(normalized: &str) -> bool {
-    NUMBER_WORDS.iter().any(|w| normalized.contains(w))
-        && !TEXT_WORDS.iter().any(|w| normalized.contains(w))
+    let ask = instruction(normalized);
+    let words: Vec<&str> = ask
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let numbers = words.iter().any(|w| NUMBER_WORDS.contains(w))
+        || ask.contains("r$")
+        || has_equation(normalized);
+    numbers && !words.iter().any(|w| TEXT_WORDS.contains(w))
 }
 
 /// Picks the skill for a message among the enabled ones. Built-ins whose
@@ -731,6 +779,10 @@ mod tests {
             "refaça as somas da tabela e corrija se estiver errado",
             "revise o orçamento: as somas fecham?",
             "corrija o cálculo da média: 7, 8 e 9",
+            // Punctuation right after the word.
+            "corrija a conta: 7 + 8 = 16",
+            "revise a média. Deu 8 com 7, 8 e 9?",
+            "corrija: 7 + 8 = 16",
         ] {
             assert_ne!(skill(m).as_deref(), Some("proofread"), "{m}");
         }
@@ -741,6 +793,13 @@ mod tests {
             "corrija este texto da tabela: os aluno foi",
             "revisa a gramática dessa frase pra mim",
             "corrija: a gente vamos sair",
+            // Words of the pasted text ("conta", "valores", "orçamento") or
+            // "totalmente" do not make it a calculation.
+            "corrija: nós vai pagar a conta amanhã e os cliente reclamou",
+            "revise meu e-mail pro cliente sobre o orçamento: prezado senhor, segue os valores",
+            "corrija, estou totalmente perdido: vou a praia amanhã",
+            "revise minha mensagem:\nsegue a tabela com os total do mês",
+            "corrija a legenda do post: o total de seguidor cresceu",
         ] {
             assert_eq!(skill(m).as_deref(), Some("proofread"), "{m}");
         }

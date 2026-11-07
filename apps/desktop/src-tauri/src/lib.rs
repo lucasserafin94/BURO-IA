@@ -33,6 +33,7 @@ mod office;
 mod preload;
 mod remote;
 mod resume;
+mod script_guard;
 mod secrets;
 mod settings;
 mod skills;

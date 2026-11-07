@@ -2441,7 +2441,47 @@ Instruções do usuário para este modelo (siga-as):
     {
         tracing::warn!(runtime = %chosen.runtime, "runtime not reachable mid-chat; restarting and retrying once");
         if adapter.start().await.is_ok() {
-            result = adapter.chat_stream(request, &on_delta, token.clone()).await;
+            result = adapter
+                .chat_stream(request.clone(), &on_delta, token.clone())
+                .await;
+        }
+    }
+    // Words from another alphabet ("limite de 速率"): checked once the
+    // stream is over (cancelling mid-stream would leave the shared token
+    // cancelled), then answered again once, out of sight, with a stricter
+    // rule. The retry has its own child token: "Parar" still stops it, and
+    // stopping it keeps the first answer, without the foreign words.
+    if let Ok(out) = &mut result {
+        if !out.cancelled
+            && !looped.load(std::sync::atomic::Ordering::Relaxed)
+            && out.done_reason.as_deref() != Some("spend_limit")
+            && crate::script_guard::trips(&strip_thinking(&out.content), &text)
+        {
+            tracing::warn!(model = %chosen.model.name, "answer mixed in another alphabet; answering again");
+            stage("Revisando o idioma da resposta".into());
+            let mut strict = request.clone();
+            if let Some(first) = strict.messages.first_mut() {
+                first.content.push_str(crate::script_guard::RETRY_RULE);
+            }
+            let retry = adapter
+                .chat_stream(strict, &|_: &str| {}, token.child_token())
+                .await
+                .ok()
+                .filter(|r| !r.cancelled);
+            out.content = crate::script_guard::settle(
+                &out.content,
+                retry.as_ref().map(|r| r.content.as_str()),
+                &text,
+            );
+            if let Some(r) = &retry {
+                // Both answers were generated: both count.
+                out.prompt_tokens = r.prompt_tokens.or(out.prompt_tokens);
+                out.completion_tokens = match (out.completion_tokens, r.completion_tokens) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+            }
+            stage(String::new());
         }
     }
     drop(generation);

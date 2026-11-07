@@ -2959,12 +2959,7 @@ _({})_",
                 let m = state.store()?.add_message(
                     &conversation_id,
                     Role::Notice,
-                    &format!(
-                        "Conferi as contas desta resposta e {} errada:\n{}\nO que depende dela também pode \
-                         estar errado.",
-                        if wrong.len() == 1 { "uma está" } else { "algumas estão" },
-                        lines.join("\n")
-                    ),
+                    &crate::sum_check::notice(&lines),
                     MessageStatus::Complete,
                 )?;
                 send(ChatEvent::Notice { message: m });
@@ -3117,64 +3112,19 @@ fn format_grouped(v: f64) -> String {
     }
 }
 
-/// Characters an arithmetic expression in an answer is made of.
-fn is_expr_char(c: char) -> bool {
-    c.is_ascii_digit()
-        || matches!(
-            c,
-            ' ' | '.' | ',' | '+' | '-' | '*' | '/' | '(' | ')' | '×' | '÷' | '−' | 'x'
-        )
-}
-
 /// Every step "left = right" of an answer where both sides are arithmetic
-/// and do not agree ("(3847 × 29) − 617 = 111.463 − 617").
+/// and do not agree ("(3847 × 29) − 617 = 111.463 − 617"). List bullets,
+/// markdown and both number notations ("1.200", "1,200") are understood;
+/// a step that can be read as right is never reported.
 pub fn wrong_sums(text: &str) -> Vec<WrongSum> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split('=').collect();
-        for pair in parts.windows(2) {
-            // The expression right before "=" and right after it.
-            let left: String = pair[0]
-                .chars()
-                .rev()
-                .take_while(|c| is_expr_char(*c))
-                .collect();
-            let left: String = left.chars().rev().collect();
-            let right: String = pair[1].chars().take_while(|c| is_expr_char(*c)).collect();
-            let (left, right) = (left.trim().trim_start_matches(')'), right.trim());
-            if !left
-                .chars()
-                .any(|c| matches!(c, '+' | '-' | '*' | '/' | '×' | '÷' | '−' | 'x'))
-            {
-                continue;
-            }
-            // "x" inside words ("max 3") is not a multiplication.
-            if left.starts_with('x') || right.is_empty() {
-                continue;
-            }
-            let (Some(want), Some(got)) = (
-                buro_capability_router::evaluate(left),
-                buro_capability_router::evaluate(right),
-            ) else {
-                continue;
-            };
-            // A whole result must match exactly; a fraction may be rounded
-            // ("10 ÷ 3 = 3,33").
-            let tolerance = if want.fract().abs() < 1e-9 {
-                0.01
-            } else {
-                (want.abs() * 0.005).max(0.01)
-            };
-            if (want - got).abs() > tolerance {
-                out.push(WrongSum {
-                    expr: left.to_string(),
-                    claimed: right.to_string(),
-                    right: format_grouped(want),
-                });
-            }
-        }
-    }
-    out
+    crate::sum_check::wrong_steps(text)
+        .into_iter()
+        .map(|w| WrongSum {
+            expr: w.expr,
+            claimed: w.claimed,
+            right: format_grouped(w.want),
+        })
+        .collect()
 }
 
 /// First-person claims of having acted on the computer ("instalei",

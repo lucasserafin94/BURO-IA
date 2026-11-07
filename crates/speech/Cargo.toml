@@ -11,7 +11,10 @@ buro-model-manager.workspace = true
 buro-model-registry.workspace = true
 buro-runtime.workspace = true
 flate2 = "1"
+# Voice notes (Ogg/Opus) from WhatsApp/Telegram: pure Rust, no C library.
+opus-pure = "0.2.3"
 tar = "0.4"
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

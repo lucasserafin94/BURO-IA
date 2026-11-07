@@ -8,6 +8,7 @@
 
 mod names;
 mod piper;
+pub mod voice_note;
 pub use names::{accept_correction, fix_names, VOCABULARY_PROMPT};
 pub use piper::{
     select_piper_asset, speakable, PiperAsset, PiperEngine, MAX_SPOKEN_CHARS, PIPER_TAG,

@@ -685,6 +685,12 @@ impl LlamaEngine {
         self.gguf_info(reference)
     }
 
+    /// Size of an installed model's files (as listed), `None` when it is
+    /// not installed.
+    pub fn model_size(&self, reference: &str) -> Option<u64> {
+        self.manifest(reference).map(|(_, m)| m.size)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

@@ -146,8 +146,15 @@ pub struct AppSettings {
     /// Show per-message execution details (model, tokens, latency).
     pub show_details: bool,
     /// Context window (tokens) requested from the runtime, capped by the
-    /// model's maximum. Larger windows use more VRAM.
+    /// model's maximum. Larger windows use more VRAM. [`CONTEXT_AUTO`] (0)
+    /// lets BURO pick per model (cloud: the model's window; local: the
+    /// largest that fits the GPU).
     pub context_window: u32,
+    /// The settings were saved after "Automático" became the default
+    /// context, so a saved 8192 is the person's choice. Older documents lack
+    /// it: their 8192 (the old default) becomes automatic once.
+    #[serde(default)]
+    pub context_migrated: bool,
     /// Install missing capabilities (e.g. an image model) without asking,
     /// using the recommended model for this hardware.
     pub auto_install: bool,
@@ -202,6 +209,12 @@ pub fn valid_speech_language(l: &str) -> bool {
 
 pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 2048..=131_072;
 
+/// `context_window` value meaning "Automático".
+pub const CONTEXT_AUTO: u32 = 0;
+
+/// The default context before "Automático" existed.
+const OLD_DEFAULT_CONTEXT: u32 = 8192;
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -210,7 +223,8 @@ impl Default for AppSettings {
             chat_model: None,
             theme: Theme::System,
             show_details: false,
-            context_window: 8192,
+            context_window: CONTEXT_AUTO,
+            context_migrated: true,
             auto_install: true,
             // Off for a fresh install of the public app; the person turns it
             // on in Configurações → Geral (a saved choice is kept).
@@ -235,11 +249,27 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Whether the context window is "Automático".
+    pub fn context_auto(&self) -> bool {
+        self.context_window == CONTEXT_AUTO
+    }
+
+    /// A document saved before "Automático" existed: the old default (8192)
+    /// becomes automatic, a value the person picked is kept. Marks the
+    /// settings as migrated, so a later explicit 8192 stays.
+    pub fn migrate_context(mut self) -> Self {
+        if !self.context_migrated && self.context_window == OLD_DEFAULT_CONTEXT {
+            self.context_window = CONTEXT_AUTO;
+        }
+        self.context_migrated = true;
+        self
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.free_gpu_after_minutes > 24 * 60 {
             return Err("Libere a placa de vídeo em até 24 horas (ou nunca).".into());
         }
-        if !CONTEXT_WINDOW_RANGE.contains(&self.context_window) {
+        if !self.context_auto() && !CONTEXT_WINDOW_RANGE.contains(&self.context_window) {
             return Err("A janela de contexto deve ficar entre 2.048 e 131.072 tokens.".into());
         }
         if !valid_speech_language(&self.speech_language) {
@@ -309,8 +339,38 @@ mod tests {
         let s: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(s.auto_mode);
         assert!(!s.onboarding_completed);
-        // Settings saved by 0.1.0 (no contextWindow) keep working.
-        assert_eq!(s.context_window, 8192);
+        // Settings saved by 0.1.0 (no contextWindow) keep working, now on
+        // the automatic context.
+        assert!(s.context_auto());
+        assert!(AppSettings::default().context_auto());
+        assert!(AppSettings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn old_default_context_becomes_auto_once() {
+        // Saved before "Automático": the old default 8192 becomes automatic.
+        let old: AppSettings = serde_json::from_str(r#"{"contextWindow":8192}"#).unwrap();
+        assert!(!old.context_migrated);
+        let m = old.migrate_context();
+        assert!(m.context_auto() && m.context_migrated);
+        // A value the person picked is kept.
+        let picked: AppSettings = serde_json::from_str(r#"{"contextWindow":32768}"#).unwrap();
+        assert_eq!(picked.migrate_context().context_window, 32_768);
+        // After the migration, choosing 8192 on purpose stays 8192.
+        let chosen: AppSettings =
+            serde_json::from_str(r#"{"contextWindow":8192,"contextMigrated":true}"#).unwrap();
+        assert_eq!(chosen.migrate_context().context_window, 8192);
+        // No contextWindow at all: automatic.
+        let none: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(none.migrate_context().context_auto());
+        // A document saved now keeps an explicit 8192 when read back.
+        let saved = serde_json::to_string(&AppSettings {
+            context_window: 8192,
+            ..Default::default()
+        })
+        .unwrap();
+        let back: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.migrate_context().context_window, 8192);
     }
 
     #[test]
@@ -354,6 +414,16 @@ mod tests {
             ..Default::default()
         };
         assert!(s.validate().is_err());
+        let big = AppSettings {
+            context_window: 262_144,
+            ..Default::default()
+        };
+        assert!(big.validate().is_err());
+        let auto = AppSettings {
+            context_window: CONTEXT_AUTO,
+            ..Default::default()
+        };
+        assert!(auto.validate().is_ok());
     }
 
     #[test]
@@ -400,6 +470,8 @@ mod tests {
         // (updates only come from the signed official catalog).
         let s: AppSettings =
             serde_json::from_str(r#"{"registryUrl":"https://evil.example/models.json"}"#).unwrap();
+        // (An old document is read through the context migration.)
+        let s = s.migrate_context();
         assert_eq!(s, AppSettings::default());
         assert!(!serde_json::to_string(&s).unwrap().contains("registryUrl"));
     }

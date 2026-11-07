@@ -78,7 +78,9 @@ export function contextReport(u: ContextUsage): string {
   const c = u.compaction;
   return [
     `${u.modelName ?? u.model ?? 'Modelo'}${u.runtime ? ` · ${u.runtime}` : ''}`,
-    `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}`,
+    `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}${
+      u.contextAuto ? ' · janela automática' : ''
+    }`,
     '',
     `Instruções e memória: ${n(u.systemTokens)} (${pct(u.systemTokens)})`,
     `Mensagens: ${n(u.messageTokens)} (${pct(u.messageTokens)})`,
@@ -92,7 +94,7 @@ export function contextReport(u: ContextUsage): string {
     u.autoPaused
       ? 'Compactação automática pausada: você desfez a última. "Compactar agora" volta a ligá-la.'
       : `Compacta sozinho acima de ${n(u.autoCompactAt)} tokens (80% da janela).`,
-    ...(u.modelMaxContext && u.modelMaxContext > u.contextWindow
+    ...(!u.contextAuto && u.modelMaxContext && u.modelMaxContext > u.contextWindow
       ? [`O modelo aceita até ${n(u.modelMaxContext)} tokens: aumente em Ajustes.`]
       : []),
   ].join('\n');

@@ -7,9 +7,24 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 
-import { contextSegments } from './InfoPanel';
+import { contextSegments, fmtTokens } from './InfoPanel';
+
+describe('fmtTokens', () => {
+  it('shows thousands as k and millions as M, with a decimal comma', () => {
+    expect(fmtTokens(950)).toBe('950');
+    expect(fmtTokens(8192)).toBe('8,2k');
+    expect(fmtTokens(200_000)).toBe('200k');
+    expect(fmtTokens(131_072)).toBe('131,1k');
+    expect(fmtTokens(1_000_000)).toBe('1M');
+    expect(fmtTokens(1_048_576)).toBe('1M');
+    expect(fmtTokens(1_200_000)).toBe('1,2M');
+    expect(fmtTokens(2_000_000)).toBe('2M');
+    expect(fmtTokens(999_949)).toBe('999,9k');
+  });
+});
 
 const noCompaction = {
+  contextAuto: false,
   member: 'main',
   summaryTokens: 0,
   compaction: null,

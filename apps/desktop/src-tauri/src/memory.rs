@@ -110,6 +110,143 @@ fn base_bytes(state: &AppState, model: &RuntimeModel, kv_per_token: Option<u64>,
     catalog.min(files_estimate(model.model.size, kv_per_token, mtp))
 }
 
+/// The "Automático" context of a local llama.cpp model (see
+/// [`pick_local_context`]), planned on the GPU's static budget, not what is
+/// free right now, so it is the same every turn and the model is not
+/// reloaded. A model split by hand, no GPU, or an unknown cache size keep
+/// [`crate::context_auto::LOCAL_AUTO_FALLBACK`].
+pub fn auto_context_local(
+    state: &AppState,
+    settings: &crate::settings::AppSettings,
+    name: &str,
+    model_max: Option<u32>,
+    load: &LoadSettings,
+) -> u32 {
+    use crate::context_auto::{cached, LocalKey, LOCAL_AUTO_FALLBACK};
+    let info = state.llamacpp.model_info(name).ok();
+    let max = model_max
+        .or_else(|| info.as_ref().and_then(|i| i.context_length))
+        .unwrap_or(LOCAL_AUTO_FALLBACK);
+    let fallback = LOCAL_AUTO_FALLBACK.min(max);
+    let split_by_hand =
+        settings.model_gpu_percent.contains_key(name) || load.gpu_layer_count().is_some();
+    let budget = vram_budget(state).saturating_sub(LIVE_VRAM_RESERVE);
+    let (Some(info), Some(size)) = (info, state.llamacpp.model_size(name)) else {
+        return fallback;
+    };
+    let Some(kv) = info.kv_bytes_per_token.filter(|k| *k > 0) else {
+        return fallback;
+    };
+    if split_by_hand || budget == 0 {
+        return fallback;
+    }
+    let ram = match settings.memory_mode {
+        MemoryMode::AllowRam => state.cached_hardware().map_or(0, |h| h.ram_available),
+        _ => 0,
+    };
+    let cache = load.planned_cache();
+    let key = LocalKey {
+        max,
+        budget,
+        ram,
+        size,
+        cache,
+    };
+    cached(name, key, || {
+        let model = RuntimeModel {
+            runtime: RuntimeKind::LlamaCpp,
+            model: buro_runtime::InstalledModel {
+                name: name.to_string(),
+                size,
+                digest: None,
+                family: None,
+                parameter_size: None,
+                quantization: None,
+                modified_at: None,
+            },
+        };
+        pick_local_context(&LocalAutoInputs {
+            base: base_bytes(state, &model, Some(kv), info.mtp_layers > 0),
+            kv_per_token: kv,
+            budget,
+            ram,
+            expert_bytes: &info.expert_bytes,
+            projector: state.llamacpp.projector_bytes(name),
+            cache,
+            max,
+        })
+    })
+}
+
+/// GPU memory the automatic context leaves free on top of the static
+/// budget: other programs (the desktop, a browser) hold 1–2 GB, and the
+/// load is planned again on what is free then.
+const AUTO_VRAM_MARGIN: u64 = 3 << 29;
+/// Largest automatic context when part of the model runs from RAM.
+const AUTO_RAM_CONTEXT_CAP: u32 = 16_384;
+
+/// What [`pick_local_context`] plans with.
+#[derive(Debug, Clone)]
+pub struct LocalAutoInputs<'a> {
+    /// Memory at the catalog's context ([`base_bytes`]).
+    pub base: u64,
+    pub kv_per_token: u64,
+    /// Static GPU budget, less the reserve kept free while it runs.
+    pub budget: u64,
+    /// RAM at detection when "usar memória RAM" is on, else 0.
+    pub ram: u64,
+    pub expert_bytes: &'a [u64],
+    pub projector: u64,
+    /// The cache the person forced, else `None` (f16).
+    pub cache: Option<KvCacheType>,
+    pub max: u32,
+}
+
+/// The largest window (see [`crate::context_auto::local_search`]) that
+/// keeps the whole model on the GPU with its cache in f16 (or the one the
+/// person forced: auto never trades cache precision for context), the
+/// projector on the GPU, and [`AUTO_VRAM_MARGIN`] free, so the plan made on
+/// the live budget at load time still fits. With "usar memória RAM" on, a
+/// model that does not fit the GPU even at the smallest window counts half
+/// the RAM, up to [`AUTO_RAM_CONTEXT_CAP`]: the RAM measured at detection
+/// may not be free today. [`crate::context_auto::LOCAL_AUTO_FALLBACK`]
+/// (capped by the maximum) when nothing fits.
+pub fn pick_local_context(i: &LocalAutoInputs<'_>) -> u32 {
+    use crate::context_auto::{local_search, LOCAL_AUTO_FALLBACK};
+    let fallback = LOCAL_AUTO_FALLBACK.min(i.max);
+    let budget = i.budget.saturating_sub(AUTO_VRAM_MARGIN);
+    if budget == 0 {
+        return fallback;
+    }
+    let cache = Some(i.cache.unwrap_or(KvCacheType::F16));
+    let plan = |ctx: u32| {
+        plan_memory_with(
+            i.base,
+            Some(i.kv_per_token),
+            ctx,
+            budget,
+            i.expert_bytes,
+            i.projector,
+            cache,
+        )
+    };
+    let on_gpu = local_search(i.max, |c| {
+        let p = plan(c);
+        p.tuning.whole_on_gpu && !p.tuning.projector_on_cpu
+    });
+    if let Some(c) = on_gpu {
+        return c;
+    }
+    let ram = i.ram / 2;
+    if ram == 0 {
+        return fallback;
+    }
+    local_search(i.max.min(AUTO_RAM_CONTEXT_CAP), |c| {
+        plan(c).total <= budget + ram
+    })
+    .unwrap_or(fallback)
+}
+
 /// Memory at [`CATALOG_CONTEXT`] from the installed files (weights and
 /// vision projector), the f16 cache and the compute buffers. The catalog
 /// rounds up a lot for some models (Qwen 3.6 35B: 28.7 GB listed, about
@@ -1097,6 +1234,107 @@ fn asked_model(meta: Option<&serde_json::Value>, fallback: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Static budget of a 12 GB card, as [`auto_context_local`] gives it.
+    fn twelve_gb() -> u64 {
+        (12_000_000_000f64 * VRAM_HEADROOM) as u64 - LIVE_VRAM_RESERVE
+    }
+
+    fn auto_inputs(base: u64, budget: u64, ram: u64) -> LocalAutoInputs<'static> {
+        LocalAutoInputs {
+            base,
+            kv_per_token: 100_000,
+            budget,
+            ram,
+            expert_bytes: &[],
+            projector: 0,
+            cache: None,
+            max: 131_072,
+        }
+    }
+
+    #[test]
+    fn local_auto_keeps_a_margin_and_the_f16_cache() {
+        let budget = twelve_gb();
+        let i = auto_inputs(7_500_000_000, budget, 0);
+        let ctx = pick_local_context(&i);
+        assert_eq!(ctx, 16_384);
+        // What decide() plans at load time, with 1 GB less free than the
+        // static budget (the desktop and a browser): still whole on the GPU,
+        // f16 cache, no notice.
+        let live = plan_memory_with(i.base, Some(100_000), ctx, budget - GB, &[], 0, None);
+        assert!(live.tuning.whole_on_gpu);
+        assert_eq!(live.tuning.cache, KvCacheType::F16);
+        // Without the margin the static budget takes 32768, which the live
+        // budget then only fits with a q8 cache.
+        let greedy = plan_memory_with(i.base, Some(100_000), 32_768, budget, &[], 0, None);
+        assert_eq!(greedy.tuning.cache, KvCacheType::F16);
+        let then = plan_memory_with(i.base, Some(100_000), 32_768, budget - GB, &[], 0, None);
+        assert_eq!(then.tuning.cache, KvCacheType::Q8_0);
+        // A cache the person forced is planned as it is.
+        let q8 = pick_local_context(&LocalAutoInputs {
+            cache: Some(KvCacheType::Q8_0),
+            base: 8 * GB,
+            ..i.clone()
+        });
+        assert_eq!(q8, 16_384);
+        let f16 = pick_local_context(&auto_inputs(8 * GB, budget, 0));
+        assert_eq!(f16, 8192);
+        // A window that only fits with the vision projector (1 GB of the
+        // base) in RAM is not taken either: 16384 would, 4096 keeps it on
+        // the GPU.
+        let vision = LocalAutoInputs {
+            base: 8_500_000_000,
+            projector: GB,
+            ..i.clone()
+        };
+        let moved = plan_memory_with(
+            vision.base,
+            Some(100_000),
+            16_384,
+            budget - AUTO_VRAM_MARGIN,
+            &[],
+            GB,
+            None,
+        );
+        assert!(moved.tuning.whole_on_gpu && moved.tuning.projector_on_cpu);
+        assert_eq!(pick_local_context(&vision), 4096);
+        // Everything fits: the model's maximum.
+        let small = pick_local_context(&auto_inputs(GB, 100 * GB, 0));
+        assert_eq!(small, 131_072);
+    }
+
+    #[test]
+    fn local_auto_counts_only_part_of_the_ram() {
+        // 14 GB of weights on the 12 GB card, "usar memória RAM" with 20 GB
+        // free at detection.
+        let budget = twelve_gb();
+        let ctx = pick_local_context(&auto_inputs(14 * GB, budget, 20 * GB));
+        assert_eq!(ctx, AUTO_RAM_CONTEXT_CAP);
+        // RAM needed at load (live budget 1 GB lower) stays under what is
+        // free even with 6 GB of it taken since detection.
+        let plan = plan_memory_with(14 * GB, Some(100_000), ctx, budget - GB, &[], 0, None);
+        assert!(plan.total - (budget - GB) <= 14 * GB);
+        // Less RAM: a smaller window, within half of it.
+        let tight = pick_local_context(&auto_inputs(14 * GB, budget, 12 * GB));
+        assert_eq!(tight, 8192);
+        let p = plan_memory_with(14 * GB, Some(100_000), tight, budget, &[], 0, None);
+        assert!(p.total <= budget - AUTO_VRAM_MARGIN + 6 * GB);
+        // Without RAM, or with no room even at 4096: the old default.
+        assert_eq!(pick_local_context(&auto_inputs(14 * GB, budget, 0)), 8192);
+        assert_eq!(
+            pick_local_context(&auto_inputs(30 * GB, budget, 4 * GB)),
+            8192
+        );
+        // No GPU budget left after the margin.
+        assert_eq!(pick_local_context(&auto_inputs(GB, GB, 0)), 8192);
+        // A model whose maximum is below the default.
+        let short = LocalAutoInputs {
+            max: 4096,
+            ..auto_inputs(30 * GB, budget, 0)
+        };
+        assert_eq!(pick_local_context(&short), 4096);
+    }
 
     #[test]
     fn the_resumed_request_runs_on_the_model_the_card_asked_about() {

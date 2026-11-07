@@ -174,11 +174,18 @@ impl AppState {
         Ok(self
             .store()?
             .get_setting::<AppSettings>(SETTINGS_KEY)?
-            .unwrap_or_default())
+            .unwrap_or_default()
+            .migrate_context())
     }
 
+    /// Saves the settings; what is saved now is the person's choice (a
+    /// context of 8192 is no longer the old default).
     pub fn save_settings(&self, s: &AppSettings) -> CmdResult<()> {
-        self.store()?.set_setting(SETTINGS_KEY, s)?;
+        let s = AppSettings {
+            context_migrated: true,
+            ..s.clone()
+        };
+        self.store()?.set_setting(SETTINGS_KEY, &s)?;
         Ok(())
     }
 

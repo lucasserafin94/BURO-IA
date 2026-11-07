@@ -258,9 +258,9 @@ impl Backend for BuroBackend {
                         .unwrap_or_else(|| id.split('/').next().unwrap_or("").to_string()),
                     quantization: m.model.quantization.clone().unwrap_or_default(),
                     parameter_size: m.model.parameter_size.clone().unwrap_or_default(),
-                    context_length: state
-                        .model_max_context(&m.model.name)
-                        .unwrap_or(settings.context_window),
+                    context_length: state.model_max_context(&m.model.name).unwrap_or_else(|| {
+                        crate::model_presets::context_for(&state, &settings, &m.model.name)
+                    }),
                     vision: caps.contains(&Capability::Vision),
                     tools: caps.contains(&Capability::Tools),
                     embedding,

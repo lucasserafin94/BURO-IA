@@ -97,3 +97,19 @@ export function contextReport(u: ContextUsage): string {
       : []),
   ].join('\n');
 }
+
+/**
+ * "gemma3-12b · local" / "claude-sonnet-4-5 · ☁ nuvem": which model wrote an
+ * answer, from its serialized execution (`details`), like the line above
+ * every answer on the computer.
+ */
+export function answerModel(details: unknown): string | null {
+  if (!details || typeof details !== 'object') return null;
+  const e = details as { model?: unknown; locality?: unknown };
+  if (typeof e.model !== 'string' || !e.model) return null;
+  const cloud = e.locality === 'CLOUD' || e.model.startsWith('cloud:');
+  const name = e.model.startsWith('cloud:')
+    ? e.model.slice('cloud:'.length).split('/').pop()
+    : e.model.replace(/^[a-zA-Z]+:/, '').split('/')[0];
+  return `${name || e.model} · ${cloud ? '☁ nuvem' : 'local'}`;
+}

@@ -205,8 +205,26 @@ const GUEST_PROMPT: &str = "
 
 Você está respondendo pelo WhatsApp a um contato do dono deste computador, não ao      dono. Seja cordial, breve e útil. Não revele nada pessoal sobre o dono, nem arquivos, configurações ou detalhes      deste computador. Você não pode executar ações no computador, criar lembretes nem guardar memórias para esta      pessoa; se ela pedir, diga que só o dono pode fazer isso.";
 
-pub fn system_prompt() -> String {
-    system_prompt_for(false, false, "o que você consegue fazer? crie um site")
+/// The rules for one answer: the short version for small local models
+/// (see `crate::lite_prompt`).
+fn base_prompt(lite: bool, internet: bool, uncensored: bool, message: &str) -> String {
+    if lite {
+        crate::lite_prompt::system_prompt(internet, uncensored, message)
+    } else {
+        system_prompt_for(internet, uncensored, message)
+    }
+}
+
+/// The app guide for one answer. The help sections that fit a question
+/// about BURO (`crate::help::prompt_section`) go in their own message right
+/// before the question, so this system prompt stays the same from turn to
+/// turn and the engine's prompt cache keeps working.
+fn guide_for(lite: bool, settings: &AppSettings, available: &BTreeSet<Capability>) -> String {
+    if lite {
+        crate::lite_prompt::app_guide(settings)
+    } else {
+        app_guide(settings, available)
+    }
 }
 
 /// The plain chat's rule against claiming actions (it has no tools).
@@ -363,9 +381,9 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
         "\n\nSobre o app BURO (use para orientar o usuário; não recite tudo):\n\
          - Abaixo da caixa de mensagem: globo = internet (Desligada/Limitada/Total); cadeado = o que você faz no \
          computador sem perguntar; clipe = anexar arquivos; microfone = falar.\n\
-         - Barra lateral: conversas, Tarefas, Skills e Configurações (Modelos, Memória, Privacidade, Conexões: \
-         celular, Telegram e WhatsApp; Avançado: janela de contexto). Painel à direita: ambiente, contexto, memória de vídeo/RAM \
-         e Saídas.\n\
+         - Barra lateral: Nova conversa, histórico e, no rodapé, Tarefas, Skills e Configurações. Painel à \
+         direita: ambiente, contexto, memória de vídeo/RAM e Saídas.\n\
+         - Seções de Configurações (são só estas):\n{menu}\n  {rule}\n\
          - Saídas (painel à direita): todo código que você escrever em bloco (```), os arquivos que o agente criar e \
          as imagens, vídeos e áudios desta conversa ficam lá, com botão para baixar. Ao entregar código, use um bloco \
          por arquivo com o nome logo antes (ex.: **app.py**) e diga que ele está em Saídas para baixar.\n\
@@ -373,7 +391,9 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          que ele escreva o pedido, como \"ative a internet\", \"aumente o contexto\", \"autorize edições\" ou \
          \"pode usar a RAM\"; o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
          - Estado agora: internet {internet}; ações no computador: {perms}; contexto de {} mil tokens.{missing}",
-        settings.context_window / 1024
+        settings.context_window / 1024,
+        menu = crate::help::settings_menu(),
+        rule = crate::help::MENU_RULE,
     )
 }
 
@@ -752,7 +772,15 @@ pub async fn get_context_usage(
         Some(c) => crate::model_presets::context_for(&state, &settings, &c.model.name),
         None => effective_context(&settings, model_max),
     };
-    let system_tokens = estimate_tokens(&system_prompt());
+    let lite = chosen.as_ref().is_some_and(|c| {
+        crate::lite_prompt::uses_lite(&state, c.runtime, &c.model.name, c.model.size)
+    });
+    let system_tokens = estimate_tokens(&base_prompt(
+        lite,
+        false,
+        false,
+        "o que você consegue fazer? crie um site",
+    ));
     let messages = match &conversation_id {
         Some(id) => state.store()?.list_messages(id)?,
         None => Vec::new(),
@@ -1898,6 +1926,9 @@ async fn orchestrate_turn(
     // "Você errou" judges the answer right before it, if there is one.
     let after_answer = crate::escalation::follows_answer(&history, &user_message.id);
 
+    // Small local models get the short prompt (decided by the model alone).
+    let lite =
+        crate::lite_prompt::uses_lite(state, chosen.runtime, &chosen.model.name, chosen.model.size);
     // Near the end of the window, the old messages become a summary first.
     let compacted = crate::compaction::before_request(
         state,
@@ -1905,11 +1936,13 @@ async fn orchestrate_turn(
         &chosen,
         &conversation_id,
         history,
-        estimate_tokens(&system_prompt_for(
+        estimate_tokens(&base_prompt(
+            lite,
             internet_on,
             settings.uncensored_mode,
             &text,
-        )) + estimate_tokens(&app_guide(&settings, &available))
+        )) + estimate_tokens(&guide_for(lite, &settings, &available))
+            + estimate_tokens(&crate::help::prompt_section(&text))
             + estimate_tokens(&crate::user_memory::prompt_section(state)),
         send,
         &token,
@@ -2018,7 +2051,9 @@ async fn orchestrate_turn(
         _ => None,
     };
     let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
-    let mut system = system_prompt_for(internet_on, settings.uncensored_mode, &text);
+    // Cloud models never get the short prompt, so the tool rule below
+    // always finds the text-only rule it replaces.
+    let mut system = base_prompt(lite, internet_on, settings.uncensored_mode, &text);
     if let Some(tc) = &tool_chat {
         system = system.replace(TEXT_ONLY_RULE, TOOLS_RULE);
         system.push_str(&tc.tools_prompt());
@@ -2043,7 +2078,7 @@ async fn orchestrate_turn(
     if guest {
         system.push_str(GUEST_PROMPT);
     } else {
-        system.push_str(&app_guide(&settings, &available));
+        system.push_str(&guide_for(lite, &settings, &available));
     }
     let spoken_answer = exec_plan.intent == Intent::SpeechSynthesis;
     if spoken_answer {
@@ -2268,8 +2303,15 @@ Instruções do usuário para este modelo (siga-as):
         ),
         None => system,
     };
+    // Help for a question about BURO itself, next to the question.
+    let help = if guest {
+        String::new()
+    } else {
+        crate::help::prompt_section(&text).trim().to_string()
+    };
     let budget = num_ctx.saturating_sub(
         estimate_tokens(&system)
+            + estimate_tokens(&help)
             + estimate_tokens(&web_context)
             + estimate_tokens(&file_context)
             + ANSWER_RESERVE,
@@ -2317,16 +2359,19 @@ Instruções do usuário para este modelo (siga-as):
             last.content.push_str(&file_context);
         }
     }
-    if !web_context.is_empty() {
-        // Right before the user's latest message, so it is fresh context.
-        let at = hist.len().saturating_sub(1);
-        hist.insert(
-            at,
-            ChatMessage {
-                role: ChatRole::System,
-                content: web_context,
-            },
-        );
+    // Right before the user's latest message, so it is fresh context and
+    // the cached prefix (system prompt and older turns) stays the same.
+    for context in [help, web_context] {
+        if !context.is_empty() {
+            let at = hist.len().saturating_sub(1);
+            hist.insert(
+                at,
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: context,
+                },
+            );
+        }
     }
     messages.extend(hist);
     let request = ChatRequest {
@@ -2515,7 +2560,108 @@ Instruções do usuário para este modelo (siga-as):
     {
         tracing::warn!(runtime = %chosen.runtime, "runtime not reachable mid-chat; restarting and retrying once");
         if adapter.start().await.is_ok() {
-            result = adapter.chat_stream(request, &on_delta, token.clone()).await;
+            result = adapter
+                .chat_stream(request.clone(), &on_delta, token.clone())
+                .await;
+        }
+    }
+    // Words from another alphabet ("limite de 速率"): checked once the
+    // stream is over (cancelling mid-stream would leave the shared token
+    // cancelled). Allowed are the alphabets of everything the model read
+    // (earlier turns, attachments, web or video text). A local model answers
+    // again once, out of sight, with a stricter note at the end of the
+    // request (the cached prefix stays the same); a cloud answer is only
+    // cleaned (a second answer would cost money). The retry has its own
+    // child token: "Parar" still stops it, the loop detector stops only it,
+    // and a stopped, looping or cut retry keeps the first answer, without
+    // the foreign words.
+    // Tokens the engine's cache holds after a retry (its prompt and answer).
+    let mut cached_tokens: Option<u64> = None;
+    if let Ok(out) = &mut result {
+        let read: Vec<&str> = request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        let allowed = crate::script_guard::Allowed::new(&text, &read);
+        let answer = strip_thinking(&out.content);
+        let action = if out.cancelled
+            || looped.load(std::sync::atomic::Ordering::Relaxed)
+            || out.done_reason.as_deref() == Some("spend_limit")
+        {
+            crate::script_guard::Action::Keep
+        } else {
+            crate::script_guard::decide(&answer, &allowed, cloud.is_some())
+        };
+        let retry = if action == crate::script_guard::Action::Retry {
+            tracing::warn!(model = %chosen.model.name, "answer mixed in another alphabet; answering again");
+            stage("Revisando o idioma da resposta".into());
+            let mut strict = request.clone();
+            if let Some(last) = strict
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == ChatRole::User)
+            {
+                last.content
+                    .push_str(&crate::script_guard::retry_rule(&answer, &allowed));
+            }
+            // No longer than about twice the first answer.
+            if let Some(n) = out.completion_tokens {
+                let cap = u32::try_from(n.saturating_mul(2))
+                    .unwrap_or(u32::MAX)
+                    .max(256);
+                strict.sampling.max_tokens =
+                    Some(strict.sampling.max_tokens.map_or(cap, |m| m.min(cap)));
+            }
+            let retry_token = token.child_token();
+            let retry_text = Mutex::new(String::new());
+            let retry_looped = std::sync::atomic::AtomicBool::new(false);
+            let on_retry = |t: &str| {
+                if let Ok(mut b) = retry_text.lock() {
+                    let before = b.len() / LOOP_CHECK_EVERY;
+                    b.push_str(t);
+                    if b.len() / LOOP_CHECK_EVERY > before && is_looping(&b) {
+                        retry_looped.store(true, std::sync::atomic::Ordering::Relaxed);
+                        retry_token.cancel();
+                    }
+                }
+            };
+            let r = adapter
+                .chat_stream(strict, &on_retry, retry_token.clone())
+                .await
+                .ok();
+            stage(String::new());
+            let retry_looped = retry_looped.load(std::sync::atomic::Ordering::Relaxed);
+            if retry_looped {
+                tracing::warn!(model = %chosen.model.name, "language retry was repeating itself; stopped");
+            }
+            if let Some(r) = &r {
+                // Both answers were generated: both count for usage.
+                cached_tokens =
+                    Some(r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0));
+                out.prompt_tokens = r.prompt_tokens.or(out.prompt_tokens);
+                out.completion_tokens = match (out.completion_tokens, r.completion_tokens) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+            }
+            r.filter(|r| {
+                crate::script_guard::retry_usable(
+                    r.cancelled,
+                    retry_looped,
+                    r.done_reason.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        if action != crate::script_guard::Action::Keep {
+            out.content = crate::script_guard::settle(
+                &out.content,
+                retry.as_ref().map(|r| r.content.as_str()),
+                &allowed,
+            );
         }
     }
     drop(generation);
@@ -2649,9 +2795,9 @@ _({})_",
         }
         if cloud.is_none() {
             let total = prompt_tokens.unwrap_or(0) + completion_tokens.unwrap_or(0);
-            state
-                .llamacpp
-                .note_conversation_tokens(u64::try_from(total).unwrap_or(0));
+            state.llamacpp.note_conversation_tokens(
+                cached_tokens.unwrap_or_else(|| u64::try_from(total).unwrap_or(0)),
+            );
         }
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),

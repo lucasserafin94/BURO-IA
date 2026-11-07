@@ -609,6 +609,20 @@ impl Store {
         )?)
     }
 
+    /// Like [`Self::pending_count_for_message`], without the rows of
+    /// `capability` (a confirmation card is not an install that failed).
+    pub fn pending_count_for_message_except(
+        &self,
+        user_message_id: &str,
+        capability: &str,
+    ) -> StoreResult<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_executions WHERE user_message_id = ?1 AND capability != ?2",
+            params![user_message_id, capability],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn set_pending_notice(&self, id: &str, notice_message_id: &str) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE pending_executions SET notice_message_id = ?2 WHERE id = ?1",
@@ -711,6 +725,17 @@ impl Store {
             "UPDATE messages SET meta = json_set(meta, '$.status', 'cancelled')
              WHERE meta IS NOT NULL AND json_valid(meta)
                AND json_extract(meta, '$.status') IN ('generating', 'running')",
+            [],
+        )?;
+        // A confirmation card whose job was cut goes back to its buttons
+        // (its pending row goes back to waiting just below).
+        self.conn.execute(
+            "UPDATE messages SET meta = json_set(meta, '$.status', 'waiting')
+             WHERE meta IS NOT NULL AND json_valid(meta)
+               AND json_extract(meta, '$.type') = 'confirmMedia'
+               AND json_extract(meta, '$.status') IN ('accepted', 'answered')
+               AND json_extract(meta, '$.pendingId') IN
+                   (SELECT id FROM pending_executions WHERE status = 'running')",
             [],
         )?;
         let pending = self.conn.execute(
@@ -1749,6 +1774,51 @@ mod tests {
             s.add_memory(&long, None).unwrap().content.chars().count(),
             MEMORY_MAX_CHARS
         );
+    }
+
+    #[test]
+    fn recovery_reopens_a_confirmation_card_cut_mid_job() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let u = s
+            .add_message(
+                &c.id,
+                Role::User,
+                "crie um vídeo de um gato",
+                MessageStatus::Complete,
+            )
+            .unwrap();
+        let p = s
+            .add_pending(&c.id, &u.id, "MEDIA_CONFIRM", "crie um vídeo de um gato")
+            .unwrap();
+        let card = |status: &str| {
+            s.add_message_with_meta(
+                &c.id,
+                Role::Notice,
+                "x",
+                MessageStatus::Complete,
+                Some(serde_json::json!({"type": "confirmMedia", "pendingId": p.id, "status": status})),
+            )
+            .unwrap()
+        };
+        let cut = card("accepted");
+        // Not the install loop guard's business.
+        assert_eq!(s.pending_count_for_message(&u.id).unwrap(), 1);
+        assert_eq!(
+            s.pending_count_for_message_except(&u.id, "MEDIA_CONFIRM")
+                .unwrap(),
+            0
+        );
+        assert!(s.take_pending_by_id(&p.id).unwrap().is_some());
+        s.recover_interrupted().unwrap();
+        let got = s.get_message(&c.id, &cut.id).unwrap();
+        assert_eq!(got.meta.unwrap()["status"], "waiting");
+        // A card whose job finished stays as it is.
+        s.set_pending_status(&p.id, PendingStatus::Done).unwrap();
+        let done = card("accepted");
+        s.recover_interrupted().unwrap();
+        let got = s.get_message(&c.id, &done.id).unwrap();
+        assert_eq!(got.meta.unwrap()["status"], "accepted");
     }
 
     #[test]

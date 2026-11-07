@@ -551,7 +551,7 @@ pub async fn resolve_media_confirm(
         Choice::Generate => Action::Generate(confirmed),
         Choice::Chat => Action::Chat,
     };
-    spawn_job(&app, Some(p.id), cid, user_message, action);
+    spawn_job(&app, Some((p.id, notice_id)), cid, user_message, action);
     Ok(())
 }
 
@@ -583,9 +583,20 @@ enum Action {
     Chat,
 }
 
+/// What happens to a card after its job: done, or back to its buttons when
+/// the job failed (a missing key, no model, a refused prompt), so the request
+/// can be tried again or answered.
+pub fn after_job(ok: bool) -> (PendingStatus, Option<&'static str>) {
+    if ok {
+        (PendingStatus::Done, None)
+    } else {
+        (PendingStatus::Waiting, Some("waiting"))
+    }
+}
+
 fn spawn_job(
     app: &AppHandle,
-    pending_id: Option<String>,
+    card: Option<(String, String)>,
     cid: String,
     user_message: Message,
     action: Action,
@@ -614,13 +625,12 @@ fn spawn_job(
                 },
             );
         }
-        if let Some(id) = pending_id {
-            let status = if res.is_ok() {
-                PendingStatus::Done
-            } else {
-                PendingStatus::Failed
-            };
+        if let Some((id, notice_id)) = card {
+            let (status, card_status) = after_job(res.is_ok());
             let _ = state.store().map(|s| s.set_pending_status(&id, status));
+            if let Some(card_status) = card_status {
+                set_card_status(&app, &state, &cid, &notice_id, card_status);
+            }
         }
     });
 }
@@ -871,5 +881,11 @@ mod tests {
             extracted_prompt: None,
         };
         assert_eq!(prompt_of(&c, "  anima isso  "), "anima isso");
+    }
+
+    #[test]
+    fn a_failed_job_gives_the_card_its_buttons_back() {
+        assert_eq!(after_job(true), (PendingStatus::Done, None));
+        assert_eq!(after_job(false), (PendingStatus::Waiting, Some("waiting")));
     }
 }

@@ -2454,40 +2454,101 @@ Instruções do usuário para este modelo (siga-as):
     }
     // Words from another alphabet ("limite de 速率"): checked once the
     // stream is over (cancelling mid-stream would leave the shared token
-    // cancelled), then answered again once, out of sight, with a stricter
-    // rule. The retry has its own child token: "Parar" still stops it, and
-    // stopping it keeps the first answer, without the foreign words.
+    // cancelled). Allowed are the alphabets of everything the model read
+    // (earlier turns, attachments, web or video text). A local model answers
+    // again once, out of sight, with a stricter note at the end of the
+    // request (the cached prefix stays the same); a cloud answer is only
+    // cleaned (a second answer would cost money). The retry has its own
+    // child token: "Parar" still stops it, the loop detector stops only it,
+    // and a stopped, looping or cut retry keeps the first answer, without
+    // the foreign words.
+    // Tokens the engine's cache holds after a retry (its prompt and answer).
+    let mut cached_tokens: Option<u64> = None;
     if let Ok(out) = &mut result {
-        if !out.cancelled
-            && !looped.load(std::sync::atomic::Ordering::Relaxed)
-            && out.done_reason.as_deref() != Some("spend_limit")
-            && crate::script_guard::trips(&strip_thinking(&out.content), &text)
+        let read: Vec<&str> = request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        let allowed = crate::script_guard::Allowed::new(&text, &read);
+        let answer = strip_thinking(&out.content);
+        let action = if out.cancelled
+            || looped.load(std::sync::atomic::Ordering::Relaxed)
+            || out.done_reason.as_deref() == Some("spend_limit")
         {
+            crate::script_guard::Action::Keep
+        } else {
+            crate::script_guard::decide(&answer, &allowed, cloud.is_some())
+        };
+        let retry = if action == crate::script_guard::Action::Retry {
             tracing::warn!(model = %chosen.model.name, "answer mixed in another alphabet; answering again");
             stage("Revisando o idioma da resposta".into());
             let mut strict = request.clone();
-            if let Some(first) = strict.messages.first_mut() {
-                first.content.push_str(crate::script_guard::RETRY_RULE);
+            if let Some(last) = strict
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == ChatRole::User)
+            {
+                last.content
+                    .push_str(&crate::script_guard::retry_rule(&answer, &allowed));
             }
-            let retry = adapter
-                .chat_stream(strict, &|_: &str| {}, token.child_token())
+            // No longer than about twice the first answer.
+            if let Some(n) = out.completion_tokens {
+                let cap = u32::try_from(n.saturating_mul(2))
+                    .unwrap_or(u32::MAX)
+                    .max(256);
+                strict.sampling.max_tokens =
+                    Some(strict.sampling.max_tokens.map_or(cap, |m| m.min(cap)));
+            }
+            let retry_token = token.child_token();
+            let retry_text = Mutex::new(String::new());
+            let retry_looped = std::sync::atomic::AtomicBool::new(false);
+            let on_retry = |t: &str| {
+                if let Ok(mut b) = retry_text.lock() {
+                    let before = b.len() / LOOP_CHECK_EVERY;
+                    b.push_str(t);
+                    if b.len() / LOOP_CHECK_EVERY > before && is_looping(&b) {
+                        retry_looped.store(true, std::sync::atomic::Ordering::Relaxed);
+                        retry_token.cancel();
+                    }
+                }
+            };
+            let r = adapter
+                .chat_stream(strict, &on_retry, retry_token.clone())
                 .await
-                .ok()
-                .filter(|r| !r.cancelled);
-            out.content = crate::script_guard::settle(
-                &out.content,
-                retry.as_ref().map(|r| r.content.as_str()),
-                &text,
-            );
-            if let Some(r) = &retry {
-                // Both answers were generated: both count.
+                .ok();
+            stage(String::new());
+            let retry_looped = retry_looped.load(std::sync::atomic::Ordering::Relaxed);
+            if retry_looped {
+                tracing::warn!(model = %chosen.model.name, "language retry was repeating itself; stopped");
+            }
+            if let Some(r) = &r {
+                // Both answers were generated: both count for usage.
+                cached_tokens =
+                    Some(r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0));
                 out.prompt_tokens = r.prompt_tokens.or(out.prompt_tokens);
                 out.completion_tokens = match (out.completion_tokens, r.completion_tokens) {
                     (Some(a), Some(b)) => Some(a + b),
                     (a, b) => a.or(b),
                 };
             }
-            stage(String::new());
+            r.filter(|r| {
+                crate::script_guard::retry_usable(
+                    r.cancelled,
+                    retry_looped,
+                    r.done_reason.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        if action != crate::script_guard::Action::Keep {
+            out.content = crate::script_guard::settle(
+                &out.content,
+                retry.as_ref().map(|r| r.content.as_str()),
+                &allowed,
+            );
         }
     }
     drop(generation);
@@ -2615,9 +2676,9 @@ _({})_",
         }
         if cloud.is_none() {
             let total = prompt_tokens.unwrap_or(0) + completion_tokens.unwrap_or(0);
-            state
-                .llamacpp
-                .note_conversation_tokens(u64::try_from(total).unwrap_or(0));
+            state.llamacpp.note_conversation_tokens(
+                cached_tokens.unwrap_or_else(|| u64::try_from(total).unwrap_or(0)),
+            );
         }
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),

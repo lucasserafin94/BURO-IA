@@ -9,8 +9,8 @@ use crate::settings::InternetAccess;
 use crate::state::{AppState, RuntimeModel};
 use async_trait::async_trait;
 use buro_agent::{
-    default_tools, run_agent, AgentContext, AgentEvent, AgentRun, ApprovalAnswer, ApprovalRequest,
-    Approver, InternetLevel, Llm, StepRecord, ToolContext, ToolInfo, ToolRegistry,
+    default_tools, run_agent, usable_at, AgentContext, AgentEvent, AgentRun, ApprovalAnswer,
+    ApprovalRequest, Approver, InternetLevel, Llm, StepRecord, ToolContext, ToolInfo, ToolRegistry,
     DEFAULT_MAX_STEPS,
 };
 use buro_capability_router::tools::{select_tools, ToolCandidate, MAX_TOOLS};
@@ -413,16 +413,22 @@ async fn tool_registry(state: &AppState) -> (ToolRegistry, HashMap<String, Vec<S
 }
 
 /// Names of the tools offered to the model. A cloud model gets every tool
-/// (it picks well among many); a local one only the few the request points
-/// at ([`select_tools`]), so a small model picks the right one.
+/// that can work at the internet access set (it picks well among many); a
+/// local one only the few the request points at ([`select_tools`]), so a
+/// small model picks the right one.
 fn offered_tools(
     request_text: &str,
     infos: &[ToolInfo],
     mcp_words: &HashMap<String, Vec<String>>,
     all: bool,
+    internet: InternetLevel,
 ) -> Vec<String> {
     if all {
-        return infos.iter().map(|i| i.name.clone()).collect();
+        return infos
+            .iter()
+            .filter(|i| usable_at(i, internet))
+            .map(|i| i.name.clone())
+            .collect();
     }
     let candidates: Vec<ToolCandidate<'_>> = infos
         .iter()
@@ -543,10 +549,14 @@ impl<'a> ToolChat<'a> {
 
     /// Answers `request` with tools on offer. `on_delta` gets the answer
     /// text as plain chat streams it; `on_reset` drops the text of a step
-    /// that turned into tool calls.
+    /// that turned into tool calls. `outside_content`: the request carries
+    /// text from outside BURO (web research, an attached file, a
+    /// transcript), so no tool call is approved by the permission mode or
+    /// an earlier grant: it could be an order planted in that text.
     pub async fn answer(
         &self,
         request: ChatRequest,
+        outside_content: bool,
         on_delta: &(dyn for<'b> Fn(&'b str) + Send + Sync),
         on_reset: &(dyn Fn() + Send + Sync),
         token: CancellationToken,
@@ -558,8 +568,15 @@ impl<'a> ToolChat<'a> {
             .is_some_and(|c| c.input.image);
         let tool_ctx = prepare_tools(state, self.settings, conversation_id, home_dir(), vision)
             .map_err(|e| buro_runtime::RuntimeError::Remote(e.message))?;
-        // A cloud model: every tool, not a selection by words.
-        let offered = offered_tools("", &self.registry.infos(), &self.mcp_words, true);
+        // A cloud model: every tool that works at the internet access set,
+        // not a selection by words.
+        let offered = offered_tools(
+            "",
+            &self.registry.infos(),
+            &self.mcp_words,
+            true,
+            tool_ctx.internet,
+        );
         let tools = self.registry.only(&offered);
         tracing::info!(total = tools.len(), "chat answer with tools on offer");
         let approver = UiApprover {
@@ -567,11 +584,21 @@ impl<'a> ToolChat<'a> {
             auto_up_to: self.settings.agent_permissions.auto_up_to(),
         };
         let shown_panel = std::sync::atomic::AtomicBool::new(false);
+        // The answer text so far, for a spending limit that cuts it.
+        let partial = Mutex::new(String::new());
         let message_id = self.message_id.to_string();
         let send = self.send;
         let on_event = |e: AgentEvent| match e {
-            AgentEvent::Text { delta } => on_delta(&delta),
+            AgentEvent::Text { delta } => {
+                if let Ok(mut p) = partial.lock() {
+                    p.push_str(&delta);
+                }
+                on_delta(&delta)
+            }
             AgentEvent::TextReset => {
+                if let Ok(mut p) = partial.lock() {
+                    p.clear();
+                }
                 on_reset();
                 send(ChatEvent::Agent {
                     message_id: message_id.clone(),
@@ -635,6 +662,9 @@ impl<'a> ToolChat<'a> {
                 on_event: &on_event,
                 on_audit: &on_audit,
                 max_steps: DEFAULT_MAX_STEPS,
+                untrusted_input: outside_content,
+                // Function calling: a JSON answer is what the model wrote.
+                native_calls: true,
             },
             request.agent_messages(),
             token,
@@ -644,6 +674,20 @@ impl<'a> ToolChat<'a> {
         // conversa") end with the turn, as after an agent run.
         if let Ok(mut p) = state.permissions.lock() {
             p.end_conversation(conversation_id);
+        }
+        // The spending limit cut an answer that called no tool: as plain
+        // chat, the text so far with the limit's note.
+        if matches!(result, Err(buro_runtime::RuntimeError::SpendLimit))
+            && !shown_panel.load(Ordering::Relaxed)
+        {
+            let text = partial.lock().map(|p| p.clone()).unwrap_or_default();
+            if !text.is_empty() {
+                return Ok(buro_runtime::ChatOutcome {
+                    content: text,
+                    done_reason: Some("spend_limit".into()),
+                    ..Default::default()
+                });
+            }
         }
         let run = result?;
         let outcome = buro_runtime::ChatOutcome {
@@ -799,6 +843,7 @@ impl Round<'_> {
             &registry.infos(),
             &mcp_words,
             self.cloud.is_some(),
+            tool_ctx.internet,
         );
         tracing::info!(?offered, total = registry.len(), "agent tools");
         let tools = registry.only(&offered);
@@ -863,6 +908,8 @@ impl Round<'_> {
                 on_event: &on_event,
                 on_audit: &on_audit,
                 max_steps: DEFAULT_MAX_STEPS,
+                untrusted_input: false,
+                native_calls: false,
             },
             messages,
             token,
@@ -1543,7 +1590,9 @@ mod tests {
     async fn a_chat_answer_without_tool_calls_stays_a_plain_answer() {
         let dir = tempfile::tempdir().unwrap();
         let st = state(dir.path());
-        let settings = st.settings().unwrap();
+        let mut settings = st.settings().unwrap();
+        // With the internet on, every tool is on offer.
+        settings.internet = InternetAccess::Full;
         let s = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
@@ -1578,7 +1627,13 @@ mod tests {
         let text = StdMutex::new(String::new());
         let on_delta = |t: &str| text.lock().unwrap().push_str(t);
         let out = tc
-            .answer(chat_request(), &on_delta, &|| {}, CancellationToken::new())
+            .answer(
+                chat_request(),
+                false,
+                &on_delta,
+                &|| {},
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert_eq!(out.content, "<think>hum</think>Olá!");
@@ -1635,7 +1690,13 @@ mod tests {
             resets.fetch_add(1, Ordering::Relaxed);
         };
         let out = tc
-            .answer(chat_request(), &|_| {}, &on_reset, CancellationToken::new())
+            .answer(
+                chat_request(),
+                false,
+                &|_| {},
+                &on_reset,
+                CancellationToken::new(),
+            )
             .await
             .unwrap();
         assert!(!out.content.is_empty());
@@ -1648,18 +1709,150 @@ mod tests {
         assert_eq!(meta["steps"][0]["tool"], "fs_read");
     }
 
+    /// A model that calls `fs_write` with `name` → the first step's body.
+    fn write_call(name: &str) -> ResponseTemplate {
+        let args = serde_json::json!({"path": name, "content": "x"}).to_string();
+        sse(&[serde_json::json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"x","function":{"name":"fs_write","arguments": args}}
+        ]},"finish_reason":"tool_calls"}]})])
+    }
+
+    /// A turn that carries a web search or an attached file: under
+    /// "Autorizar tudo" the model's call still shows the card (marked as
+    /// after outside content), and nothing runs until the person answers.
+    #[tokio::test]
+    async fn outside_content_in_the_prompt_never_auto_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let mut settings = st.settings().unwrap();
+        settings.agent_permissions = crate::settings::AgentPermissions::AllowAll;
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(|req: &Request| {
+                let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if b["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool")
+                {
+                    sse(&[serde_json::json!(
+                        {"choices":[{"delta":{"content":"Não fiz."},"finish_reason":"stop"}]}
+                    )])
+                } else {
+                    write_call("buro-teste-nao-deve-existir.txt")
+                }
+            })
+            .mount(&s)
+            .await;
+        let cloud = cloud(&s);
+        let events = StdMutex::new(Vec::new());
+        let send = |e: ChatEvent| {
+            events
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(&e).unwrap())
+        };
+        // The person says no on the card.
+        let pending = st.approvals.clone();
+        let answered = tokio::spawn(async move {
+            loop {
+                let tx = pending.lock().unwrap().drain().next();
+                if let Some((_, tx)) = tx {
+                    let _ = tx.send(ApprovalAnswer::Deny);
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let tc = ToolChat::new(&st, &settings, "c1", "m1", &cloud, &send).await;
+        let out = tc
+            .answer(
+                chat_request(),
+                true,
+                &|_| {},
+                &|| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(answered.await.unwrap(), "the card was shown");
+        assert!(!out.content.is_empty());
+        let all = serde_json::to_string(&*events.lock().unwrap()).unwrap();
+        assert!(all.contains("\"afterInjection\":true"), "{all}");
+        let meta = tc.finish(5).unwrap();
+        assert_eq!(meta["steps"][0]["decision"], "denied_by_user");
+        assert!(!home_dir().join("buro-teste-nao-deve-existir.txt").exists());
+    }
+
+    /// The spending limit cuts an answer that called no tool: the text so
+    /// far and the limit's reason, as plain chat (not an error).
+    #[tokio::test]
+    async fn a_spending_limit_mid_answer_keeps_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let settings = st.settings().unwrap();
+        let s = MockServer::start().await;
+        let long: Vec<serde_json::Value> = (0..200)
+            .map(|_| serde_json::json!({"choices":[{"delta":{"content":"x".repeat(100)}}]}))
+            .collect();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(sse(&long))
+            .mount(&s)
+            .await;
+        let cloud = Arc::new(
+            CloudAdapter::new(
+                buro_runtime::CloudProvider::OpenRouter,
+                s.uri(),
+                Some("sk-test".into()),
+            )
+            .with_pricing(Some(buro_runtime::Pricing {
+                input_per_million: 0.0,
+                output_per_million: 1000.0,
+            }))
+            .with_budget(Some(0.1)),
+        );
+        let send = |_: ChatEvent| {};
+        let tc = ToolChat::new(&st, &settings, "c1", "m1", &cloud, &send).await;
+        let out = tc
+            .answer(
+                chat_request(),
+                false,
+                &|_| {},
+                &|| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.done_reason.as_deref(), Some("spend_limit"));
+        assert!(out.content.starts_with("xxx"), "{}", out.content);
+        assert!(tc.finish(5).is_none());
+    }
+
     #[test]
     fn cloud_models_see_every_tool_local_ones_a_selection() {
         let reg = default_tools();
         let infos = reg.infos();
         let words = HashMap::new();
-        let all = offered_tools("abra o spotify", &infos, &words, true);
+        let all = offered_tools("abra o spotify", &infos, &words, true, InternetLevel::Full);
         assert_eq!(all.len(), reg.len());
+        // Internet off: the web and the browser are not on offer.
+        let offline = offered_tools("", &infos, &words, true, InternetLevel::Off);
+        assert!(offline.contains(&"fs_read".to_string()));
+        for n in ["web_search", "web_fetch", "browser_open"] {
+            assert!(!offline.contains(&n.to_string()), "{n}");
+        }
+        let limited = offered_tools("", &infos, &words, true, InternetLevel::Limited);
+        assert!(limited.contains(&"web_search".to_string()));
+        assert!(!limited.contains(&"browser_open".to_string()));
         let some = offered_tools(
             "liste os arquivos da pasta Downloads",
             &infos,
             &words,
             false,
+            InternetLevel::Full,
         );
         assert!(some.len() <= MAX_TOOLS && some.len() < reg.len());
         assert!(some.contains(&"fs_list".to_string()));

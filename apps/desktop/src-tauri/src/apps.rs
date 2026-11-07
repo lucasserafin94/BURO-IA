@@ -24,6 +24,7 @@ pub enum OpenOutcome {
 }
 
 const CACHE_TTL: Duration = Duration::from_secs(300);
+const EMPTY_CACHE_TTL: Duration = Duration::from_secs(60);
 static CACHE: Mutex<Option<(Instant, Vec<StartApp>)>> = Mutex::new(None);
 
 /// Programs in the Start menu (cached for a few minutes; listing takes
@@ -31,18 +32,26 @@ static CACHE: Mutex<Option<(Instant, Vec<StartApp>)>> = Mutex::new(None);
 pub async fn start_apps() -> Vec<StartApp> {
     if let Ok(g) = CACHE.lock() {
         if let Some((at, apps)) = g.as_ref() {
-            if at.elapsed() < CACHE_TTL {
+            if at.elapsed() < cache_ttl(apps) {
                 return apps.clone();
             }
         }
     }
     let apps = list().await;
-    if !apps.is_empty() {
-        if let Ok(mut g) = CACHE.lock() {
-            *g = Some((Instant::now(), apps.clone()));
-        }
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), apps.clone()));
     }
     apps
+}
+
+/// A failed listing is kept a short while too, so every chat turn does
+/// not wait for it again.
+fn cache_ttl(apps: &[StartApp]) -> Duration {
+    if apps.is_empty() {
+        EMPTY_CACHE_TTL
+    } else {
+        CACHE_TTL
+    }
 }
 
 #[cfg(windows)]
@@ -243,6 +252,18 @@ mod tests {
 
     static LAUNCHED: AtomicUsize = AtomicUsize::new(0);
 
+    /// A failed Start-menu listing is not retried on every turn.
+    #[test]
+    fn an_empty_listing_is_kept_a_short_while() {
+        assert_eq!(cache_ttl(&[]), EMPTY_CACHE_TTL);
+        let one = [StartApp {
+            name: "Spotify".into(),
+            id: "x".into(),
+        }];
+        assert_eq!(cache_ttl(&one), CACHE_TTL);
+        assert!(EMPTY_CACHE_TTL < CACHE_TTL);
+    }
+
     fn fake_launch(_app: &StartApp) -> Result<(), String> {
         LAUNCHED.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -380,6 +401,8 @@ mod tests {
                     on_event: &|_| {},
                     on_audit: &on_audit,
                     max_steps: 4,
+                    untrusted_input: false,
+                    native_calls: false,
                 },
                 vec![buro_runtime::AgentMessage::new("user", "abra o spotify")],
                 tokio_util::sync::CancellationToken::new(),

@@ -215,6 +215,8 @@ async fn injected_mcp_result_cannot_trigger_a_destructive_tool() {
             on_event: &on_event,
             on_audit: &on_audit,
             max_steps: 6,
+            untrusted_input: false,
+            native_calls: false,
         },
         vec![AgentMessage::new("user", "o que tem nas minhas notas?")],
         CancellationToken::new(),

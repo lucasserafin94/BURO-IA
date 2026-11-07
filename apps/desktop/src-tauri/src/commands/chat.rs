@@ -1988,11 +1988,33 @@ async fn orchestrate_turn(
         });
     }
 
+    // Listing the tools can start MCP servers and read the Start menu: a
+    // visible step, and "Parar" ends it (the answer is then cancelled).
     let tool_chat = match &cloud {
-        Some(c) if with_tools => Some(
-            crate::agent::ToolChat::new(state, &settings, &conversation_id, &assistant.id, c, send)
-                .await,
-        ),
+        Some(c) if with_tools => {
+            let progress = |label: &str| {
+                send(ChatEvent::Progress {
+                    message_id: assistant.id.clone(),
+                    label: label.to_string(),
+                    current: None,
+                    total: None,
+                })
+            };
+            progress("Preparando as ferramentas");
+            let built = tokio::select! {
+                tc = crate::agent::ToolChat::new(
+                    state,
+                    &settings,
+                    &conversation_id,
+                    &assistant.id,
+                    c,
+                    send,
+                ) => Some(tc),
+                _ = token.cancelled() => None,
+            };
+            progress("");
+            built
+        }
         _ => None,
     };
     let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
@@ -2232,6 +2254,9 @@ async fn orchestrate_turn(
         .as_ref()
         .map(|r| r.context.clone())
         .unwrap_or_default();
+    // Pages, files and pictures may carry orders written for the model:
+    // with tools on offer, none of its calls is then approved on its own.
+    let outside_content = !web_context.is_empty() || !file_context.is_empty() || !images.is_empty();
     // The person's "Ajustes" for this model (Configurações → Modelos).
     let preset = crate::model_presets::preset_for(state, &chosen.model.name);
     let system = match preset.instructions.as_deref() {
@@ -2448,8 +2473,14 @@ Instruções do usuário para este modelo (siga-as):
     let mut result = match preload {
         Ok(()) => match &tool_chat {
             Some(tc) => {
-                tc.answer(request.clone(), &on_delta, &on_reset, token.clone())
-                    .await
+                tc.answer(
+                    request.clone(),
+                    outside_content,
+                    &on_delta,
+                    &on_reset,
+                    token.clone(),
+                )
+                .await
             }
             None => {
                 adapter

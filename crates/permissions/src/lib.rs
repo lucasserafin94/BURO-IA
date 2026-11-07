@@ -38,6 +38,12 @@ pub enum Permission {
     /// mode: whatever has focus would receive the input.
     #[serde(rename = "input.simulate")]
     InputSimulation,
+    /// A terminal command whose real content cannot be read from its text
+    /// (an encoded command, a script file, code assembled or evaluated at
+    /// run time). Asks every time, in every mode: it could type into other
+    /// windows or open programs without saying so.
+    #[serde(rename = "shell.hidden")]
+    HiddenCommand,
     #[serde(rename = "network.local")]
     NetworkLocal,
     #[serde(rename = "network.internet")]
@@ -82,7 +88,9 @@ impl Permission {
                 RiskLevel::Write
             }
             FilesystemDelete | ShellExecute | AppLaunch | McpDestructive => RiskLevel::Destructive,
-            SoftwareInstall | InputSimulation | Privileged | Payments => RiskLevel::Privileged,
+            SoftwareInstall | InputSimulation | HiddenCommand | Privileged | Payments => {
+                RiskLevel::Privileged
+            }
         }
     }
 
@@ -407,5 +415,8 @@ mod tests {
         e.grant(&r, GrantScope::Conversation).unwrap();
         e.consume(&r);
         assert_eq!(e.evaluate(&r), Decision::Ask);
+        // A command that hides what it runs: the same, never blocked.
+        assert_eq!(Permission::HiddenCommand.risk(), RiskLevel::Privileged);
+        assert!(!Permission::HiddenCommand.blocked_by_default());
     }
 }

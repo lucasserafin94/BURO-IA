@@ -17,8 +17,8 @@ use serde::Serialize;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 pub use tools::{
-    default_tools, Intent, InternetLevel, Tool, ToolContext, ToolInfo, ToolOutput, ToolRegistry,
-    ToolSource,
+    default_tools, usable_at, Intent, InternetLevel, Tool, ToolContext, ToolInfo, ToolOutput,
+    ToolRegistry, ToolSource,
 };
 
 pub const DEFAULT_MAX_STEPS: usize = 12;
@@ -138,6 +138,14 @@ pub struct AgentContext<'a> {
     pub on_event: &'a (dyn Fn(AgentEvent) + Send + Sync),
     pub on_audit: &'a (dyn Fn(&str, &str, &str) + Send + Sync),
     pub max_steps: usize,
+    /// The messages already carry content from outside BURO (a web search,
+    /// an attached file, a transcript): from the first call, nothing that
+    /// acts is approved by an earlier grant or by the permission mode.
+    pub untrusted_input: bool,
+    /// The engine parses tool calls itself (a cloud provider's function
+    /// calling): an answer that looks like a call, before any tool ran, is
+    /// what the model meant to write, not a call that slipped past it.
+    pub native_calls: bool,
 }
 
 /// Result kept with each step: enough for the live "Atividade" panel to
@@ -162,7 +170,7 @@ pub async fn run_agent(
 ) -> RuntimeResult<AgentRun> {
     let specs: Vec<ToolSpec> = ctx.tools.specs();
     let mut steps = Vec::new();
-    let mut tainted = false;
+    let mut tainted = ctx.untrusted_input;
     // Small models call the same tool with the same arguments again and
     // again: those calls are answered from what is already above.
     let mut done_calls: Vec<(String, serde_json::Value)> = Vec::new();
@@ -197,7 +205,12 @@ pub async fn run_agent(
             // A tool call written as text is never run (it skipped the
             // engine's parser); the person gets a plain explanation instead
             // of raw JSON.
-            if let Some(name) = text_tool_call(&out.content, ctx.tools) {
+            let as_text = if ctx.native_calls && steps.is_empty() {
+                None
+            } else {
+                text_tool_call(&out.content, ctx.tools)
+            };
+            if let Some(name) = as_text {
                 let answer = if tainted {
                     format!(
                         "Não fiz o que o resultado da ferramenta mandava: ele tinha um texto \

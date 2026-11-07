@@ -57,7 +57,13 @@ describe('AgentSettings', () => {
       details: null,
     });
     mocked.mockImplementation(async (cmd: string) =>
-      cmd === 'list_audit_log' ? [entry(1, 'AppLaunch', 'Spotify'), entry(2, 'InputSimulation', 'SendKeys')] : null,
+      cmd === 'list_audit_log'
+        ? [
+            entry(1, 'AppLaunch', 'Spotify'),
+            entry(2, 'InputSimulation', 'SendKeys'),
+            entry(3, 'HiddenCommand', 'cscript x.vbs'),
+          ]
+        : null,
     );
     render(
       <QueryClientProvider client={new QueryClient()}>
@@ -66,5 +72,6 @@ describe('AgentSettings', () => {
     );
     expect(await screen.findByText('Abrir programa')).toBeInTheDocument();
     expect(screen.getByText('Simular teclado/mouse')).toBeInTheDocument();
+    expect(screen.getByText('Script ou comando oculto')).toBeInTheDocument();
   });
 });

@@ -23,6 +23,7 @@ const ACTION: Record<string, string> = {
   SoftwareInstall: 'Instalar programa',
   AppLaunch: 'Abrir programa',
   InputSimulation: 'Simular teclado/mouse',
+  HiddenCommand: 'Script ou comando oculto',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
   McpRead: 'Ferramenta MCP (leitura)',

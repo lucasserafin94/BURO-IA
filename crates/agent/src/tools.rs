@@ -520,6 +520,9 @@ impl Tool for ShellRun {
                 "Executar no terminal um comando que digita ou clica em outras janelas"
             }
             Permission::AppLaunch => "Abrir um programa pelo terminal",
+            Permission::HiddenCommand => {
+                "Executar no terminal um script ou comando cujo conteúdo não dá para ler"
+            }
             _ => "Executar no terminal",
         };
         Ok(Intent {
@@ -716,6 +719,8 @@ pub fn shell_permission(cmd: &str) -> Permission {
         Permission::SoftwareInstall
     } else if simulates_input(cmd) {
         Permission::InputSimulation
+    } else if hides_payload(cmd) {
+        Permission::HiddenCommand
     } else if launches_program(cmd) {
         Permission::AppLaunch
     } else {
@@ -727,6 +732,7 @@ pub fn shell_permission(cmd: &str) -> Permission {
 /// programs (SendKeys, `WScript.Shell`, `keybd_event`, `AppActivate`…).
 pub fn simulates_input(cmd: &str) -> bool {
     let c = cmd.to_lowercase();
+    let joined = joined_strings(&c);
     [
         "wscript.shell",
         "sendkeys",
@@ -742,15 +748,263 @@ pub fn simulates_input(cmd: &str) -> bool {
         "windows.automation",
     ]
     .iter()
-    .any(|k| c.contains(k))
+    .any(|k| c.contains(k) || joined.contains(k))
 }
+
+/// The command's text with quotes, backticks and `+` joins taken out, so
+/// a name built from pieces (`'Send'+'Keys'`) reads as one word.
+fn joined_strings(c: &str) -> String {
+    let mut out = String::with_capacity(c.len());
+    let mut chars = c.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' | '"' | '`' => {}
+            '+' => {
+                while out.ends_with(char::is_whitespace) {
+                    out.pop();
+                }
+                while chars.peek().is_some_and(|n| n.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Script files the system runs by their extension.
+const SCRIPT_EXTS: [&str; 13] = [
+    ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".ahk", ".bat", ".cmd",
+    ".au3",
+];
+
+/// Programs that run what they are given (a script, a page with code) or
+/// send keys and clicks themselves.
+const SCRIPT_HOSTS: [&str; 7] = [
+    "cscript",
+    "wscript",
+    "mshta",
+    "autohotkey",
+    "autohotkey64",
+    "nircmd",
+    "nircmdc",
+];
+
+/// Parts of a pipeline or sequence (`;`, `|`, `&&`, new lines, blocks),
+/// each starting at a command. `&` alone is PowerShell's call operator.
+fn command_segments(c: &str) -> Vec<String> {
+    c.replace("&&", ";")
+        .split([';', '|', '\n', '{', '}'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The program a segment runs, the rest of its words and whether it was
+/// run with a call operator: `& "c:\a b\x.exe" y` → (`c:\a b\x.exe`,
+/// [`y`], true); `. .\s.ps1` → (`.\s.ps1`, [], true).
+fn segment_command(seg: &str) -> (String, Vec<String>, bool) {
+    let mut rest = seg.trim();
+    let mut called = false;
+    if let Some(r) = rest.strip_prefix('&') {
+        rest = r.trim_start();
+        called = true;
+    } else if let Some(r) = rest.strip_prefix(". ") {
+        rest = r.trim_start();
+        called = true;
+    }
+    let (first, tail) = match rest.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let body = &rest[1..];
+            match body.find(q) {
+                Some(end) => (&body[..end], &body[end + 1..]),
+                None => (body, ""),
+            }
+        }
+        _ => match rest.find(char::is_whitespace) {
+            Some(end) => (&rest[..end], &rest[end..]),
+            None => (rest, ""),
+        },
+    };
+    let words = tail
+        .split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ','))
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    (first.to_string(), words, called)
+}
+
+fn is_script(word: &str) -> bool {
+    SCRIPT_EXTS.iter().any(|e| word.ends_with(e))
+}
+
+/// Whether a terminal command hides what it really runs, so its text
+/// cannot be checked: an encoded command (`powershell -enc`), a script file
+/// (`cscript x.vbs`, `& .\x.ps1`, `powershell -File x.ps1`), code evaluated
+/// or compiled at run time (`iex`, `Add-Type`, reflection, base64) or a
+/// program that runs scripts or sends keys itself (mshta, AutoHotkey,
+/// nircmd). Errs on the side of asking: such a command could type into
+/// other windows or open programs without saying so.
+pub fn hides_payload(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    let joined = joined_strings(&c);
+    let markers = [
+        "frombase64string",
+        "invoke-expression",
+        "add-type",
+        "reflection.assembly",
+        "getmethod(",
+        "invokemember(",
+        "-encodedcommand",
+        "vbscript:",
+        "javascript:",
+        "scriptblock]::create",
+        "createobject(",
+    ];
+    if markers.iter().any(|m| c.contains(m) || joined.contains(m)) {
+        return true;
+    }
+    command_segments(&c).iter().any(|seg| {
+        let (first, words, _) = segment_command(seg);
+        let program = program_name(&first);
+        if is_script(&first) || program == "iex" || SCRIPT_HOSTS.contains(&program) {
+            return true;
+        }
+        let runs_args = matches!(
+            program,
+            "powershell"
+                | "pwsh"
+                | "cmd"
+                | "call"
+                | "start"
+                | "start-process"
+                | "saps"
+                | "invoke-item"
+                | "ii"
+                | "start-job"
+                | "invoke-command"
+                | "icm"
+        );
+        if !runs_args {
+            return false;
+        }
+        if words.iter().any(|w| is_script(w) || w == "iex") {
+            return true;
+        }
+        // `powershell -e`, `-enc`, `-ec`, `-f`, `-file` (any prefix of the
+        // parameter name works), before the command text starts.
+        matches!(program, "powershell" | "pwsh")
+            && words
+                .iter()
+                .take_while(|w| !matches!(w.as_str(), "-c" | "-command" | "/c" | "/command"))
+                .any(|w| {
+                    let w = w.replacen('/', "-", 1);
+                    w == "-ec"
+                        || (w.len() >= 2
+                            && w.starts_with('-')
+                            && ("-encodedcommand".starts_with(&w) || "-file".starts_with(&w)))
+                })
+    })
+}
+
+/// Windows programs with a window: run by name, they open it.
+const GUI_PROGRAMS: [&str; 22] = [
+    "notepad",
+    "calc",
+    "mspaint",
+    "wordpad",
+    "write",
+    "msedge",
+    "chrome",
+    "firefox",
+    "brave",
+    "opera",
+    "spotify",
+    "winword",
+    "excel",
+    "powerpnt",
+    "outlook",
+    "taskmgr",
+    "regedit",
+    "control",
+    "mmc",
+    "snippingtool",
+    "discord",
+    "whatsapp",
+];
+
+/// Command-line programs: run from the terminal, they print and return.
+const CONSOLE_PROGRAMS: [&str; 40] = [
+    "git",
+    "python",
+    "python3",
+    "py",
+    "node",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "go",
+    "cargo",
+    "rustc",
+    "dotnet",
+    "java",
+    "pip",
+    "ffmpeg",
+    "ffprobe",
+    "where",
+    "ping",
+    "ipconfig",
+    "robocopy",
+    "xcopy",
+    "tar",
+    "curl",
+    "winget",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wsl",
+    "bash",
+    "findstr",
+    "netstat",
+    "tasklist",
+    "systeminfo",
+    "whoami",
+    "hostname",
+    "tree",
+    "sort",
+];
 
 /// Whether a terminal command opens a program or a file in its program
 /// (`Start-Process`, `start`, `Invoke-Item`/`ii`, `explorer <alvo>`,
 /// `cmd /c start`, `[Diagnostics.Process]::Start`).
 pub fn launches_program(cmd: &str) -> bool {
     let c = cmd.to_lowercase();
-    if c.contains("process]::start(") || c.contains("shell.application") {
+    let joined = joined_strings(&c);
+    if c.contains("process]::start(")
+        || c.contains("shell.application")
+        || joined.contains("start-process")
+    {
+        return true;
+    }
+    // A program run directly: a shortcut, an .exe or a path (with the call
+    // operator), or a windowed program by its name.
+    if command_segments(&c).iter().any(|seg| {
+        let (first, _, called) = segment_command(seg);
+        let program = program_name(&first);
+        if [".lnk", ".url", ".appref-ms"]
+            .iter()
+            .any(|e| first.ends_with(e))
+            || GUI_PROGRAMS.contains(&program)
+        {
+            return true;
+        }
+        let is_path = first.contains(['\\', '/', ':']);
+        (first.ends_with(".exe") || (called && is_path)) && !CONSOLE_PROGRAMS.contains(&program)
+    }) {
         return true;
     }
     let tokens = |s: &str| -> Vec<String> {
@@ -1551,6 +1805,22 @@ fn builtin_group(name: &str) -> &'static str {
         "web" => "web",
         "browser" => "browser",
         _ => "other",
+    }
+}
+
+/// Whether a built-in tool can work at the internet access set in BURO:
+/// searching and installing need the internet on, reading pages and the
+/// browser need "Total". Other tools (and MCP servers' tools, whatever
+/// their names) do not depend on it here.
+pub fn usable_at(tool: &ToolInfo, internet: InternetLevel) -> bool {
+    if tool.source != ToolSource::BuiltIn {
+        return true;
+    }
+    match tool.name.as_str() {
+        "web_search" | "app_search" | "app_install" => internet != InternetLevel::Off,
+        "web_fetch" => internet == InternetLevel::Full,
+        n if builtin_group(n) == "browser" => internet == InternetLevel::Full,
+        _ => true,
     }
 }
 

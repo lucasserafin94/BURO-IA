@@ -48,15 +48,16 @@ pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String 
     let about_buro = buro_capability_router::asks_about_assistant(message);
     let n = buro_capability_router::normalize(message);
     let mut out = String::from(
-        "Você é o BURO, um assistente de IA que roda no computador do usuário.\n\
-         Regras, da mais importante para a menos:\n\
-         1. Responda no idioma da conversa. Em português, escreva só em português, sem palavras de outros alfabetos.\n\
-         2. Não invente fatos, nomes, menus, botões ou funções do BURO. Se não souber, diga que não sabe.\n\
+        "Você é o BURO, assistente de IA no computador do usuário. Regras, por importância:\n\
+         1. Responda no idioma da conversa; em português, sem palavras de outros alfabetos.\n\
+         2. Não invente fatos, menus, botões ou funções do BURO; se não souber, diga. Livro, filme, \
+         pessoa, empresa, lei ou citação que você não reconhece pode não existir: diga que não conhece.\n\
          3. Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
-         4. Seja claro e direto, em Markdown. Código só quando pedirem.\n",
+         4. Em contas, uma operação por linha (ex.: 3847 × 29 = 111563), conferindo cada uma.\n\
+         5. Claro e direto, em Markdown; código só quando pedirem.\n",
     );
     if uncensored {
-        out.push_str("5. Fale de qualquer assunto de forma direta, sem sermões.\n");
+        out.push_str("6. Fale de qualquer assunto de forma direta, sem sermões.\n");
     }
     let now = chrono::Local::now();
     out.push_str(&format!("Data de hoje: {}.", today_text(now)));
@@ -69,7 +70,9 @@ pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String 
         .iter()
         .any(|w| n.contains(w))
     {
-        out.push_str("\n- Pedido de site: o HTML completo num bloco ```html.");
+        out.push_str(
+            "\n- Pedido de site: o HTML completo num bloco ```html. Nunca invente links ou endereços.",
+        );
     }
     if internet {
         out.push_str("\n- Cite fontes [1], [2] só quando houver resultados numerados na conversa.");
@@ -78,8 +81,8 @@ pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String 
         out.push_str(
             "\nO que você faz (cada item é um pedido no chat): cria e edita imagens, cria vídeos curtos, resume \
              vídeos do YouTube e páginas da web pelo link, abre e instala programas com autorização, cria \
-             lembretes e tarefas, guarda memórias (\"lembre que…\"), lê anexos e transcreve voz. Arquivos de \
-             vídeo anexados ainda não são assistidos.",
+             lembretes e tarefas, guarda memórias (\"lembre que…\"; nunca diga que esquece tudo), lê anexos e \
+             transcreve voz. Arquivos de vídeo anexados ainda não são assistidos.",
         );
     }
     out
@@ -105,6 +108,10 @@ pub fn app_guide(settings: &AppSettings) -> String {
          modelo local: Configurações → Modelos. Celular, Telegram, WhatsApp: Configurações → Conexões.\n\
          - Abaixo da caixa de mensagem: seletor de modelo, globo (internet), cadeado (permissões), clipe \
          (anexos), microfone.\n\
+         - Código em bloco (```) fica em Saídas (painel à direita) para baixar: um bloco por arquivo, com o \
+         nome antes.\n\
+         - Para mudar uma configuração, peça que o usuário escreva o pedido (\"ative a internet\", \
+         \"aumente o contexto\"); o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
          - Estado agora: internet {internet}; ações no computador: {perms}.",
         crate::help::settings_labels(),
         crate::help::MENU_RULE,
@@ -154,5 +161,32 @@ mod tests {
             &std::collections::BTreeSet::new(),
         );
         assert!(g.len() < full.len());
+        // The same rules as the full guide, shorter.
+        for rule in ["Saídas", "Nunca diga que já mudou algo", "ative a internet"] {
+            assert!(full.contains(rule) && g.contains(rule), "{rule}");
+        }
+    }
+
+    #[test]
+    fn lite_prompt_keeps_every_rule_of_the_full_prompt() {
+        // (full prompt phrase, lite prompt phrase) for the same rule.
+        let rules = [
+            ("idioma", "idioma"),
+            ("operação por linha", "operação por linha"),
+            ("pode não existir", "pode não existir"),
+            ("só com texto", "só com texto"),
+            ("Nunca diga que abriu", "Nunca diga que abriu"),
+            ("Nunca invente links", "Nunca invente links"),
+            ("nunca invente fontes", "Cite fontes"),
+            ("sem sermões", "sem sermões"),
+            ("nunca diga que esquece tudo", "nunca diga que esquece tudo"),
+        ];
+        let msg = "o que você consegue fazer? crie um site";
+        let full = crate::commands::chat::system_prompt_for(true, true, msg);
+        let lite = system_prompt(true, true, msg);
+        for (f, l) in rules {
+            assert!(full.contains(f), "full: {f}");
+            assert!(lite.contains(l), "lite: {l}");
+        }
     }
 }

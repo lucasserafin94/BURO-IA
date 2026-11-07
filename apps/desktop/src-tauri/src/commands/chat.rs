@@ -3095,39 +3095,18 @@ pub struct WrongSum {
     pub right: String,
 }
 
-/// 111563 → "111.563", 3.5 → "3,50" (thousands grouped, for notices).
-fn format_grouped(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-9 {
-        let n = v.round() as i64;
-        let digits = n.unsigned_abs().to_string();
-        let mut out = String::new();
-        for (i, c) in digits.chars().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
-                out.push('.');
-            }
-            out.push(c);
-        }
-        if n < 0 {
-            format!("-{out}")
-        } else {
-            out
-        }
-    } else {
-        format!("{v:.2}").replace('.', ",")
-    }
-}
-
 /// Every step "left = right" of an answer where both sides are arithmetic
 /// and do not agree ("(3847 × 29) − 617 = 111.463 − 617"). List bullets,
 /// markdown and both number notations ("1.200", "1,200") are understood;
-/// a step that can be read as right is never reported.
+/// a step that can be read as right is never reported. The correct value
+/// is written like the claim ("1,500" next to "1,600", "36%" next to "40%").
 pub fn wrong_sums(text: &str) -> Vec<WrongSum> {
     crate::sum_check::wrong_steps(text)
         .into_iter()
         .map(|w| WrongSum {
             expr: w.expr,
             claimed: w.claimed,
-            right: format_grouped(w.want),
+            right: w.shown,
         })
         .collect()
 }
@@ -3519,6 +3498,9 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(w[0].right, "110.946");
         assert_eq!(wrong_sums("3847 × 29 = 111.463")[0].right, "111.563");
+        // The correction is written like the claim.
+        assert_eq!(wrong_sums("1,200 + 300 = 1,600")[0].right, "1,500");
+        assert_eq!(wrong_sums("9 / 25 = 40%")[0].right, "36%");
         // Right steps, rounding, prose and dates are left alone.
         assert!(wrong_sums("3847 × 29 = 111.563 e 111.563 − 617 = 110.946").is_empty());
         assert!(wrong_sums("10 ÷ 3 = 3,33").is_empty());

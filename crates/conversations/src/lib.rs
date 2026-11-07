@@ -236,7 +236,28 @@ pub fn is_degenerate_memory(content: &str) -> bool {
         run = if w[0] == w[1] { run + 1 } else { 1 };
         longest = longest.max(run);
     }
-    (chars.len() >= 8 && (most * 2 > chars.len() || counts.len() <= 2)) || longest >= 12
+    if (chars.len() >= 8 && (most * 2 > chars.len() || counts.len() <= 2)) || longest >= 12 {
+        return true;
+    }
+    // "abcabcabc…", "testetesteteste…": a short piece repeated at least 4 times.
+    if chars.len() >= 16 {
+        let periodic = (1..=(chars.len() / 4).min(20))
+            .any(|p| (p..chars.len()).all(|i| chars[i] == chars[i - p]));
+        if periodic {
+            return true;
+        }
+    }
+    // "teste teste teste …", "ok ok sim ok ok sim …": a few words over and over.
+    let words: Vec<String> = content
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let distinct: std::collections::HashSet<&String> = words.iter().collect();
+    words.len() >= 8 && distinct.len() * 4 <= words.len()
 }
 
 /// Why `content` cannot be stored as a memory, in Portuguese for the user;
@@ -1882,8 +1903,14 @@ mod tests {
             "1234567890",
             "12/12/2024 15:30",
             "Nome: aaaaaaaaaaaaaaaaaaaaaaaa",
+            &"abc".repeat(160),
+            &"teste ".repeat(80),
+            &"ok sim ".repeat(10),
+            &"Lucas ".repeat(5),
+            &"meu nome ".repeat(20),
         ] {
             assert!(memory_problem(junk).is_some(), "{junk:?}");
+            assert!(is_degenerate_memory(junk), "{junk:?}");
         }
         for fact in [
             "Meu nome é Lucas",
@@ -1892,6 +1919,9 @@ mod tests {
             "Meu CEP é 80000-000",
             "Uso Windows 11",
             "Sou vegano",
+            "Meu filho se chama Ana Ana",
+            "Trabalho de segunda a sexta, das 9h às 18h, e almoço ao meio-dia",
+            "Gosto de café, gosto de chá e gosto de suco de laranja",
         ] {
             assert_eq!(memory_problem(fact), None, "{fact}");
         }

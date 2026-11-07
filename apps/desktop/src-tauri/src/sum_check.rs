@@ -16,6 +16,9 @@ pub struct WrongStep {
     pub claimed: String,
     /// What the left side really is.
     pub want: f64,
+    /// `want` written like the claim: same notation, as a percent when the
+    /// claim is one ("36%", "1,500").
+    pub shown: String,
 }
 
 const OPS: &[char] = &['+', '-', '−', '–', '*', '×', '·', '/', '÷', '^'];
@@ -24,6 +27,117 @@ const MINUS: &[char] = &['-', '−', '–'];
 const FUNCTION_WORDS: &[&str] = &[
     "metade", "dobro", "triplo", "raiz", "quadrado", "cubo", "média", "media", "log", "ln", "sqrt",
     "sen", "cos", "tan", "half", "double", "root", "square", "average",
+];
+
+/// Words after a result that change what its number means ("18 mil",
+/// "2,07 milhões", "25 por cento", "1 MB", "1 hora"): the step is skipped.
+const SCALE_WORDS: &[&str] = &[
+    "mil",
+    "milhão",
+    "milhao",
+    "milhões",
+    "milhoes",
+    "mi",
+    "bi",
+    "bilhão",
+    "bilhao",
+    "bilhões",
+    "bilhoes",
+    "tri",
+    "trilhão",
+    "trilhao",
+    "trilhões",
+    "trilhoes",
+    "k",
+    "thousand",
+    "thousands",
+    "million",
+    "millions",
+    "billion",
+    "billions",
+    "trillion",
+    "trillions",
+    "mm",
+    "bn",
+    "percent",
+    "pct",
+    "porcento",
+    "b",
+    "kb",
+    "mb",
+    "gb",
+    "tb",
+    "kib",
+    "mib",
+    "gib",
+    "tib",
+    "byte",
+    "bytes",
+    "kbps",
+    "mbps",
+    "gbps",
+    "bit",
+    "bits",
+    "h",
+    "hora",
+    "horas",
+    "hour",
+    "hours",
+    "min",
+    "minuto",
+    "minutos",
+    "minute",
+    "minutes",
+    "s",
+    "seg",
+    "segundo",
+    "segundos",
+    "second",
+    "seconds",
+    "ms",
+    "dia",
+    "dias",
+    "day",
+    "days",
+    "semana",
+    "semanas",
+    "week",
+    "weeks",
+    "mês",
+    "mes",
+    "meses",
+    "month",
+    "months",
+    "ano",
+    "anos",
+    "year",
+    "years",
+    "km",
+    "m",
+    "cm",
+    "m²",
+    "km²",
+    "ha",
+    "kg",
+    "g",
+    "mg",
+    "t",
+    "ton",
+    "tonelada",
+    "toneladas",
+    "l",
+    "litro",
+    "litros",
+    "ml",
+    "dúzia",
+    "duzia",
+    "dúzias",
+    "duzias",
+    "dezena",
+    "dezenas",
+    "centena",
+    "centenas",
+    "vezes",
 ];
 
 /// Characters an arithmetic expression in an answer is made of.
@@ -137,7 +251,12 @@ fn sign_readings(side: &str) -> Vec<String> {
 fn left_side(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut k = chars.len();
-    while k > 0 && is_expr_char(chars[k - 1]) {
+    // "1.300, 300 + 200": a comma or dot before a space ends a piece of the
+    // sentence; it is not inside a number.
+    while k > 0
+        && is_expr_char(chars[k - 1])
+        && !(matches!(chars[k - 1], ',' | '.') && chars.get(k).is_some_and(|c| c.is_whitespace()))
+    {
         k -= 1;
     }
     let mut s = k;
@@ -167,6 +286,21 @@ fn left_side(text: &str) -> Option<String> {
     }
     // "Total – 590 + 630", "2x - 3": a dash after a word.
     if left.starts_with(MINUS) && before.chars().last().is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    // "Páginas 10-12", "Itens 1-3": a range after a word, not a subtraction.
+    let glued_dash = {
+        let l: Vec<char> = left.chars().collect();
+        (1..l.len().saturating_sub(1)).any(|i| {
+            MINUS.contains(&l[i]) && l[i - 1].is_ascii_digit() && l[i + 1].is_ascii_digit()
+        })
+    };
+    if glued_dash
+        && before
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_alphabetic() || c == ':')
+    {
         return None;
     }
     // "metade de 10 + 4", "raiz de 16 + 9".
@@ -200,7 +334,11 @@ fn left_side(text: &str) -> Option<String> {
 fn right_side(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut e = 0;
-    while e < chars.len() && is_expr_char(chars[e]) {
+    // "= 1.300, 300 + 200 = …": a comma before a space ends the result.
+    while e < chars.len()
+        && is_expr_char(chars[e])
+        && !(matches!(chars[e], ',' | '.') && chars.get(e + 1).is_some_and(|c| c.is_whitespace()))
+    {
         e += 1;
     }
     let mut right: String = chars[..e].iter().collect();
@@ -216,6 +354,24 @@ fn right_side(text: &str) -> Option<String> {
         let q = chars[e];
         if !chars[e - 1].is_whitespace() && (q.is_alphanumeric() || matches!(q, ':' | '_')) {
             return None;
+        }
+    }
+    // "= 18 mil", "= 25 por cento", "= 1 MB": a scale or a unit follows.
+    if !cut {
+        let rest: String = chars[e..].iter().collect();
+        if rest.starts_with(|c: char| c.is_alphabetic()) {
+            let mut words = rest
+                .split(|c: char| !(c.is_alphanumeric() || c == '²'))
+                .filter(|w| !w.is_empty())
+                .map(str::to_lowercase);
+            let first = words.next().unwrap_or_default();
+            let second = words.next().unwrap_or_default();
+            if SCALE_WORDS.contains(&first.as_str())
+                || (first == "por" && second == "cento")
+                || (first == "per" && second == "cent")
+            {
+                return None;
+            }
         }
     }
     let mut right = right
@@ -234,42 +390,114 @@ fn right_side(text: &str) -> Option<String> {
     Some(right)
 }
 
-/// Whether `got` is `want` as written: rounded to the places it shows.
-fn agrees(want: &Evaluation, got: &Evaluation) -> bool {
-    let scale = if got.percent { 0.01 } else { 1.0 };
-    let mut tolerance = 0.5 * 10f64.powi(-(got.decimals as i32)) * scale + 1e-9;
-    if want.value.fract().abs() > 1e-9 {
-        tolerance = tolerance.max(want.value.abs() * 0.005);
+/// Whether `got` is `want` as written: rounded to the places it shows. Only
+/// a left side with a division or a power (`inexact`) may carry rounded
+/// intermediate steps, so only then is a relative 0,5% allowed; a sum of
+/// centavos must be right to the centavo. A percent claim may be the
+/// fraction ("9 / 25 = 36%") or already times 100 ("30 / 120 × 100 = 25%").
+fn agrees(want: &Evaluation, got: &Evaluation, inexact: bool) -> bool {
+    let near = |w: f64, g: f64, unit: f64| {
+        let mut tolerance = 0.5 * 10f64.powi(-(got.decimals as i32)) * unit + 1e-9;
+        if inexact && w.fract().abs() > 1e-9 {
+            tolerance = tolerance.max(w.abs() * 0.005);
+        }
+        (w - g).abs() <= tolerance
+    };
+    if got.percent {
+        near(want.value, got.value, 0.01)
+            || (!want.percent && near(want.value, got.value * 100.0, 1.0))
+    } else {
+        near(want.value, got.value, 1.0)
     }
-    (want.value - got.value).abs() <= tolerance
+}
+
+/// `want` and the claim in the claim's units (the percent number when the
+/// claim is a percent), with the scale of `want` closest to the claim.
+fn in_claim_units(want: &Evaluation, got: &Evaluation) -> (f64, f64) {
+    if !got.percent {
+        return (want.value, got.value);
+    }
+    let claim = got.value * 100.0;
+    let as_fraction = want.value * 100.0;
+    if !want.percent && (want.value - claim).abs() < (as_fraction - claim).abs() {
+        (want.value, claim)
+    } else {
+        (as_fraction, claim)
+    }
+}
+
+/// `v` as people write it in `style`: "1.500" / "1,500", "3,50" / "3.50".
+pub fn format_in(v: f64, style: NumberStyle) -> String {
+    let (group, decimal) = match style {
+        NumberStyle::Brazilian => ('.', ','),
+        NumberStyle::English => (',', '.'),
+    };
+    let text = if (v - v.round()).abs() < 1e-9 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.2}")
+    };
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(t) => (true, t.to_string()),
+        None => (false, text),
+    };
+    let (int, frac) = match text.split_once('.') {
+        Some((i, f)) => (i.to_string(), Some(f.to_string())),
+        None => (text, None),
+    };
+    let mut out = String::new();
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(group);
+        }
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push(decimal);
+        out.push_str(&f);
+    }
+    if negative && out.chars().any(|c| c.is_ascii_digit() && c != '0') {
+        out.insert(0, '-');
+    }
+    out
 }
 
 /// The step between two pieces of a line split at "=", if it is wrong.
 fn check(before: &str, after: &str) -> Option<WrongStep> {
     let left = left_side(before)?;
     let right = right_side(after)?;
-    let mut readings: Vec<(Evaluation, Evaluation)> = Vec::new();
+    let inexact = left.contains(['/', '÷', '^']);
+    let mut readings: Vec<(Evaluation, Evaluation, NumberStyle)> = Vec::new();
     for style in [NumberStyle::Brazilian, NumberStyle::English] {
         for l in sign_readings(&left) {
             for r in sign_readings(&right) {
                 if let (Some(a), Some(b)) = (evaluate_in(&l, style), evaluate_in(&r, style)) {
-                    if agrees(&a, &b) {
+                    if agrees(&a, &b, inexact) {
                         return None;
                     }
-                    readings.push((a, b));
+                    readings.push((a, b, style));
                 }
             }
         }
     }
-    // Shown with the reading that comes closest to what the answer says.
-    let off = |(a, b): &(Evaluation, Evaluation)| {
-        (a.value - b.value).abs() / a.value.abs().max(b.value.abs()).max(1e-9)
+    // Shown with the reading that comes closest to what the answer says,
+    // in that reading's notation and units.
+    let off = |(a, b, _): &(Evaluation, Evaluation, NumberStyle)| {
+        let (w, g) = in_claim_units(a, b);
+        (w - g).abs() / w.abs().max(g.abs()).max(1e-9)
     };
-    let (want, _) = readings.iter().min_by(|x, y| off(x).total_cmp(&off(y)))?;
+    let (want, got, style) = readings.iter().min_by(|x, y| off(x).total_cmp(&off(y)))?;
+    let (value, _) = in_claim_units(want, got);
+    let shown = if got.percent {
+        format!("{}%", format_in(value, *style))
+    } else {
+        format_in(value, *style)
+    };
     Some(WrongStep {
         expr: left,
         claimed: right,
         want: want.value,
+        shown,
     })
 }
 
@@ -438,6 +666,94 @@ mod tests {
         assert_eq!(w[0].want, 110_946.0);
         assert!(wrong("3847 × 29 = 111.563 e 111.563 − 617 = 110.946").is_empty());
         assert_eq!(wrong("3847 × 29 = 111.463 (a conta)")[0].want, 111_563.0);
+    }
+
+    #[test]
+    fn percent_worked_out_times_100_is_correct() {
+        for line in [
+            "(30 / 120) × 100 = 25%",
+            "0,25 × 100 = 25%",
+            "(3.300 − 3.000) / 3.000 × 100 = 10%",
+            "- (3.300 - 3.000) / 3.000 x 100 = **10%**",
+            "9 / 25 = 36%",
+            "1 / 3 × 100 = 33,3%",
+        ] {
+            assert!(wrong(line).is_empty(), "{line}: {:?}", wrong(line));
+        }
+        let w = wrong("(30 / 120) × 100 = 30%");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].shown, "25%");
+        let w = wrong("9 / 25 = 40%");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].shown, "36%");
+    }
+
+    #[test]
+    fn a_scale_or_unit_after_the_result_is_left_alone() {
+        for line in [
+            "R$ 1.500 × 12 = R$ 18 mil",
+            "1920 × 1080 = 2,07 milhões de pixels",
+            "30 / 120 = 25 por cento",
+            "1024 × 1024 = 1 MB",
+            "2 × 30 = 1 hora",
+            "3 × 4 = 12 mil reais",
+            "1.500 × 12 = 18 thousand",
+            "500 × 4 = 2 km",
+        ] {
+            assert!(wrong(line).is_empty(), "{line}: {:?}", wrong(line));
+        }
+        // A plain word after the result does not hide a wrong sum.
+        assert_eq!(wrong("590 + 630 = 1.300 reais").len(), 1);
+    }
+
+    #[test]
+    fn centavos_must_be_right_to_the_centavo() {
+        let w = wrong("R$ 1.234,50 + R$ 10,25 = R$ 1.240,00");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].shown, "1.244,75");
+        assert_eq!(wrong("R$ 10.000,50 + R$ 20,00 = R$ 10.050,00").len(), 1);
+        assert_eq!(wrong("1,234.50 + 10.25 = 1,240.00")[0].shown, "1,244.75");
+        for line in [
+            "R$ 1.234,50 + R$ 10,25 = R$ 1.244,75",
+            "1,15 × 1,15 = 1,32",
+            "1.234,56 × 12% = 148,15",
+            "1.000 / 7 = 142,86",
+        ] {
+            assert!(wrong(line).is_empty(), "{line}: {:?}", wrong(line));
+        }
+    }
+
+    #[test]
+    fn hyphenated_ranges_are_not_subtractions() {
+        for line in [
+            "Páginas 10-12 = 3 páginas",
+            "Itens 1-3 = 3 itens",
+            "Capítulos: 4-6 = 3 capítulos",
+        ] {
+            assert!(wrong(line).is_empty(), "{line}: {:?}", wrong(line));
+        }
+        // A spaced subtraction after a word is still checked.
+        assert_eq!(wrong("Sobra: 3.000 − 2.880 = 220").len(), 1);
+    }
+
+    #[test]
+    fn several_steps_on_one_line_are_each_checked() {
+        let w = wrong("590 + 630 = 1.300, 300 + 200 = 600");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!((w[0].want, w[1].want), (1220.0, 500.0));
+        assert!(wrong("590 + 630 = 1.220, 300 + 200 = 500.").is_empty());
+        assert!(wrong("4 × 300 = 1.200. Depois, 1.200 + 300 = 1.500").is_empty());
+    }
+
+    #[test]
+    fn the_correction_is_written_like_the_claim() {
+        assert_eq!(wrong("1,200 + 300 = 1,600")[0].shown, "1,500");
+        assert_eq!(wrong("590 + 630 = 1.300")[0].shown, "1.220");
+        assert_eq!(wrong("10 ÷ 4 = 3,5")[0].shown, "2,50");
+        assert_eq!(wrong("10 / 4 = 3.5")[0].shown, "2.50");
+        assert_eq!(wrong("3.000 − 4.000 = 1.000")[0].shown, "-1.000");
+        assert_eq!(format_in(1_234_567.0, NumberStyle::Brazilian), "1.234.567");
+        assert_eq!(format_in(-0.001, NumberStyle::English), "0.00");
     }
 
     #[test]

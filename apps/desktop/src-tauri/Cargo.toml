@@ -48,6 +48,8 @@ buro-model-registry.workspace = true
 buro-recommendation.workspace = true
 buro-runtime.workspace = true
 chrono.workspace = true
+# The system time zone's IANA name for the prompt (already in the tree via chrono).
+iana-time-zone = "0.1"
 reqwest = { workspace = true, features = ["multipart"] }
 futures-util.workspace = true
 serde.workspace = true

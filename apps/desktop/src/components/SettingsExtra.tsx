@@ -98,6 +98,8 @@ const ACTION_LABEL: Record<string, string> = {
   FilesystemDelete: 'Apagar (Lixeira)',
   ShellExecute: 'Comando no terminal',
   SoftwareInstall: 'Instalar programa',
+  AppLaunch: 'Abrir programa',
+  InputSimulation: 'Simular teclado/mouse',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
   BrowserInput: 'Clicar/digitar em site',
@@ -147,6 +149,14 @@ export function AgentSettings() {
         <li>
           <b>Instalar programas</b> (catálogo oficial do Windows, winget): pede toda vez, mesmo com &quot;Autorizar
           tudo&quot;. Programas pagos continuam precisando da sua conta.
+        </li>
+        <li>
+          <b>Abrir programas</b> instalados (pelo nome do Menu Iniciar): pede toda vez, exceto no modo &quot;Autorizar
+          tudo&quot;.
+        </li>
+        <li>
+          <b>Digitar ou clicar em outros programas</b> (teclado ou mouse simulado): pede toda vez, mesmo com
+          &quot;Autorizar tudo&quot;.
         </li>
         <li>
           <b>Internet</b>: segue o botão do globo (desligada, limitada ou total).

@@ -21,6 +21,8 @@ const ACTION: Record<string, string> = {
   FilesystemDelete: 'Apagar (Lixeira)',
   ShellExecute: 'Comando no terminal',
   SoftwareInstall: 'Instalar programa',
+  AppLaunch: 'Abrir programa',
+  InputSimulation: 'Simular teclado/mouse',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
   McpRead: 'Ferramenta MCP (leitura)',

@@ -45,4 +45,26 @@ describe('AgentSettings', () => {
     expect(screen.getByText('campo [5]')).toBeInTheDocument();
     expect(screen.queryByText(/MinhaSenha/)).toBeNull();
   });
+
+  it('names opening programs and simulated input in Portuguese', async () => {
+    const entry = (id: number, action: string, target: string): AuditEntry => ({
+      id,
+      at: '2026-11-07T10:00:00Z',
+      actor: 'agent',
+      action,
+      target,
+      decision: 'approved_by_user',
+      details: null,
+    });
+    mocked.mockImplementation(async (cmd: string) =>
+      cmd === 'list_audit_log' ? [entry(1, 'AppLaunch', 'Spotify'), entry(2, 'InputSimulation', 'SendKeys')] : null,
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AgentSettings />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Abrir programa')).toBeInTheDocument();
+    expect(screen.getByText('Simular teclado/mouse')).toBeInTheDocument();
+  });
 });

@@ -32,6 +32,23 @@ porque não há ferramentas agentic na Fase 1.
 - `payments` e `system.privileged` ficam bloqueados por padrão.
 - Um pedido do LLM nunca é, sozinho, motivo para permitir algo: a decisão é sempre
   `Allow | Ask | Deny` e vem das concessões do usuário.
+- **`app.launch` (Abrir programa, `DESTRUCTIVE`)**: a ferramenta `app_open` e os comandos de
+  `shell_run` que abrem programas (`Start-Process`/`saps`, `start`, `Invoke-Item`/`ii`,
+  `explorer <alvo>`, `cmd /c start`, `rundll32`, `[Diagnostics.Process]::Start`,
+  `Shell.Application`). Roda sem perguntar só em "Autorizar tudo"; nos outros modos pede a cada
+  vez e nunca vale para a conversa inteira. `app_open` só abre programas da lista do Menu Iniciar
+  (pela entrada `shell:AppsFolder\<AppID>`, sem texto do modelo chegar a um shell); recusa
+  links, caminhos e comandos, e um nome ambíguo volta ao modelo como lista, sem abrir nada.
+- **`input.simulate` (Simular teclado/mouse, `PRIVILEGED`)**: comandos de `shell_run` com
+  `WScript.Shell`, `SendKeys`/`SendWait`, `keybd_event`, `mouse_event`, `SendInput`,
+  `SetForegroundWindow`, `AppActivate`, `SetCursorPos`, `PostMessage`/`SendMessage` ou UI
+  Automation. Pede **toda vez, mesmo em "Autorizar tudo"** (como instalar programas): a tecla vai
+  para a janela que estiver em foco, que pode ser outra que não a pretendida (um banco, um chat, o
+  terminal), e o efeito não se desfaz. A detecção é por texto e erra para o lado seguro: um comando
+  que só menciona essas palavras também pede.
+- Por que separar de `shell.execute`: sem isso, "Autorizar tudo" deixava um modelo abrir
+  programas e digitar em outras janelas pelo terminal sem nenhum cartão, e o log mostrava só
+  "Comando no terminal".
 
 Cenário E (deleção de arquivo exige confirmação) é coberto por
 `delete_always_requires_confirmation`.
@@ -285,6 +302,25 @@ Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.
 - Aprovações do agente nunca são respondidas pelo WhatsApp (só no PC ou no app do celular).
 - Auditoria `whatsapp.*` com números mascarados e sem conteúdo; o crate `log` fica em `warn`.
 - Risco aceito e avisado na tela: o WhatsApp pode restringir a conta; sugerimos número dedicado.
+
+## Chat com ferramentas para modelos de nuvem (P4)
+
+Um modelo de nuvem com suporte a ferramentas recebe as ferramentas do BURO também nas respostas de
+conversa, e decide se chama alguma.
+
+- **Só onde alguém pode aprovar.** Só nos pedidos do dono digitados no chat do desktop. Contatos
+  do WhatsApp, Telegram, celular, tarefas agendadas e membros do Guru continuam com a resposta
+  só de texto (lá ninguém responde a um cartão de aprovação).
+- **Mesmo portão do agente.** Cada chamada passa por `buro_agent::run_agent`: PermissionsEngine,
+  cartões de aprovação pelo modo escolhido, log de auditoria, dados de páginas/MCP marcados como não
+  confiáveis, e, depois de um resultado que tentou dar ordens, nenhuma aprovação automática pelo modo
+  (`after_injection`). As concessões da conversa terminam junto com a resposta.
+- **Sem reenvio às cegas.** Se a resposta falhar depois de ações, ela não é repetida sozinha (o
+  chat comum tenta de novo uma vez quando o motor cai antes da primeira palavra; aqui não).
+- **O que sai do computador.** As definições das ferramentas (nomes, descrições, parâmetros,
+  incluindo as dos servidores MCP ligados) e os resultados das ferramentas chamadas vão ao provedor,
+  como já acontecia no agente com modelo de nuvem. Uma conversa "só local" nunca chega aqui.
+- **Logs.** Só a contagem de ferramentas oferecidas; nunca o conteúdo da conversa.
 
 ## Agente delegado a um modelo local, conferido pela nuvem
 

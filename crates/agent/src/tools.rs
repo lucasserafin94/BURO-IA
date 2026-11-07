@@ -514,14 +514,18 @@ impl Tool for ShellRun {
         let dir = writable(cwd, &ctx.home)
             .or_else(|_| readable(cwd, &ctx.home))
             .map_err(|e| e.to_string())?;
+        let permission = shell_permission(cmd);
+        let what = match permission {
+            Permission::InputSimulation => {
+                "Executar no terminal um comando que digita ou clica em outras janelas"
+            }
+            Permission::AppLaunch => "Abrir um programa pelo terminal",
+            _ => "Executar no terminal",
+        };
         Ok(Intent {
-            permission: if installs_software(cmd) {
-                Permission::SoftwareInstall
-            } else {
-                Permission::ShellExecute
-            },
+            permission,
             target: cmd.to_string(),
-            summary: format!("Executar no terminal (em {}): {cmd}", dir.display()),
+            summary: format!("{what} (em {}): {cmd}", dir.display()),
         })
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
@@ -701,6 +705,88 @@ pub fn installs_software(cmd: &str) -> bool {
         || installer_exe
         || (silent && runs_exe)
         || (downloads && runs_script)
+}
+
+/// The permission a terminal command needs. Installing asks every time;
+/// simulating keys or mouse in other windows too (whatever has focus gets
+/// the input); launching a program is the app permission, not a plain
+/// command, so "abrir programa" rules cover it whichever way it is done.
+pub fn shell_permission(cmd: &str) -> Permission {
+    if installs_software(cmd) {
+        Permission::SoftwareInstall
+    } else if simulates_input(cmd) {
+        Permission::InputSimulation
+    } else if launches_program(cmd) {
+        Permission::AppLaunch
+    } else {
+        Permission::ShellExecute
+    }
+}
+
+/// Whether a terminal command types, clicks or moves windows in other
+/// programs (SendKeys, `WScript.Shell`, `keybd_event`, `AppActivate`…).
+pub fn simulates_input(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    [
+        "wscript.shell",
+        "sendkeys",
+        "sendwait",
+        "keybd_event",
+        "mouse_event",
+        "sendinput",
+        "setforegroundwindow",
+        "appactivate",
+        "setcursorpos",
+        "postmessage",
+        "sendmessage",
+        "windows.automation",
+    ]
+    .iter()
+    .any(|k| c.contains(k))
+}
+
+/// Whether a terminal command opens a program or a file in its program
+/// (`Start-Process`, `start`, `Invoke-Item`/`ii`, `explorer <alvo>`,
+/// `cmd /c start`, `[Diagnostics.Process]::Start`).
+pub fn launches_program(cmd: &str) -> bool {
+    let c = cmd.to_lowercase();
+    if c.contains("process]::start(") || c.contains("shell.application") {
+        return true;
+    }
+    let tokens = |s: &str| -> Vec<String> {
+        s.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ','))
+            .filter(|w| !w.is_empty())
+            .map(|w| program_name(w).to_string())
+            .collect()
+    };
+    // Cmdlets that only launch, wherever they appear.
+    if tokens(&c).iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "start-process" | "saps" | "invoke-item" | "rundll32"
+        )
+    }) {
+        return true;
+    }
+    // Short aliases count only where a command starts (`npm start` is not
+    // a launch): first word of each part of a pipeline or sequence.
+    c.split([';', '|', '&', '\n', '(', ')', '{', '}'])
+        .map(tokens)
+        .any(|words| {
+            let Some(first) = words.first() else {
+                return false;
+            };
+            match first.as_str() {
+                "start" | "ii" | "explorer" => words.len() > 1,
+                // `/c` reads as `c` here (the folder part is dropped).
+                "cmd" => words
+                    .iter()
+                    .position(|w| w == "c" || w == "k")
+                    .and_then(|i| words.get(i + 1))
+                    .is_some_and(|w| w == "start"),
+                _ => false,
+            }
+        })
 }
 
 /// `C:\tools\winget.exe` → `winget`.

@@ -503,6 +503,69 @@ fn installing_software_always_needs_the_install_permission() {
     }
 }
 
+/// Opening a program from the terminal is the app permission ("Autorizar
+/// tudo" runs it, other modes ask); typing or clicking in other windows
+/// asks every time, in every mode.
+#[test]
+fn launching_and_simulated_input_are_not_plain_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let perm = |cmd: &str| {
+        tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap()
+            .permission
+    };
+    for cmd in [
+        "Start-Process notepad",
+        "start-process -FilePath calc.exe",
+        "saps spotify",
+        "start notepad",
+        "Get-Date; start msedge",
+        r"Invoke-Item .\relatorio.pdf",
+        r"ii C:\Users\a\foto.png",
+        r"explorer.exe shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+        r"explorer C:\Windows",
+        "cmd /c start notepad",
+        "[System.Diagnostics.Process]::Start('notepad')",
+        "(New-Object -ComObject Shell.Application).ShellExecute('notepad')",
+    ] {
+        assert_eq!(perm(cmd), Permission::AppLaunch, "{cmd}");
+    }
+    for cmd in [
+        "$w=New-Object -ComObject WScript.Shell; $w.SendKeys('oi')",
+        "[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')",
+        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::Send('a')",
+        "$sig='[DllImport(\"user32.dll\")] public static extern void keybd_event(byte b, byte s, int f, int e);'",
+        "[Win32]::SetForegroundWindow($h)",
+        "$w = New-Object -ComObject wscript.shell; $w.AppActivate('Bloco de Notas')",
+        // Launching and typing together: the stricter one.
+        "Start-Process notepad; $w=New-Object -ComObject WScript.Shell; $w.SendKeys('oi')",
+    ] {
+        let p = perm(cmd);
+        assert_eq!(p, Permission::InputSimulation, "{cmd}");
+        // Above "Autorizar tudo" (destructive): asks every time.
+        assert!(p.risk() > buro_permissions::RiskLevel::Destructive);
+    }
+    for cmd in [
+        "Get-Process",
+        "Get-Process notepad | Stop-Process",
+        "Start-Sleep 2",
+        "npm start",
+        "git status",
+        "Get-Content start.txt",
+        "Restart-Service spooler",
+        "explorer",
+        "Get-ChildItem Downloads",
+    ] {
+        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+    }
+    assert_eq!(
+        perm(r"Start-Process .\setup.exe"),
+        Permission::SoftwareInstall
+    );
+}
+
 /// A file the system runs by itself is a command, not an edit: writing it
 /// takes the terminal's permission.
 #[test]

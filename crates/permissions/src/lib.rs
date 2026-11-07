@@ -28,6 +28,16 @@ pub enum Permission {
     BrowserInput,
     #[serde(rename = "software.install")]
     SoftwareInstall,
+    /// Opening an installed program (by name, from the Start menu, or a
+    /// terminal command that launches one). Confirmed every time unless
+    /// the mode is "Autorizar tudo".
+    #[serde(rename = "app.launch")]
+    AppLaunch,
+    /// Typing or clicking in other programs' windows (simulated keys or
+    /// mouse, bringing a window to the front). Asks every time, in every
+    /// mode: whatever has focus would receive the input.
+    #[serde(rename = "input.simulate")]
+    InputSimulation,
     #[serde(rename = "network.local")]
     NetworkLocal,
     #[serde(rename = "network.internet")]
@@ -71,8 +81,8 @@ impl Permission {
             FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera | McpWrite => {
                 RiskLevel::Write
             }
-            FilesystemDelete | ShellExecute | McpDestructive => RiskLevel::Destructive,
-            SoftwareInstall | Privileged | Payments => RiskLevel::Privileged,
+            FilesystemDelete | ShellExecute | AppLaunch | McpDestructive => RiskLevel::Destructive,
+            SoftwareInstall | InputSimulation | Privileged | Payments => RiskLevel::Privileged,
         }
     }
 
@@ -385,5 +395,17 @@ mod tests {
         assert_eq!(Permission::McpWrite.risk(), RiskLevel::Write);
         assert_eq!(Permission::McpDestructive.risk(), RiskLevel::Destructive);
         assert!(!Permission::McpDestructive.allows_always());
+        // Opening a program: "Autorizar tudo" (destructive) runs it,
+        // "Autorizar edições" (write) still asks.
+        assert_eq!(Permission::AppLaunch.risk(), RiskLevel::Destructive);
+        assert!(!Permission::AppLaunch.allows_always());
+        // Simulated keys or mouse: above every mode, asks every time.
+        assert_eq!(Permission::InputSimulation.risk(), RiskLevel::Privileged);
+        assert!(!Permission::InputSimulation.blocked_by_default());
+        let mut e = PermissionsEngine::new();
+        let r = req(Permission::InputSimulation, "SendKeys");
+        e.grant(&r, GrantScope::Conversation).unwrap();
+        e.consume(&r);
+        assert_eq!(e.evaluate(&r), Decision::Ask);
     }
 }

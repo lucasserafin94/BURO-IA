@@ -960,16 +960,15 @@ pub async fn decide(
                 &user_message.content,
             )?;
             let ram = buro_hardware::live_ram();
-            let meta = serde_json::json!({
-                "type": "memorySplit",
-                "pendingId": pending.id,
-                "model": model.model.name,
-                "neededBytes": needed,
-                "vramBytes": budget,
-                "ramAvailable": ram.1,
-                "suggestedPercent": fit,
-                "status": "waiting",
-            });
+            let meta = split_meta(
+                &pending.id,
+                &model.model.name,
+                needed,
+                budget,
+                ram.1,
+                fit,
+                crate::commands::chat::turn_options(),
+            );
             let m = store.add_message_with_meta(
                 conversation_id,
                 Role::Notice,
@@ -1081,6 +1080,32 @@ pub async fn set_model_gpu_split(
     Ok(())
 }
 
+/// Meta of the "use RAM too?" card. `options`: how the parked turn ran (a
+/// plain answer resumes as a plain answer, never routed again).
+pub(crate) fn split_meta(
+    pending_id: &str,
+    model: &str,
+    needed: u64,
+    budget: u64,
+    ram_available: u64,
+    fit: u8,
+    options: crate::commands::chat::TurnOptions,
+) -> serde_json::Value {
+    crate::commands::chat::with_turn_options(
+        serde_json::json!({
+            "type": "memorySplit",
+            "pendingId": pending_id,
+            "model": model,
+            "neededBytes": needed,
+            "vramBytes": budget,
+            "ramAvailable": ram_available,
+            "suggestedPercent": fit,
+            "status": "waiting",
+        }),
+        options,
+    )
+}
+
 /// "Não usar RAM": cancels the parked request and suggests a chat model
 /// that fits entirely in VRAM.
 #[tauri::command]
@@ -1178,6 +1203,12 @@ pub async fn resolve_memory_split(
     // The model the card asked about (the one picked for that message, maybe
     // by hand), not whatever the client sent nor the default model.
     let model = asked_model(notice.as_ref().and_then(|n| n.meta.as_ref()), model);
+    // A plain answer ("Só responder", a Guru step) stays a plain answer.
+    let options = notice
+        .as_ref()
+        .and_then(|n| n.meta.as_ref())
+        .map(crate::commands::chat::resume_options)
+        .unwrap_or_default();
     let mut s = state.settings()?;
     s.model_gpu_percent.insert(model.clone(), percent);
     if never_ask {
@@ -1205,7 +1236,8 @@ pub async fn resolve_memory_split(
         let emit_cid = cid.clone();
         let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
         // Resumed by a click in the desktop: the turn can show cards.
-        let res = crate::delegate::desktop_turn(crate::commands::chat::orchestrate(
+        let res = crate::delegate::desktop_turn(crate::commands::chat::orchestrate_with(
+            options,
             &app2,
             &state,
             cid.clone(),
@@ -1349,6 +1381,34 @@ mod tests {
             asked_model(Some(&none), "llamacpp:x/q4".into()),
             "llamacpp:x/q4"
         );
+    }
+
+    #[test]
+    fn a_plain_answer_parked_on_the_ram_card_resumes_as_a_plain_answer() {
+        use crate::commands::chat::{resume_options, TurnOptions};
+        // "Só responder" on the video card, then qwen3.8-27b does not fit
+        // the GPU: "Usar RAM" must answer, not show the video card again.
+        let meta = split_meta(
+            "p1",
+            "llamacpp:qwen3.8-27b/q4_k_m",
+            17_000_000_000,
+            11_000_000_000,
+            30_000_000_000,
+            64,
+            TurnOptions { chat_only: true },
+        );
+        assert_eq!(meta["type"], "memorySplit");
+        assert_eq!(meta["pendingId"], "p1");
+        assert_eq!(meta["suggestedPercent"], 64);
+        assert_eq!(
+            asked_model(Some(&meta), "x".into()),
+            "llamacpp:qwen3.8-27b/q4_k_m"
+        );
+        assert!(resume_options(&meta).chat_only);
+        let routed = split_meta("p2", "m", 1, 1, 1, 50, TurnOptions::default());
+        assert!(!resume_options(&routed).chat_only);
+        // Cards stored before the flag existed route again, as before.
+        assert!(!resume_options(&serde_json::json!({ "type": "memorySplit" })).chat_only);
     }
 
     fn measured(plan: MemoryPlan, budget: u64, chosen: Option<u8>) -> Measured {

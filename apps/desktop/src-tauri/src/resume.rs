@@ -37,16 +37,49 @@ pub async fn worker(app: AppHandle, mut rx: UnboundedReceiver<String>) {
                 crate::image::resume_pending(app.clone(), media).await;
             }
         }
-        for cap in [
-            Capability::Chat,
-            Capability::Vision,
-            Capability::SpeechToText,
-            Capability::TextToSpeech,
-            Capability::Tools,
-        ] {
-            if caps.contains(&cap) {
-                crate::commands::chat::resume_chat_pending(app.clone(), cap).await;
-            }
+        for cap in resumed_capabilities(&caps) {
+            crate::commands::chat::resume_chat_pending(app.clone(), cap).await;
         }
+    }
+}
+
+/// The parked capabilities a newly installed model with `caps` answers.
+/// Chat follows [`crate::state::capabilities_available`]: any text model
+/// counts as a chat model, so a request parked for "CHAT" while a model
+/// tagged only for code or reasoning downloads resumes when it finishes.
+pub fn resumed_capabilities(caps: &[Capability]) -> Vec<Capability> {
+    let available = crate::state::capabilities_available(caps.iter().copied());
+    [
+        Capability::Chat,
+        Capability::Vision,
+        Capability::SpeechToText,
+        Capability::TextToSpeech,
+        Capability::Tools,
+    ]
+    .into_iter()
+    .filter(|c| available.contains(c))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_or_reasoning_only_model_resumes_requests_waiting_for_chat() {
+        assert_eq!(
+            resumed_capabilities(&[Capability::Coding]),
+            vec![Capability::Chat]
+        );
+        assert_eq!(
+            resumed_capabilities(&[Capability::Reasoning]),
+            vec![Capability::Chat]
+        );
+        assert_eq!(
+            resumed_capabilities(&[Capability::Chat, Capability::Tools]),
+            vec![Capability::Chat, Capability::Tools]
+        );
+        assert!(resumed_capabilities(&[Capability::ImageGeneration]).is_empty());
+        assert!(resumed_capabilities(&[Capability::Embeddings]).is_empty());
     }
 }

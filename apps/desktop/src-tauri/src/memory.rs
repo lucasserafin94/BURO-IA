@@ -1067,14 +1067,15 @@ pub async fn resolve_memory_split(
         let emit_app = app2.clone();
         let emit_cid = cid.clone();
         let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
-        let res = crate::commands::chat::orchestrate(
+        // Resumed by a click in the desktop: the turn can show cards.
+        let res = crate::delegate::desktop_turn(crate::commands::chat::orchestrate(
             &app2,
             &state,
             cid.clone(),
             user_message,
             Some(model),
             &emit,
-        )
+        ))
         .await;
         let status = if res.is_ok() {
             buro_conversations::PendingStatus::Done

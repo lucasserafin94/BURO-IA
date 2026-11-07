@@ -804,7 +804,12 @@ pub(crate) async fn offer_install(
     // cannot run is answered honestly instead of installing again. A
     // confirmed card is a click on a waiting card (it parked the message
     // once already, and runs once).
-    if confirmed.is_none() && state.store()?.pending_count_for_message(&user_message.id)? > 0 {
+    if confirmed.is_none()
+        && state
+            .store()?
+            .pending_count_for_message_except(&user_message.id, crate::media_confirm::PENDING_KEY)?
+            > 0
+    {
         tracing::error!(capability = %capability, "capability still missing after install; not installing again");
         return Ok(state.store()?.add_message(
             conversation_id,
@@ -865,6 +870,10 @@ pub(crate) async fn offer_install(
         "status": "waiting",
         "autoInstall": false,
     });
+    if crate::delegate::is_desktop_turn() {
+        // The resumed turn runs as typed in the desktop (it can show cards).
+        meta["desktop"] = serde_json::json!(true);
+    }
     if let Some((media, prompt)) = confirmed {
         meta["mediaKind"] = serde_json::json!(crate::media_confirm::kind_name(media));
         meta["prompt"] = serde_json::json!(prompt);
@@ -1080,14 +1089,21 @@ pub async fn answer_turn(
     model: Option<String>,
     send: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
+    // Typed in the desktop's box (also "Regenerar" / "Editar"): someone is
+    // here to answer a card, in a team conversation too.
     if model.is_none() {
-        if let Some(done) =
-            crate::guru::run_turn(app, state, &conversation_id, user_message.clone(), send).await
+        if let Some(done) = crate::delegate::desktop_turn(crate::guru::run_turn(
+            app,
+            state,
+            &conversation_id,
+            user_message.clone(),
+            send,
+        ))
+        .await
         {
             return done;
         }
     }
-    // Typed in the desktop's box: someone is here to answer a card.
     crate::delegate::desktop_turn(orchestrate(
         app,
         state,
@@ -1410,8 +1426,16 @@ async fn orchestrate_turn(
     {
         // The rules said "conversation" but the wording suggests an action:
         // let the loaded model decide from a closed list.
-        if let Some(v) =
-            crate::arbiter::arbitrate(state, &settings, &text, model.as_deref(), &installed).await
+        if let Some(v) = crate::arbiter::arbitrate(
+            state,
+            &settings,
+            &text,
+            model.as_deref(),
+            &installed,
+            false,
+            false,
+        )
+        .await
         {
             if v.intent != Intent::Conversation {
                 // Arbitration runs without attachments: no photo to edit.
@@ -1431,8 +1455,16 @@ async fn orchestrate_turn(
     } else if !turn_options().chat_only && crate::arbiter::needs_media_check(&scored) {
         // The rules found a media request they are not sure about: the
         // loaded local model checks it (its CHAT turns it into conversation).
-        let verdict =
-            crate::arbiter::arbitrate(state, &settings, &text, model.as_deref(), &installed).await;
+        let verdict = crate::arbiter::arbitrate(
+            state,
+            &settings,
+            &text,
+            model.as_deref(),
+            &installed,
+            kinds.contains(&AttachmentKind::Image),
+            true,
+        )
+        .await;
         scored = crate::arbiter::combine(&scored, verdict.as_ref());
         exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
     }
@@ -2881,6 +2913,11 @@ pub(crate) async fn memory_gate(
 }
 
 /// Resumes requests that were waiting for `capability` (vision, voice).
+/// Whether an install card was posted for a message typed in the desktop.
+pub fn parked_on_desktop(meta: &serde_json::Value) -> bool {
+    meta.get("desktop").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
 pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) {
     use tauri::Manager;
     let state = app.state::<AppState>();
@@ -2908,10 +2945,12 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
                 continue;
             }
         };
+        let mut from_desktop = false;
         if let Some(notice_id) = &p.notice_message_id {
             if let Ok(store) = state.store() {
                 if let Ok(mut n) = store.get_message(&cid, notice_id) {
                     let mut meta = n.meta.take().unwrap_or_else(|| serde_json::json!({}));
+                    from_desktop = parked_on_desktop(&meta);
                     meta["status"] = serde_json::json!("resumed");
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
@@ -2927,7 +2966,12 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
-        let res = orchestrate(&app, &state, cid.clone(), user_message, None, &emit).await;
+        let turn = orchestrate(&app, &state, cid.clone(), user_message, None, &emit);
+        let res = if from_desktop {
+            crate::delegate::desktop_turn(turn).await
+        } else {
+            turn.await
+        };
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {
@@ -3012,6 +3056,18 @@ pub fn stop_generation(state: State<'_, AppState>, conversation_id: String) -> C
 mod tests {
     use super::*;
     use buro_runtime::InstalledModel;
+
+    #[test]
+    fn a_request_parked_on_the_desktop_resumes_as_a_desktop_turn() {
+        assert!(parked_on_desktop(
+            &serde_json::json!({"type": "installRequired", "desktop": true})
+        ));
+        // Telegram, WhatsApp, the phone, a scheduled task: no card there.
+        assert!(!parked_on_desktop(
+            &serde_json::json!({"type": "installRequired"})
+        ));
+        assert!(!parked_on_desktop(&serde_json::json!({"desktop": "sim"})));
+    }
 
     fn msg(id: &str, role: Role, content: &str) -> Message {
         Message {

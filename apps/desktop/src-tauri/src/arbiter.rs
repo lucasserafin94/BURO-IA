@@ -30,7 +30,40 @@ CHAT: questions, explanations, writing text or code in the reply, talking ABOUT 
 or ABOUT the assistant and what it can do, and requests the user says NOT to do. \
 IMAGE: wants a new picture generated now. IMAGE_EDIT: wants the attached photo changed. \
 VIDEO: wants a new video/animation generated now. COMPUTER: wants something done on their \
-computer. BROWSER: wants a website opened or used. When unsure, reply CHAT.";
+computer. BROWSER: wants a website opened or used.";
+/// How unsure answers end, when the rules saw no action at all.
+const UNSURE_CHAT: &str = " When unsure, reply CHAT.";
+/// The same, when the rules saw a media request: an unsure CHAT would turn a
+/// real request into plain chat, so it says how sure it is instead.
+const UNSURE_LOW: &str =
+    " When unsure, still pick the closest intent and give a confidence below 0.5.";
+/// Put before the text when the message came with a photo.
+const PHOTO_HINT: &str = "[o usuário anexou uma foto]";
+
+/// What the model is asked: the rules saw no action (`media_check` false:
+/// unsure means CHAT), or they saw a media request they are not sure about.
+pub fn system_prompt(media_check: bool) -> String {
+    format!(
+        "{PROMPT}{}",
+        if media_check { UNSURE_LOW } else { UNSURE_CHAT }
+    )
+}
+
+/// The user's text as sent: cut at [`MAX_TEXT_CHARS`], with a line saying a
+/// photo is attached (an edit request is judged knowing there is a photo).
+pub fn user_text(text: &str, photo_attached: bool) -> String {
+    let text = cap(text, MAX_TEXT_CHARS);
+    if photo_attached {
+        format!("{PHOTO_HINT}\n{text}")
+    } else {
+        text
+    }
+}
+
+/// Below this, the model's CHAT does not turn the rules' media request into
+/// conversation (a one-word answer counts as [`ONE_WORD_CONFIDENCE`]): the
+/// card asks the person instead.
+const CHAT_DOWNGRADE: f32 = 0.8;
 
 /// Few-shot turns: measurably more reliable than examples in the prompt.
 const EXAMPLES: &[(&str, &str)] = &[
@@ -154,15 +187,16 @@ pub fn needs_media_check(c: &Classification) -> bool {
     is_media(c.intent) && c.confidence < CHECK_BELOW
 }
 
-/// The rules' media request after the model's check: its CHAT turns it
+/// The rules' media request after the model's check: a sure CHAT turns it
 /// into conversation; a sure media answer raises the confidence (the
 /// rules' kind stays: they saw the words and the attachments). Anything
-/// else (no answer, an unsure one, another action) keeps the rules' result.
+/// else (no answer, an unsure one, another action) keeps the rules' result,
+/// so the card asks.
 pub fn combine(rules: &Classification, verdict: Option<&Verdict>) -> Classification {
     let Some(v) = verdict else {
         return rules.clone();
     };
-    if v.intent == Intent::Conversation {
+    if v.intent == Intent::Conversation && v.confidence >= CHAT_DOWNGRADE {
         return Classification {
             intent: Intent::Conversation,
             confidence: v.confidence,
@@ -189,13 +223,16 @@ fn ready(runtime: RuntimeKind, loading: bool, serving: bool) -> bool {
 /// Asks the chat model which intent the message has. `explicit` is the
 /// model picked for this message, the one that will answer. `None` when no
 /// model answers in time, the model is not loaded, or the answer is not
-/// understood. The text is cut at [`MAX_TEXT_CHARS`].
+/// understood. The text is cut at [`MAX_TEXT_CHARS`]. `media_check`: the
+/// rules saw a media request (see [`system_prompt`]).
 pub async fn arbitrate(
     state: &AppState,
     settings: &AppSettings,
     text: &str,
     explicit: Option<&str>,
     installed: &[RuntimeModel],
+    photo_attached: bool,
+    media_check: bool,
 ) -> Option<Verdict> {
     let model = resolve_model(state, Capability::Chat, settings, explicit, installed)?;
     // A cloud model has no adapter here: no local model is loaded for it.
@@ -216,7 +253,7 @@ pub async fn arbitrate(
         model: model.model.name.clone(),
         messages: std::iter::once(ChatMessage {
             role: ChatRole::System,
-            content: PROMPT.into(),
+            content: system_prompt(media_check),
         })
         .chain(EXAMPLES.iter().flat_map(|(u, a)| {
             [
@@ -232,7 +269,7 @@ pub async fn arbitrate(
         }))
         .chain(std::iter::once(ChatMessage {
             role: ChatRole::User,
-            content: cap(text, MAX_TEXT_CHARS),
+            content: user_text(text, photo_attached),
         }))
         .collect(),
         temperature: Some(0.0),
@@ -357,9 +394,16 @@ mod tests {
         assert!(needs_media_check(&ask));
         assert!(!needs_media_check(&rules(Intent::VideoGeneration, 0.92)));
         assert!(!needs_media_check(&rules(Intent::ComputerTask, 0.5)));
-        // CHAT downgrades.
+        // A sure CHAT downgrades.
         let c = combine(&ask, Some(&v(Intent::Conversation, 0.9, None)));
         assert_eq!(c.intent, Intent::Conversation);
+        // An unsure one (or a bare "CHAT") does not: the card asks.
+        assert_eq!(
+            combine(&ask, Some(&v(Intent::Conversation, 0.4, None))),
+            ask
+        );
+        let bare = parse_reply("CHAT");
+        assert_eq!(combine(&ask, bare.as_ref()), ask);
         // A sure media answer raises the confidence; the rules' kind and
         // prompt stay.
         let c = combine(&ask, Some(&v(Intent::ImageGeneration, 0.95, Some("x"))));
@@ -376,6 +420,17 @@ mod tests {
             ask
         );
         assert_eq!(combine(&ask, None), ask);
+    }
+
+    #[test]
+    fn the_media_check_knows_about_the_photo_and_is_not_told_to_say_chat() {
+        assert!(system_prompt(false).ends_with("When unsure, reply CHAT."));
+        assert!(!system_prompt(true).contains("reply CHAT"));
+        assert_eq!(
+            user_text("pode deixar o céu mais azul?", true),
+            "[o usuário anexou uma foto]\npode deixar o céu mais azul?"
+        );
+        assert_eq!(user_text("oi", false), "oi");
     }
 
     #[test]

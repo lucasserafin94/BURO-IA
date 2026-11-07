@@ -650,6 +650,8 @@ export type MessageMeta =
       /** Confirmed on a "confirmMedia" card: what runs after the install, without routing again. */
       mediaKind?: MediaKind;
       prompt?: string;
+      /** Parked by a message typed in the desktop: the resumed turn can show cards. */
+      desktop?: boolean;
     }
   | {
       /** "Rodar no modelo local?": a cloud model's agent work offered to a local model. */

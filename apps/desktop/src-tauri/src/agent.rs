@@ -10,7 +10,8 @@ use crate::state::{AppState, RuntimeModel};
 use async_trait::async_trait;
 use buro_agent::{
     default_tools, run_agent, AgentContext, AgentEvent, AgentRun, ApprovalAnswer, ApprovalRequest,
-    Approver, InternetLevel, Llm, StepRecord, ToolContext, DEFAULT_MAX_STEPS,
+    Approver, InternetLevel, Llm, StepRecord, ToolContext, ToolInfo, ToolRegistry,
+    DEFAULT_MAX_STEPS,
 };
 use buro_capability_router::tools::{select_tools, ToolCandidate, MAX_TOOLS};
 use buro_capability_router::ExecutionPlan;
@@ -38,9 +39,9 @@ pub type PendingApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalAn
 /// The agent's model, in whichever runtime serves it.
 struct RuntimeLlm {
     adapter: Arc<dyn RuntimeAdapter>,
-    model: String,
-    num_ctx: u32,
-    num_gpu: Option<u32>,
+    /// Model, window and chat settings of every step (messages and tools
+    /// are filled per step).
+    template: ToolChatRequest,
     /// Prompt + answer tokens the engine reported, over all steps.
     used: AtomicU64,
 }
@@ -54,12 +55,17 @@ impl Llm for RuntimeLlm {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome> {
-        let out = self.step_once(messages, tools, on_delta, cancel).await;
-        if let Ok(o) = &out {
+        let mut out = self.step_once(messages, tools, on_delta, cancel).await;
+        if let Ok(o) = &mut out {
             self.used.fetch_add(
                 o.prompt_tokens.unwrap_or(0) + o.completion_tokens.unwrap_or(0),
                 Ordering::Relaxed,
             );
+            // Shown reasoning stays on the screen; the next step does not
+            // need it back.
+            if self.template.show_reasoning && !o.tool_calls.is_empty() {
+                o.content = crate::commands::chat::strip_thinking(&o.content);
+            }
         }
         out
     }
@@ -74,11 +80,9 @@ impl RuntimeLlm {
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome> {
         let request = ToolChatRequest {
-            model: self.model.clone(),
             messages: messages.to_vec(),
             tools: tools.to_vec(),
-            num_ctx: Some(self.num_ctx),
-            num_gpu: self.num_gpu,
+            ..self.template.clone()
         };
         let first = self
             .adapter
@@ -195,18 +199,61 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn system_prompt(home: &std::path::Path, internet: InternetAccess, uncensored: bool) -> String {
-    let lang = if uncensored {
-        "no idioma do usuário"
-    } else {
-        "em português"
-    };
-    let os = if cfg!(windows) {
+fn os_name() -> &'static str {
+    if cfg!(windows) {
         "Windows (o terminal é o PowerShell)"
     } else if cfg!(target_os = "macos") {
         "macOS"
     } else {
         "Linux"
+    }
+}
+
+/// The agent's prompt (requests the router sent to the agent).
+fn system_prompt(
+    home: &std::path::Path,
+    internet: InternetAccess,
+    uncensored: bool,
+    app_open: bool,
+) -> String {
+    format!(
+        "Você é o BURO agindo no computador do usuário, no {}. A pasta do usuário é {}. \
+         Use as ferramentas para cumprir o pedido, uma de cada vez quando o próximo passo \
+         depender do resultado. {}",
+        os_name(),
+        home.display(),
+        tool_rules(internet, uncensored, app_open)
+    )
+}
+
+/// What a chat answer with tools on offer adds to the chat prompt: the
+/// tools are optional, a plain question gets a plain answer.
+pub fn chat_tools_section(
+    home: &std::path::Path,
+    internet: InternetAccess,
+    uncensored: bool,
+    app_open: bool,
+) -> String {
+    format!(
+        "\n\nFerramentas: nesta conversa você também pode agir no computador do usuário, no {}, \
+         com as ferramentas oferecidas. A pasta do usuário é {}. As ferramentas são \
+         opcionais: use-as só quando o pedido precisar de uma ação no computador (abrir um \
+         programa, mexer em arquivos, rodar um comando, usar um site) ou de algo que só elas \
+         mostram. Para conversa, explicações, textos, código ou perguntas, responda direto, sem \
+         chamar ferramentas. Quando usar, uma de cada vez quando o próximo passo depender do \
+         resultado. {}",
+        os_name(),
+        home.display(),
+        tool_rules(internet, uncensored, app_open)
+    )
+}
+
+/// Rules for using BURO's tools, shared by both prompts.
+fn tool_rules(internet: InternetAccess, uncensored: bool, app_open: bool) -> String {
+    let lang = if uncensored {
+        "no idioma do usuário"
+    } else {
+        "em português"
     };
     let web = match internet {
         InternetAccess::Off => "A internet está desligada: as ferramentas de web não funcionam.",
@@ -215,16 +262,21 @@ fn system_prompt(home: &std::path::Path, internet: InternetAccess, uncensored: b
         }
         InternetAccess::Full => "Internet total: pode pesquisar e abrir páginas.",
     };
+    let open_apps = if app_open {
+        "Para abrir um programa instalado, chame app_open com o nome dele (como no Menu \
+         Iniciar); se vierem vários nomes, pergunte ao usuário qual; nunca abra programas \
+         pelo terminal."
+    } else {
+        "Programas instalados o usuário abre pedindo \"abra o app <nome>\" (o BURO usa o Menu Iniciar)."
+    };
     format!(
-        "Você é o BURO agindo no computador do usuário, no {os}. A pasta do usuário é {}. \
-         Use as ferramentas para cumprir o pedido, uma de cada vez quando o próximo passo \
-         depender do resultado. Caminhos relativos partem da pasta do usuário. \
+        "Caminhos relativos partem da pasta do usuário. \
          Ações que alteram algo (criar, apagar, executar comandos) pedem confirmação ao \
          usuário automaticamente: só chame a ferramenta, não peça permissão em texto. \
          Se uma ação for negada, não insista; explique e ofereça outro caminho. \
          Se uma ferramenta falhar, diga em uma frase o que falhou e tente outro caminho real; \
          nunca invente comandos, atalhos de teclado ou motivos que as ferramentas não mostraram. \
-         Programas instalados o usuário abre pedindo \"abra o app <nome>\" (o BURO usa o Menu Iniciar). \
+         {open_apps} \
          Para instalar um programa: app_search com o nome, escolha o ID exato do programa \
          certo (do fabricante oficial) e chame app_install; nunca instale pelo terminal. \
          Só diga que instalou se app_install responder CONFIRMADO. Programas pagos \
@@ -238,7 +290,6 @@ fn system_prompt(home: &std::path::Path, internet: InternetAccess, uncensored: b
          usuário conectou; use-as quando o pedido for sobre aquele serviço. \
          Para sites, use browser_open (abre o site no navegador do BURO, que o usuário acompanha no painel Navegador, dentro do app), depois browser_click / browser_type com os números [n] dos elementos; nunca invente números. Quando terminar, responda com um resumo curto e claro do que foi feito, {lang}. \
          {web} Data de hoje: {}.",
-        home.display(),
         crate::commands::chat::today_text(chrono::Local::now())
     )
 }
@@ -339,6 +390,331 @@ fn end_turn(state: &AppState, conversation_id: &str) {
     }
 }
 
+/// The tool that opens installed programs (see [`crate::apps::AppOpen`]).
+const APP_OPEN: &str = "app_open";
+
+/// One registry: BURO's tools, `app_open` (when the Start menu can be
+/// listed) and the connected MCP servers' tools; with the words that point
+/// at each server.
+async fn tool_registry(state: &AppState) -> (ToolRegistry, HashMap<String, Vec<String>>) {
+    let mut registry = default_tools();
+    if let Some(t) = crate::apps::agent_tool().await {
+        if let Err(e) = registry.register(Arc::new(t)) {
+            tracing::warn!(error = %e, "app_open not registered");
+        }
+    }
+    let (mcp_tools, mcp_words) = crate::mcp::agent_tools(state).await;
+    for t in mcp_tools {
+        if let Err(e) = registry.register(Arc::new(t)) {
+            tracing::warn!(error = %e, "MCP tool not registered");
+        }
+    }
+    (registry, mcp_words)
+}
+
+/// Names of the tools offered to the model. A cloud model gets every tool
+/// (it picks well among many); a local one only the few the request points
+/// at ([`select_tools`]), so a small model picks the right one.
+fn offered_tools(
+    request_text: &str,
+    infos: &[ToolInfo],
+    mcp_words: &HashMap<String, Vec<String>>,
+    all: bool,
+) -> Vec<String> {
+    if all {
+        return infos.iter().map(|i| i.name.clone()).collect();
+    }
+    let candidates: Vec<ToolCandidate<'_>> = infos
+        .iter()
+        .map(|i| ToolCandidate {
+            name: &i.name,
+            description: &i.description,
+            group: &i.group,
+            keywords: mcp_words.get(&i.group).map(Vec::as_slice).unwrap_or(&[]),
+        })
+        .collect();
+    select_tools(request_text, &candidates, MAX_TOOLS)
+}
+
+/// Before tools run in a turn: the app's data is off limits, the internet
+/// switch grants searching (and, with full access, reading pages) for the
+/// conversation, and the tools get their context.
+fn prepare_tools(
+    state: &AppState,
+    settings: &crate::settings::AppSettings,
+    conversation_id: &str,
+    home: PathBuf,
+    vision: bool,
+) -> CmdResult<ToolContext> {
+    // The database, MCP servers and sessions are not the agent's to read or
+    // change (servers.json would start any program on the next launch).
+    buro_agent::paths::protect_app_data(&state.paths.data_dir);
+    {
+        let mut p = state
+            .permissions
+            .lock()
+            .map_err(|_| CommandError::internal("permissions lock poisoned"))?;
+        let grant = |p: &mut buro_permissions::PermissionsEngine, permission| {
+            let _ = p.grant(
+                &PermissionRequest {
+                    permission,
+                    conversation_id: Some(conversation_id.to_string()),
+                    target: String::new(),
+                },
+                GrantScope::Conversation,
+            );
+        };
+        if settings.internet != InternetAccess::Off {
+            grant(&mut p, Permission::NetworkInternet);
+        }
+        if settings.internet == InternetAccess::Full {
+            grant(&mut p, Permission::BrowserNavigate);
+        }
+    }
+    Ok(ToolContext {
+        home,
+        internet: match settings.internet {
+            InternetAccess::Off => InternetLevel::Off,
+            InternetAccess::Limited => InternetLevel::Limited,
+            InternetAccess::Full => InternetLevel::Full,
+        },
+        search: crate::web::providers(settings),
+        use_trash: true,
+        artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
+        vision,
+        browser: Some(state.browser.clone()),
+    })
+}
+
+// ------------------------------------------- chat answers with tools on offer
+
+/// A chat answer from a cloud model that supports tools: the chat's own
+/// request (prompt, web context, files, images, effort, sampling) with
+/// BURO's tools on offer. When the model calls none, it is a plain answer;
+/// when it calls some, every call goes through the PermissionsEngine, the
+/// approval cards and the audit log, as in [`run`], and the steps are kept.
+pub struct ToolChat<'a> {
+    pub state: &'a AppState,
+    pub settings: &'a crate::settings::AppSettings,
+    pub conversation_id: &'a str,
+    pub message_id: &'a str,
+    pub cloud: &'a Arc<CloudAdapter>,
+    pub send: &'a (dyn Fn(ChatEvent) + Send + Sync),
+    registry: ToolRegistry,
+    mcp_words: HashMap<String, Vec<String>>,
+    assets: Mutex<HashMap<String, String>>,
+    run: Mutex<Option<AgentRun>>,
+}
+
+impl<'a> ToolChat<'a> {
+    pub async fn new(
+        state: &'a AppState,
+        settings: &'a crate::settings::AppSettings,
+        conversation_id: &'a str,
+        message_id: &'a str,
+        cloud: &'a Arc<CloudAdapter>,
+        send: &'a (dyn Fn(ChatEvent) + Send + Sync),
+    ) -> Self {
+        let (registry, mcp_words) = tool_registry(state).await;
+        Self {
+            state,
+            settings,
+            conversation_id,
+            message_id,
+            cloud,
+            send,
+            registry,
+            mcp_words,
+            assets: Mutex::new(HashMap::new()),
+            run: Mutex::new(None),
+        }
+    }
+
+    /// What the chat prompt gains: how to use the tools (optional), and
+    /// the connected MCP servers.
+    pub fn tools_prompt(&self) -> String {
+        chat_tools_section(
+            &home_dir(),
+            self.settings.internet,
+            self.settings.uncensored_mode,
+            self.registry.get(APP_OPEN).is_some(),
+        ) + &crate::mcp::prompt_section(self.state)
+    }
+
+    /// Answers `request` with tools on offer. `on_delta` gets the answer
+    /// text as plain chat streams it; `on_reset` drops the text of a step
+    /// that turned into tool calls.
+    pub async fn answer(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'b> Fn(&'b str) + Send + Sync),
+        on_reset: &(dyn Fn() + Send + Sync),
+        token: CancellationToken,
+    ) -> RuntimeResult<buro_runtime::ChatOutcome> {
+        let (state, conversation_id) = (self.state, self.conversation_id);
+        let vision = state
+            .cloud
+            .card(&request.model)
+            .is_some_and(|c| c.input.image);
+        let tool_ctx = prepare_tools(state, self.settings, conversation_id, home_dir(), vision)
+            .map_err(|e| buro_runtime::RuntimeError::Remote(e.message))?;
+        // A cloud model: every tool, not a selection by words.
+        let offered = offered_tools("", &self.registry.infos(), &self.mcp_words, true);
+        let tools = self.registry.only(&offered);
+        tracing::info!(total = tools.len(), "chat answer with tools on offer");
+        let approver = UiApprover {
+            pending: state.approvals.clone(),
+            auto_up_to: self.settings.agent_permissions.auto_up_to(),
+        };
+        let shown_panel = std::sync::atomic::AtomicBool::new(false);
+        let message_id = self.message_id.to_string();
+        let send = self.send;
+        let on_event = |e: AgentEvent| match e {
+            AgentEvent::Text { delta } => on_delta(&delta),
+            AgentEvent::TextReset => {
+                on_reset();
+                send(ChatEvent::Agent {
+                    message_id: message_id.clone(),
+                    event: AgentEvent::TextReset,
+                });
+            }
+            AgentEvent::StepCompleted {
+                step_id,
+                ok,
+                summary,
+                detail,
+                images,
+            } => send(ChatEvent::Agent {
+                message_id: message_id.clone(),
+                event: AgentEvent::StepCompleted {
+                    step_id,
+                    ok,
+                    summary,
+                    detail,
+                    images: register_images(
+                        state,
+                        conversation_id,
+                        &message_id,
+                        &self.assets,
+                        &images,
+                    ),
+                },
+            }),
+            other => {
+                // The first action: now it is work on the computer, watched
+                // in the side panel ("Atividade").
+                if !shown_panel.swap(true, Ordering::Relaxed) {
+                    send(ChatEvent::ShowPanel {
+                        panel: "activity".into(),
+                    });
+                }
+                send(ChatEvent::Agent {
+                    message_id: message_id.clone(),
+                    event: other,
+                })
+            }
+        };
+        let on_audit = |permission: &str, target: &str, decision: &str| {
+            if let Ok(store) = state.store() {
+                let _ = store.audit("agent", permission, Some(target), decision, None);
+            }
+        };
+        let llm = RuntimeLlm {
+            adapter: self.cloud.clone(),
+            template: ToolChatRequest::from_chat(&request, Vec::new()),
+            used: AtomicU64::new(0),
+        };
+        let result = run_agent(
+            &llm,
+            AgentContext {
+                tools: &tools,
+                tool_ctx: &tool_ctx,
+                permissions: &state.permissions,
+                conversation_id,
+                approver: &approver,
+                on_event: &on_event,
+                on_audit: &on_audit,
+                max_steps: DEFAULT_MAX_STEPS,
+            },
+            request.agent_messages(),
+            token,
+        )
+        .await;
+        // The conversation's grants (the internet switch, "sim para esta
+        // conversa") end with the turn, as after an agent run.
+        if let Ok(mut p) = state.permissions.lock() {
+            p.end_conversation(conversation_id);
+        }
+        let run = result?;
+        let outcome = buro_runtime::ChatOutcome {
+            content: run.answer.clone(),
+            cancelled: run.cancelled,
+            ..Default::default()
+        };
+        if let Ok(mut r) = self.run.lock() {
+            *r = Some(run);
+        }
+        Ok(outcome)
+    }
+
+    /// For a turn that called tools: the agent card's meta (steps with
+    /// their images) and the files the steps wrote go to "Saídas". `None`
+    /// when no tool was called: the answer is stored as a plain one.
+    pub fn finish(&self, duration_ms: i64) -> Option<serde_json::Value> {
+        let run = self.run.lock().ok()?.take()?;
+        if run.steps.is_empty() {
+            return None;
+        }
+        let written = crate::code_outputs::written_files(
+            run.steps
+                .iter()
+                .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
+        );
+        crate::code_outputs::save_written(
+            self.state,
+            self.conversation_id,
+            self.message_id,
+            &written,
+        );
+        let steps: Vec<StepRecord> = run
+            .steps
+            .into_iter()
+            .map(|mut s| {
+                s.images = register_images(
+                    self.state,
+                    self.conversation_id,
+                    self.message_id,
+                    &self.assets,
+                    &s.images,
+                );
+                s
+            })
+            .collect();
+        Some(agent_meta(
+            &steps,
+            run.cancelled,
+            run.stopped_reason.as_deref(),
+            duration_ms,
+        ))
+    }
+}
+
+/// The agent card's meta of a finished turn.
+fn agent_meta(
+    steps: &[StepRecord],
+    cancelled: bool,
+    stopped_reason: Option<&str>,
+    duration_ms: i64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "type": "agent",
+        "status": if cancelled { "cancelled" } else { "done" },
+        "steps": steps,
+        "stoppedReason": stopped_reason,
+        "durationMs": duration_ms,
+    })
+}
+
 /// One agent run on `chosen`, streaming its steps on `message_id`.
 struct Round<'a> {
     state: &'a AppState,
@@ -367,15 +743,17 @@ impl Round<'_> {
         let chosen = self.chosen;
         let send = self.send;
         let home = home_dir();
-        // The database, MCP servers and sessions are not the agent's to read or
-        // change (servers.json would start any program on the next launch).
-        buro_agent::paths::protect_app_data(&state.paths.data_dir);
+        let (registry, mcp_words) = tool_registry(state).await;
         // Same window as chat, so switching between the two never reloads.
         let num_ctx = crate::model_presets::context_for(state, settings, &chosen.model.name);
         let compacted =
             crate::compaction::for_prompt(state, conversation_id, self.history.to_vec());
-        let system = system_prompt(&home, settings.internet, settings.uncensored_mode)
-            + &crate::user_memory::prompt_section(state)
+        let system = system_prompt(
+            &home,
+            settings.internet,
+            settings.uncensored_mode,
+            registry.get(APP_OPEN).is_some(),
+        ) + &crate::user_memory::prompt_section(state)
             + &crate::mcp::prompt_section(state)
             + &compacted.section;
         let budget = num_ctx
@@ -397,80 +775,31 @@ impl Round<'_> {
             messages.push(AgentMessage::new("user", extra));
         }
 
-        // Internet on means the user already allowed searching (and, with full
-        // access, reading pages) in this app.
-        {
-            let mut p = state
-                .permissions
-                .lock()
-                .map_err(|_| CommandError::internal("permissions lock poisoned"))?;
-            let grant = |p: &mut buro_permissions::PermissionsEngine, permission| {
-                let _ = p.grant(
-                    &PermissionRequest {
-                        permission,
-                        conversation_id: Some(conversation_id.to_string()),
-                        target: String::new(),
-                    },
-                    GrantScope::Conversation,
-                );
-            };
-            if settings.internet != InternetAccess::Off {
-                grant(&mut p, Permission::NetworkInternet);
-            }
-            if settings.internet == InternetAccess::Full {
-                grant(&mut p, Permission::BrowserNavigate);
-            }
-        }
-
-        let tool_ctx = ToolContext {
-            home,
-            internet: match settings.internet {
-                InternetAccess::Off => InternetLevel::Off,
-                InternetAccess::Limited => InternetLevel::Limited,
-                InternetAccess::Full => InternetLevel::Full,
-            },
-            search: crate::web::providers(settings),
-            use_trash: true,
-            artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
-            vision: if self.cloud.is_some() {
-                state
-                    .cloud
-                    .card(&chosen.model.name)
-                    .is_some_and(|c| c.input.image)
-            } else {
-                state
-                    .llamacpp
-                    .model_capabilities(&chosen.model.name)
-                    .await
-                    .map(|c| c.iter().any(|x| x == "vision"))
-                    .unwrap_or(false)
-            },
-            browser: Some(state.browser.clone()),
+        let vision = if self.cloud.is_some() {
+            state
+                .cloud
+                .card(&chosen.model.name)
+                .is_some_and(|c| c.input.image)
+        } else {
+            state
+                .llamacpp
+                .model_capabilities(&chosen.model.name)
+                .await
+                .map(|c| c.iter().any(|x| x == "vision"))
+                .unwrap_or(false)
         };
+        let tool_ctx = prepare_tools(state, settings, conversation_id, home, vision)?;
         let register = |paths: &[String]| {
             register_images(state, conversation_id, self.message_id, self.assets, paths)
         };
-        // One registry: BURO's tools plus the connected MCP servers'. Only the
-        // few that matter for this request are offered, so small models pick
-        // the right one.
-        let mut registry = default_tools();
-        let (mcp_tools, mcp_words) = crate::mcp::agent_tools(state).await;
-        for t in mcp_tools {
-            if let Err(e) = registry.register(Arc::new(t)) {
-                tracing::warn!(error = %e, "MCP tool not registered");
-            }
-        }
-        let infos = registry.infos();
-        let candidates: Vec<ToolCandidate<'_>> = infos
-            .iter()
-            .map(|i| ToolCandidate {
-                name: &i.name,
-                description: &i.description,
-                group: &i.group,
-                keywords: mcp_words.get(&i.group).map(Vec::as_slice).unwrap_or(&[]),
-            })
-            .collect();
-        let offered = select_tools(self.request_text, &candidates, MAX_TOOLS);
+        // A local model sees only the few tools that matter for this request,
+        // so it picks the right one; a cloud model sees them all.
+        let offered = offered_tools(
+            self.request_text,
+            &registry.infos(),
+            &mcp_words,
+            self.cloud.is_some(),
+        );
         tracing::info!(?offered, total = registry.len(), "agent tools");
         let tools = registry.only(&offered);
         let approver = UiApprover {
@@ -515,9 +844,12 @@ impl Round<'_> {
         };
         let llm = RuntimeLlm {
             adapter,
-            model: chosen.model.name.clone(),
-            num_ctx,
-            num_gpu: self.num_gpu,
+            template: ToolChatRequest {
+                model: chosen.model.name.clone(),
+                num_ctx: Some(num_ctx),
+                num_gpu: self.num_gpu,
+                ..Default::default()
+            },
             used: AtomicU64::new(0),
         };
         let result = run_agent(
@@ -1129,4 +1461,219 @@ pub async fn run_delegated(
         message: final_message,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let paths = crate::state::AppPaths {
+            data_dir: dir.join("data"),
+            log_dir: dir.join("logs"),
+            db_path: dir.join("buro.db"),
+            registry_cache: dir.join("registry.json"),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        AppState::new(
+            paths,
+            buro_conversations::Store::open_in_memory().unwrap(),
+            buro_model_registry::ModelRegistry::load(None).unwrap(),
+            tx,
+        )
+    }
+
+    fn sse(chunks: &[serde_json::Value]) -> ResponseTemplate {
+        let mut s: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+        s.push_str("data: [DONE]\n\n");
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(s)
+    }
+
+    fn chat_request() -> ChatRequest {
+        ChatRequest {
+            model: "cloud:openrouter/m".into(),
+            messages: vec![
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: "Seja breve.".into(),
+                },
+                ChatMessage {
+                    role: ChatRole::User,
+                    content: "oi".into(),
+                },
+            ],
+            temperature: Some(0.4),
+            num_ctx: Some(8192),
+            think: None,
+            images: vec!["iVBORw0KGgo=".into()],
+            num_gpu: None,
+            effort: Some(buro_runtime::Effort::Low),
+            sampling: Sampling {
+                max_tokens: Some(321),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn kinds(events: &StdMutex<Vec<serde_json::Value>>) -> Vec<String> {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e["event"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn cloud(s: &MockServer) -> Arc<CloudAdapter> {
+        Arc::new(CloudAdapter::new(
+            buro_runtime::CloudProvider::OpenRouter,
+            s.uri(),
+            Some("sk-test".into()),
+        ))
+    }
+
+    /// No tool called: the plain answer, with the chat's settings sent;
+    /// no agent card and no "Atividade" panel.
+    #[tokio::test]
+    async fn a_chat_answer_without_tool_calls_stays_a_plain_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let settings = st.settings().unwrap();
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(|req: &Request| {
+                let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                // Every tool, not a keyword selection.
+                let tools = b["tools"].as_array().unwrap();
+                assert!(tools.len() > MAX_TOOLS, "{}", tools.len());
+                assert_eq!(b["reasoning"]["effort"], "low");
+                assert_eq!(b["max_tokens"], 321);
+                assert!((b["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+                let user = &b["messages"][1]["content"];
+                assert_eq!(user[1]["type"], "image_url", "{user}");
+                sse(&[
+                    serde_json::json!({"choices":[{"delta":{"reasoning":"hum"}}]}),
+                    serde_json::json!({"choices":[{"delta":{"content":"Olá!"},"finish_reason":"stop"}]}),
+                ])
+            })
+            .expect(1)
+            .mount(&s)
+            .await;
+        let cloud = cloud(&s);
+        let events = StdMutex::new(Vec::new());
+        let send = |e: ChatEvent| {
+            events
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(&e).unwrap())
+        };
+        let tc = ToolChat::new(&st, &settings, "c1", "m1", &cloud, &send).await;
+        assert!(tc.tools_prompt().contains("opcionais"));
+        let text = StdMutex::new(String::new());
+        let on_delta = |t: &str| text.lock().unwrap().push_str(t);
+        let out = tc
+            .answer(chat_request(), &on_delta, &|| {}, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.content, "<think>hum</think>Olá!");
+        assert_eq!(*text.lock().unwrap(), out.content);
+        assert!(kinds(&events).is_empty(), "{:?}", kinds(&events));
+        assert!(tc.finish(5).is_none());
+    }
+
+    /// A tool called: steps on the agent card, the panel opens once, and
+    /// the text of the step that called the tool is dropped.
+    #[tokio::test]
+    async fn a_chat_answer_that_calls_a_tool_becomes_an_agent_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let settings = st.settings().unwrap();
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(|req: &Request| {
+                let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let after_tool = b["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool");
+                if after_tool {
+                    sse(&[serde_json::json!(
+                        {"choices":[{"delta":{"content":"Não achei."},"finish_reason":"stop"}]}
+                    )])
+                } else {
+                    let args = serde_json::json!({"path": "buro-teste-nao-existe.txt"}).to_string();
+                    sse(&[
+                        serde_json::json!({"choices":[{"delta":{"content":"Vou ver."}}]}),
+                        serde_json::json!({"choices":[{"delta":{"tool_calls":[
+                            {"index":0,"id":"x","function":{"name":"fs_read","arguments": args}}
+                        ]},"finish_reason":"tool_calls"}]}),
+                    ])
+                }
+            })
+            .expect(2)
+            .mount(&s)
+            .await;
+        let cloud = cloud(&s);
+        let events = StdMutex::new(Vec::new());
+        let send = |e: ChatEvent| {
+            events
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(&e).unwrap())
+        };
+        let tc = ToolChat::new(&st, &settings, "c1", "m1", &cloud, &send).await;
+        let resets = AtomicU32::new(0);
+        let on_reset = || {
+            resets.fetch_add(1, Ordering::Relaxed);
+        };
+        let out = tc
+            .answer(chat_request(), &|_| {}, &on_reset, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!out.content.is_empty());
+        assert!(resets.load(Ordering::Relaxed) >= 1);
+        let k = kinds(&events);
+        assert_eq!(k.iter().filter(|e| *e == "showPanel").count(), 1, "{k:?}");
+        assert!(k.contains(&"agent".to_string()), "{k:?}");
+        let meta = tc.finish(5).unwrap();
+        assert_eq!(meta["type"], "agent");
+        assert_eq!(meta["steps"][0]["tool"], "fs_read");
+    }
+
+    #[test]
+    fn cloud_models_see_every_tool_local_ones_a_selection() {
+        let reg = default_tools();
+        let infos = reg.infos();
+        let words = HashMap::new();
+        let all = offered_tools("abra o spotify", &infos, &words, true);
+        assert_eq!(all.len(), reg.len());
+        let some = offered_tools(
+            "liste os arquivos da pasta Downloads",
+            &infos,
+            &words,
+            false,
+        );
+        assert!(some.len() <= MAX_TOOLS && some.len() < reg.len());
+        assert!(some.contains(&"fs_list".to_string()));
+    }
+
+    #[test]
+    fn prompts_point_at_app_open_when_it_is_there() {
+        let home = std::path::Path::new("C:/Users/a");
+        let with = system_prompt(home, InternetAccess::Off, false, true);
+        assert!(with.contains("app_open"));
+        assert!(!with.contains("abra o app <nome>"));
+        let without = system_prompt(home, InternetAccess::Off, false, false);
+        assert!(without.contains("abra o app <nome>"));
+        let chat = chat_tools_section(home, InternetAccess::Full, false, true);
+        assert!(chat.contains("opcionais") && chat.contains("responda direto"));
+    }
 }

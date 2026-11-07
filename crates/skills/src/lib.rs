@@ -404,9 +404,113 @@ pub fn rank_apps(query: &AppQuery, names: &[String]) -> Vec<usize> {
     hits.into_iter().map(|h| h.0).collect()
 }
 
+/// A program named directly (the agent's `app_open`: "Spotify", "bloco de
+/// notas"). Never a link, a path or a command: only a name to look up in
+/// the installed programs.
+pub fn app_name_query(name: &str) -> Option<AppQuery> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 80
+        || first_url(name).is_some()
+        || name.contains(['/', '\\', ':', ';', '|', '&', '<', '>', '"', '`', '$'])
+    {
+        return None;
+    }
+    let n = normalize(name);
+    let all: Vec<String> = n
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let words: Vec<String> = all
+        .iter()
+        .filter(|w| !APP_WORDS.contains(&w.as_str()) && !APP_FILLER.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    // "Meu app" → nothing left: keep what was written ("App").
+    let words = if words.is_empty() { all } else { words };
+    if words.is_empty() || words.len() > 6 {
+        return None;
+    }
+    Some(AppQuery {
+        words,
+        explicit: false,
+    })
+}
+
+/// Which installed program a name means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppMatch {
+    /// This one (index in the names).
+    One(usize),
+    /// More than one fits and none is exactly the name: ask which.
+    Ambiguous(Vec<usize>),
+    None,
+}
+
+/// The program `query` names among `names`: the only one that fits, or the
+/// one whose name is exactly the query; otherwise the candidates, best
+/// first (at most 8).
+pub fn match_app(query: &AppQuery, names: &[String]) -> AppMatch {
+    let ranked = rank_apps(query, names);
+    match ranked.as_slice() {
+        [] => AppMatch::None,
+        [one] => AppMatch::One(*one),
+        _ => {
+            let wanted = query.words.join(" ");
+            let exact = ranked.iter().copied().find(|&i| {
+                normalize(&names[i])
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    == wanted
+            });
+            match exact {
+                Some(i) => AppMatch::One(i),
+                None => AppMatch::Ambiguous(ranked.into_iter().take(8).collect()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_named_directly() {
+        let names: Vec<String> = [
+            "Spotify",
+            "Visual Studio Code",
+            "Visual Studio 2022",
+            "Word",
+            "WordPad",
+            "Bloco de Notas",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let m = |n: &str| match_app(&app_name_query(n).unwrap(), &names);
+        assert_eq!(m("Spotify"), AppMatch::One(0));
+        assert_eq!(m("spotify"), AppMatch::One(0));
+        assert_eq!(m("o bloco de notas"), AppMatch::One(5));
+        // "Word" is a program and the start of another: the exact one.
+        assert_eq!(m("Word"), AppMatch::One(3));
+        assert_eq!(m("visual studio"), AppMatch::Ambiguous(vec![1, 2]));
+        assert_eq!(m("Photoshop"), AppMatch::None);
+        for bad in [
+            "",
+            "https://example.com",
+            "www.example.com",
+            r"C:\Windows\System32\cmd.exe",
+            "notepad; calc",
+            "../evil",
+            "$env:TEMP",
+        ] {
+            assert!(app_name_query(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn links_without_scheme() {

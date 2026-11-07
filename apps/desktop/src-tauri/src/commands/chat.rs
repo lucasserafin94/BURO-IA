@@ -209,6 +209,46 @@ pub fn system_prompt() -> String {
     system_prompt_for(false, false, "o que você consegue fazer? crie um site")
 }
 
+/// The plain chat's rule against claiming actions (it has no tools).
+const TEXT_ONLY_RULE: &str =
+    "- Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.";
+/// The same rule when the answer has tools on offer.
+const TOOLS_RULE: &str = "- Só diga que abriu, criou, executou ou instalou algo quando uma \
+     ferramenta tiver feito isso nesta resposta.";
+
+/// A turn that reached the plain answer, for [`answers_with_tools`].
+#[derive(Debug, Clone, Copy)]
+pub struct ToolTurn {
+    /// Sent by the owner from the desktop's box: someone is there to
+    /// answer an approval card (not a WhatsApp guest, Telegram, the phone,
+    /// a scheduled task or a Guru member).
+    pub desktop_owner: bool,
+    /// A Guru step: always a plain answer.
+    pub chat_only: bool,
+    pub skill: bool,
+    pub memory_command: bool,
+    pub intent: Intent,
+    /// The chat model is a cloud model whose card says it calls tools.
+    pub cloud_tools_model: bool,
+}
+
+/// Whether the answer gets BURO's tools natively, the model deciding
+/// whether to call any. Only cloud models that support tools, on the
+/// owner's desktop turns, for the intents that would otherwise be a plain
+/// answer; local models and models without tools keep the keyword router
+/// (actions go to the agent only when the router says so).
+pub fn answers_with_tools(t: ToolTurn) -> bool {
+    t.desktop_owner
+        && !t.chat_only
+        && !t.skill
+        && !t.memory_command
+        && t.cloud_tools_model
+        && matches!(
+            t.intent,
+            Intent::Conversation | Intent::Coding | Intent::Reasoning | Intent::CurrentInformation
+        )
+}
+
 /// The system prompt for one message: a short base plus only the blocks
 /// that message needs. Small models copy whatever rules they see into
 /// unrelated answers ("BURO executou a ação…", stray HTML, "internet
@@ -236,7 +276,7 @@ pub fn system_prompt_for(internet: bool, uncensored: bool, message: &str) -> Str
          citação que você não reconhece com certeza pode não existir: diga que não conhece, sem criar enredo, \
          datas ou detalhes.\n\
          - Em contas, mostre uma operação por linha (ex.: 3847 × 29 = 111563) e confira cada uma.\n\
-         - Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
+         {TEXT_ONLY_RULE}\n\
          Data de hoje: {}.",
         today_text(chrono::Local::now())
     );
@@ -1830,6 +1870,20 @@ async fn orchestrate_turn(
         Some(c) => c.clone(),
         None => state.adapter(chosen.runtime)?,
     };
+    // A cloud model that calls tools answers with BURO's tools on offer
+    // and decides itself whether the request needs one.
+    let with_tools = answers_with_tools(ToolTurn {
+        desktop_owner: !guest && crate::delegate::is_desktop_turn(),
+        chat_only: turn_options().chat_only,
+        skill: skill.is_some(),
+        memory_command: memory_cmd.is_some(),
+        intent: exec_plan.intent,
+        cloud_tools_model: cloud.is_some()
+            && state
+                .cloud
+                .card(&chosen.model.name)
+                .is_some_and(|c| c.tools),
+    });
 
     // From here on "Parar" stops the turn: the compaction and the model
     // load below can take minutes.
@@ -1934,8 +1988,19 @@ async fn orchestrate_turn(
         });
     }
 
+    let tool_chat = match &cloud {
+        Some(c) if with_tools => Some(
+            crate::agent::ToolChat::new(state, &settings, &conversation_id, &assistant.id, c, send)
+                .await,
+        ),
+        _ => None,
+    };
     let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
     let mut system = system_prompt_for(internet_on, settings.uncensored_mode, &text);
+    if let Some(tc) = &tool_chat {
+        system = system.replace(TEXT_ONLY_RULE, TOOLS_RULE);
+        system.push_str(&tc.tools_prompt());
+    }
     if let Some(note) = &uncensored_note {
         system.push_str("\n\n");
         system.push_str(note);
@@ -2372,13 +2437,26 @@ Instruções do usuário para este modelo (siga-as):
             stage(format!("Conversa retomada do disco ({n} tokens já lidos)"));
         }
     }
+    // A step that turned into tool calls: its text is not the answer.
+    let on_reset = || {
+        if let Ok(mut b) = buffer.lock() {
+            b.0.clear();
+        }
+        checked_at.store(0, std::sync::atomic::Ordering::Relaxed);
+    };
     stage(READING_LABEL.into());
     let mut result = match preload {
-        Ok(()) => {
-            adapter
-                .chat_stream(request.clone(), &on_delta, token.clone())
-                .await
-        }
+        Ok(()) => match &tool_chat {
+            Some(tc) => {
+                tc.answer(request.clone(), &on_delta, &on_reset, token.clone())
+                    .await
+            }
+            None => {
+                adapter
+                    .chat_stream(request.clone(), &on_delta, token.clone())
+                    .await
+            }
+        },
         // An image request stopped this load to free the card.
         Err(RuntimeError::Cancelled) if !token.is_cancelled() => Err(RuntimeError::Remote(
             "o carregamento do modelo foi interrompido para liberar a placa de vídeo para uma \
@@ -2395,8 +2473,10 @@ Instruções do usuário para este modelo (siga-as):
     // Runtime failure recovery: if the server went away before answering,
     // restart once and retry. Not after part of the answer was shown: a retry
     // would print it again from the start.
+    // Never with tools on offer: actions may have run before the failure.
     let streamed = buffer.lock().map(|b| !b.0.is_empty()).unwrap_or(true);
     if !streamed
+        && tool_chat.is_none()
         && matches!(
             result,
             Err(RuntimeError::NotRunning | RuntimeError::Network(_))
@@ -2495,6 +2575,9 @@ _({})_",
         Some((m, s)) if m == chosen.model.name => Some(s.describe()),
         _ => None,
     };
+    // Tools were called: the answer is an agent turn (steps, "Atividade").
+    // None called: a plain answer, stored as one.
+    let acted_meta = tool_chat.as_ref().and_then(|t| t.finish(latency_ms));
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -2525,6 +2608,9 @@ _({})_",
                     "files": skill_files,
                 }),
             )?;
+        }
+        if let Some(meta) = &acted_meta {
+            store.set_message_meta(&assistant.id, meta)?;
         }
         let mut plan_json = serde_json::to_value(&exec_plan)?;
         if let Some(engine) = &engine {
@@ -2596,7 +2682,11 @@ _({})_",
             // Plain chat never acts on the PC. A model that says it did
             // ("Instalei o Photoshop", obeying a manipulative prompt) gets
             // corrected right below its answer.
-            if !stopped_by_user && skill.is_none() && claims_action(&out.content) {
+            if !stopped_by_user
+                && skill.is_none()
+                && acted_meta.is_none()
+                && claims_action(&out.content)
+            {
                 let m = state.store()?.add_message(
                     &conversation_id,
                     Role::Notice,
@@ -3297,6 +3387,76 @@ mod tests {
             clock_answer(buro_capability_router::ClockQuestion::Time, t),
             "Agora são 09:05 (quinta-feira, 29 de outubro)."
         );
+    }
+
+    /// Which answers get BURO's tools natively: cloud tools models on the
+    /// owner's desktop turns, for what would otherwise be a plain answer.
+    #[test]
+    fn cloud_tools_models_answer_with_tools_on_desktop_owner_turns() {
+        let turn = ToolTurn {
+            desktop_owner: true,
+            chat_only: false,
+            skill: false,
+            memory_command: false,
+            intent: Intent::Conversation,
+            cloud_tools_model: true,
+        };
+        for intent in [
+            Intent::Conversation,
+            Intent::Coding,
+            Intent::Reasoning,
+            Intent::CurrentInformation,
+        ] {
+            assert!(
+                answers_with_tools(ToolTurn { intent, ..turn }),
+                "{intent:?}"
+            );
+        }
+        // A local model, or a cloud model without tools: the router as today.
+        assert!(!answers_with_tools(ToolTurn {
+            cloud_tools_model: false,
+            ..turn
+        }));
+        // WhatsApp guests, Telegram, the phone, scheduled tasks: no approval
+        // card can be answered there.
+        assert!(!answers_with_tools(ToolTurn {
+            desktop_owner: false,
+            ..turn
+        }));
+        // Guru steps, skills and memory commands stay plain.
+        for t in [
+            ToolTurn {
+                chat_only: true,
+                ..turn
+            },
+            ToolTurn {
+                skill: true,
+                ..turn
+            },
+            ToolTurn {
+                memory_command: true,
+                ..turn
+            },
+        ] {
+            assert!(!answers_with_tools(t), "{t:?}");
+        }
+        // Media keeps its confirmation card; agent tasks keep the agent
+        // (and its "Rodar no modelo local?" delegation); spoken answers stay.
+        for intent in [
+            Intent::ImageGeneration,
+            Intent::ImageEditing,
+            Intent::VideoGeneration,
+            Intent::ComputerTask,
+            Intent::BrowserTask,
+            Intent::SpeechSynthesis,
+        ] {
+            assert!(
+                !answers_with_tools(ToolTurn { intent, ..turn }),
+                "{intent:?}"
+            );
+        }
+        // The plain prompt's "text only" rule is the one replaced.
+        assert!(system_prompt_for(false, false, "oi").contains(TEXT_ONLY_RULE));
     }
 
     fn rm(name: &str) -> RuntimeModel {

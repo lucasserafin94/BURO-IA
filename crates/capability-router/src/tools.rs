@@ -66,6 +66,8 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "processos",
             "command",
         ],
+        // Installing and opening programs ("abra o Spotify", "abre o
+        // bloco de notas" → app_open).
         "apps" => &[
             "instale",
             "instalar",
@@ -75,6 +77,17 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "aplicativo",
             "winget",
             "install",
+            "abra o",
+            "abra a",
+            "abre o",
+            "abre a",
+            "abrir o",
+            "abrir a",
+            "inicie o",
+            "inicia o",
+            "execute o",
+            "open",
+            "launch",
         ],
         "web" => &[
             "pesquise",
@@ -277,6 +290,7 @@ mod tests {
                 "apps",
             ),
             ("app_install", "Instala um programa pelo ID.", "apps"),
+            ("app_open", "Abre um programa instalado pelo nome.", "apps"),
             ("web_search", "Pesquisa na internet.", "web"),
             (
                 "web_fetch",
@@ -389,6 +403,22 @@ mod tests {
         assert!(s.contains(&"browser_open".to_string()), "{s:?}");
         assert!(s.contains(&"browser_click".to_string()), "{s:?}");
         assert!(!s.contains(&"fs_delete".to_string()), "{s:?}");
+    }
+
+    #[test]
+    fn opening_a_program_gets_app_open() {
+        for msg in [
+            "abra o Spotify",
+            "abre o bloco de notas",
+            "por favor, abrir o Word",
+            "open spotify",
+        ] {
+            let s = select_tools(msg, &builtins(), MAX_TOOLS);
+            assert!(s.contains(&"app_open".to_string()), "{msg}: {s:?}");
+        }
+        // A site still gets the browser first.
+        let s = select_tools("abra o site www.exemplo.com", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "browser_open", "{s:?}");
     }
 
     #[test]

@@ -205,8 +205,31 @@ const GUEST_PROMPT: &str = "
 
 Você está respondendo pelo WhatsApp a um contato do dono deste computador, não ao      dono. Seja cordial, breve e útil. Não revele nada pessoal sobre o dono, nem arquivos, configurações ou detalhes      deste computador. Você não pode executar ações no computador, criar lembretes nem guardar memórias para esta      pessoa; se ela pedir, diga que só o dono pode fazer isso.";
 
-pub fn system_prompt() -> String {
-    system_prompt_for(false, false, "o que você consegue fazer? crie um site")
+/// The rules for one answer: the short version for small local models
+/// (see `crate::lite_prompt`).
+fn base_prompt(lite: bool, internet: bool, uncensored: bool, message: &str) -> String {
+    if lite {
+        crate::lite_prompt::system_prompt(internet, uncensored, message)
+    } else {
+        system_prompt_for(internet, uncensored, message)
+    }
+}
+
+/// The app guide for one answer, plus the help sections (`docs/AJUDA.md`)
+/// that fit a question about BURO itself.
+fn guide_for(
+    lite: bool,
+    settings: &AppSettings,
+    available: &BTreeSet<Capability>,
+    message: &str,
+) -> String {
+    let mut guide = if lite {
+        crate::lite_prompt::app_guide(settings)
+    } else {
+        app_guide(settings, available)
+    };
+    guide.push_str(&crate::help::prompt_section(message));
+    guide
 }
 
 /// The system prompt for one message: a short base plus only the blocks
@@ -323,9 +346,9 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
         "\n\nSobre o app BURO (use para orientar o usuário; não recite tudo):\n\
          - Abaixo da caixa de mensagem: globo = internet (Desligada/Limitada/Total); cadeado = o que você faz no \
          computador sem perguntar; clipe = anexar arquivos; microfone = falar.\n\
-         - Barra lateral: conversas, Tarefas, Skills e Configurações (Modelos, Memória, Privacidade, Conexões: \
-         celular, Telegram e WhatsApp; Avançado: janela de contexto). Painel à direita: ambiente, contexto, memória de vídeo/RAM \
-         e Saídas.\n\
+         - Barra lateral: Nova conversa, histórico e, no rodapé, Tarefas, Skills e Configurações. Painel à \
+         direita: ambiente, contexto, memória de vídeo/RAM e Saídas.\n\
+         - Seções de Configurações (são só estas):\n{menu}\n  {rule}\n\
          - Saídas (painel à direita): todo código que você escrever em bloco (```), os arquivos que o agente criar e \
          as imagens, vídeos e áudios desta conversa ficam lá, com botão para baixar. Ao entregar código, use um bloco \
          por arquivo com o nome logo antes (ex.: **app.py**) e diga que ele está em Saídas para baixar.\n\
@@ -333,7 +356,9 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          que ele escreva o pedido, como \"ative a internet\", \"aumente o contexto\", \"autorize edições\" ou \
          \"pode usar a RAM\"; o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
          - Estado agora: internet {internet}; ações no computador: {perms}; contexto de {} mil tokens.{missing}",
-        settings.context_window / 1024
+        settings.context_window / 1024,
+        menu = crate::help::settings_menu(),
+        rule = crate::help::MENU_RULE,
     )
 }
 
@@ -712,7 +737,15 @@ pub async fn get_context_usage(
         Some(c) => crate::model_presets::context_for(&state, &settings, &c.model.name),
         None => effective_context(&settings, model_max),
     };
-    let system_tokens = estimate_tokens(&system_prompt());
+    let lite = chosen.as_ref().is_some_and(|c| {
+        crate::lite_prompt::uses_lite(&state, c.runtime, &c.model.name, c.model.size)
+    });
+    let system_tokens = estimate_tokens(&base_prompt(
+        lite,
+        false,
+        false,
+        "o que você consegue fazer? crie um site",
+    ));
     let messages = match &conversation_id {
         Some(id) => state.store()?.list_messages(id)?,
         None => Vec::new(),
@@ -1844,6 +1877,9 @@ async fn orchestrate_turn(
     // "Você errou" judges the answer right before it, if there is one.
     let after_answer = crate::escalation::follows_answer(&history, &user_message.id);
 
+    // Small local models get the short prompt (decided by the model alone).
+    let lite =
+        crate::lite_prompt::uses_lite(state, chosen.runtime, &chosen.model.name, chosen.model.size);
     // Near the end of the window, the old messages become a summary first.
     let compacted = crate::compaction::before_request(
         state,
@@ -1851,11 +1887,12 @@ async fn orchestrate_turn(
         &chosen,
         &conversation_id,
         history,
-        estimate_tokens(&system_prompt_for(
+        estimate_tokens(&base_prompt(
+            lite,
             internet_on,
             settings.uncensored_mode,
             &text,
-        )) + estimate_tokens(&app_guide(&settings, &available))
+        )) + estimate_tokens(&guide_for(lite, &settings, &available, &text))
             + estimate_tokens(&crate::user_memory::prompt_section(state)),
         send,
         &token,
@@ -1935,7 +1972,7 @@ async fn orchestrate_turn(
     }
 
     let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
-    let mut system = system_prompt_for(internet_on, settings.uncensored_mode, &text);
+    let mut system = base_prompt(lite, internet_on, settings.uncensored_mode, &text);
     if let Some(note) = &uncensored_note {
         system.push_str("\n\n");
         system.push_str(note);
@@ -1956,7 +1993,7 @@ async fn orchestrate_turn(
     if guest {
         system.push_str(GUEST_PROMPT);
     } else {
-        system.push_str(&app_guide(&settings, &available));
+        system.push_str(&guide_for(lite, &settings, &available, &text));
     }
     let spoken_answer = exec_plan.intent == Intent::SpeechSynthesis;
     if spoken_answer {

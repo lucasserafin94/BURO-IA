@@ -1,0 +1,158 @@
+//! A shorter system prompt for small local models (under ~14B parameters).
+//!
+//! Small models lose the important rules in a long prompt: they answered in
+//! a mix of Portuguese and Chinese and invented menus. The short prompt has
+//! the same rules, in order of importance, and leaves the long capability
+//! list out unless the person asks what BURO does. Cloud models always get
+//! the full prompt. The choice depends only on the model, so it is stable
+//! for the whole conversation.
+
+use buro_core::RuntimeKind;
+
+use crate::commands::chat::{date_fact, today_text};
+use crate::settings::AppSettings;
+use crate::state::AppState;
+
+/// Models below this many (active) parameters get the short prompt.
+const SMALL_PARAMS: u64 = 14_000_000_000;
+/// Bytes per parameter of a Q4 GGUF file, to estimate the size of a model
+/// the catalog does not describe (an 8.4 GB file is about 14B).
+const Q4_BYTES_PER_PARAM: f64 = 0.6;
+
+/// Whether a model is small enough for the short prompt: the catalog's
+/// (active) parameter count when known, otherwise an estimate from the file
+/// size. Unknown size and cloud models keep the full prompt.
+pub fn is_small(cloud: bool, params: Option<u64>, file_size: u64) -> bool {
+    if cloud {
+        return false;
+    }
+    match params {
+        Some(p) if p > 0 => p < SMALL_PARAMS,
+        _ if file_size > 0 => (file_size as f64 / Q4_BYTES_PER_PARAM) < SMALL_PARAMS as f64,
+        _ => false,
+    }
+}
+
+/// [`is_small`] for the model chosen for this answer.
+pub fn uses_lite(state: &AppState, runtime: RuntimeKind, model: &str, file_size: u64) -> bool {
+    let cloud = runtime == RuntimeKind::Cloud;
+    let params = state.registry.read().ok().and_then(|r| {
+        r.match_install_ref(model)
+            .map(|(m, _)| m.active_parameters.unwrap_or(m.parameters))
+    });
+    is_small(cloud, params, file_size)
+}
+
+/// The short version of `system_prompt_for`.
+pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String {
+    let about_buro = buro_capability_router::asks_about_assistant(message);
+    let n = buro_capability_router::normalize(message);
+    let mut out = String::from(
+        "Você é o BURO, um assistente de IA que roda no computador do usuário.\n\
+         Regras, da mais importante para a menos:\n\
+         1. Responda no idioma da conversa. Em português, escreva só em português, sem palavras de outros alfabetos.\n\
+         2. Não invente fatos, nomes, menus, botões ou funções do BURO. Se não souber, diga que não sabe.\n\
+         3. Você responde só com texto. Nunca diga que abriu, criou, executou ou instalou algo.\n\
+         4. Seja claro e direto, em Markdown. Código só quando pedirem.\n",
+    );
+    if uncensored {
+        out.push_str("5. Fale de qualquer assunto de forma direta, sem sermões.\n");
+    }
+    let now = chrono::Local::now();
+    out.push_str(&format!("Data de hoje: {}.", today_text(now)));
+    if let Some(fact) = date_fact(message, now.date_naive()) {
+        out.push_str(&format!(
+            "\n{fact} (calculado pelo computador; use esta data)."
+        ));
+    }
+    if ["site", "pagina", "html", "landing", "website"]
+        .iter()
+        .any(|w| n.contains(w))
+    {
+        out.push_str("\n- Pedido de site: o HTML completo num bloco ```html.");
+    }
+    if internet {
+        out.push_str("\n- Cite fontes [1], [2] só quando houver resultados numerados na conversa.");
+    }
+    if about_buro {
+        out.push_str(
+            "\nO que você faz (cada item é um pedido no chat): cria e edita imagens, cria vídeos curtos, resume \
+             vídeos do YouTube e páginas da web pelo link, abre e instala programas com autorização, cria \
+             lembretes e tarefas, guarda memórias (\"lembre que…\"), lê anexos e transcreve voz. Arquivos de \
+             vídeo anexados ainda não são assistidos.",
+        );
+    }
+    out
+}
+
+/// The short version of `app_guide`.
+pub fn app_guide(settings: &AppSettings) -> String {
+    use crate::settings::{AgentPermissions, InternetAccess};
+    let internet = match settings.internet {
+        InternetAccess::Off => "desligada",
+        InternetAccess::Limited => "limitada",
+        InternetAccess::Full => "total",
+    };
+    let perms = match settings.agent_permissions {
+        AgentPermissions::Ask => "perguntar sempre",
+        AgentPermissions::AllowEdits => "autorizar edições",
+        AgentPermissions::AllowAll => "autorizar tudo",
+    };
+    format!(
+        "\n\nSobre o app BURO:\n\
+         - Configurações (rodapé da barra lateral): {}. {}\n\
+         - Chaves de API (Claude, ChatGPT, Gemini, OpenRouter): Configurações → Nuvem. Instalar ou trocar \
+         modelo local: Configurações → Modelos. Celular, Telegram, WhatsApp: Configurações → Conexões.\n\
+         - Abaixo da caixa de mensagem: seletor de modelo, globo (internet), cadeado (permissões), clipe \
+         (anexos), microfone.\n\
+         - Estado agora: internet {internet}; ações no computador: {perms}.",
+        crate::help::settings_labels(),
+        crate::help::MENU_RULE,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_models_by_parameters_or_file_size() {
+        // Catalog parameters win; MoE models count their active ones.
+        assert!(is_small(false, Some(8_000_000_000), 50_000_000_000));
+        assert!(!is_small(false, Some(32_000_000_000), 1_000));
+        // Unknown to the catalog: a Q4 file under ~8.4 GB is under 14B.
+        assert!(is_small(false, None, 5_000_000_000));
+        assert!(!is_small(false, None, 9_000_000_000));
+        assert!(!is_small(false, None, 0));
+        // Cloud never.
+        assert!(!is_small(true, Some(1_000_000_000), 1));
+    }
+
+    #[test]
+    fn lite_prompt_is_shorter_and_keeps_the_rules_in_order() {
+        let lite = system_prompt(false, false, "oi");
+        let full = crate::commands::chat::system_prompt_for(false, false, "oi");
+        assert!(lite.len() < full.len(), "{} vs {}", lite.len(), full.len());
+        let lang = lite.find("idioma").unwrap_or(usize::MAX);
+        let invent = lite.find("Não invente").unwrap_or(usize::MAX);
+        assert!(lang < invent && invent < usize::MAX);
+        assert!(!lite.contains("O que você faz"));
+        let asked = system_prompt(false, false, "o que você consegue fazer?");
+        let full_asked =
+            crate::commands::chat::system_prompt_for(false, false, "o que você consegue fazer?");
+        assert!(asked.contains("O que você faz"));
+        assert!(asked.len() < full_asked.len());
+    }
+
+    #[test]
+    fn lite_guide_names_the_real_menus() {
+        let g = app_guide(&AppSettings::default());
+        assert!(g.contains("Nuvem") && g.contains("Servidor local (API)"));
+        assert!(g.contains("nunca invente"));
+        let full = crate::commands::chat::app_guide(
+            &AppSettings::default(),
+            &std::collections::BTreeSet::new(),
+        );
+        assert!(g.len() < full.len());
+    }
+}

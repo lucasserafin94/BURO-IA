@@ -1,0 +1,147 @@
+# Ajuda do BURO
+
+Guia curto da interface real do BURO, escrito a partir do código das telas. O BURO lê as seções que
+combinam com a pergunta do usuário quando ele pergunta sobre o próprio app. Cada seção começa com
+`## ` e deve citar só menus e botões que existem.
+
+## Configurações → Geral
+
+Abra pelo botão Configurações, no rodapé da barra lateral. Em Geral ficam: Modo automático (o BURO
+escolhe sozinho o modelo e o motor para cada pedido), Modelo principal (usado quando o modo
+automático está desligado), Instalar automaticamente o que faltar, Deixar o modelo pronto ao abrir,
+Liberar a placa de vídeo quando parado (5, 15 ou 30 minutos, 1 hora ou nunca), Modo sem censura,
+Aparência (tema Automático, Claro ou Escuro), Mostrar detalhes das respostas (modelo, tokens e tempo
+de cada resposta) e Procurar atualizações.
+
+## Configurações → Modelos
+
+Modelos de IA locais, que rodam neste computador. Três abas: Instalados (os modelos já baixados,
+com o botão Remover), Descobrir (catálogo do BURO por categoria: Conversa, Raciocínio, Código,
+Visão, Imagem, Transcrição, Voz, Vídeo, mais a busca no Hugging Face para qualquer arquivo GGUF) e
+Ajustes (instruções, temperatura e como cada modelo é carregado na memória). Para instalar um
+modelo, abra Descobrir, escolha a categoria e clique em Instalar.
+
+## Configurações → Nuvem
+
+Modelos de nuvem com a sua própria chave de API: provedores, chaves de API e endereço. Primeiro
+clique em Ligar… e confirme (a conversa com um modelo ☁ sai do computador). Provedores: OpenRouter
+(Conectar com OpenRouter ou colar uma chave), Anthropic (Claude), OpenAI (ChatGPT), Google (Gemini),
+Ollama Cloud e Outro provedor compatível (informe o endereço, que termina em /v1, e a chave). Cole a
+chave da API no campo do provedor e clique em Salvar; ela fica no cofre de senhas do sistema. A
+assinatura Claude Pro/Max, ChatGPT Plus ou Gemini não vale aqui: é preciso uma chave de API paga
+por token. Também ficam aqui: Atualizar lista de modelos, O Automático pode usar a nuvem, Economize
+tokens no agente, o modelo de imagens da OpenAI e o Limite de gasto (US$) por dia e por conversa.
+
+## Configurações → Tarefas
+
+Lembretes e pedidos que o BURO faz sozinho no horário, por exemplo "me lembre amanhã às 9h de pagar
+a conta". Crie aqui (Nova tarefa) ou direto no chat; cada tarefa pode ser ativada ou desativada. A
+resposta chega na conversa e numa notificação do computador. O BURO precisa estar aberto (pode
+ficar minimizado). Também abre pelo botão Tarefas no rodapé da barra lateral.
+
+## Configurações → Skills
+
+Skills são caminhos prontos para tipos de pedido (resumir vídeo do YouTube, ler uma página, etc.).
+O BURO escolhe a skill sozinho pelo que você escreve. Cada skill pode ser ativada ou desativada, e
+você pode criar a sua com nome, para que serve, quando ativar e instruções para a IA. Também abre
+pelo botão Skills no rodapé da barra lateral.
+
+## Configurações → Ferramentas (MCP)
+
+Servidores MCP dão ao agente novas ferramentas (um banco de dados, uma pasta, o GitHub, o Notion).
+Há o Catálogo verificado e Meus servidores; use Adicionar servidor para um servidor fora do
+catálogo. Cada ação passa pelas mesmas permissões do agente.
+
+## Configurações → Memória
+
+Fatos que você pediu para o BURO lembrar em todas as conversas. Na conversa, diga "lembre que…"
+para guardar ou "esqueça que…" para apagar; também dá para adicionar e apagar itens nesta tela.
+Fica só neste computador.
+
+## Configurações → Agente
+
+Agente no computador: o que o BURO pode fazer no PC (ler arquivos; criar ou alterar arquivos, usar
+sites, rodar comandos; instalar programas) e a Atividade recente, com cada ação e quem autorizou.
+Peça na conversa, por exemplo "liste os arquivos da pasta Downloads".
+
+## Configurações → Conexões
+
+Usar o BURO fora deste computador. App BURO no celular: clique em Usar em casa (mesmo Wi-Fi), depois
+em Parear um celular, e no app do celular toque em Parear e leia o QR code (para usar de qualquer
+lugar é preciso um BURO Relay). Telegram: ative, crie um bot no @BotFather com /newbot, cole o token
+do bot e clique em Conectar; depois use Conectar um chat e envie o código ao bot. WhatsApp (método
+não oficial): ative, clique em Conectar e, no celular, WhatsApp → Configurações → Aparelhos
+conectados → Conectar um aparelho e leia o QR; escolha Quem o BURO responde. Discord ainda não
+existe.
+
+## Configurações → Servidor local (API)
+
+Deixa outros programas deste computador (VS Code com Continue ou Cline, Cursor, Open WebUI, scripts)
+usarem os modelos locais do BURO. Ligue em Ligar o servidor local; a porta padrão é 11434 (a mesma
+do Ollama) e pode ser trocada em Salvar porta. A API é compatível com OpenAI, Ollama e a API de
+mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. É só
+conversa: a API não usa o agente, os arquivos nem o terminal.
+
+## Configurações → Áudio
+
+Voz para texto (o modelo de voz é instalado no primeiro clique no microfone; a transcrição é feita
+neste computador), Voz das respostas (Instalar a voz natural) e Voz simples do sistema, com a
+escolha da voz e da velocidade.
+
+## Configurações → Privacidade
+
+Acesso à internet (Desligada, Limitada ou Total), SearXNG opcional, Buscador da web (Brave Search,
+com chave grátis de api.search.brave.com, para notícias e preços do dia) e onde ficam o banco de
+dados, os modelos e os registros (logs).
+
+## Configurações → Avançado
+
+Motor de IA (o motor do BURO, llama.cpp embutido), Modelos na memória, Catálogo de modelos, Quando
+um modelo não couber na placa de vídeo (perguntar antes de usar a RAM, usar a RAM ou só placa de
+vídeo), Janela de contexto, Mostrar detalhes técnicos nas respostas e Hardware (detalhes).
+
+## Barra lateral e painel à direita
+
+Barra lateral: Nova conversa, Buscar conversas, o histórico (renomear e excluir em cada conversa) e,
+no rodapé, os botões Tarefas, Skills e Configurações. Painel à direita: Ambiente, Contexto (quanto
+da janela de contexto está em uso), memória de vídeo e RAM, e Saídas (código, arquivos, imagens,
+vídeos e áudios da conversa, com botão para baixar).
+
+## Controles da caixa de mensagem
+
+Abaixo da caixa de mensagem: o seletor de Modelo (Automático, Neste computador ou ☁ Nuvem), o
+Esforço de raciocínio quando o modelo permite (Sem pensar, Mínimo, Baixo, Médio, Alto, Máximo), o
+globo da internet (Desligada, Limitada ou Total), o cadeado de permissões do agente (Perguntar
+sempre, Autorizar edições ou Autorizar tudo), o clipe para anexar arquivos (código, texto, PDF,
+Word, Excel, PowerPoint, imagens e áudio) e o microfone para falar. Enquanto responde, o botão Parar
+interrompe a resposta.
+
+## Como conectar o Claude ou o ChatGPT
+
+Claude, ChatGPT e Gemini entram pela chave de API, em Configurações → Nuvem. Clique em Ligar… e
+confirme. No provedor Anthropic (Claude), OpenAI (ChatGPT) ou Google (Gemini), cole a chave da API
+e clique em Salvar. A chave é criada no site do provedor (o link aparece na tela) e a cobrança é por
+token. A assinatura do Claude, do ChatGPT ou do Gemini não serve. Outra opção é o OpenRouter: uma
+conta só para Claude, GPT, Gemini e outros. Depois escolha o modelo ☁ no seletor de Modelo, abaixo
+da caixa de mensagem.
+
+## Como instalar ou trocar de modelo
+
+Instalar: Configurações → Modelos → Descobrir, escolha a categoria e clique em Instalar (ou peça na
+conversa, por exemplo "crie uma imagem…", e o BURO instala o que faltar). Trocar o modelo da
+conversa: use o seletor de Modelo abaixo da caixa de mensagem. Trocar o modelo padrão: Configurações
+→ Geral → Modelo principal, com o Modo automático desligado. Modelos maiores raciocinam melhor e
+pedem mais memória.
+
+## Como usar pelo celular, Telegram ou WhatsApp
+
+Tudo fica em Configurações → Conexões. Celular: Usar em casa (mesmo Wi-Fi) → Parear um celular → no
+app BURO do celular, Parear. Telegram: crie o bot no @BotFather, cole o token, clique em Conectar e
+envie o código ao bot. WhatsApp: ative, clique em Conectar e leia o QR em WhatsApp → Configurações →
+Aparelhos conectados → Conectar um aparelho.
+
+## Como usar o BURO em outros programas (servidor local)
+
+Configurações → Servidor local (API) → Ligar o servidor local. O endereço padrão é
+http://127.0.0.1:11434, compatível com OpenAI, Ollama e Anthropic. Em Como conectar há o endereço e
+a chave para copiar no VS Code, no Cursor ou no Open WebUI.

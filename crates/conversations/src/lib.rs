@@ -699,6 +699,14 @@ impl Store {
             [],
         )?;
         // Image, video and agent cards must not stay "generating" forever.
+        // An image or video says it stopped because the app was closed.
+        self.conn.execute(
+            "UPDATE messages SET meta = json_set(meta, '$.status', 'cancelled', '$.cancelReason', 'appClosed')
+             WHERE meta IS NOT NULL AND json_valid(meta)
+               AND json_extract(meta, '$.type') IN ('image', 'video')
+               AND json_extract(meta, '$.status') = 'generating'",
+            [],
+        )?;
         self.conn.execute(
             "UPDATE messages SET meta = json_set(meta, '$.status', 'cancelled')
              WHERE meta IS NOT NULL AND json_valid(meta)
@@ -1603,6 +1611,38 @@ mod tests {
             s.list_messages(&c.id).unwrap()[0].status,
             MessageStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn a_video_cut_by_closing_the_app_says_so() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        let video = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Assistant,
+                "",
+                MessageStatus::Streaming,
+                Some(serde_json::json!({ "type": "video", "status": "generating", "userMessageId": "u1" })),
+            )
+            .unwrap();
+        let agent = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Assistant,
+                "",
+                MessageStatus::Complete,
+                Some(serde_json::json!({ "type": "agent", "status": "running" })),
+            )
+            .unwrap();
+        s.recover_interrupted().unwrap();
+        let meta = s.get_message(&c.id, &video.id).unwrap().meta.unwrap();
+        assert_eq!(meta["status"], "cancelled");
+        assert_eq!(meta["cancelReason"], "appClosed");
+        assert_eq!(meta["userMessageId"], "u1");
+        let meta = s.get_message(&c.id, &agent.id).unwrap().meta.unwrap();
+        assert_eq!(meta["status"], "cancelled");
+        assert!(meta.get("cancelReason").is_none());
     }
 
     /// Acceptance: closing and reopening the app keeps history.

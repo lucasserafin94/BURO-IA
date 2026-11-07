@@ -58,7 +58,10 @@ fn detach_waiting_request(meta: &mut serde_json::Value) {
     if waiting
         && matches!(
             kind,
-            Some("memorySplit") | Some("installRequired") | Some("delegateLocal")
+            Some("memorySplit")
+                | Some("installRequired")
+                | Some("delegateLocal")
+                | Some("confirmMedia")
         )
     {
         o.insert("status".into(), "branched".into());
@@ -741,8 +744,9 @@ mod tests {
         let done =
             serde_json::json!({"type": "memorySplit", "pendingId": p.id, "status": "resumed"});
         let delegate = serde_json::json!({"type": "delegateLocal", "pendingId": p.id, "status": "downloading"});
+        let media = serde_json::json!({"type": "confirmMedia", "pendingId": p.id, "status": "waiting", "kind": "video", "prompt": "um gato"});
         let mut last = u.id.clone();
-        for meta in [&split, &install, &done, &delegate] {
+        for meta in [&split, &install, &done, &delegate, &media] {
             let m = s
                 .add_message_with_meta(
                     &c.id,
@@ -771,6 +775,9 @@ mod tests {
         assert_eq!(metas[2]["status"], "resumed");
         assert_eq!(metas[3]["status"], "branched");
         assert_eq!(metas[3]["pendingId"], "");
+        // "Quer que eu gere…?" would generate in the original conversation.
+        assert_eq!(metas[4]["status"], "branched");
+        assert_eq!(metas[4]["pendingId"], "");
         // The original still waits.
         let orig = s.list_messages(&c.id).unwrap();
         assert_eq!(orig[1].meta.as_ref().unwrap()["status"], "waiting");

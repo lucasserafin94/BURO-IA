@@ -9,7 +9,12 @@
 //! Phase 1 classification is rule-based (pt-BR + en). It is deliberately
 //! conservative: when unsure, it routes to CHAT, which always works.
 
+mod scoring;
 pub mod tools;
+
+pub use scoring::{
+    classify_scored, is_media, Classification, CHECK_BELOW, HIGH_CONFIDENCE, MAX_PROMPT_CHARS,
+};
 
 use buro_core::Capability;
 use serde::Serialize;
@@ -328,8 +333,14 @@ const REASONING: &[&str] = &[
     "puzzle",
 ];
 
-/// Classifies the primary intent of a message.
+/// Classifies the primary intent of a message (see [`classify_scored`]).
 pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
+    classify_scored(message, attachments).intent
+}
+
+/// The keyword rules alone: a create verb and a media noun anywhere in the
+/// text make a media intent. [`classify_scored`] then checks the wording.
+fn classify_rules(message: &str, attachments: &[AttachmentKind]) -> Intent {
     let t = format!(" {} ", normalize(message));
     let has_image = attachments.contains(&AttachmentKind::Image);
     let has_audio = attachments.contains(&AttachmentKind::Audio);
@@ -487,6 +498,11 @@ pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool 
         return false;
     }
     if classify(message, attachments) != Intent::Conversation {
+        return false;
+    }
+    // The rules saw a media request and turned it down on purpose (a
+    // description of the app, a "não crie"): the model is not asked again.
+    if is_media(classify_rules(message, attachments)) {
         return false;
     }
     let t = format!(" {} ", normalize(message));
@@ -987,6 +1003,11 @@ mod tests {
         ] {
             assert!(asks_about_assistant(m), "{m}");
         }
+        // A question about the assistant is not an image request.
+        assert_eq!(
+            classify("como faço para criar uma imagem?", &[]),
+            Intent::Conversation
+        );
         for m in [
             "qual a capital da França?",
             "oi, tudo bem?",

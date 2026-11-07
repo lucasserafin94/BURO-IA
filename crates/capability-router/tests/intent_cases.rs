@@ -448,3 +448,120 @@ fn turned_down_on_purpose_is_not_asked_again_unsure_is() {
     assert!(long.chars().count() > 400);
     assert!(needs_arbitration(&long, &[]));
 }
+
+/// The puzzle that reached the agent: the MCP "time" server's "que horas"
+/// matched "a que horas… terminam", so a cloud model showed the "Rodar no
+/// modelo local?" card and never answered.
+const FENCE_PUZZLE: &str = "Três amigos (Ana, Bruno e Carla) pintaram cercas. Ana pinta uma \
+cerca em 3 horas, Bruno em 4 horas e Carla em 6 horas. Eles começam juntos às 8h00. Às 9h00 \
+Bruno sai e só volta às 10h30; Carla para por 20 minutos às 9h40. A que horas, exatamente, eles \
+terminam UMA cerca? Mostre o raciocínio passo a passo e confira o resultado no final.";
+
+/// Word problems whose story verbs ("pinta", "sai", "volta", "abre",
+/// "fecha", "roda") and times are not actions.
+const WORD_PROBLEMS: &[&str] = &[
+    FENCE_PUZZLE,
+    "Uma padaria abre às 6h30 e fecha às 19h00. Quantas horas ela fica aberta em 6 dias?",
+    "Um ônibus sai da rodoviária às 7h15 e volta às 11h45. Quanto tempo durou a viagem?",
+    "João pinta 2 paredes por hora e Maria pinta 3. Juntos, quantas horas levam para pintar 15 \
+     paredes?",
+    "Uma máquina roda 40 peças por hora. Se ela para 15 minutos a cada 2 horas, quantas peças \
+     faz em 8 horas?",
+    "A loja abre às 9h, fecha para almoço das 12h às 13h e fecha de vez às 18h. A que horas um \
+     cliente que chega às 12h30 é atendido?",
+    "Pedro sai de casa às 8h20, anda 3 km a 6 km/h e volta pelo mesmo caminho. A que horas ele \
+     chega de volta?",
+    "Uma torneira enche um tanque em 4 horas e outra em 6 horas. Abrindo as duas às 10h00, em \
+     que horário o tanque fica cheio?",
+    "Um carro roda 12 km com 1 litro. Quantos litros gasta para ir e voltar de uma cidade a 90 \
+     km?",
+    "O portão da escola abre às 7h00 e fecha às 7h20. Se Lia sai de casa às 6h50 e leva 25 \
+     minutos, ela entra? Explique passo a passo.",
+    "Ana é mais velha que Bruno, que é mais novo que Carla. Carla tem 30 anos e Ana 25. Quem é \
+     o mais novo? Mostre o raciocínio.",
+];
+
+/// Real computer tasks, some with times or numbers: still the agent.
+const COMPUTER_TASKS: &[&str] = &[
+    "liste os arquivos da pasta Downloads",
+    "rode o comando ipconfig no terminal",
+    "apague os arquivos da pasta Temp criados antes das 8h00",
+    "crie uma pasta chamada Relatórios 2026 na área de trabalho",
+    "mova os arquivos de 3 em 3 para a pasta Documentos",
+];
+
+#[test]
+fn word_problems_are_reasoning_not_actions() {
+    use buro_capability_router::tools::{points_at, ToolCandidate};
+    use buro_capability_router::{needs_arbitration, word_problem};
+    // The "time" MCP server's catalog words.
+    let time: Vec<String> = [
+        "fuso",
+        "fusos",
+        "fuso horario",
+        "horario",
+        "que horas",
+        "hora em",
+        "horas em",
+        "converter horario",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let servers = [ToolCandidate {
+        name: "",
+        description: "",
+        group: "mcp:time",
+        keywords: &time,
+    }];
+    assert!(WORD_PROBLEMS.len() >= 11);
+    for m in WORD_PROBLEMS {
+        let intent = classify_scored(m, NONE).intent;
+        assert!(
+            matches!(intent, Reasoning | Conversation),
+            "{m:?}: got {intent:?}"
+        );
+        assert!(word_problem(m), "{m:?}: not seen as a word problem");
+        assert!(!needs_arbitration(m, NONE), "{m:?}: sent to the arbiter");
+        assert!(!points_at(m, &servers), "{m:?}: sent to an MCP server");
+        assert!(
+            buro_capability_router::arithmetic(m).is_none(),
+            "{m:?}: answered as plain arithmetic"
+        );
+    }
+    assert_eq!(classify_scored(FENCE_PUZZLE, NONE).intent, Reasoning);
+    // The time server still answers time questions.
+    assert!(points_at("que horas são em Tóquio?", &servers));
+    assert!(points_at(
+        "converta 15h de Brasília para o horário de Lisboa",
+        &servers
+    ));
+    for m in COMPUTER_TASKS {
+        assert_eq!(classify_scored(m, NONE).intent, ComputerTask, "{m:?}");
+        assert!(!word_problem(m), "{m:?}");
+    }
+}
+
+#[test]
+fn checking_the_previous_answer_stays_in_the_chat() {
+    use buro_capability_router::tools::{points_at, ToolCandidate};
+    let m = "Agora (você é outro modelo, continuando a mesma conversa): confira a tabela de \
+             orçamento da resposta anterior, refaça as somas e diga se o total fecha em \
+             R$ 3.000. Se não fechar, corrija.";
+    let sqlite: Vec<String> = ["sqlite", "banco", "tabela", "tabelas", "linhas"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let servers = [ToolCandidate {
+        name: "",
+        description: "",
+        group: "mcp:sqlite",
+        keywords: &sqlite,
+    }];
+    assert_eq!(classify_scored(m, NONE).intent, Reasoning);
+    assert!(!points_at(m, &servers));
+    assert!(points_at(
+        "quantas linhas tem a tabela clientes no banco?",
+        &servers
+    ));
+}

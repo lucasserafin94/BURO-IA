@@ -422,10 +422,125 @@ fn rules_after_media(t: &str, has_image: bool, has_audio: bool) -> Intent {
     if any(&t, CODING) {
         return Intent::Coding;
     }
-    if any(&t, REASONING) {
+    if any(&t, REASONING) || any(&t, RECHECK) || story_problem(&t) {
         return Intent::Reasoning;
     }
     Intent::Conversation
+}
+
+/// Checking sums or a calculation the user (or the previous answer) gave
+/// ("refaça as somas"): reasoning, not proofreading.
+const RECHECK: &[&str] = &[
+    "refaca as somas",
+    "refaca a soma",
+    "refaca as contas",
+    "refaca a conta",
+    "refaca o calculo",
+    "refaca os calculos",
+    "confira as somas",
+    "confira a soma",
+    "confira as contas",
+    "confira a conta",
+    "confira o calculo",
+    "confira os calculos",
+    "confira o resultado",
+    "confira o total",
+    "o total fecha",
+    "a conta fecha",
+    "mostre o raciocinio",
+    "mostre o calculo",
+];
+
+/// Questions a story problem ends with ("quantas horas…", "a que horas…").
+const STORY_QUESTIONS: &[&str] = &[
+    "quantos",
+    "quantas",
+    "quanto ",
+    "que horas",
+    "qual e ",
+    "qual o ",
+    "qual a ",
+    "quando ",
+    "em que ",
+];
+
+/// Separate numbers in the text ("8h00" counts twice: 8 and 00).
+fn number_count(t: &str) -> usize {
+    t.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .count()
+}
+
+/// A story that carries its own numbers and asks for a result ("Ana pinta
+/// uma cerca em 3 horas… a que horas terminam?").
+fn story_problem(t: &str) -> bool {
+    let n = number_count(t);
+    (n >= 2 && (any(t, REASONING) || any(t, RECHECK))) || (n >= 3 && any(t, STORY_QUESTIONS))
+}
+
+/// Whether the message is a self-contained word problem or puzzle: every
+/// number it needs is in the text, so it is reasoning, never a task for
+/// tools. Its verbs and times ("Bruno sai às 9h00", "a loja abre", "a que
+/// horas terminam?") are part of the story: they must not send it to the
+/// agent (an MCP "time" server's "que horas") or to the arbiter ("pint",
+/// "abre ").
+pub fn word_problem(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    !any(&t, COMPUTER) && !any(&t, BROWSER) && story_problem(&t)
+}
+
+/// Words that point at the conversation itself ("a tabela da resposta
+/// anterior").
+const ABOUT_THE_CHAT: &[&str] = &[
+    "resposta anterior",
+    "mensagem anterior",
+    "sua resposta",
+    "sua ultima resposta",
+    "ultima resposta",
+    "que voce mandou",
+    "que voce enviou",
+    "que voce escreveu",
+    "que voce respondeu",
+    "que voce calculou",
+    "tabela acima",
+    "lista acima",
+    "texto acima",
+    "resposta acima",
+    "conta acima",
+    "calculo acima",
+];
+/// Verbs that check or redo an answer.
+const CHECK_VERBS: &[&str] = &[
+    "confira",
+    "confere",
+    "conferir",
+    "verifique",
+    "verifica",
+    "refaca",
+    "refaz",
+    "revise",
+    "revisa",
+    "corrija",
+    "corrige",
+    "explique",
+    "explica",
+    "recalcule",
+    "check",
+    "redo",
+];
+
+/// Whether the message is about the conversation itself ("confira a tabela
+/// da resposta anterior"), not about data on the computer or a server
+/// ("tabela" is also an SQLite keyword).
+pub fn about_the_chat(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    any(&t, ABOUT_THE_CHAT) && any(&t, CHECK_VERBS)
+}
+
+/// Whether everything the message needs is in it or in the conversation:
+/// no connected server (MCP) is asked to answer it.
+pub fn self_contained(message: &str) -> bool {
+    word_problem(message) || about_the_chat(message)
 }
 
 /// Capability pipeline for an intent, in execution order.
@@ -513,7 +628,7 @@ pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool 
     if !attachments.is_empty() {
         return false;
     }
-    if classify(message, attachments) != Intent::Conversation {
+    if classify(message, attachments) != Intent::Conversation || word_problem(message) {
         return false;
     }
     match scoring::turned_down(message, attachments) {

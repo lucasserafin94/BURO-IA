@@ -258,6 +258,13 @@ pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize)
 /// such a request goes to the agent even if it reads like a question
 /// ("quantos clientes tem no banco?").
 pub fn points_at(message: &str, candidates: &[ToolCandidate<'_>]) -> bool {
+    // A word problem ("a que horas eles terminam?") or a check of the
+    // previous answer ("confira a tabela da resposta anterior") brings its
+    // own data: the "time" server's "que horas" or SQLite's "tabela" are
+    // words of the text, not a request for the server.
+    if crate::self_contained(message) {
+        return false;
+    }
     let text = format!(" {} ", normalize(message));
     candidates
         .iter()

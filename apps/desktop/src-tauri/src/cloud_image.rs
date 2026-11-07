@@ -140,9 +140,19 @@ pub async fn run(
         Ok::<_, CommandError>((asset.id, size.width, size.height))
     }
     .await;
-    if let Ok(mut generations) = state.generations.lock() {
-        generations.remove(cid);
-    }
+    // "Parar" leaves this turn's token as the conversation's current one; a
+    // newer turn replaced it (and owns the entry now).
+    let still_current = match state.generations.lock() {
+        Ok(mut generations) => {
+            let current = generations.get(cid) == Some(&token);
+            if current {
+                generations.remove(cid);
+            }
+            current
+        }
+        Err(_) => false,
+    };
+    let reason = crate::image::CancelReason::of(still_current);
     let (status, error, meta) = match result {
         Ok((asset, width, height)) => (
             MessageStatus::Complete,
@@ -158,7 +168,13 @@ pub async fn run(
                     MessageStatus::Error
                 },
                 Some(e.message.clone()),
-                json!({"type":"image","status":if cancelled {"cancelled"} else {"failed"},"model":model,"error":e.message}),
+                failed_meta(
+                    model,
+                    prompt,
+                    &user.id,
+                    &e.message,
+                    cancelled.then_some(reason),
+                ),
             )
         }
     };
@@ -203,6 +219,28 @@ pub async fn run(
     Ok(())
 }
 
+/// Meta of a cloud image that did not finish: a cancelled one says why and
+/// keeps the user message so the card can offer "Responder à mensagem".
+fn failed_meta(
+    model: &str,
+    prompt: &str,
+    user_message_id: &str,
+    error: &str,
+    cancelled: Option<crate::image::CancelReason>,
+) -> serde_json::Value {
+    match cancelled {
+        Some(reason) => json!({
+            "type": "image",
+            "status": "cancelled",
+            "model": model,
+            "request": prompt,
+            "cancelReason": reason.name(),
+            "userMessageId": user_message_id,
+        }),
+        None => json!({"type":"image","status":"failed","model":model,"error":error}),
+    }
+}
+
 fn reference_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -239,5 +277,32 @@ mod tests {
         assert_eq!(reference_mime(b"GIF89a"), None);
         assert!(needs_reference("Crie uma foto com meu rosto"));
         assert!(!needs_reference("Crie uma paisagem"));
+    }
+
+    #[test]
+    fn a_cancelled_cloud_image_says_why_and_can_be_answered() {
+        use crate::image::CancelReason;
+        let m = failed_meta(
+            "gpt-image-1",
+            "um gato",
+            "u1",
+            "cancelled",
+            Some(CancelReason::Stop),
+        );
+        assert_eq!(m["status"], "cancelled");
+        assert_eq!(m["cancelReason"], "stop");
+        assert_eq!(m["userMessageId"], "u1");
+        assert_eq!(m["request"], "um gato");
+        let m = failed_meta(
+            "gpt-image-1",
+            "um gato",
+            "u1",
+            "x",
+            Some(CancelReason::NewMessage),
+        );
+        assert_eq!(m["cancelReason"], "newMessage");
+        let m = failed_meta("gpt-image-1", "um gato", "u1", "chave inválida", None);
+        assert_eq!(m["status"], "failed");
+        assert!(m.get("userMessageId").is_none());
     }
 }

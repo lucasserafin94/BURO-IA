@@ -26,7 +26,8 @@ modelo, abra Descobrir, escolha a categoria e clique em Instalar.
 Modelos de nuvem com a sua própria chave de API: provedores, chaves de API e endereço. Primeiro
 clique em Ligar… e confirme (a conversa com um modelo ☁ sai do computador). Provedores: OpenRouter
 (Conectar com OpenRouter ou colar uma chave), Anthropic (Claude), OpenAI (ChatGPT), Google (Gemini),
-Ollama Cloud e Outro provedor compatível (informe o endereço, que termina em /v1, e a chave). Cole a
+Ollama Cloud e Compatível (qualquer serviço com a API da OpenAI: informe o endereço, que termina
+em /v1, e a chave). Cole a
 chave da API no campo do provedor e clique em Salvar; ela fica no cofre de senhas do sistema. A
 assinatura Claude Pro/Max, ChatGPT Plus ou Gemini não vale aqui: é preciso uma chave de API paga
 por token. Também ficam aqui: Atualizar lista de modelos, O Automático pode usar a nuvem, Economize

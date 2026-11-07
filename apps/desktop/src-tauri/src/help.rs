@@ -70,7 +70,7 @@ pub fn settings_labels() -> String {
 
 /// The rule that goes with the menu list.
 pub const MENU_RULE: &str = "Cite só menus e botões desta lista. Se o que o usuário procura não estiver \
-     nela, diga que não sabe onde fica; nunca invente menus, ícones, botões ou formatos de requisição.";
+     nela, diga que não sabe onde fica; nunca invente menus, ícones ou botões do BURO, nem endereços ou      formatos de requisição do BURO.";
 
 const AJUDA: &str = include_str!("../../../../docs/AJUDA.md");
 
@@ -98,12 +98,21 @@ const ABOUT_APP: &[&str] = &[
     " como trocar",
     " como instalo",
     " chave",
-    " api ",
-    " endpoint",
     " configuracao",
     " configuracoes",
     " menu",
     " buro ",
+];
+
+/// "API" and "endpoint" are also coding words ("um POST no endpoint da API
+/// do Stripe"): they count only next to a word about BURO itself.
+const API_WORDS: &[&str] = &[" api ", " apis ", " endpoint"];
+const APP_CONTEXT: &[&str] = &[
+    " buro",
+    " configurac",
+    " app ",
+    " aplicativo",
+    " servidor local",
 ];
 
 /// True when the message asks about BURO's own interface or setup.
@@ -113,6 +122,7 @@ pub fn asks_about_app(message: &str) -> bool {
     }
     let t = format!(" {} ", words(message).join(" "));
     ABOUT_APP.iter().any(|p| t.contains(p))
+        || (API_WORDS.iter().any(|p| t.contains(p)) && APP_CONTEXT.iter().any(|p| t.contains(p)))
 }
 
 /// Words that say nothing about which section fits.
@@ -252,6 +262,24 @@ mod tests {
     }
 
     #[test]
+    fn help_uses_the_cloud_provider_labels_on_screen() {
+        let tsx = include_str!("../../src/components/CloudSettings.tsx");
+        let start = tsx.find("const PROVIDER_SHORT").expect("PROVIDER_SHORT");
+        let rest = &tsx[start..];
+        let block = &rest[..rest.find("};").expect("end of PROVIDER_SHORT")];
+        let labels: Vec<&str> = block
+            .split(": '")
+            .skip(1)
+            .filter_map(|p| p.split('\'').next())
+            .collect();
+        assert!(labels.len() >= 5, "{labels:?}");
+        for l in labels {
+            assert!(AJUDA.contains(l), "{l}");
+        }
+        assert!(!AJUDA.contains("Outro provedor"));
+    }
+
+    #[test]
     fn api_key_question_finds_cloud() {
         let found = relevant("onde coloco a chave da API do Claude?", 3);
         assert!(
@@ -288,6 +316,17 @@ mod tests {
         assert!(!asks_about_app("me explique o que é rapidez"));
         assert_eq!(prompt_section("qual a capital da França?"), "");
         assert!(asks_about_app("Onde fica a configuração da internet?"));
-        assert!(asks_about_app("qual endpoint eu uso?"));
+        assert!(asks_about_app("qual endpoint do servidor local do BURO?"));
+        assert!(asks_about_app("onde vejo a API do BURO?"));
+    }
+
+    #[test]
+    fn coding_questions_about_other_apis_get_no_help() {
+        let stripe = "como faço um POST no endpoint da API do Stripe em Python?";
+        assert!(!asks_about_app(stripe));
+        assert_eq!(prompt_section(stripe), "");
+        assert!(!asks_about_app("explique o que é uma API REST"));
+        // The menu rule is about BURO's own interface only.
+        assert!(MENU_RULE.contains("do BURO"));
     }
 }

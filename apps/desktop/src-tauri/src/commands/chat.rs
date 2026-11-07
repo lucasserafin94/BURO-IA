@@ -215,21 +215,16 @@ fn base_prompt(lite: bool, internet: bool, uncensored: bool, message: &str) -> S
     }
 }
 
-/// The app guide for one answer, plus the help sections (`docs/AJUDA.md`)
-/// that fit a question about BURO itself.
-fn guide_for(
-    lite: bool,
-    settings: &AppSettings,
-    available: &BTreeSet<Capability>,
-    message: &str,
-) -> String {
-    let mut guide = if lite {
+/// The app guide for one answer. The help sections that fit a question
+/// about BURO (`crate::help::prompt_section`) go in their own message right
+/// before the question, so this system prompt stays the same from turn to
+/// turn and the engine's prompt cache keeps working.
+fn guide_for(lite: bool, settings: &AppSettings, available: &BTreeSet<Capability>) -> String {
+    if lite {
         crate::lite_prompt::app_guide(settings)
     } else {
         app_guide(settings, available)
-    };
-    guide.push_str(&crate::help::prompt_section(message));
-    guide
+    }
 }
 
 /// The system prompt for one message: a short base plus only the blocks
@@ -1892,7 +1887,8 @@ async fn orchestrate_turn(
             internet_on,
             settings.uncensored_mode,
             &text,
-        )) + estimate_tokens(&guide_for(lite, &settings, &available, &text))
+        )) + estimate_tokens(&guide_for(lite, &settings, &available))
+            + estimate_tokens(&crate::help::prompt_section(&text))
             + estimate_tokens(&crate::user_memory::prompt_section(state)),
         send,
         &token,
@@ -1993,7 +1989,7 @@ async fn orchestrate_turn(
     if guest {
         system.push_str(GUEST_PROMPT);
     } else {
-        system.push_str(&guide_for(lite, &settings, &available, &text));
+        system.push_str(&guide_for(lite, &settings, &available));
     }
     let spoken_answer = exec_plan.intent == Intent::SpeechSynthesis;
     if spoken_answer {
@@ -2215,8 +2211,15 @@ Instruções do usuário para este modelo (siga-as):
         ),
         None => system,
     };
+    // Help for a question about BURO itself, next to the question.
+    let help = if guest {
+        String::new()
+    } else {
+        crate::help::prompt_section(&text).trim().to_string()
+    };
     let budget = num_ctx.saturating_sub(
         estimate_tokens(&system)
+            + estimate_tokens(&help)
             + estimate_tokens(&web_context)
             + estimate_tokens(&file_context)
             + ANSWER_RESERVE,
@@ -2264,16 +2267,19 @@ Instruções do usuário para este modelo (siga-as):
             last.content.push_str(&file_context);
         }
     }
-    if !web_context.is_empty() {
-        // Right before the user's latest message, so it is fresh context.
-        let at = hist.len().saturating_sub(1);
-        hist.insert(
-            at,
-            ChatMessage {
-                role: ChatRole::System,
-                content: web_context,
-            },
-        );
+    // Right before the user's latest message, so it is fresh context and
+    // the cached prefix (system prompt and older turns) stays the same.
+    for context in [help, web_context] {
+        if !context.is_empty() {
+            let at = hist.len().saturating_sub(1);
+            hist.insert(
+                at,
+                ChatMessage {
+                    role: ChatRole::System,
+                    content: context,
+                },
+            );
+        }
     }
     messages.extend(hist);
     let request = ChatRequest {

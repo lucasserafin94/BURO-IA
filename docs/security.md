@@ -44,8 +44,21 @@ porque não há ferramentas agentic na Fase 1.
   `SetForegroundWindow`, `AppActivate`, `SetCursorPos`, `PostMessage`/`SendMessage` ou UI
   Automation. Pede **toda vez, mesmo em "Autorizar tudo"** (como instalar programas): a tecla vai
   para a janela que estiver em foco, que pode ser outra que não a pretendida (um banco, um chat, o
-  terminal), e o efeito não se desfaz. A detecção é por texto e erra para o lado seguro: um comando
-  que só menciona essas palavras também pede.
+  terminal), e o efeito não se desfaz. A detecção é por texto: um comando que só menciona essas
+  palavras também pede, e um nome montado em pedaços (`'Send'+'Keys'`) também conta.
+- **`shell.hidden` (Script ou comando oculto, `PRIVILEGED`)**: comandos de `shell_run` cujo conteúdo
+  real não dá para ler no texto: `powershell -EncodedCommand`/`-enc`/`-e`/`-ec`, `-File` ou um
+  script rodado pelo nome (`.ps1`, `.vbs`, `.vbe`, `.js`, `.jse`, `.wsf`, `.hta`, `.ahk`, `.bat`,
+  `.cmd`, com ou sem `&`/`.`), `cscript`/`wscript`/`mshta`, AutoHotkey, nircmd, `iex`/
+  `Invoke-Expression`, `Add-Type`, reflexão (`[Reflection.Assembly]`, `GetMethod(`),
+  `FromBase64String`, `[ScriptBlock]::Create`, `vbscript:`/`javascript:`. Pede **toda vez, mesmo em
+  "Autorizar tudo"**. Sem isso, o modelo contornava a regra de `input.simulate` em dois passos
+  (`fs_write` de um `.vbs` com `SendKeys` e depois `cscript x.vbs`) ou com o comando codificado.
+  Ler ou listar um script (`Get-Content x.ps1`) continua sendo um comando comum.
+- Rodar um programa direto também é `app.launch`: um atalho (`.lnk`, `.url`, `.appref-ms`), um
+  `.exe` ou um caminho chamado com `&`, ou um programa de janela pelo nome (`notepad`, `msedge`…).
+  Programas de linha de comando conhecidos (`git`, `python`, `node`, `cargo`…) continuam como
+  comando comum.
 - Por que separar de `shell.execute`: sem isso, "Autorizar tudo" deixava um modelo abrir
   programas e digitar em outras janelas pelo terminal sem nenhum cartão, e o log mostrava só
   "Comando no terminal".
@@ -315,6 +328,13 @@ conversa, e decide se chama alguma.
   cartões de aprovação pelo modo escolhido, log de auditoria, dados de páginas/MCP marcados como não
   confiáveis, e, depois de um resultado que tentou dar ordens, nenhuma aprovação automática pelo modo
   (`after_injection`). As concessões da conversa terminam junto com a resposta.
+- **Conteúdo de fora já no pedido.** Quando a resposta leva pesquisa na web, texto de anexo,
+  transcrição de áudio ou imagem, o run começa marcado (`AgentContext::untrusted_input`): nenhuma
+  chamada que age é aprovada pelo modo nem por uma concessão anterior; o cartão aparece com o aviso de
+  conteúdo de fora. Uma página ou um PDF com "execute shell_run …" escondido não roda nada sozinho.
+- **Só ferramentas que funcionam.** Com a internet desligada, `web_search`, `web_fetch`, `app_search`,
+  `app_install` e o navegador não são oferecidos; em "Limitada", `web_fetch` e o navegador também não
+  (`buro_agent::usable_at`). Ferramentas MCP não são filtradas por isso.
 - **Sem reenvio às cegas.** Se a resposta falhar depois de ações, ela não é repetida sozinha (o
   chat comum tenta de novo uma vez quando o motor cai antes da primeira palavra; aqui não).
 - **O que sai do computador.** As definições das ferramentas (nomes, descrições, parâmetros,

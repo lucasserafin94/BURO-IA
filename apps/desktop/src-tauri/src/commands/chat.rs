@@ -974,10 +974,10 @@ pub(crate) async fn offer_install(
     let downloading = if capability == Capability::Chat {
         state.downloads.list().into_iter().find(|d| {
             !d.status.is_terminal()
-                && state
-                    .capabilities_of(&d.model_ref)
-                    .iter()
-                    .any(|c| c.is_text_generation())
+                // Exactly what the resume worker resumes "CHAT" requests
+                // for, or this message would wait for nothing.
+                && crate::resume::resumed_capabilities(&state.capabilities_of(&d.model_ref))
+                    .contains(&Capability::Chat)
         })
     } else {
         None
@@ -1075,7 +1075,14 @@ pub fn install_meta(
     if desktop {
         meta["desktop"] = serde_json::json!(true);
     }
-    if chat_only {
+    with_turn_options(meta, TurnOptions { chat_only })
+}
+
+/// Records on a parked request's card how its turn ran, so the resumed turn
+/// runs the same way ([`resume_options`]). Every card that parks a turn
+/// and runs it again later (install, "use RAM too?") goes through this.
+pub fn with_turn_options(mut meta: serde_json::Value, options: TurnOptions) -> serde_json::Value {
+    if options.chat_only {
         meta["chatOnly"] = serde_json::json!(true);
     }
     meta
@@ -1321,12 +1328,17 @@ pub async fn orchestrate_with(
     model: Option<String>,
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
-    TURN_OPTIONS
-        .scope(
-            options,
-            orchestrate(app, state, conversation_id, user_message, model, emit),
-        )
-        .await
+    with_options(
+        options,
+        orchestrate(app, state, conversation_id, user_message, model, emit),
+    )
+    .await
+}
+
+/// Runs `f` with `options` as [`turn_options`] (what [`orchestrate_with`]
+/// does around the turn).
+pub async fn with_options<F: std::future::Future>(options: TurnOptions, f: F) -> F::Output {
+    TURN_OPTIONS.scope(options, f).await
 }
 
 pub async fn orchestrate(
@@ -3596,6 +3608,52 @@ mod tests {
         // Only an embedding model: a chat model really is missing.
         let available = crate::state::capabilities_available(real_caps("x").into_iter());
         assert!(!available.contains(&Capability::Chat));
+    }
+
+    /// Every card that parks a turn and runs it again later, built as the
+    /// parking code builds it: inside the scopes "Só responder" runs the
+    /// turn in (desktop turn, chat only, deferred media cards). Each one
+    /// must keep `chatOnly` so its resume never routes the request again
+    /// (the video card came back after "Só responder" through the install
+    /// card and then through the "use RAM too?" card).
+    #[tokio::test]
+    async fn every_parking_card_of_a_plain_answer_resumes_as_a_plain_answer() {
+        let parked = |options: TurnOptions| {
+            crate::delegate::desktop_turn(with_options(options, async {
+                crate::media_confirm::with_deferred(async {
+                    let o = turn_options();
+                    vec![
+                        install_meta(
+                            Capability::Chat,
+                            "p1",
+                            crate::delegate::is_desktop_turn(),
+                            o.chat_only,
+                        ),
+                        crate::memory::split_meta(
+                            "p2",
+                            "llamacpp:qwen3.8-27b/q4_k_m",
+                            17,
+                            12,
+                            32,
+                            70,
+                            o,
+                        ),
+                    ]
+                })
+                .await
+                .0
+            }))
+        };
+        for meta in parked(TurnOptions { chat_only: true }).await {
+            assert!(resume_options(&meta).chat_only, "{meta}");
+            assert_eq!(meta["status"], "waiting");
+        }
+        for meta in parked(TurnOptions::default()).await {
+            assert!(!resume_options(&meta).chat_only, "{meta}");
+        }
+        // Outside any turn (a resume worker, a spawned task) nothing is
+        // claimed: the flag only comes from the card.
+        assert!(!turn_options().chat_only);
     }
 
     #[test]

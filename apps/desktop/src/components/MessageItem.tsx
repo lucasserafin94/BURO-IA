@@ -13,8 +13,9 @@ import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
 import { formatBytes, formatDuration } from '../lib/format';
 import { api, errorMessage } from '../lib/ipc';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { qk, sendChat } from '../lib/chat';
+import { modelBadge } from '../lib/modelBadge';
 import { useUi } from '../store/ui';
 
 /** A settings change asked in the chat: nothing changes until the person confirms. */
@@ -559,6 +560,27 @@ function engineSentence(plan: unknown): string | null {
   return typeof plan.engine === 'string' ? plan.engine : null;
 }
 
+/** "Gemma 3 12B · LOCAL" above an answer: which model wrote it, always shown. */
+function ModelLine({
+  model,
+  locality,
+  runtime,
+}: {
+  model?: string | null;
+  locality?: 'LOCAL' | 'CLOUD' | null;
+  runtime?: string | null;
+}) {
+  const { data: installed } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
+  const info = modelBadge(model, { locality, runtime }, installed ?? []);
+  if (!info) return null;
+  return (
+    <div className="msg-author msg-model" title={model ?? undefined}>
+      {info.name}{' '}
+      {info.cloud ? <span className="badge cloud">☁ NUVEM</span> : <span className="badge local">LOCAL</span>}
+    </div>
+  );
+}
+
 function Details({ message }: { message: Message }) {
   const e = message.execution;
   if (!e) return null;
@@ -770,7 +792,13 @@ export function MessageItem({
   const { thinking, answer, thinkingOpen } = splitThinking(content);
   return (
     <div className="msg assistant">
-      {author && <div className="msg-author">{author}</div>}
+      {author ? (
+        <div className="msg-author">{author}</div>
+      ) : streaming ? (
+        <ModelLine model={stream?.model} runtime={stream?.runtime} />
+      ) : (
+        <ModelLine model={message.execution?.model} locality={message.execution?.locality} />
+      )}
       {streaming && stream ? (
         <AgentSteps steps={stream.steps} conversationId={message.conversationId} />
       ) : (

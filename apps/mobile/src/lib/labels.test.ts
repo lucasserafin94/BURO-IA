@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { contextReport, elapsed, messageTime } from './labels';
+import { answerModel, contextReport, elapsed, messageTime } from './labels';
 
 describe('elapsed', () => {
   it('shows seconds, then minutes, then hours', () => {
@@ -70,5 +70,16 @@ describe('messageTime', () => {
     expect(messageTime(at, 12_400)).toBe('14:32 · 12 s');
     expect(messageTime(at, 75_000)).toBe('14:32 · 1 min 15 s');
     expect(messageTime('não é data')).toBeNull();
+  });
+});
+
+describe('answerModel', () => {
+  it('names the model and where it ran', () => {
+    expect(answerModel({ model: 'llamacpp:gemma3-12b/q4_k_m', locality: 'LOCAL' })).toBe('gemma3-12b · local');
+    expect(answerModel({ model: 'cloud:openrouter/deepseek/deepseek-v4-pro', locality: 'CLOUD' })).toBe(
+      'deepseek-v4-pro · ☁ nuvem',
+    );
+    expect(answerModel({ model: null })).toBeNull();
+    expect(answerModel(undefined)).toBeNull();
   });
 });

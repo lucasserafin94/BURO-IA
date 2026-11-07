@@ -27,7 +27,7 @@ import { ModelControls } from '../../components/ModelControls';
 import { ErrorBanner, QuickSettings, Suggestions, Thinking, Working } from '../../components/ChatExtras';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, CompactStart, ContextUsage } from '@buro/shared-types';
-import { contextReport, messageTime } from '../../lib/labels';
+import { answerModel, contextReport, messageTime } from '../../lib/labels';
 import {
   AnswerActions,
   AppActionCard,
@@ -217,6 +217,7 @@ export default function Chat() {
             ? (m.details as { latencyMs?: number | null }).latencyMs
             : null;
         const time = messageTime(m.createdAt, latency);
+        const answeredBy = m.role === 'assistant' ? answerModel(m.details) : null;
         return (
           <View
             style={[
@@ -231,6 +232,7 @@ export default function Chat() {
                   },
             ]}
           >
+            {answeredBy ? <Text style={{ color: t.textFaint, fontSize: 11 }}>{answeredBy}</Text> : null}
             {meta && !mine ? <SavedSteps meta={meta} /> : null}
             {attached.length ? (
               <Text style={{ color: t.textSoft, fontSize: 12 }}>📎 {attached.map((a) => a.name).join(', ')}</Text>

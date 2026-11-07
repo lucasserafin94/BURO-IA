@@ -146,7 +146,11 @@ pub fn parse(
                  Avançado**. Hoje está {now}; {more}"
             )
         };
-        if has(&t, &["automatic"]) {
+        // "Automático" only when no size or direction is asked: "o
+        // automático está pequeno, aumente para 64k" asks for 64k.
+        let sized = context_number(&t).is_some()
+            || has(&t, &["aument", "diminu", "reduz", "dobr", "maior", "menor"]);
+        if !sized && has(&t, &["automatic"]) {
             return (!s.context_auto()).then(|| {
                 AppAction {
                 patch: json!({ "contextWindow": crate::settings::CONTEXT_AUTO }),
@@ -322,6 +326,23 @@ mod tests {
         let a = parse("deixe o contexto automático", &s(), None).unwrap();
         assert_eq!(a.patch, json!({ "contextWindow": 0 }));
         assert!(parse("deixe o contexto automático", &auto, None).is_none());
+        // On auto, a size or direction next to "automático" is still asked.
+        let a = super::parse(
+            "o contexto automático está pequeno, aumente para 64k",
+            &auto,
+            Some(131_072),
+            32_768,
+        )
+        .unwrap();
+        assert_eq!(a.patch, json!({ "contextWindow": 65_536 }));
+        let a = super::parse(
+            "diminua o contexto automático",
+            &auto,
+            Some(131_072),
+            32_768,
+        )
+        .unwrap();
+        assert_eq!(a.patch, json!({ "contextWindow": 16_384 }));
     }
 
     #[test]

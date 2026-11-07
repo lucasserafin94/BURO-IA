@@ -23,6 +23,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "uncensoredMode",
     "imageModel",
     "speechModel",
+    "speechLanguage",
+    "speechFixNames",
     "internet",
     "searxngUrl",
     "memoryMode",

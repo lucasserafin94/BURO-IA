@@ -12,7 +12,16 @@ import {
   stopSpeaking,
   voicesReady,
 } from '../lib/speak';
+import type { AppSettings } from '@buro/shared-types';
 import { Icon } from './Icon';
+
+/** Languages offered for what is spoken to BURO (whisper codes). */
+const SPEECH_LANGUAGES: [string, string][] = [
+  ['pt', 'Português'],
+  ['en', 'Inglês'],
+  ['es', 'Espanhol'],
+  ['auto', 'Detectar sozinho'],
+];
 
 const memoriesKey = ['memories'] as const;
 
@@ -198,6 +207,11 @@ export function AudioSettings() {
       api.updateSettings({ ...(await api.getSettings()), speakMode }),
     onSuccess: (s) => qc.setQueryData(['settings'], s),
   });
+  const setListening = useMutation({
+    mutationFn: async (patch: Partial<Pick<AppSettings, 'speechLanguage' | 'speechFixNames'>>) =>
+      api.updateSettings({ ...(await api.getSettings()), ...patch }),
+    onSuccess: (s) => qc.setQueryData(['settings'], s),
+  });
   const installVoice = useMutation({
     mutationFn: () =>
       tts.data?.recommendedRef ? api.startModelDownload(tts.data.recommendedRef, null) : Promise.resolve(null),
@@ -221,6 +235,48 @@ export function AudioSettings() {
             ? 'O modelo de voz é instalado no primeiro clique no microfone.'
             : 'A transcrição de voz não está disponível neste sistema.'}
       </p>
+      {settings.data && (
+        <>
+          <div className="field">
+            <label className="field-label" htmlFor="speech-language">
+              Idioma da fala
+            </label>
+            <select
+              id="speech-language"
+              value={settings.data.speechLanguage}
+              disabled={setListening.isPending}
+              onChange={(e) => setListening.mutate({ speechLanguage: e.target.value })}
+            >
+              {SPEECH_LANGUAGES.some(([v]) => v === settings.data.speechLanguage) ? null : (
+                <option value={settings.data.speechLanguage}>{settings.data.speechLanguage}</option>
+              )}
+              {SPEECH_LANGUAGES.map(([v, label]) => (
+                <option key={v} value={v}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <p className="field-help">
+              Usado nos áudios do celular e nos arquivos de áudio anexados. O microfone desta tela segue o idioma do
+              sistema.
+            </p>
+          </div>
+          <label className="toggle-inline">
+            <input
+              type="checkbox"
+              checked={settings.data.speechFixNames}
+              disabled={setListening.isPending}
+              onChange={(e) => setListening.mutate({ speechFixNames: e.target.checked })}
+            />
+            Corrigir nomes técnicos com o modelo
+          </label>
+          <p className="field-help">
+            Depois de transcrever, o modelo local já carregado corrige só nomes como Claude Code, ChatGPT ou API. Se ele
+            mudar mais do que isso, fica o texto original. Nunca usa a nuvem.
+          </p>
+          {setListening.error && <div className="error-text">{errorMessage(setListening.error)}</div>}
+        </>
+      )}
       <h3 className="sub">Voz das respostas</h3>
       <p className="field-help">
         Usada no botão <b>Ouvir</b> e quando você pede &quot;me mande um áudio&quot;. Tudo é gerado neste computador.

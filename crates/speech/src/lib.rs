@@ -6,7 +6,9 @@
 //! platforms without an official build (macOS), a `whisper-cli` already on
 //! PATH (e.g. Homebrew `whisper-cpp`) is used.
 
+mod names;
 mod piper;
+pub use names::{accept_correction, fix_names, VOCABULARY_PROMPT};
 pub use piper::{
     select_piper_asset, speakable, PiperAsset, PiperEngine, MAX_SPOKEN_CHARS, PIPER_TAG,
 };
@@ -156,6 +158,22 @@ pub struct WhisperEngine {
     client: buro_model_manager::http::Client,
     hf_base: String,
     gh_base: String,
+    /// Whether the binary last checked knows `--prompt` (an older
+    /// whisper-cli on PATH may not, and it ignores unknown flags by
+    /// printing its usage and exiting 0 with no text).
+    prompt_support: std::sync::Mutex<Option<(PathBuf, bool)>>,
+}
+
+/// Whether whisper-cli's `--help` output lists the initial-prompt flag.
+fn help_lists_prompt(help: &str) -> bool {
+    help.lines()
+        .any(|l| l.trim_start().starts_with("--prompt ") || l.contains(" --prompt "))
+}
+
+/// whisper-cli refused the arguments: it says so on stderr, prints its
+/// usage, writes no text and still exits 0.
+fn refused_arguments(stdout: &str, stderr: &str) -> bool {
+    stdout.trim().is_empty() && (stderr.contains("error:") || stderr.contains("usage:"))
 }
 
 impl WhisperEngine {
@@ -165,6 +183,7 @@ impl WhisperEngine {
             client: buro_model_manager::http::default_client(),
             hf_base: HF_BASE.into(),
             gh_base: GITHUB_DOWNLOAD.into(),
+            prompt_support: std::sync::Mutex::new(None),
         }
     }
 
@@ -311,8 +330,49 @@ impl WhisperEngine {
         Ok(())
     }
 
+    /// Whether `bin` accepts `--prompt`, asked once per binary (`--help`).
+    async fn supports_prompt(&self, bin: &Path) -> bool {
+        if let Some((p, ok)) = self.prompt_support.lock().ok().and_then(|g| g.clone()) {
+            if p == bin {
+                return ok;
+            }
+        }
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.arg("--help")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+            Ok(Ok(o)) => o,
+            // Not cached: the next transcription asks again.
+            _ => return false,
+        };
+        let help = format!(
+            "{}
+{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ok = help_lists_prompt(&help);
+        if !ok {
+            tracing::warn!("whisper-cli without --prompt: technical names are not hinted");
+        }
+        if let Ok(mut g) = self.prompt_support.lock() {
+            *g = Some((bin.to_path_buf(), ok));
+        }
+        ok
+    }
+
     /// Transcribes a 16 kHz mono WAV file. `language` is an ISO code or
-    /// `None` for auto-detection.
+    /// `None` for auto-detection. The vocabulary prompt
+    /// ([`VOCABULARY_PROMPT`]) is passed when the binary supports it, and
+    /// the names it still gets wrong are fixed with [`fix_names`].
     pub async fn transcribe(
         &self,
         model: &Path,
@@ -324,7 +384,11 @@ impl WhisperEngine {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 16))
             .unwrap_or(4);
+        let prompt = self.supports_prompt(&bin).await;
         let mut cmd = tokio::process::Command::new(&bin);
+        if prompt {
+            cmd.args(["--prompt", VOCABULARY_PROMPT]);
+        }
         cmd.arg("-m")
             .arg(model)
             .arg("-f")
@@ -365,7 +429,14 @@ impl WhisperEngine {
                 out.status
             )));
         }
-        Ok(clean_transcript(&String::from_utf8_lossy(&out.stdout)))
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if refused_arguments(&stdout, &String::from_utf8_lossy(&out.stderr)) {
+            tracing::error!("whisper-cli refused its arguments");
+            return Err(RuntimeError::Remote(
+                "o motor de voz não aceitou o pedido de transcrição".into(),
+            ));
+        }
+        Ok(fix_names(&clean_transcript(&stdout)))
     }
 }
 
@@ -441,6 +512,31 @@ mod tests {
             ),
             "Bom dia BURO"
         );
+    }
+
+    #[test]
+    fn detects_the_prompt_flag_and_refused_arguments() {
+        let b5454 = "  -np,       --no-prints         [false  ] do not print anything other than the results
+             --prompt PROMPT        [       ] initial prompt (max n_text_ctx/2 tokens)
+";
+        assert!(help_lists_prompt(b5454));
+        assert!(!help_lists_prompt(
+            "  -np,       --no-prints  do not print
+  --carry-initial-prompt
+"
+        ));
+        assert!(refused_arguments(
+            "",
+            "error: unknown argument: --prompt
+
+usage: whisper-cli [options] file0"
+        ));
+        // A silent recording: no text, only the file-reading log.
+        assert!(!refused_arguments(
+            "",
+            "read_audio_data: reading audio data from 'a.wav' ..."
+        ));
+        assert!(!refused_arguments(" Olá", "error: something"));
     }
 
     #[test]

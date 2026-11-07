@@ -227,6 +227,10 @@ export interface AppSettings {
   freeGpuAfterMinutes: number;
   imageModel: string | null;
   speechModel: string | null;
+  /** Language spoken to BURO (`pt`, `en`, … or `auto`); the phone and audio attachments use it. */
+  speechLanguage: string;
+  /** After a transcription, the loaded local model fixes technical names (off by default; never the cloud). */
+  speechFixNames: boolean;
   internet: InternetAccess;
   searxngUrl: string | null;
   memoryMode: MemoryMode;
@@ -609,7 +613,8 @@ export type MessageMeta =
   | { type: 'task'; taskId: string }
   /** "Guardei na memória" / "Apaguei da memória": a chat memory command's result. */
   | { type: 'memory' }
-  | { type: 'attachments'; items: StagedAttachment[] }
+  /** `transcript`: what was heard in an audio file (the model read it too). */
+  | { type: 'attachments'; items: (StagedAttachment & { transcript?: string })[] }
   /** The "Contexto compactado" line; `summary` is shown by "Ver resumo". */
   | {
       type: 'compaction';
@@ -845,6 +850,8 @@ export type ChatEvent =
     }
   | { event: 'delta'; data: { text: string } }
   | { event: 'notice'; data: { message: Message } }
+  /** A stored message changed mid-turn (an audio attachment's transcript). */
+  | { event: 'messageUpdated'; data: { message: Message } }
   | { event: 'finished'; data: { message: Message } }
   | { event: 'failed'; data: { code: string; error: string; message: Message | null } }
   | {

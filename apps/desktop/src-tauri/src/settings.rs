@@ -169,6 +169,13 @@ pub struct AppSettings {
     pub image_model: Option<String>,
     /// Preferred speech model install reference (`whisper:<model>/<variant>`).
     pub speech_model: Option<String>,
+    /// Language spoken to BURO (ISO 639-1 code, or `auto` to detect it).
+    /// Used for the phone and audio attachments, and for the desktop
+    /// microphone when the screen's language is unknown.
+    pub speech_language: String,
+    /// After a transcription, the loaded local model fixes technical names
+    /// ("Cloud codo" → "Claude Code"). Off by default; never the cloud.
+    pub speech_fix_names: bool,
     pub internet: InternetAccess,
     /// Local SearXNG instance (JSON enabled), e.g. `http://localhost:8888`.
     pub searxng_url: Option<String>,
@@ -184,6 +191,13 @@ pub struct AppSettings {
     pub model_gpu_percent: std::collections::BTreeMap<String, u8>,
     /// Cloud models (off by default).
     pub cloud: CloudSettings,
+}
+
+pub const DEFAULT_SPEECH_LANGUAGE: &str = "pt";
+
+/// Whether `l` is a language whisper takes: `auto`, or 2–3 lowercase letters.
+pub fn valid_speech_language(l: &str) -> bool {
+    l == "auto" || ((2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_lowercase()))
 }
 
 pub const CONTEXT_WINDOW_RANGE: std::ops::RangeInclusive<u32> = 2048..=131_072;
@@ -206,6 +220,8 @@ impl Default for AppSettings {
             free_gpu_after_minutes: 15,
             image_model: None,
             speech_model: None,
+            speech_language: DEFAULT_SPEECH_LANGUAGE.into(),
+            speech_fix_names: false,
             internet: InternetAccess::Off,
             searxng_url: None,
             memory_mode: MemoryMode::Ask,
@@ -225,6 +241,9 @@ impl AppSettings {
         }
         if !CONTEXT_WINDOW_RANGE.contains(&self.context_window) {
             return Err("A janela de contexto deve ficar entre 2.048 e 131.072 tokens.".into());
+        }
+        if !valid_speech_language(&self.speech_language) {
+            return Err("Idioma da fala inválido.".into());
         }
         if let Some(u) = self.searxng_url.as_deref().filter(|u| !u.trim().is_empty()) {
             let l = u.trim().to_ascii_lowercase();
@@ -305,6 +324,27 @@ mod tests {
             AgentPermissions::AllowAll.auto_up_to(),
             Some(RiskLevel::Destructive)
         );
+    }
+
+    #[test]
+    fn speech_language_defaults_to_portuguese_and_is_validated() {
+        let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.speech_language, "pt");
+        assert!(!s.speech_fix_names);
+        for ok in ["pt", "en", "auto", "yue"] {
+            let s = AppSettings {
+                speech_language: ok.into(),
+                ..Default::default()
+            };
+            assert!(s.validate().is_ok(), "{ok}");
+        }
+        for bad in ["", "PT", "pt-BR", "x", "../a", "auto2"] {
+            let s = AppSettings {
+                speech_language: bad.into(),
+                ..Default::default()
+            };
+            assert!(s.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

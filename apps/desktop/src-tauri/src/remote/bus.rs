@@ -124,6 +124,9 @@ impl TurnMapper {
                 }],
                 None => vec![],
             },
+            // The phone reads the stored message again when it reopens the
+            // conversation; as TurnCompleted it would end the running turn.
+            ChatEvent::MessageUpdated { .. } => vec![],
             ChatEvent::Notice { message } => vec![rp::Message::TurnCompleted {
                 message: chat_message(message),
             }],
@@ -278,6 +281,19 @@ mod tests {
             nonce: "n".into(),
             expires_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn a_mid_turn_message_update_does_not_end_the_phone_turn() {
+        let mut m = TurnMapper::default();
+        let none = |_: &str| None;
+        let user = msg("u-1", Role::User, "ouça", None);
+        let out = m.map(
+            &ChatEvent::MessageUpdated { message: user },
+            &mut issued,
+            &none,
+        );
+        assert!(out.is_empty());
     }
 
     #[test]

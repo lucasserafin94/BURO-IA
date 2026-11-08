@@ -74,6 +74,44 @@ porque não há ferramentas agentic na Fase 1.
   programas e digitar em outras janelas pelo terminal sem nenhum cartão, e o log mostrava só
   "Comando no terminal".
 
+### Ferramentas do PC (área de transferência, tela, janelas, digitação) — 2026-11-08
+
+Só no Windows (`buro-computer` + `apps/desktop/src-tauri/src/computer.rs`); em outros sistemas as
+ferramentas não são registradas. O crate `buro-computer` é o único do workspace com `unsafe`
+(chamadas Win32 num só módulo, `unsafe_code = "deny"` no crate e `allow` só nesse módulo).
+
+| Ação | Ferramenta | Nível | Comportamento |
+|---|---|---|---|
+| `clipboard.read` (Ler área de transferência) | `clipboard_read`; `shell_run` com `Get-Clipboard`/`gcb`/`Clipboard::GetText` | `PRIVILEGED` | Pede **toda vez, mesmo em "Autorizar tudo"**: pode ter uma senha ou mensagem copiada de outro lugar. Até 20.000 caracteres, entre os marcadores de dado não confiável |
+| `clipboard.write` (Copiar para a área de transferência) | `clipboard_write` | `WRITE` | Como criar um arquivo ("Autorizar edições" já aprova) |
+| `screen.capture` (Capturar a tela) | `screenshot`; `shell_run` com `CopyFromScreen` | `PRIVILEGED` | Pede **toda vez**: tudo o que estiver aberto aparece. PNG (máx. 1600 px) na pasta de anexos da conversa; só vai ao modelo se ele tiver visão |
+| `window.list` (Ver janelas abertas) | `window_list` | `READ_ONLY` | No modo "Perguntar", pede **uma vez por conversa** (o "só desta vez" vira concessão da conversa, `Permission::approval_covers_conversation`). Títulos vêm de outros programas: marcados como não confiáveis |
+| `window.control` (Mover/minimizar janela) | `window_action` focus/minimize/maximize/restore | `DESTRUCTIVE` | Como abrir programa: só "Autorizar tudo" aprova sozinho |
+| `window.close` (Fechar janela) | `window_action` close | `PRIVILEGED` | Pede **toda vez**: pode haver trabalho não salvo |
+| `input.simulate` (Simular teclado/mouse) | `type_text`, `press_keys` | `PRIVILEGED` | Pede **toda vez** (regra já existente) |
+
+Regras de segurança da digitação (`type_text`/`press_keys`), testadas com um desktop falso:
+
+- A janela vem do título exato, do programa ou de um pedaço único do título; nome ambíguo volta
+  ao modelo sem agir. O cartão mostra título e programa; a execução usa **a janela aprovada**
+  (identificador e processo guardados no momento da aprovação), nunca uma busca nova.
+- O BURO traz a janela para a frente e, **imediatamente antes de cada pedaço de 32 caracteres e
+  de cada atalho**, confere se a janela em foco ainda é a aprovada (mesmo identificador e mesmo
+  processo). Se mudou, se não há janela em foco (UAC e tela de bloqueio ficam em outra área de
+  trabalho) ou se o Windows não deixou trazê-la para a frente, para e diz quanto foi enviado.
+- Nunca digita nem mexe na janela do próprio BURO nem em telas de segurança/credenciais do
+  Windows (`consent.exe`, `CredentialUIBroker.exe`, `LogonUI.exe`, `LockApp.exe`, `credwiz.exe`,
+  `SecHealthUI.exe`, `UserAccountControlSettings.exe`), nem com uma delas em foco.
+- Recusa digitar quando o controle em foco é um campo de senha clássico (classe Edit com
+  `ES_PASSWORD`). Campos de senha desenhados por navegadores e apps modernos não são detectáveis
+  assim: a regra do prompt ("nunca digite senhas") e o cartão de toda vez cobrem esse caso.
+- Tecla Windows, `alt+tab`, `alt+shift+tab`, `alt+esc`, `ctrl+esc`, `ctrl+shift+esc` e
+  `ctrl+alt+delete` são recusados (mudariam de janela ou abririam telas do sistema); `alt+f4`
+  manda usar `window_action close` (que pede toda vez). Até 4.000 caracteres e 10 atalhos.
+- Privacidade: o texto digitado, o conteúdo da área de transferência e as capturas nunca vão
+  para o log; a auditoria guarda a janela e o número de caracteres (nunca o texto). Programas
+  rodando como administrador ignoram as teclas (UIPI do Windows), e o BURO não tenta contornar.
+
 Cenário E (deleção de arquivo exige confirmação) é coberto por
 `delete_always_requires_confirmation`.
 

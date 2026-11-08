@@ -1,0 +1,34 @@
+[package]
+name = "buro-computer"
+description = "Windows desktop access for the agent's computer tools: clipboard, screen capture, windows and keyboard input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Already in the tree (Cargo.lock); only the Win32 modules the tools call.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The workspace forbids `unsafe`; calling Win32 needs it, so this crate (and
+# only this one) denies it instead, and the one module that talks to the
+# system allows it, with a SAFETY note on every call site.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

@@ -12,6 +12,13 @@
 //!
 //! State is per model of the conversation (`member`): today one, the
 //! conversation's model; a team of models (Guru) gets one entry each.
+//!
+//! After the person switches models mid-conversation, the bar above the
+//! composer offers two more ways in: a summary of everything so far written
+//! by the new model ([`Mode::Switch`], nothing kept whole), or a cutoff
+//! ("Começar do zero aqui"): a compaction with no summary, so the earlier
+//! messages stop reaching the model and the prompt says plainly that there
+//! is no summary of them. Both are undone from the same line.
 
 use crate::commands::chat::{
     estimate_tokens, prompt_content, resolve_model, ChatEvent, GenerationGuard, ANSWER_RESERVE,
@@ -23,7 +30,7 @@ use buro_capability_router::normalize;
 use buro_conversations::{Compaction, Message, MessageStatus, Role, Store, MAIN_MEMBER};
 use buro_core::Capability;
 use buro_runtime::ChatRole;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use tauri::State;
@@ -38,6 +45,18 @@ const KEEP_MANUAL_PERCENT: u32 = 12;
 const MIN_KEPT: usize = 2;
 /// Fewer old messages than this is not worth a summary.
 const MIN_COMPACTED: usize = 2;
+
+/// Why a compaction runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Near the end of the window, before a request.
+    Auto,
+    /// "Compactar agora" or "compacte a conversa": recent messages stay.
+    Manual,
+    /// "Resumir para o novo modelo": the new model summarizes everything up
+    /// to now; no message stays whole.
+    Switch,
+}
 /// Meta type of a chat command message ("compacte a conversa"); it is not
 /// part of what the model reads.
 pub const COMMAND_META: &str = "contextCommand";
@@ -95,6 +114,16 @@ pub fn prompt_section(summary: &str) -> String {
     )
 }
 
+/// The system-prompt section of a cutoff: it says the earlier messages
+/// exist but were left out, and does not pretend a summary of them exists.
+pub fn cutoff_section() -> String {
+    "\n\n## Início desta conversa\nA pedido do usuário, a conversa recomeçou deste ponto: as \
+     mensagens anteriores continuam no histórico dele, mas não fazem parte do que você leu e não \
+     existe resumo delas. Responda com base nas mensagens a seguir. Se ele citar algo de antes, diga \
+     que essa parte ficou de fora do seu contexto e peça que ele repita o que for preciso."
+        .to_string()
+}
+
 pub fn view(store: &Store, conversation_id: &str, messages: Vec<Message>) -> PromptView {
     let compaction = store
         .active_compaction(conversation_id, MAIN_MEMBER)
@@ -105,7 +134,11 @@ pub fn view(store: &Store, conversation_id: &str, messages: Vec<Message>) -> Pro
     };
     let recent = after(&messages, Some(&c)).to_vec();
     PromptView {
-        section: prompt_section(&c.summary),
+        section: if c.cutoff {
+            cutoff_section()
+        } else {
+            prompt_section(&c.summary)
+        },
         recent,
         compaction: Some(c),
     }
@@ -632,6 +665,22 @@ fn status_of(store: &Store, c: &Compaction) -> &'static str {
 pub fn notice_text(c: &Compaction, status: &str) -> String {
     let n = c.message_count;
     let s = if n == 1 { "" } else { "s" };
+    if c.cutoff {
+        let (msgs, earlier, verb) = if n == 1 {
+            ("mensagem", "anterior", "volta")
+        } else {
+            ("mensagens", "anteriores", "voltam")
+        };
+        return match status {
+            "undone" => format!("Recomeço desfeito: {n} {msgs} {earlier} {verb} ao contexto."),
+            _ => format!(
+                "Conversa recomeçada aqui: {n} {msgs} {earlier} não {} mais para o modelo \
+                 (continua{} no histórico).",
+                if n == 1 { "vai" } else { "vão" },
+                if n == 1 { "" } else { "m" }
+            ),
+        };
+    }
     match status {
         "undone" => format!(
             "Compactação desfeita: as {n} mensagem{} voltam inteiras ao contexto.",
@@ -661,6 +710,7 @@ fn notice_meta(c: &Compaction, status: &str) -> serde_json::Value {
         "tokensAfter": c.tokens_after,
         "automatic": c.automatic,
         "summary": c.summary,
+        "cutoff": c.cutoff,
     })
 }
 
@@ -693,40 +743,48 @@ pub enum Outcome {
 /// Compacts the old messages of a conversation for `chosen`. Posts the
 /// line in the conversation (with progress while it runs).
 #[allow(clippy::too_many_arguments)]
+/// How many leading `recent` messages a compaction in `mode` covers.
+pub fn cut_for(mode: Mode, recent: &[Message], window: u32) -> Option<usize> {
+    match mode {
+        Mode::Switch => (eligible(recent) >= 1).then_some(recent.len()),
+        Mode::Auto => cut_point(recent, window * KEEP_AUTO_PERCENT / 100),
+        Mode::Manual => cut_point(recent, window * KEEP_MANUAL_PERCENT / 100),
+    }
+}
+
 pub async fn compact(
     state: &AppState,
     settings: &AppSettings,
     chosen: &RuntimeModel,
     conversation_id: &str,
-    automatic: bool,
+    mode: Mode,
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
     cancel: &CancellationToken,
 ) -> CmdResult<Outcome> {
+    let automatic = mode == Mode::Auto;
     let Some(_busy) = BusyGuard::take(conversation_id) else {
         return Ok(Outcome::Skipped(
             "Já estou compactando esta conversa.".into(),
         ));
     };
     let window = crate::model_presets::context_for(state, settings, &chosen.model.name);
-    let (messages, previous) = {
+    let (messages, active) = {
         let store = state.store()?;
         let messages = store.list_messages(conversation_id)?;
-        let previous = store.active_compaction(conversation_id, MAIN_MEMBER)?;
-        (messages, previous)
+        let active = store.active_compaction(conversation_id, MAIN_MEMBER)?;
+        (messages, active)
     };
-    let recent = after(&messages, previous.as_ref());
-    let keep = window
-        * if automatic {
-            KEEP_AUTO_PERCENT
+    let recent = after(&messages, active.as_ref());
+    // A cutoff left the earlier messages out with nothing in their place:
+    // the new summary does not continue it.
+    let previous = active.clone().filter(|p| !p.cutoff);
+    let Some(cut) = cut_for(mode, recent, window) else {
+        return Ok(Outcome::Skipped(if mode == Mode::Switch {
+            "Ainda não há mensagens para resumir.".into()
         } else {
-            KEEP_MANUAL_PERCENT
-        }
-        / 100;
-    let Some(cut) = cut_point(recent, keep) else {
-        return Ok(Outcome::Skipped(
             "Ainda não há mensagens antigas para compactar: as recentes ficam sempre inteiras."
-                .into(),
-        ));
+                .into()
+        }));
     };
     let old = &recent[..cut];
     let through = old
@@ -820,7 +878,7 @@ pub async fn compact(
         emit(ChatEvent::Notice { message: m });
     }
     // The compaction it replaces now shows as replaced.
-    if let Some(p) = &previous {
+    if let Some(p) = &active {
         if let Some(m) = refresh_notice(&store, p)? {
             emit(ChatEvent::Notice { message: m });
         }
@@ -828,10 +886,103 @@ pub async fn compact(
     Ok(Outcome::Done(c))
 }
 
+/// "Começar do zero aqui": every message so far stops reaching the model,
+/// with no summary in their place. Nothing is deleted; "Desfazer" on the
+/// line brings them back.
+pub fn start_fresh(
+    state: &AppState,
+    conversation_id: &str,
+    model: Option<&str>,
+    emit: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<Outcome> {
+    let Some(_busy) = BusyGuard::take(conversation_id) else {
+        return Ok(Outcome::Skipped(
+            "Já estou compactando esta conversa.".into(),
+        ));
+    };
+    let store = state.store()?;
+    let messages = store.list_messages(conversation_id)?;
+    let active = store.active_compaction(conversation_id, MAIN_MEMBER)?;
+    let Some(span) = cutoff_span(&messages, active.as_ref()) else {
+        return Ok(Outcome::Skipped(
+            "Ainda não há mensagens para deixar de fora.".into(),
+        ));
+    };
+    let notice = store.add_message(
+        conversation_id,
+        Role::Notice,
+        "Recomeçando a conversa…",
+        MessageStatus::Complete,
+    )?;
+    let c = store.add_cutoff(
+        conversation_id,
+        MAIN_MEMBER,
+        model,
+        &span.through,
+        span.count,
+        span.tokens,
+    )?;
+    store.set_compaction_notice(&c.id, &notice.id)?;
+    let c = store.get_compaction(&c.id)?;
+    let _ = store.audit(
+        "user",
+        "context.cutoff",
+        Some(conversation_id),
+        "allowed",
+        Some(&format!("{} mensagens fora do contexto", span.count)),
+    );
+    if let Some(m) = refresh_notice(&store, &c)? {
+        emit(ChatEvent::Notice { message: m });
+    }
+    if let Some(p) = &active {
+        if let Some(m) = refresh_notice(&store, p)? {
+            emit(ChatEvent::Notice { message: m });
+        }
+    }
+    Ok(Outcome::Done(c))
+}
+
+/// What a cutoff placed now leaves out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CutoffSpan {
+    /// Messages for the prompt it removes, counting those of a summary it
+    /// replaces (those before an earlier cutoff were already out).
+    pub count: u32,
+    pub tokens: u32,
+    /// The last message: everything up to it stays out.
+    pub through: String,
+}
+
+/// `None` when nothing new would be left out.
+pub fn cutoff_span(messages: &[Message], active: Option<&Compaction>) -> Option<CutoffSpan> {
+    let recent = after(messages, active);
+    if eligible(recent) == 0 {
+        return None;
+    }
+    let through = messages.last()?.id.clone();
+    let mut count = eligible(recent) as u32;
+    let mut tokens = tokens_of(recent);
+    if let Some(p) = active.filter(|p| !p.cutoff) {
+        count += p.message_count;
+        tokens += p.tokens_before;
+    }
+    Some(CutoffSpan {
+        count,
+        tokens,
+        through,
+    })
+}
+
 /// After an undo, automatic compaction waits for a manual one: the person
 /// asked for the whole messages back.
 pub fn auto_paused(store: &Store, conversation_id: &str) -> bool {
-    let all = store.list_compactions(conversation_id).unwrap_or_default();
+    // A cutoff is not about the window: undoing one pauses nothing.
+    let all: Vec<Compaction> = store
+        .list_compactions(conversation_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| !c.cutoff)
+        .collect();
     let last_undo = all
         .iter()
         .filter(|c| c.member == MAIN_MEMBER)
@@ -876,7 +1027,17 @@ pub async fn before_request(
         return v;
     }
     tracing::info!(prompt, window, "context near the limit; compacting");
-    match compact(state, settings, chosen, conversation_id, true, emit, cancel).await {
+    match compact(
+        state,
+        settings,
+        chosen,
+        conversation_id,
+        Mode::Auto,
+        emit,
+        cancel,
+    )
+    .await
+    {
         Ok(Outcome::Done(_)) => {
             let messages = state
                 .store()
@@ -941,7 +1102,7 @@ pub async fn from_chat(
                 &settings,
                 &chosen,
                 conversation_id,
-                false,
+                Mode::Manual,
                 emit,
                 generation.token(),
             )
@@ -1028,7 +1189,7 @@ pub async fn compact_now(
         &settings,
         &chosen,
         conversation_id,
-        false,
+        Mode::Manual,
         &emit,
         &token,
     )
@@ -1123,6 +1284,83 @@ pub async fn start_in_background(
     Ok(CompactStart {
         started: true,
         message: None,
+    })
+}
+
+/// The person's answer to the bar shown after switching models in a
+/// conversation that already has answers from another model ("Manter tudo"
+/// changes nothing and never reaches the backend).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchChoice {
+    /// "Resumir para o novo modelo".
+    Summarize,
+    /// "Começar do zero aqui".
+    Fresh,
+}
+
+/// The bar's buttons: a summary of everything so far written by the new
+/// model, or a cutoff. Not a turn (like "Compactar agora"): an answer that
+/// is streaming is not stopped by it.
+#[tauri::command]
+pub async fn switch_model_context(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    model: String,
+    choice: SwitchChoice,
+) -> CmdResult<CompactResult> {
+    state.store()?.get_conversation(&conversation_id)?;
+    let emit = |ev: ChatEvent| crate::image::emit_everywhere(&app, &conversation_id, ev);
+    let outcome = match choice {
+        SwitchChoice::Fresh => start_fresh(&state, &conversation_id, Some(&model), &emit)?,
+        SwitchChoice::Summarize => {
+            if buro_runtime::is_cloud_ref(&model) {
+                return Err(CommandError::invalid(
+                    "Ainda não implementado: o resumo para um modelo de nuvem. Use \"Começar do \
+                     zero aqui\" ou \"Manter tudo\".",
+                ));
+            }
+            let settings = state.settings()?;
+            let installed = state.installed_models().await;
+            let chosen = resolve_model(
+                &state,
+                Capability::Chat,
+                &settings,
+                Some(&model),
+                &installed,
+            )
+            .filter(|c| c.model.name == model)
+            .ok_or_else(|| {
+                CommandError::new(
+                    "no_model",
+                    "O modelo escolhido não está instalado neste computador.",
+                )
+            })?;
+            let token = CancellationToken::new();
+            compact(
+                &state,
+                &settings,
+                &chosen,
+                &conversation_id,
+                Mode::Switch,
+                &emit,
+                &token,
+            )
+            .await?
+        }
+    };
+    Ok(match outcome {
+        Outcome::Done(c) => CompactResult {
+            compacted: true,
+            message: None,
+            compaction: Some(c),
+        },
+        Outcome::Skipped(why) => CompactResult {
+            compacted: false,
+            message: Some(why),
+            compaction: None,
+        },
     })
 }
 
@@ -1451,6 +1689,81 @@ mod tests {
         // A message larger than a part is split on whitespace.
         let big = vec![msg("g", Role::User, &"x ".repeat(5000))];
         assert!(transcript_parts(&big, 1000).len() >= 10);
+    }
+
+    #[test]
+    fn a_switch_summarizes_everything_and_a_cutoff_promises_no_summary() {
+        // "Resumir para o novo modelo" keeps nothing whole, even one exchange.
+        let msgs = talk(2, 10);
+        assert_eq!(cut_for(Mode::Switch, &msgs, 8192), Some(2));
+        assert!(cut_for(Mode::Manual, &msgs, 8192).is_none());
+        assert!(cut_for(Mode::Switch, &[msg("n", Role::Notice, "aviso")], 8192).is_none());
+
+        let store = Store::open_in_memory().unwrap();
+        let c = store.create_conversation("c").unwrap();
+        for i in 0..4 {
+            let role = if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            store
+                .add_message(&c.id, role, &format!("m{i}"), MessageStatus::Complete)
+                .unwrap();
+        }
+        let msgs = store.list_messages(&c.id).unwrap();
+        let span = cutoff_span(&msgs, None).unwrap();
+        assert_eq!(span.count, 4);
+        assert_eq!(span.through, msgs[3].id);
+        let cut = store
+            .add_cutoff(
+                &c.id,
+                MAIN_MEMBER,
+                Some("novo"),
+                &span.through,
+                span.count,
+                span.tokens,
+            )
+            .unwrap();
+        // Nothing earlier reaches the model, and the prompt does not claim
+        // a summary of it.
+        let v = view(&store, &c.id, msgs.clone());
+        assert!(v.recent.is_empty());
+        assert!(v.section.contains("não existe resumo"));
+        assert!(!v.section.contains("resumidas abaixo, fielmente"));
+        assert_eq!(v.section, cutoff_section());
+        // Nothing new after it: no second cutoff.
+        assert!(cutoff_span(&msgs, Some(&cut)).is_none());
+        assert_eq!(
+            notice_text(&cut, "active"),
+            "Conversa recomeçada aqui: 4 mensagens anteriores não vão mais para o modelo \
+             (continuam no histórico)."
+        );
+        assert_eq!(
+            notice_text(&cut, "undone"),
+            "Recomeço desfeito: 4 mensagens anteriores voltam ao contexto."
+        );
+        // Undoing a cutoff does not pause automatic compaction.
+        store.undo_compaction(&c.id, &cut.id).unwrap();
+        assert!(!auto_paused(&store, &c.id));
+        assert_eq!(view(&store, &c.id, msgs.clone()).recent.len(), 4);
+
+        // A cutoff after a summary leaves out the summary's messages too.
+        let summary = store
+            .add_compaction(
+                &c.id,
+                MAIN_MEMBER,
+                None,
+                &msgs[1].id,
+                2,
+                "Atlas",
+                30,
+                5,
+                false,
+            )
+            .unwrap();
+        let span = cutoff_span(&msgs, Some(&summary)).unwrap();
+        assert_eq!(span.count, 4);
     }
 
     #[test]

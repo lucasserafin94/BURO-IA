@@ -35,6 +35,7 @@ mod office;
 mod preload;
 mod remote;
 mod resume;
+mod route;
 mod script_guard;
 mod secrets;
 mod settings;
@@ -170,6 +171,7 @@ pub fn run() {
             compaction::get_conversation_context,
             compaction::compact_context,
             compaction::undo_compaction,
+            compaction::switch_model_context,
             commands::outputs::list_outputs,
             commands::outputs::open_output,
             commands::outputs::reveal_output,

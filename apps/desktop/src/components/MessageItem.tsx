@@ -16,7 +16,9 @@ import { api, errorMessage } from '../lib/ipc';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { qk, sendChat } from '../lib/chat';
 import { modelBadge } from '../lib/modelBadge';
+import { routeOf } from '../lib/route';
 import { useUi } from '../store/ui';
+import { RouteRows } from './RouteInfo';
 
 /** A settings change asked in the chat: nothing changes until the person confirms. */
 function AppActionCard({ patch, label }: { patch: Partial<AppSettings>; label: string }) {
@@ -598,6 +600,7 @@ function Details({ message }: { message: Message }) {
       ? (e.completionTokens / (e.latencyMs / 1000)).toFixed(1)
       : null;
   const engine = engineSentence(e.plan);
+  const route = routeOf(message);
   return (
     <dl className="msg-details">
       {e.model && (
@@ -651,6 +654,7 @@ function Details({ message }: { message: Message }) {
           <dd>{e.error}</dd>
         </>
       )}
+      {route && <RouteRows route={route} />}
     </dl>
   );
 }
@@ -670,7 +674,9 @@ function CompactionLine({
   if (meta.status === 'running') {
     return <Activity label={meta.progress || 'Resumindo as mensagens antigas'} since={null} />;
   }
-  if (!meta.summary || !meta.compactionId) return null;
+  // A cutoff ("Começar do zero aqui") has no summary, only the undo.
+  const cutoff = meta.cutoff === true;
+  if ((!meta.summary && !cutoff) || !meta.compactionId) return null;
   const id = meta.compactionId;
   const undo = async () => {
     setBusy(true);
@@ -688,16 +694,18 @@ function CompactionLine({
   return (
     <div className="compaction-line">
       <div className="compaction-actions">
-        <button type="button" className="ip-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-          {open ? 'Esconder resumo' : 'Ver resumo'}
-        </button>
+        {!cutoff && (
+          <button type="button" className="ip-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+            {open ? 'Esconder resumo' : 'Ver resumo'}
+          </button>
+        )}
         {meta.status === 'active' && (
           <button type="button" className="ip-link" disabled={busy} onClick={() => void undo()}>
             {busy ? 'Desfazendo…' : 'Desfazer'}
           </button>
         )}
         {meta.status === 'superseded' && <span className="muted">Substituído por uma compactação mais nova.</span>}
-        {meta.tokensBefore !== undefined && meta.tokensAfter !== undefined && (
+        {!cutoff && meta.tokensBefore !== undefined && meta.tokensAfter !== undefined && (
           <span className="muted">
             ≈{meta.tokensBefore.toLocaleString('pt-BR')} → ≈{meta.tokensAfter.toLocaleString('pt-BR')} tokens
           </span>

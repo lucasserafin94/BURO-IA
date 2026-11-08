@@ -609,13 +609,19 @@ export type MessageMeta =
       auto: boolean;
     }
   /** A settings change the person asked for in the chat, applied on confirmation. */
-  | { type: 'appAction'; patch: Partial<AppSettings>; label: string }
+  | { type: 'appAction'; patch: Partial<AppSettings>; label: string; route?: RouteRecord }
   /** A spoken answer (natural voice), played in the chat. */
   | { type: 'audio'; assetId: string; autoplay?: boolean }
   | { type: 'browser'; url: string }
-  | { type: 'task'; taskId: string }
+  | { type: 'task'; taskId: string; route?: RouteRecord }
   /** "Guardei na memória" / "Apaguei da memória": a chat memory command's result. */
-  | { type: 'memory' }
+  | { type: 'memory'; route?: RouteRecord }
+  /**
+   * A rule answered on its own (clock, arithmetic, an app opened…): only its
+   * route record, for the "Depuração" panel. Notices with a meta of their own
+   * (task, memory, appAction) carry it under `route` instead.
+   */
+  | { type: 'route'; route: RouteRecord }
   /** `transcript`: what was heard in an audio file (the model read it too). */
   | { type: 'attachments'; items: (StagedAttachment & { transcript?: string })[] }
   /** The "Contexto compactado" line; `summary` is shown by "Ver resumo". */
@@ -631,6 +637,8 @@ export type MessageMeta =
       tokensAfter?: number;
       automatic?: boolean;
       summary?: string;
+      /** "Começar do zero aqui": the earlier messages are out, with no summary. */
+      cutoff?: boolean;
     }
   /** A chat command ("compacte a conversa"); not part of what the model reads. */
   | { type: 'contextCommand' }
@@ -794,7 +802,10 @@ export interface Compaction {
   model: string | null;
   throughMessageId: string;
   messageCount: number;
+  /** Empty for a cutoff. */
   summary: string;
+  /** "Começar do zero aqui": the earlier messages left out, with no summary. */
+  cutoff: boolean;
   tokensBefore: number;
   tokensAfter: number;
   automatic: boolean;
@@ -840,7 +851,36 @@ export interface ExecutionPlan {
   steps: { capability: Capability; available: boolean }[];
   missing: Capability[];
   primary: Capability;
+  /** How the turn was routed (absent in plans stored before it existed). */
+  route?: RouteRecord;
 }
+
+/** What decided the route of a turn. */
+export type RouteSource =
+  'rules' | 'arbiter' | 'skill' | 'mcp' | 'tool-path' | 'delegation' | 'media-card' | 'shortcut';
+
+/** The route of one turn, stored in the answer's plan (`route`). */
+export interface RouteRecord {
+  /** camelCase intent: `conversation`, `imageGeneration`, `computerTask`… */
+  intent: string;
+  /** 0..100. */
+  confidence: number;
+  source: RouteSource;
+  /** Which rule answered (`clock`, `arithmetic`, `task`, `memory`, `appQuery`, `vagueCreate`, `appAction`). */
+  shortcut?: string;
+  skill?: string;
+  /** MCP server the request pointed at. */
+  mcp?: string;
+  /** Tools called (names and whether they worked; never arguments or output). */
+  tools: { name: string; ok: boolean }[];
+  /** The loaded model's verdict, when it was asked; `used` = it changed the route. */
+  arbiter?: { intent: string; confidence: number; used: boolean };
+  routingMs: number;
+  firstTokenMs?: number;
+}
+
+/** The bar shown after switching models mid-conversation ("Manter tudo" changes nothing). */
+export type SwitchChoice = 'summarize' | 'fresh';
 
 export type ChatEvent =
   | {

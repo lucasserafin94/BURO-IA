@@ -50,6 +50,7 @@ describe('contextReport', () => {
         throughMessageId: 'm',
         messageCount: 36,
         summary: 'resumo',
+        cutoff: false,
         tokensBefore: 7000,
         tokensAfter: 1200,
         automatic: true,

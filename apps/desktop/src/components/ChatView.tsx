@@ -6,6 +6,7 @@ import { api, errorMessage } from '../lib/ipc';
 import { editChat, forkChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
+import { ModelSwitchBar } from './ModelSwitchBar';
 import { useChat, useComposerFiles, useJobs, useUi } from '../store/ui';
 import { Composer } from './Composer';
 import { Activity } from './Activity';
@@ -312,6 +313,9 @@ export function ChatView() {
 
       {dragging && <div className="drop-hint">Solte para anexar</div>}
       <div className="composer-wrap">
+        {activeId && conversation && (
+          <ModelSwitchBar conversationId={activeId} messages={rendered} picked={modelOverride} busy={busy} />
+        )}
         <Composer
           busy={busy}
           onSend={(t, files) => void send(t, files)}

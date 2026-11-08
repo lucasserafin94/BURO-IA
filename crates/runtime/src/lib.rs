@@ -28,7 +28,7 @@ pub use cloud_catalog::{
     CloudModelCard, CuratedNotes, KnownModel, Modalities, ModelRole, Tier,
 };
 pub use cloud_images::OpenAiImages;
-pub use cloud_native::TURN_CONTEXT_LABEL;
+pub use cloud_native::{anthropic_cache_prefix, CachePrefix, TURN_CONTEXT_LABEL};
 pub use cloud_usage::{ProviderUsage, UsageBar, UsageUnit};
 pub use controls::{effort_from_template, Effort, EffortControl, ModelControlSpec};
 pub use llamacpp::{image_mime, openai_messages, LlamaCppAdapter};

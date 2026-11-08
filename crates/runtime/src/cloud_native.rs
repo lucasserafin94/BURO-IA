@@ -123,24 +123,125 @@ fn anthropic_system(system: &str) -> Vec<Value> {
     blocks
 }
 
-/// Cache breakpoint on the conversation: the last message before the
-/// latest user turn. That turn carries what changes every turn (the new
-/// question, the app's context), so the history before it is the same next
-/// turn and is read from the cache then; in a run of tool steps, every step
-/// after the first reads the prefix too.
+/// Breakpoints the conversation gets (the system prompt or the tools take
+/// one more: Anthropic accepts four in all).
+const HISTORY_BREAKPOINTS: usize = 3;
+/// Blocks between two history breakpoints. Anthropic looks for an earlier
+/// cache entry at most 20 blocks before a breakpoint, so breakpoints this
+/// far apart cover a contiguous run of about 60 blocks: an agent step with
+/// many parallel tool calls (2 blocks each, plus its text) still finds the
+/// previous step's entry.
+const BREAKPOINT_SPACING: usize = 18;
+
+/// The message before the latest user turn: the end of the part of the
+/// conversation that is the same next turn (that turn carries what
+/// changes: the new question, the app's context).
+fn history_end(messages: &[Value]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|m| m["role"] == "user")?
+        .checked_sub(1)
+}
+
+/// Cache breakpoints on the conversation: the last block before the latest
+/// user turn, then up to two more, [`BREAKPOINT_SPACING`] blocks apart,
+/// further back. The history before the latest turn is the same next turn
+/// and is read from the cache then; in a run of tool steps every step
+/// reads what the step before it wrote, however many tools it called.
 fn mark_history(messages: &mut [Value]) {
-    let Some(last_user) = messages.iter().rposition(|m| m["role"] == "user") else {
+    let Some(end) = history_end(messages) else {
         return;
     };
-    let Some(prev) = last_user.checked_sub(1) else {
-        return;
-    };
-    if let Some(block) = messages[prev]["content"]
-        .as_array_mut()
-        .and_then(|c| c.last_mut())
+    // Every block up to the end, newest first: (message, block).
+    let blocks: Vec<(usize, usize)> = (0..=end)
+        .rev()
+        .flat_map(|i| {
+            let n = messages[i]["content"].as_array().map_or(0, Vec::len);
+            (0..n).rev().map(move |k| (i, k))
+        })
+        .collect();
+    for (i, k) in blocks
+        .into_iter()
+        .step_by(BREAKPOINT_SPACING)
+        .take(HISTORY_BREAKPOINTS)
     {
-        cache_mark(block);
+        if let Some(block) = messages[i]["content"].get_mut(k) {
+            cache_mark(block);
+        }
     }
+}
+
+/// What a Claude request puts in Anthropic's prompt cache: the stable part
+/// of the system prompt and the conversation up to the history breakpoint
+/// (fingerprints and estimated tokens, never content). The app compares
+/// it with the next request to know how much of that one the cache serves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CachePrefix {
+    system_hash: u64,
+    /// Estimated tokens of the tools and the stable system prompt.
+    pub system_tokens: u64,
+    /// Messages (in Anthropic's grouping) up to the breakpoint.
+    history_len: usize,
+    history_hash: u64,
+    /// Estimated tokens of those messages.
+    pub history_tokens: u64,
+}
+
+impl CachePrefix {
+    /// Tokens the prefix writes to the cache (or reads from it).
+    pub fn tokens(&self) -> u64 {
+        self.system_tokens + self.history_tokens
+    }
+
+    /// Tokens of `self` (an earlier request's prefix) that `next` still
+    /// starts with, so the cache serves them: the system part when it is
+    /// the same, plus the history when `next` begins with the same
+    /// messages. Anything that changed before a breakpoint (a trimmed
+    /// oldest message, a new summary, other memories) is a miss.
+    pub fn served_to(&self, next: &CachePrefix, next_messages: &[Value]) -> u64 {
+        if self.system_hash != next.system_hash {
+            return 0;
+        }
+        let history = self.history_len > 0
+            && next_messages.len() >= self.history_len
+            && hash_of(&next_messages[..self.history_len]) == self.history_hash;
+        self.system_tokens + if history { self.history_tokens } else { 0 }
+    }
+}
+
+fn hash_of(v: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for m in v {
+        m.to_string().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn tokens_of_values(v: &[Value]) -> u64 {
+    estimate_tokens_of(v.iter().map(|m| m.to_string().chars().count()).sum())
+}
+
+/// The cache prefix of a plain Claude chat request (no tools), as
+/// [`anthropic_body`] marks it, and the request's messages in Anthropic's
+/// grouping (to compare with a later prefix, see [`CachePrefix::served_to`]).
+pub fn anthropic_cache_prefix(request: &ChatRequest) -> (CachePrefix, Vec<Value>) {
+    let messages = chat_messages(request);
+    let system = system_text(&messages);
+    let stable = anthropic_system(&system)
+        .into_iter()
+        .next()
+        .filter(|_| !system.is_empty());
+    let history = anthropic_messages(&messages);
+    let len = history_end(&history).map_or(0, |e| e + 1);
+    let prefix = CachePrefix {
+        system_hash: hash_of(stable.as_slice()),
+        system_tokens: tokens_of_values(stable.as_slice()),
+        history_len: len,
+        history_hash: hash_of(&history[..len]),
+        history_tokens: tokens_of_values(&history[..len]),
+    };
+    (prefix, history)
 }
 
 fn push_block(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
@@ -218,8 +319,8 @@ fn anthropic_body(
     max_tokens: u64,
     effort: Option<Effort>,
 ) -> Value {
-    // Prompt cache, at most 4 breakpoints (two here): the tools and the
-    // stable system prompt (cached together: tools come first), and the
+    // Prompt cache, at most 4 breakpoints: the tools and the stable system
+    // prompt (cached together: tools come first), and up to three on the
     // history before the latest user turn.
     let mut history = anthropic_messages(messages);
     mark_history(&mut history);
@@ -818,6 +919,161 @@ mod tests {
         assert_eq!(m[2]["role"], "user");
         assert_eq!(m[2]["content"][0]["tool_use_id"], "toolu_2_0");
         assert_eq!(m[2]["content"][1]["tool_use_id"], "toolu_2_1");
+    }
+
+    /// An agent run: `steps` steps of `calls` parallel tool calls each,
+    /// then the latest user turn.
+    fn tool_run(steps: usize, calls: usize) -> Vec<AgentMessage> {
+        let mut out = vec![
+            AgentMessage::new("system", "regras"),
+            AgentMessage::new("user", "leia os arquivos"),
+        ];
+        for s in 0..steps {
+            let mut a = AgentMessage::new("assistant", format!("passo {s}"));
+            a.tool_calls = (0..calls)
+                .map(|k| ToolCall {
+                    name: "read_file".into(),
+                    arguments: json!({ "path": format!("{s}-{k}.txt") }),
+                })
+                .collect();
+            out.push(a);
+            for k in 0..calls {
+                out.push(AgentMessage::tool_result(
+                    "read_file",
+                    format!("conteúdo {s}-{k}"),
+                ));
+            }
+        }
+        out
+    }
+
+    /// (message, block) of every cache mark, oldest first.
+    fn marks(messages: &[Value]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (i, m) in messages.iter().enumerate() {
+            for (k, b) in m["content"].as_array().into_iter().flatten().enumerate() {
+                if b.get("cache_control").is_some() {
+                    out.push((i, k));
+                }
+            }
+        }
+        out
+    }
+
+    /// Flat block position of (message, block).
+    fn flat(messages: &[Value], at: (usize, usize)) -> usize {
+        messages[..at.0]
+            .iter()
+            .map(|m| m["content"].as_array().map_or(0, Vec::len))
+            .sum::<usize>()
+            + at.1
+    }
+
+    #[test]
+    fn many_parallel_tool_calls_still_reach_the_previous_cache_entry() {
+        let a = CloudAdapter::new(CloudProvider::Anthropic, "http://x", Some("k".into()));
+        // Step 2 of a run with 12 parallel calls per step: the history end
+        // moved 25 blocks since step 1, past Anthropic's 20-block lookback.
+        let before = tool_run(1, 12);
+        let after = tool_run(2, 12);
+        let b1 = anthropic_body(&a, "m", &before, &[], 2000, None);
+        let b2 = anthropic_body(&a, "m", &after, &[], 2000, None);
+        let (m1, m2) = (
+            b1["messages"].as_array().unwrap().clone(),
+            b2["messages"].as_array().unwrap().clone(),
+        );
+        // Never more than 4 breakpoints in all (one on the system prompt).
+        assert!(b2.to_string().matches("cache_control").count() <= 4);
+        assert_eq!(marks(&m2).len(), HISTORY_BREAKPOINTS);
+        // Where step 1 wrote its entry (its newest mark) must be within 20
+        // blocks before one of step 2's marks.
+        let written = flat(&m1, *marks(&m1).last().unwrap());
+        let reached = marks(&m2).into_iter().any(|at| {
+            let p = flat(&m2, at);
+            p >= written && p - written < 20
+        });
+        assert!(reached, "{:?} vs {written}", marks(&m2));
+        // A short exchange keeps a single mark, on the end of the history.
+        let short = vec![
+            AgentMessage::new("user", "oi"),
+            AgentMessage::new("assistant", "olá"),
+            AgentMessage::new("user", "tudo bem?"),
+        ];
+        let b = anthropic_body(&a, "m", &short, &[], 2000, None);
+        assert_eq!(marks(b["messages"].as_array().unwrap()), [(1, 0)]);
+    }
+
+    fn chat(messages: &[(ChatRole, &str)]) -> ChatRequest {
+        ChatRequest {
+            model: "cloud:anthropic/claude-opus-5-5".into(),
+            messages: messages
+                .iter()
+                .map(|(role, c)| ChatMessage {
+                    role: *role,
+                    content: (*c).to_string(),
+                })
+                .collect(),
+            temperature: None,
+            num_ctx: None,
+            think: None,
+            images: Vec::new(),
+            num_gpu: None,
+            effort: None,
+            sampling: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_cache_prefix_matches_only_an_unchanged_start() {
+        use ChatRole::{Assistant as A, System as S, User as U};
+        let long = "palavra ".repeat(4000);
+        let turn1 = chat(&[
+            (S, "Regras."),
+            (U, &long),
+            (A, "Resposta 1"),
+            (U, "Pergunta 2"),
+        ]);
+        let (p1, _) = anthropic_cache_prefix(&turn1);
+        assert!(p1.history_tokens > 7000, "{p1:?}");
+        // The next turn begins with the same messages: all of it is served.
+        let turn2 = chat(&[
+            (S, "Regras."),
+            (U, &long),
+            (A, "Resposta 1"),
+            (U, "Pergunta 2"),
+            (A, "Resposta 2"),
+            (U, "Pergunta 3"),
+        ]);
+        let (p2, m2) = anthropic_cache_prefix(&turn2);
+        assert_eq!(p1.served_to(&p2, &m2), p1.tokens());
+        // The oldest message trimmed away: only the system prompt is served.
+        let trimmed = chat(&[
+            (S, "Regras."),
+            (A, "Resposta 1"),
+            (U, "Pergunta 2"),
+            (A, "Resposta 2"),
+            (U, "Pergunta 3"),
+        ]);
+        let (p3, m3) = anthropic_cache_prefix(&trimmed);
+        assert_eq!(p1.served_to(&p3, &m3), p1.system_tokens);
+        // Another system prompt (new memories, a summary): nothing.
+        let other = chat(&[
+            (S, "Regras. Memória nova."),
+            (U, &long),
+            (A, "Resposta 1"),
+            (U, "Pergunta 2"),
+        ]);
+        let (p4, m4) = anthropic_cache_prefix(&other);
+        assert_eq!(p1.served_to(&p4, &m4), 0);
+        // The turn's own context after the stable part changes nothing.
+        let clock = format!("Regras.\n\n{TURN_CONTEXT_LABEL} (posto pelo app):\n10h");
+        let (p5, m5) = anthropic_cache_prefix(&chat(&[
+            (S, &clock),
+            (U, &long),
+            (A, "Resposta 1"),
+            (U, "Pergunta 2"),
+        ]));
+        assert_eq!(p1.served_to(&p5, &m5), p1.tokens());
     }
 
     #[test]

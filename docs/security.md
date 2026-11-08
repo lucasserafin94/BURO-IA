@@ -65,7 +65,8 @@ porque não há ferramentas agentic na Fase 1.
   `FromBase64String`, `[ScriptBlock]::Create`, `vbscript:`/`javascript:`. Pede **toda vez, mesmo em
   "Autorizar tudo"**. Sem isso, o modelo contornava a regra de `input.simulate` em dois passos
   (`fs_write` de um `.vbs` com `SendKeys` e depois `cscript x.vbs`) ou com o comando codificado.
-  Ler ou listar um script (`Get-Content x.ps1`) continua sendo um comando comum.
+  Ler ou listar um script (`Get-Content x.ps1`) não é rodá-lo: é uma consulta só de leitura
+  (`shell.read`, abaixo).
 - Rodar um programa direto também é `app.launch`: um atalho (`.lnk`, `.url`, `.appref-ms`), um
   `.exe` ou um caminho chamado com `&`, ou um programa de janela pelo nome (`notepad`, `msedge`…).
   Programas de linha de comando conhecidos (`git`, `python`, `node`, `cargo`…) continuam como
@@ -76,6 +77,62 @@ porque não há ferramentas agentic na Fase 1.
 
 Cenário E (deleção de arquivo exige confirmação) é coberto por
 `delete_always_requires_confirmation`.
+
+### Leituras sem cartão (2026-11-08)
+
+Decisão delegada pelo usuário: o que só lê não deve parar a conversa com um cartão. Três classes
+rodam sem pedir, em todos os modos (também "Perguntar sempre"), e continuam no log de auditoria:
+
+- **`shell.read` (Consulta no terminal, `READ_ONLY`)**: `shell_run` cujo comando o classificador
+  estrito `buro_agent::shell_read::is_read_only` reconhece. Concedida como `Always` no início, como
+  `filesystem.read` (`state::default_permissions`). Lista fechada de leitores: `Get-ChildItem`/`dir`/
+  `ls`/`gci`, `Get-Content`/`type`/`cat`/`gc`, `Get-Item`, `Test-Path`, `Select-String`,
+  `Get-Process`/`ps`, `Get-Service`, `Get-Date`, `Get-Location`/`pwd`, `Get-ComputerInfo`,
+  `systeminfo`, `whoami`, `hostname` (sem argumentos), `where.exe`, `Get-Command`, `git status`/
+  `log`/`branch` (só listar)/`remote -v`, `git diff`/`show` (só com `--name-only`/`--name-status`, ou
+  com `--no-ext-diff --no-textconv`), versões (`python`/`node`/`npm`/`cargo`/`rustc`/`git` com
+  `--version`/`-v`/`-V`), `pip list`/`show`, `npm ls`. Depois de um `|`, só formatadores
+  (`Select-Object`, `Sort-Object`, `Where-Object`, `Measure-Object`, `Format-Table`/`List`,
+  `Out-String`, `findstr` e `Select-String` sem arquivo). Por que é seguro:
+  - **Só parâmetros conhecidos** de cada comando (`-ComputerName`, `-Wait`, `-Stream`,
+    `-FollowSymlink`, `-EncodedCommand`, `--output`… pedem). Qualquer outro comando pede.
+  - **Nada encadeia nem redireciona**: `;`, `&`, `&&`, `||`, `>`, `<`, `` ` ``, `#`, `@`, `[`,
+    `$` (fora de um filtro), `(…)`/`$(…)`, `--%`, quebra de linha e invocação por `&`/`.`/caminho
+    pedem. Caracteres não ASCII só valem se forem letras ou dígitos: o PowerShell lê `–`/`—` como
+    `-` e `‘’“”` como aspas, e isso pede.
+  - **Filtros `{ … }`** só em `Where-Object`/`Sort-Object` e só comparam: `$_`/`$PSItem`,
+    propriedades (nunca método: `.Delete()` pede), operadores de comparação e lógica, números e
+    textos; qualquer palavra solta (um comando), `=`, `..` ou `$x` pede.
+  - **Caminhos com as regras do `fs_read`** (`paths::readable`, relativos à pasta do comando):
+    `.ssh`, chaves, perfis de navegador, dados do BURO e pastas do sistema pedem. Caminhos de
+    provedor (`Env:`, `HKLM:`, `Cert:`), de rede (`\\servidor`), nomes 8.3 (`APPDAT~1`) e fluxos
+    alternativos (`a.txt:x`) pedem. Curinga só na última parte, e cada entrada que ele casa tem de
+    poder ser lida (`~\.git-cred*` pede). `-Recurse`/`-Depth` só numa pasta dentro da pasta do
+    usuário, que não seja ela inteira nem contenha área protegida (`paths::contains_protected`).
+  - **Uma listagem nunca alimenta uma leitura**: os leitores só aceitam caminho escrito no comando, e
+    `Select-String` depois de uma listagem pede (`gci | Get-Content`, `gci ~ | Select-String` pedem).
+  - **git não roda programa da configuração do repositório**: o comando roda com
+    `GIT_CONFIG_COUNT` (`core.fsmonitor=false`, `log.showSignature=false`) e `GIT_OPTIONAL_LOCKS=0`;
+    `-c`, `--git-dir`, `--work-tree`, `--exec-path`, `--no-index`, `--ext-diff`, `--textconv`,
+    `--show-signature`, `%G` em formatos pedem; comparar conteúdo (`-p`, `--stat`, `-S`…) exige
+    `--no-ext-diff --no-textconv`. Um argumento que é arquivo segue as regras de caminho.
+  - **`cargo`/`rustc --version`** pedem numa pasta com `rust-toolchain(.toml)` (o rustup leria um
+    toolchain de qualquer caminho).
+  - Risco que fica: ler é ler — o conteúdo vai ao modelo (e, com modelo de nuvem, ao provedor), como
+    já acontecia com `fs_read`. Depois de uma tentativa de dar ordens, leituras locais continuam
+    automáticas (como `fs_read`); o que sai do computador volta a pedir.
+- **`browser.navigate` com a internet "Total"**: `web_fetch`, `browser_open`, `browser_read` e
+  `browser_scroll` (abrir e ler) rodam sem cartão (`buro_agent::reads_pages`; a concessão vem do
+  botão do globo em `prepare_tools`), também quando o pedido já trazia pesquisa ou anexo só com dados.
+  Clicar e digitar (`browser.input`), pagamentos e downloads continuam pedindo; em "Limitada" nada
+  muda. A proteção contra injeção fica: o texto das páginas vai marcado como não confiável, e depois
+  de um resultado (ou de conteúdo no pedido, ou de uma imagem) que tenta dar ordens, nenhuma
+  aprovação automática vale até o fim da resposta (`orders` em `run_agent`). Risco que fica: uma
+  ordem que o detector não pega pode fazer o modelo abrir um endereço com dados da conversa na URL;
+  isso já era assim com "Total" sem conteúdo de fora, e é o que o botão do globo autoriza.
+- **Delegação ao modelo local**: com um modelo ☁ escolhido à mão no seletor da mensagem, o cartão
+  "Rodar no modelo local?" não aparece e o próprio modelo da nuvem faz o trabalho
+  (`delegate::decision`); as autorizações são as mesmas de qualquer agente.
 
 ## Audit log
 
@@ -422,6 +479,10 @@ conversa, e decide se chama alguma.
   transcrição de áudio ou imagem, o run começa marcado (`AgentContext::untrusted_input`): nenhuma
   chamada que age é aprovada pelo modo nem por uma concessão anterior; o cartão aparece com o aviso de
   conteúdo de fora. Uma página ou um PDF com "execute shell_run …" escondido não roda nada sozinho.
+  Exceção (2026-11-08): com a internet "Total", abrir e ler páginas continua sem cartão quando esse
+  conteúdo é só dado; se ele já tenta dar ordens (`untrusted::looks_like_injection`) ou é uma imagem
+  (não dá para conferir), até ler páginas pede (`buro_agent::OutsideInput::Orders`). Ver "Leituras
+  sem cartão".
 - **Só ferramentas que funcionam.** Com a internet desligada, `web_search`, `web_fetch`, `app_search`,
   `app_install` e o navegador não são oferecidos; em "Limitada", `web_fetch` e o navegador também não
   (`buro_agent::usable_at`). Ferramentas MCP não são filtradas por isso.

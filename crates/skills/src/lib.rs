@@ -150,12 +150,6 @@ pub fn contains_at_word(hay: &str, needle: &str) -> bool {
         })
 }
 
-fn has_any(normalized: &str, phrases: &[String]) -> bool {
-    phrases
-        .iter()
-        .any(|p| contains_at_word(normalized, normalize(p).as_str()))
-}
-
 /// Words of a request to act on the computer (a folder path, the terminal,
 /// running a program). Writing skills only answer with text, so they must
 /// not take these: "rode o teste no terminal e, se falhar, corrija o
@@ -180,6 +174,114 @@ fn acts_on_computer(original: &str, normalized: &str) -> bool {
     .any(|w| normalized.contains(w))
 }
 
+/// Correction verbs that say nothing about *what* to correct: "corrija"
+/// fits a text and a sum alike.
+const GENERIC_FIX: &[&str] = &[
+    "corrija",
+    "corrige",
+    "corrigir",
+    "revise",
+    "revisa",
+    "revisar",
+    "confira",
+    "confere",
+    "verifique",
+];
+
+/// Words of a calculation to check ("refaça as somas", "o orçamento"),
+/// matched as whole words ("total" is not "totalmente").
+const NUMBER_WORDS: &[&str] = &[
+    "soma",
+    "somas",
+    "somar",
+    "conta",
+    "contas",
+    "calculo",
+    "calculos",
+    "total",
+    "totais",
+    "subtotal",
+    "orcamento",
+    "tabela",
+    "planilha",
+    "valores",
+    "porcentagem",
+    "media",
+];
+
+/// Words that make the object a text ("revise este texto", "corrija a
+/// ortografia", "revise meu e-mail"): then it is proofreading, numbers or
+/// not. "resposta" is left out: "confira a tabela da resposta anterior"
+/// checks numbers.
+const TEXT_WORDS: &[&str] = &[
+    "texto",
+    "textos",
+    "ortografia",
+    "gramatica",
+    "portugues",
+    "frase",
+    "frases",
+    "redacao",
+    "paragrafo",
+    "acentuacao",
+    "pontuacao",
+    "concordancia",
+    "escrita",
+    "mensagem",
+    "email",
+    "mail",
+    "carta",
+    "legenda",
+    "post",
+];
+
+/// The instruction part of a message: up to the first ':' or line break
+/// after the first correction verb. What follows is usually the text to
+/// fix ("corrija: nós vai pagar a conta"), whose words say nothing about
+/// what kind of fix is asked.
+fn instruction(normalized: &str) -> &str {
+    let verb = GENERIC_FIX
+        .iter()
+        .filter_map(|v| {
+            normalized
+                .match_indices(v)
+                .find(|(i, _)| !normalized[..*i].ends_with(|c: char| c.is_alphanumeric()))
+                .map(|(i, _)| i)
+        })
+        .min()
+        .unwrap_or(0);
+    let end = normalized[verb..]
+        .find([':', '\n'])
+        .map_or(normalized.len(), |e| verb + e);
+    &normalized[..end]
+}
+
+/// An equation written out ("7 + 8 = 16"): a number on each side of '='.
+fn has_equation(text: &str) -> bool {
+    text.match_indices('=').any(|(i, _)| {
+        text[..i].trim_end().ends_with(|c: char| c.is_ascii_digit())
+            && text[i + 1..]
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// The message checks numbers (a table, sums, a budget, an equation), not
+/// a text: a bare "corrija"/"revise" must not pick a writing skill.
+/// "Confira a tabela de orçamento, refaça as somas… se não fechar,
+/// corrija" went to the proofreader.
+fn checks_numbers(normalized: &str) -> bool {
+    let ask = instruction(normalized);
+    let words: Vec<&str> = ask
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let numbers = words.iter().any(|w| NUMBER_WORDS.contains(w))
+        || ask.contains("r$")
+        || has_equation(normalized);
+    numbers && !words.iter().any(|w| TEXT_WORDS.contains(w))
+}
+
 /// Picks the skill for a message among the enabled ones. Built-ins whose
 /// inputs are present win over instruction skills; `None` = no skill.
 pub fn match_skill(
@@ -191,6 +293,13 @@ pub fn match_skill(
     let url = first_url(message);
     let has_doc = attachments.contains(&AttachmentKind::Document);
     let computer = acts_on_computer(message, &t);
+    let numbers = checks_numbers(&t);
+    // A trigger counts unless it is a bare correction verb in a message
+    // about numbers.
+    let counts = |p: &String| {
+        let p = normalize(p);
+        contains_at_word(&t, p.as_str()) && !(numbers && GENERIC_FIX.contains(&p.trim()))
+    };
 
     // A YouTube link always goes to the video pipeline: whatever the user
     // asks about it ("resuma", "do que fala", "transcreva"), it needs the
@@ -223,14 +332,14 @@ pub fn match_skill(
             && url
                 .as_deref()
                 .is_some_and(|u| message.trim().len() <= u.len() + 25);
-        if !(link_only || has_any(&t, &s.triggers)) {
+        if !(link_only || s.triggers.iter().any(counts)) {
             continue;
         }
         // Prefer built-ins, then the longest matching trigger.
         let longest = s
             .triggers
             .iter()
-            .filter(|p| contains_at_word(&t, normalize(p).as_str()))
+            .filter(|p| counts(p))
             .map(|p| p.len())
             .max()
             .unwrap_or(0);
@@ -657,6 +766,43 @@ mod tests {
         assert_eq!(doc.skill.id, "document-summary");
         assert!(match_skill("resuma esse documento", &[], &enabled())
             .is_none_or(|m| m.skill.id != "document-summary"));
+    }
+
+    #[test]
+    fn checking_sums_is_not_proofreading() {
+        let skill = |m: &str| match_skill(m, &[], &enabled()).map(|m| m.skill.id);
+        for m in [
+            "Agora (você é outro modelo, continuando a mesma conversa): confira a tabela de \
+             orçamento da resposta anterior, refaça as somas e diga se o total fecha em \
+             R$ 3.000. Se não fechar, corrija.",
+            "confira as contas da planilha e corrija o total",
+            "refaça as somas da tabela e corrija se estiver errado",
+            "revise o orçamento: as somas fecham?",
+            "corrija o cálculo da média: 7, 8 e 9",
+            // Punctuation right after the word.
+            "corrija a conta: 7 + 8 = 16",
+            "revise a média. Deu 8 com 7, 8 e 9?",
+            "corrija: 7 + 8 = 16",
+        ] {
+            assert_ne!(skill(m).as_deref(), Some("proofread"), "{m}");
+        }
+        // Real proofreading still is.
+        for m in [
+            "revise este texto: eu vai na escola amanhã",
+            "corrija a ortografia: ontem eu vou no mercado",
+            "corrija este texto da tabela: os aluno foi",
+            "revisa a gramática dessa frase pra mim",
+            "corrija: a gente vamos sair",
+            // Words of the pasted text ("conta", "valores", "orçamento") or
+            // "totalmente" do not make it a calculation.
+            "corrija: nós vai pagar a conta amanhã e os cliente reclamou",
+            "revise meu e-mail pro cliente sobre o orçamento: prezado senhor, segue os valores",
+            "corrija, estou totalmente perdido: vou a praia amanhã",
+            "revise minha mensagem:\nsegue a tabela com os total do mês",
+            "corrija a legenda do post: o total de seguidor cresceu",
+        ] {
+            assert_eq!(skill(m).as_deref(), Some("proofread"), "{m}");
+        }
     }
 
     #[test]

@@ -254,14 +254,69 @@ pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize)
         .collect()
 }
 
+/// Server words that are also everyday words of a story or of the chat
+/// ("a que horário o tanque enche?", "a tabela da resposta anterior",
+/// "um poema de 4 linhas"). The others ("sqlite", "banco", "issue",
+/// "fuso", "notion") always name their server.
+const TIME_WORDS: &[&str] = &[
+    "horario",
+    "horarios",
+    "que horas",
+    "hora em",
+    "horas em",
+    "hora",
+    "horas",
+    "time in",
+];
+const TABLE_WORDS: &[&str] = &[
+    "tabela",
+    "tabelas",
+    "linhas",
+    "registros",
+    "consulta",
+    "table",
+    "tables",
+    "query",
+];
+
 /// Whether the request clearly points at one of the given (MCP) families:
 /// such a request goes to the agent even if it reads like a question
 /// ("quantos clientes tem no banco?").
+///
+/// In a story or a check of the previous answer ("Ana pinta uma cerca em 3
+/// horas… a que horas terminam?", "confira a tabela da resposta
+/// anterior") the generic words above are part of the text: they count
+/// only with a cue that names the server ("agora", "fuso", "que horas são
+/// em…", "a tabela clientes"). The distinctive words always count.
 pub fn points_at(message: &str, candidates: &[ToolCandidate<'_>]) -> bool {
     let text = format!(" {} ", normalize(message));
-    candidates
-        .iter()
-        .any(|c| group_score(&text, c.group, c.keywords) > 0)
+    let story = crate::story_like(message);
+    let zone = crate::zone_cue(&text);
+    // "A que horas eles terminam?" asks about the story, not the clock,
+    // unless a place or a zone follows ("a que horas é em Tóquio?").
+    let time_text = if zone || crate::place_cue(message) {
+        text.clone()
+    } else {
+        crate::without_story_times(&text)
+    };
+    let time_ok = zone || !story;
+    let table_ok = !story || crate::names_a_table(&text);
+    let counts = |k: &str| {
+        if TIME_WORDS.contains(&k.trim()) {
+            time_ok && any(&time_text, &[k])
+        } else if TABLE_WORDS.contains(&k.trim()) {
+            table_ok && any(&text, &[k])
+        } else {
+            any(&text, &[k])
+        }
+    };
+    candidates.iter().any(|c| {
+        builtin_keywords(c.group).iter().any(|k| counts(k))
+            || c.keywords
+                .iter()
+                .map(|k| normalize(k))
+                .any(|k| !k.trim().is_empty() && counts(&k))
+    })
 }
 
 #[cfg(test)]

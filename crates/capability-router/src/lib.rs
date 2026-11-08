@@ -422,10 +422,459 @@ fn rules_after_media(t: &str, has_image: bool, has_audio: bool) -> Intent {
     if any(&t, CODING) {
         return Intent::Coding;
     }
-    if any(&t, REASONING) {
+    if any(&t, REASONING) || any(&t, RECHECK) || story_problem(&t) {
         return Intent::Reasoning;
     }
     Intent::Conversation
+}
+
+/// Checking sums or a calculation the user (or the previous answer) gave
+/// ("refaça as somas"): reasoning, not proofreading.
+const RECHECK: &[&str] = &[
+    "refaca as somas",
+    "refaca a soma",
+    "refaca as contas",
+    "refaca a conta",
+    "refaca o calculo",
+    "refaca os calculos",
+    "confira as somas",
+    "confira a soma",
+    "confira as contas",
+    "confira a conta",
+    "confira o calculo",
+    "confira os calculos",
+    "confira o resultado",
+    "confira o total",
+    "o total fecha",
+    "a conta fecha",
+    "mostre o raciocinio",
+    "mostre o calculo",
+];
+
+/// Questions a story problem ends with ("quantas horas…", "a que horas…").
+const STORY_QUESTIONS: &[&str] = &[
+    "quantos",
+    "quantas",
+    "quanto ",
+    "que horas",
+    "qual e ",
+    "qual o ",
+    "qual a ",
+    "quando ",
+    "em que ",
+];
+
+/// Numbers the text gives as data. A clock time ("8h00", "14:30") or a
+/// decimal ("3.000", "1,5") is one number; a date ("10/11/2026",
+/// "2026-11-05") is a reference, not data, and does not count.
+fn number_count(t: &str) -> usize {
+    let chars: Vec<char> = t.chars().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut date = false;
+        let mut j = i;
+        while let Some(&c) = chars.get(j) {
+            let next_digit = chars.get(j + 1).is_some_and(|n| n.is_ascii_digit());
+            if c.is_ascii_digit() {
+                j += 1;
+            } else if matches!(c, '/' | '-') && next_digit {
+                date = true;
+                j += 1;
+            } else if (matches!(c, ':' | '.' | ',') && next_digit)
+                || (c == 'h' && !chars.get(j + 1).is_some_and(|n| n.is_alphabetic()))
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if !date {
+            count += 1;
+        }
+        i = j.max(i + 1);
+    }
+    count
+}
+
+/// A story that carries its own numbers and asks for a result ("Ana pinta
+/// uma cerca em 3 horas… a que horas terminam?"). It only picks a model
+/// that reasons: it never takes a request away from a server or the agent.
+fn story_problem(t: &str) -> bool {
+    let n = number_count(t);
+    (n >= 2 && (any(t, REASONING) || any(t, RECHECK))) || (n >= 3 && any(t, STORY_QUESTIONS))
+}
+
+/// Explicit requests to reason about the text itself ("mostre o
+/// raciocínio", "passo a passo"). Topic words such as "a que horas" or
+/// "lucro" are not enough to keep a request away from a server.
+const EXPLICIT_REASONING: &[&str] = &[
+    "passo a passo",
+    "raciocine",
+    "raciocinio",
+    "prove",
+    "demonstre",
+    "resolva",
+    "justifique",
+    "enigma",
+    "charada",
+    "step by step",
+    "puzzle",
+    "riddle",
+];
+
+/// Words that name a connected server or ask it to act ("no banco",
+/// "crie a issue", "salve no Notion"): such a message is never answered
+/// from the text alone.
+const SERVER_TARGETS: &[&str] = &[
+    "no banco",
+    "do banco",
+    "na base",
+    "da base",
+    "sqlite",
+    ".db",
+    "github",
+    "notion",
+    "repositorio",
+    "na pasta",
+    "da pasta",
+    "salve",
+    "salva ",
+    "grave",
+    "insira",
+    "cadastre",
+    "registre",
+    "crie",
+    "atualize",
+];
+
+/// Whether the message is a self-contained word problem or puzzle that
+/// asks to be reasoned out: the numbers it needs are in the text and it
+/// asks for the reasoning ("mostre o raciocínio", "refaça as somas"), so
+/// no tool or server is needed. Its verbs and times ("Bruno sai às 9h00",
+/// "a que horas terminam?") are part of the story.
+pub fn word_problem(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    !any(&t, COMPUTER)
+        && !any(&t, BROWSER)
+        && !any(&t, SERVER_TARGETS)
+        && number_count(&t) >= 2
+        && (any_word(&t, EXPLICIT_REASONING) || any(&t, RECHECK))
+}
+
+/// Like [`any`], but the needle must also end where a word ends ("prove"
+/// is not in "provedores").
+fn any_word(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| {
+        text.match_indices(n).any(|(i, _)| {
+            let starts = n.starts_with(|c: char| !c.is_alphanumeric())
+                || !text[..i].ends_with(|c: char| c.is_alphanumeric());
+            let ends = n.ends_with(|c: char| !c.is_alphanumeric())
+                || !text[i + n.len()..].starts_with(|c: char| c.is_alphanumeric());
+            starts && ends
+        })
+    })
+}
+
+/// Whether the message reads like a story or a check of the conversation
+/// (a word problem, numbers with a story question, "confira a resposta
+/// anterior"): its generic words ("horário", "tabela", "linhas") are part
+/// of the text, so they only point at a server together with a cue that
+/// names it (see [`crate::tools::points_at`]).
+pub(crate) fn story_like(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    word_problem(message)
+        || story_problem(&t)
+        || (number_count(&t) >= 2 && any(&t, STORY_QUESTIONS))
+        || about_the_chat(message)
+}
+
+/// Words that ask for a clock or a time zone, not for a time in a story
+/// ("que horas são em Tóquio", "agora", "fuso", "aqui são 15h").
+const ZONE_CUES: &[&str] = &[
+    "fuso",
+    "timezone",
+    "time zone",
+    "utc",
+    "gmt",
+    "que horas sao",
+    "que horas e ",
+    "que hora e ",
+    "agora",
+    "neste momento",
+    "aqui sao",
+    "aqui e ",
+    "aqui forem",
+    "aqui for ",
+    "horario de brasilia",
+    "horario local",
+    "converta",
+    "converter",
+];
+
+/// Whether the normalized, padded text asks for a clock or a time zone.
+pub(crate) fn zone_cue(text: &str) -> bool {
+    any(text, ZONE_CUES)
+}
+
+/// Whether the message names a place after "em", "no" or "na" ("a que
+/// horas é em Tóquio?", "no Japão"): a time there is a time-zone question.
+pub(crate) fn place_cue(message: &str) -> bool {
+    let words: Vec<&str> = message
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.windows(2).any(|w| {
+        matches!(normalize(w[0]).as_str(), "em" | "no" | "na" | "nos" | "nas")
+            && w[1].starts_with(|c: char| c.is_uppercase())
+    })
+}
+
+/// Words after "tabela" that do not name a database table ("a tabela de
+/// orçamento", "a tabela acima", "a tabela que você mandou").
+const NOT_A_TABLE_NAME: &[&str] = &[
+    "de",
+    "da",
+    "do",
+    "das",
+    "dos",
+    "com",
+    "que",
+    "e",
+    "a",
+    "o",
+    "as",
+    "os",
+    "um",
+    "uma",
+    "acima",
+    "abaixo",
+    "anterior",
+    "seguinte",
+    "final",
+    "completa",
+    "inteira",
+    "toda",
+    "nutricional",
+    "periodica",
+    "verdade",
+    "mostrada",
+    "enviada",
+    "gerada",
+    "sua",
+    "minha",
+    "essa",
+    "esta",
+    "para",
+    "pra",
+    "no",
+    "na",
+    "em",
+    "por",
+    "ja",
+    "tem",
+    "tinha",
+    "possui",
+    "ficou",
+    "fica",
+    "foi",
+    "nao",
+    "se",
+    "sem",
+];
+
+/// Whether the normalized text names a database table ("da tabela
+/// vendas", "a tabela clientes", "na tabela").
+pub(crate) fn names_a_table(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        if !matches!(*w, "tabela" | "tabelas") {
+            return false;
+        }
+        let next = words.get(i + 1).copied();
+        let named = next.is_some_and(|n| !NOT_A_TABLE_NAME.contains(&n));
+        let read_in = i > 0
+            && matches!(words[i - 1], "na" | "nas")
+            && !next.is_some_and(|n| {
+                matches!(
+                    n,
+                    "acima" | "abaixo" | "anterior" | "que" | "da" | "de" | "do"
+                )
+            });
+        named || read_in
+    })
+}
+
+/// Questions about when something in a story happens ("a que horas eles
+/// terminam?", "em que horário o tanque enche?"). They never ask for the
+/// current time or a conversion, which is what a time server answers
+/// ("que horas são em Tóquio?").
+const STORY_TIMES: &[&str] = &[
+    " a que horas",
+    " a que hora ",
+    " ate que horas",
+    " de que horas",
+    " em que hora ",
+    " em que horario",
+    " a que horario",
+    " ate que horario",
+];
+
+/// The normalized, space-padded text with the story time questions
+/// blanked out, for matching server keywords.
+pub(crate) fn without_story_times(text: &str) -> String {
+    let mut out = text.to_string();
+    for p in STORY_TIMES {
+        out = out.replace(p, "  ");
+    }
+    out
+}
+
+/// Words that point at the conversation itself ("a tabela da resposta
+/// anterior").
+const ABOUT_THE_CHAT: &[&str] = &[
+    "resposta anterior",
+    "mensagem anterior",
+    "sua resposta",
+    "sua ultima resposta",
+    "ultima resposta",
+    "que voce mandou",
+    "que voce enviou",
+    "que voce escreveu",
+    "que voce respondeu",
+    "que voce calculou",
+    "tabela acima",
+    "lista acima",
+    "texto acima",
+    "resposta acima",
+    "conta acima",
+    "calculo acima",
+];
+/// Verbs that check or redo an answer.
+const CHECK_VERBS: &[&str] = &[
+    "confira",
+    "confere",
+    "conferir",
+    "verifique",
+    "verifica",
+    "refaca",
+    "refaz",
+    "revise",
+    "revisa",
+    "corrija",
+    "corrige",
+    "explique",
+    "explica",
+    "recalcule",
+    "check",
+    "redo",
+];
+
+/// Whether the message is about the conversation itself ("confira a tabela
+/// da resposta anterior"), not about data on the computer or a server
+/// ("tabela" is also an SQLite keyword). A message that also names a
+/// server or asks it to act ("…já existem no banco clientes.db", "crie a
+/// issue no GitHub") is not: the server still gets it.
+pub fn about_the_chat(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    any(&t, ABOUT_THE_CHAT) && any(&t, CHECK_VERBS) && !any(&t, SERVER_TARGETS)
+}
+
+/// Third-person verbs of a story ("Ana pinta", "Bruno sai", "a loja
+/// abre"). Said to the assistant the same words are requests ("abre o
+/// Chrome"), so they only count after a subject.
+const STORY_VERBS: &[&str] = &[
+    "pinta", "pintam", "pintou", "pintaram", "sai", "saem", "saiu", "sairam", "volta", "voltam",
+    "voltou", "abre", "abrem", "abriu", "fecha", "fecham", "fechou", "roda", "rodam", "rodou",
+    "termina", "terminam", "chega", "chegam", "chegou", "enche", "enchem", "anda", "andam",
+    "comeca", "comecam",
+];
+/// Capitalized words before a verb that are not its subject: the
+/// assistant's name, interjections and leads ("Buro, abre…", "Ei, roda…",
+/// "Você pinta…").
+const NOT_A_SUBJECT: &[&str] = &[
+    "buro", "ei", "oi", "ola", "hey", "e", "tambem", "entao", "agora", "depois", "por", "favor",
+    "voce", "vc", "tu", "me", "pode", "poderia", "consegue", "ai", "so", "porfavor",
+];
+/// Third-person pronouns that are the subject of a story verb.
+const STORY_PRONOUNS: &[&str] = &["ele", "ela", "eles", "elas", "quem", "ambos", "ambas"];
+/// Articles (and contractions) before the noun that is a story's subject
+/// ("a loja abre", "o portão da escola abre").
+const ARTICLES: &[&str] = &[
+    "a", "o", "as", "os", "um", "uma", "uns", "umas", "da", "do", "das", "dos", "na", "no",
+];
+/// Imperatives of an action: with one of them it is a request, not a story.
+const ACTION_IMPERATIVES: &[&str] = &[
+    "abra", "apague", "apaga", "crie", "gere", "desenhe", "pinte", "faca", "liste", "instale",
+    "rode", "execute", "mova", "renomeie", "exclua", "baixe", "edite", "feche", "open", "delete",
+    "run", "draw", "create", "make", "close",
+];
+
+/// A short story question the rules left as conversation ("Ana pinta a
+/// casa de manhã e Bruno sai às 9h. Quem termina primeiro?"): a question
+/// with a number, a story verb after its subject and no imperative. Its
+/// "pinta" or "abre" must not send it to the arbiter.
+fn story_question(message: &str) -> bool {
+    if !message.contains('?') {
+        return false;
+    }
+    if number_count(&normalize(message)) == 0 {
+        return false;
+    }
+    // Each word as written (for capitals), normalized, and whether a
+    // comma comes right before it ("Ana, abre…" calls Ana: a vocative).
+    let mut words: Vec<(&str, String, bool)> = Vec::new();
+    let mut comma = false;
+    let mut start = None;
+    for (i, c) in message.char_indices().chain([(message.len(), ' ')]) {
+        if c.is_alphanumeric() {
+            start.get_or_insert(i);
+            continue;
+        }
+        if let Some(s) = start.take() {
+            let w = &message[s..i];
+            words.push((w, normalize(w), comma));
+            comma = false;
+        }
+        comma |= c == ',';
+    }
+    if words
+        .iter()
+        .any(|(_, n, _)| ACTION_IMPERATIVES.contains(&n.as_str()))
+    {
+        return false;
+    }
+    // The verb must follow a third-person subject: a name ("Ana pinta"),
+    // a pronoun ("ele sai") or an article and a noun ("a loja abre").
+    // After "Buro,", "Ei," or "e" it is a request ("Buro, abre o Spotify").
+    words
+        .iter()
+        .enumerate()
+        .skip(1)
+        .any(|(i, (_, verb, after_comma))| {
+            if !STORY_VERBS.contains(&verb.as_str()) || *after_comma {
+                return false;
+            }
+            let (prev_raw, prev) = (words[i - 1].0, words[i - 1].1.as_str());
+            if NOT_A_SUBJECT.contains(&prev) {
+                return false;
+            }
+            let name = prev_raw.starts_with(|c: char| c.is_uppercase())
+                && prev.chars().all(char::is_alphabetic);
+            let pronoun = STORY_PRONOUNS.contains(&prev);
+            let noun = i >= 2
+                && ARTICLES.contains(&words[i - 2].1.as_str())
+                && prev.chars().all(char::is_alphabetic)
+                && !ARTICLES.contains(&prev);
+            name || pronoun || noun
+        })
 }
 
 /// Capability pipeline for an intent, in execution order.
@@ -513,7 +962,7 @@ pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool 
     if !attachments.is_empty() {
         return false;
     }
-    if classify(message, attachments) != Intent::Conversation {
+    if classify(message, attachments) != Intent::Conversation || story_question(message) {
         return false;
     }
     match scoring::turned_down(message, attachments) {

@@ -448,3 +448,269 @@ fn turned_down_on_purpose_is_not_asked_again_unsure_is() {
     assert!(long.chars().count() > 400);
     assert!(needs_arbitration(&long, &[]));
 }
+
+/// The puzzle that reached the agent: the MCP "time" server's "que horas"
+/// matched "a que horas… terminam", so a cloud model showed the "Rodar no
+/// modelo local?" card and never answered.
+const FENCE_PUZZLE: &str = "Três amigos (Ana, Bruno e Carla) pintaram cercas. Ana pinta uma \
+cerca em 3 horas, Bruno em 4 horas e Carla em 6 horas. Eles começam juntos às 8h00. Às 9h00 \
+Bruno sai e só volta às 10h30; Carla para por 20 minutos às 9h40. A que horas, exatamente, eles \
+terminam UMA cerca? Mostre o raciocínio passo a passo e confira o resultado no final.";
+
+/// Word problems whose story verbs ("pinta", "sai", "volta", "abre",
+/// "fecha", "roda") and times are not actions.
+const WORD_PROBLEMS: &[&str] = &[
+    FENCE_PUZZLE,
+    "Uma padaria abre às 6h30 e fecha às 19h00. Quantas horas ela fica aberta em 6 dias?",
+    "Um ônibus sai da rodoviária às 7h15 e volta às 11h45. Quanto tempo durou a viagem?",
+    "João pinta 2 paredes por hora e Maria pinta 3. Juntos, quantas horas levam para pintar 15 \
+     paredes?",
+    "Uma máquina roda 40 peças por hora. Se ela para 15 minutos a cada 2 horas, quantas peças \
+     faz em 8 horas?",
+    "A loja abre às 9h, fecha para almoço das 12h às 13h e fecha de vez às 18h. A que horas um \
+     cliente que chega às 12h30 é atendido?",
+    "Pedro sai de casa às 8h20, anda 3 km a 6 km/h e volta pelo mesmo caminho. A que horas ele \
+     chega de volta?",
+    "Uma torneira enche um tanque em 4 horas e outra em 6 horas. Abrindo as duas às 10h00, em \
+     que horário o tanque fica cheio?",
+    "Um carro roda 12 km com 1 litro. Quantos litros gasta para ir e voltar de uma cidade a 90 \
+     km?",
+    "O portão da escola abre às 7h00 e fecha às 7h20. Se Lia sai de casa às 6h50 e leva 25 \
+     minutos, ela entra? Explique passo a passo.",
+    "Ana é mais velha que Bruno, que é mais novo que Carla. Carla tem 30 anos e Ana 25. Quem é \
+     o mais novo? Mostre o raciocínio.",
+    "Um trem sai às 8h e chega às 11h30. Qual o horário de chegada se atrasar 20 minutos?",
+    "Um poema tem 3 estrofes de 4 linhas. Quantas linhas tem?",
+];
+
+/// Real computer tasks, some with times or numbers: still the agent.
+const COMPUTER_TASKS: &[&str] = &[
+    "liste os arquivos da pasta Downloads",
+    "rode o comando ipconfig no terminal",
+    "apague os arquivos da pasta Temp criados antes das 8h00",
+    "crie uma pasta chamada Relatórios 2026 na área de trabalho",
+    "mova os arquivos de 3 em 3 para a pasta Documentos",
+];
+
+/// The servers of the real catalog with the words `mcp::route` gives them
+/// (their keywords and their name).
+fn catalog_servers() -> Vec<(String, Vec<String>)> {
+    let registry: serde_json::Value =
+        serde_json::from_str(include_str!("../../../registry/mcp-servers.json"))
+            .unwrap_or(serde_json::Value::Null);
+    let servers = registry["servers"].as_array().cloned().unwrap_or_default();
+    servers
+        .iter()
+        .map(|s| {
+            let mut words: Vec<String> = s["keywords"]
+                .as_array()
+                .map(|k| {
+                    k.iter()
+                        .filter_map(|w| w.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            words.extend(s["name"].as_str().map(str::to_string));
+            (format!("mcp:{}", s["id"].as_str().unwrap_or("")), words)
+        })
+        .collect()
+}
+
+/// Which catalog servers a message points at.
+fn servers_for(m: &str, catalog: &[(String, Vec<String>)]) -> Vec<String> {
+    use buro_capability_router::tools::{points_at, ToolCandidate};
+    catalog
+        .iter()
+        .filter(|(group, words)| {
+            points_at(
+                m,
+                &[ToolCandidate {
+                    name: "",
+                    description: "",
+                    group,
+                    keywords: words,
+                }],
+            )
+        })
+        .map(|(group, _)| group.clone())
+        .collect()
+}
+
+#[test]
+fn word_problems_are_reasoning_not_actions() {
+    use buro_capability_router::{needs_arbitration, word_problem};
+    let catalog = catalog_servers();
+    assert!(catalog.len() >= 5, "catalog not loaded");
+    assert!(WORD_PROBLEMS.len() >= 11);
+    for m in WORD_PROBLEMS {
+        let intent = classify_scored(m, NONE).intent;
+        assert!(
+            matches!(intent, Reasoning | Conversation),
+            "{m:?}: got {intent:?}"
+        );
+        assert!(!needs_arbitration(m, NONE), "{m:?}: sent to the arbiter");
+        assert!(
+            servers_for(m, &catalog).is_empty(),
+            "{m:?}: sent to {:?}",
+            servers_for(m, &catalog)
+        );
+        assert!(
+            buro_capability_router::arithmetic(m).is_none(),
+            "{m:?}: answered as plain arithmetic"
+        );
+    }
+    assert_eq!(classify_scored(FENCE_PUZZLE, NONE).intent, Reasoning);
+    assert!(word_problem(FENCE_PUZZLE));
+    for m in COMPUTER_TASKS {
+        assert_eq!(classify_scored(m, NONE).intent, ComputerTask, "{m:?}");
+        assert!(!word_problem(m), "{m:?}");
+    }
+}
+
+#[test]
+fn server_requests_with_dates_and_times_keep_their_server() {
+    let catalog = catalog_servers();
+    for (m, server) in [
+        ("que horas são em Tóquio?", "mcp:time"),
+        (
+            "converta 15h de Brasília para o horário de Lisboa",
+            "mcp:time",
+        ),
+        (
+            "Se em Brasília são 14h30 do dia 5, que horas são em Tóquio?",
+            "mcp:time",
+        ),
+        (
+            "Que horas são em Lisboa quando aqui forem 9h30 do dia 10/11/2026? Explique passo a \
+             passo.",
+            "mcp:time",
+        ),
+        (
+            "quantas issues foram abertas entre 01/10/2026 e 05/10/2026?",
+            "mcp:github",
+        ),
+        (
+            "Revise sua resposta e crie a issue no GitHub com 3 tarefas e 2 prazos",
+            "mcp:github",
+        ),
+        (
+            "quantos arquivos de 2023 e 2024 tenho em Documentos com mais de 10 MB?",
+            "mcp:filesystem",
+        ),
+        (
+            "qual o status da tarefa 12 de 2026-11-05 no Notion?",
+            "mcp:notion",
+        ),
+        (
+            "Verifique se os clientes da tabela que você mandou já existem no banco clientes.db",
+            "mcp:sqlite",
+        ),
+        (
+            "quantas linhas tem a tabela clientes no banco?",
+            "mcp:sqlite",
+        ),
+        (
+            "Resolva passo a passo: quantas linhas da tabela vendas no banco passam de 100 e de \
+             200?",
+            "mcp:sqlite",
+        ),
+        // "a que horas" with a place or a zone is a time-zone question.
+        ("Se aqui são 15h, a que horas é em Tóquio?", "mcp:time"),
+        ("a que horas é em Tóquio quando aqui são 15h?", "mcp:time"),
+        ("A que horas são agora em Nova York?", "mcp:time"),
+        ("A que horas é o jogo em Lisboa?", "mcp:time"),
+        // "prove" is not in "provedores"; a named table keeps SQLite.
+        (
+            "Quantos registros da tabela provedores têm mais de 100 e menos de 200?",
+            "mcp:sqlite",
+        ),
+        (
+            "Resolva passo a passo: quantas linhas da tabela vendas passam de 100 e de 200?",
+            "mcp:sqlite",
+        ),
+        (
+            "Quantas issues abertas têm mais de 3 comentários e 2 labels? Mostre o raciocínio.",
+            "mcp:github",
+        ),
+        // A follow-up about the previous answer that asks for live data.
+        (
+            "Explique a resposta anterior sobre o fuso de Tóquio e diga que horas são lá agora",
+            "mcp:time",
+        ),
+        (
+            "Verifique na sua resposta anterior se a tabela clientes tem 3 registros duplicados",
+            "mcp:sqlite",
+        ),
+    ] {
+        let to = servers_for(m, &catalog);
+        assert!(to.iter().any(|s| s == server), "{m:?}: got {to:?}");
+    }
+}
+
+#[test]
+fn short_stories_are_not_sent_to_the_arbiter() {
+    use buro_capability_router::needs_arbitration;
+    for m in [
+        "Ana pinta a casa de manhã e Bruno sai às 9h. Quem termina primeiro?",
+        "A loja abre às 9h e a padaria abre às 7h. Qual abre antes?",
+        "Bruno pinta 2 quadros por dia. Quantos ele pinta numa semana?",
+    ] {
+        assert_eq!(classify_scored(m, NONE).intent, Conversation, "{m:?}");
+        assert!(!needs_arbitration(m, NONE), "{m:?}");
+    }
+    // The same verbs said to the assistant still ask the model.
+    for m in [
+        "pinta um gato laranja pra mim",
+        "você pinta 3 gatos pra mim?",
+        "abre o arquivo do relatório 2024?",
+        // After the assistant's name, an interjection or "e", an informal
+        // imperative is still a request.
+        "Buro, abre o Spotify e toca 2 músicas?",
+        "Ei, abre o jogo 2 pra mim?",
+        "Ana, abre o jogo 2 pra mim?",
+        "Abre o Excel e roda a macro 3?",
+        "Você pinta 3 gatos pra mim?",
+    ] {
+        assert!(needs_arbitration(m, NONE), "{m:?}");
+    }
+}
+
+#[test]
+fn agent_requests_with_reasoning_words_keep_their_route() {
+    let catalog = catalog_servers();
+    // Computer tasks that also ask for steps or carry numbers.
+    for m in [
+        "liste os arquivos da pasta Downloads passo a passo, de 2 em 2",
+        "rode o comando ipconfig no terminal e explique passo a passo as 3 primeiras linhas",
+    ] {
+        assert_eq!(classify_scored(m, NONE).intent, ComputerTask, "{m:?}");
+    }
+    // Server requests with story-like numbers and reasoning words.
+    for (m, server) in [
+        (
+            "Mostre o raciocínio: quantos commits do repo têm mais de 3 arquivos e 2 autores?",
+            "mcp:github",
+        ),
+        (
+            "Passo a passo: quantos arquivos de 2 MB e 3 MB há na pasta Documentos?",
+            "mcp:filesystem",
+        ),
+        (
+            "Quantas linhas tem a tabela clientes com mais de 3 e 4 pedidos?",
+            "mcp:sqlite",
+        ),
+    ] {
+        let to = servers_for(m, &catalog);
+        assert!(to.iter().any(|s| s == server), "{m:?}: got {to:?}");
+    }
+}
+
+#[test]
+fn checking_the_previous_answer_stays_in_the_chat() {
+    let catalog = catalog_servers();
+    let m = "Agora (você é outro modelo, continuando a mesma conversa): confira a tabela de \
+             orçamento da resposta anterior, refaça as somas e diga se o total fecha em \
+             R$ 3.000. Se não fechar, corrija.";
+    assert_eq!(classify_scored(m, NONE).intent, Reasoning);
+    assert!(servers_for(m, &catalog).is_empty(), "{m:?}");
+}

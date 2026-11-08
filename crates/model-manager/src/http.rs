@@ -91,7 +91,11 @@ pub async fn download_file(
         }
         Ok(_) => {
             // Same size or larger than expected but never verified: restart.
-            tokio::fs::remove_file(&part).await.map_err(io)?;
+            if !crate::cleanup::remove_file_auto(&part, "partial download restarted") {
+                return Err(RuntimeError::Interrupted(
+                    "não foi possível recomeçar o download".into(),
+                ));
+            }
             0
         }
         Err(_) => 0,
@@ -110,7 +114,7 @@ pub async fn download_file(
         return Err(RuntimeError::ModelNotFound(url.to_string()));
     }
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        let _ = tokio::fs::remove_file(&part).await;
+        crate::cleanup::remove_file_auto(&part, "partial download that cannot resume");
         return Err(RuntimeError::Interrupted(
             "retomada inválida, reiniciando".into(),
         ));
@@ -172,7 +176,7 @@ pub async fn download_file(
     if let Some(expected) = expected_sha256 {
         let got = hex(&hasher.finalize());
         if !got.eq_ignore_ascii_case(expected) {
-            let _ = tokio::fs::remove_file(&part).await;
+            crate::cleanup::remove_file_auto(&part, "download that failed its check");
             return Err(RuntimeError::Remote(format!(
                 "falha na verificação de integridade (sha256 esperado {expected}, obtido {got})"
             )));

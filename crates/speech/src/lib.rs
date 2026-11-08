@@ -234,10 +234,9 @@ impl WhisperEngine {
         tokio::task::spawn_blocking(move || extract(&a, &s, asset.kind))
             .await
             .map_err(|e| RuntimeError::Remote(e.to_string()))??;
-        let _ = std::fs::remove_dir_all(&target);
-        std::fs::rename(&staging, &target)
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old speech engine")
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar a voz: {e}")))?;
-        let _ = std::fs::remove_file(&archive);
+        buro_model_manager::cleanup::remove_file_auto(&archive, "speech engine archive");
         if find_in(&target, binary_name(), 2).is_none() {
             return Err(RuntimeError::Remote(
                 "o pacote baixado não contém o whisper-cli".into(),
@@ -443,7 +442,7 @@ impl WhisperEngine {
 
 fn extract(archive: &Path, target: &Path, kind: ArchiveKind) -> RuntimeResult<()> {
     let err = |e: &dyn std::fmt::Display| RuntimeError::Remote(format!("erro ao extrair: {e}"));
-    let _ = std::fs::remove_dir_all(target);
+    let _ = buro_model_manager::cleanup::remove_dir_all_auto(target, "speech engine extraction");
     std::fs::create_dir_all(target).map_err(|e| err(&e))?;
     let file = std::fs::File::open(archive).map_err(|e| err(&e))?;
     match kind {

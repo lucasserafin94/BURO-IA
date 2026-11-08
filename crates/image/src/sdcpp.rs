@@ -316,10 +316,9 @@ impl SdCppEngine {
         tokio::task::spawn_blocking(move || extract_zip(&zip_for_task, &staging_for_task))
             .await
             .map_err(|e| RuntimeError::Remote(e.to_string()))??;
-        let _ = std::fs::remove_dir_all(&target);
-        std::fs::rename(&staging, &target)
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old image engine")
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar o motor: {e}")))?;
-        let _ = std::fs::remove_file(&zip_path);
+        buro_model_manager::cleanup::remove_file_auto(&zip_path, "image engine archive");
         if !self.runtime_installed() {
             return Err(RuntimeError::Remote(
                 "o pacote baixado não contém o sd-cli".into(),
@@ -363,7 +362,10 @@ impl SdCppEngine {
         cancel: &CancellationToken,
     ) -> RuntimeResult<()> {
         let dir = self.model_dir(model_id, variant_id)?;
-        let _ = std::fs::remove_file(dir.join(".verified"));
+        buro_model_manager::cleanup::remove_file_auto(
+            &dir.join(".verified"),
+            "manifest reset before installing a model",
+        );
         for f in &spec.files {
             let dest = dir.join(local_name(&f.path));
             if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
@@ -651,7 +653,7 @@ async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
 /// directory (zip-slip).
 fn extract_zip(zip_path: &Path, target: &Path) -> RuntimeResult<()> {
     let err = |e: &dyn std::fmt::Display| RuntimeError::Remote(format!("erro ao extrair: {e}"));
-    let _ = std::fs::remove_dir_all(target);
+    let _ = buro_model_manager::cleanup::remove_dir_all_auto(target, "image engine extraction");
     std::fs::create_dir_all(target).map_err(|e| err(&e))?;
     let file = std::fs::File::open(zip_path).map_err(|e| err(&e))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| err(&e))?;

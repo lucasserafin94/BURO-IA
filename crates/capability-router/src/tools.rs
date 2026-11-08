@@ -129,6 +129,62 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "noticias",
             "search the web",
         ],
+        // clipboard_read, clipboard_write.
+        "clipboard" => &[
+            "area de transferencia",
+            "copie para a area",
+            "copia para a area",
+            "copiar para a area",
+            "o que eu copiei",
+            "o que copiei",
+            "copiei",
+            "texto copiado",
+            "clipboard",
+            "ctrl+c",
+            "ctrl+v",
+        ],
+        // screenshot.
+        "screen" => &[
+            "captura de tela",
+            "captura da tela",
+            "capture a tela",
+            "capturar a tela",
+            "print da tela",
+            "print de tela",
+            "printscreen",
+            "print screen",
+            "tire um print",
+            "tira um print",
+            "veja minha tela",
+            "veja a minha tela",
+            "olhe minha tela",
+            "olhe a minha tela",
+            "na minha tela",
+            "screenshot",
+        ],
+        // window_list, window_action, type_text, press_keys.
+        "windows" => &[
+            "janela",
+            "janelas",
+            "minimize",
+            "minimizar",
+            "maximize",
+            "maximizar",
+            "restaure a janela",
+            "feche a janela",
+            "fechar a janela",
+            "digite",
+            "digitar",
+            "escreva no bloco de notas",
+            "escreve no bloco de notas",
+            "escreva no notepad",
+            "aperte enter",
+            "aperta enter",
+            "pressione enter",
+            "aperte a tecla",
+            "pressione a tecla",
+            "ctrl+s",
+        ],
         "browser" => &[
             "site",
             "navegador",
@@ -397,6 +453,33 @@ mod tests {
             ("browser_click", "Clica num elemento.", "browser"),
             ("browser_type", "Digita num campo.", "browser"),
             ("browser_scroll", "Rola a página.", "browser"),
+            (
+                "clipboard_read",
+                "Lê o texto que está na área de transferência.",
+                "clipboard",
+            ),
+            (
+                "clipboard_write",
+                "Coloca um texto na área de transferência.",
+                "clipboard",
+            ),
+            (
+                "screenshot",
+                "Tira uma captura da tela inteira ou da janela ativa.",
+                "screen",
+            ),
+            ("window_list", "Lista as janelas abertas.", "windows"),
+            (
+                "window_action",
+                "Traz para a frente, minimiza, maximiza ou fecha uma janela.",
+                "windows",
+            ),
+            ("type_text", "Digita um texto em outro programa.", "windows"),
+            (
+                "press_keys",
+                "Aperta teclas ou atalhos em outro programa.",
+                "windows",
+            ),
         ]
         .into_iter()
         .map(|(name, description, group)| ToolCandidate {
@@ -514,6 +597,41 @@ mod tests {
         // A site still gets the browser first.
         let s = select_tools("abra o site www.exemplo.com", &builtins(), MAX_TOOLS);
         assert_eq!(s[0], "browser_open", "{s:?}");
+    }
+
+    /// The computer tools come with the words a person uses for them, the
+    /// asked one among the first.
+    #[test]
+    fn computer_requests_get_their_tools() {
+        for (msg, tool) in [
+            ("leia o que está na área de transferência", "clipboard_read"),
+            ("o que eu copiei?", "clipboard_read"),
+            (
+                "copie para a área de transferência o endereço da reunião",
+                "clipboard_write",
+            ),
+            ("tire um print da tela", "screenshot"),
+            ("faça uma captura de tela", "screenshot"),
+            ("veja minha tela e me diga o que está aberto", "screenshot"),
+            ("quais janelas estão abertas?", "window_list"),
+            ("minimize a janela do Word", "window_action"),
+            ("feche a janela do bloco de notas", "window_action"),
+            ("digite olá no bloco de notas", "type_text"),
+            ("escreva no bloco de notas a lista de compras", "type_text"),
+            ("aperte enter no Word", "press_keys"),
+        ] {
+            let s = select_tools(msg, &builtins(), MAX_TOOLS);
+            assert!(s.contains(&tool.to_string()), "{msg}: {s:?}");
+            assert!(
+                s.iter().position(|n| n == tool).is_some_and(|i| i < 4),
+                "{msg}: {s:?}"
+            );
+            assert!(!s.iter().any(|n| n.starts_with("browser")), "{msg}: {s:?}");
+        }
+        // Copying a file is still a file operation.
+        let s = select_tools("copie o arquivo a.txt", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "fs_copy", "{s:?}");
+        assert!(!s.contains(&"clipboard_write".to_string()), "{s:?}");
     }
 
     #[test]

@@ -82,23 +82,44 @@ ferramentas não são registradas. O crate `buro-computer` é o único do worksp
 
 | Ação | Ferramenta | Nível | Comportamento |
 |---|---|---|---|
-| `clipboard.read` (Ler área de transferência) | `clipboard_read`; `shell_run` com `Get-Clipboard`/`gcb`/`Clipboard::GetText` | `PRIVILEGED` | Pede **toda vez, mesmo em "Autorizar tudo"**: pode ter uma senha ou mensagem copiada de outro lugar. Até 20.000 caracteres, entre os marcadores de dado não confiável |
+| `clipboard.read` (Ler área de transferência) | `clipboard_read`; `shell_run` com `Get-Clipboard`/`gcb`/`Clipboard::GetText`, WinRT `DataTransfer.Clipboard`, Python (`clipboard_get`, `pyperclip.paste`, `win32clipboard`, `read_clipboard`), `pbpaste`/`xclip`/`xsel`/`wl-paste` | `PRIVILEGED` | Pede **toda vez, mesmo em "Autorizar tudo"**: pode ter uma senha ou mensagem copiada de outro lugar. Até 20.000 caracteres, entre os marcadores de dado não confiável |
 | `clipboard.write` (Copiar para a área de transferência) | `clipboard_write` | `WRITE` | Como criar um arquivo ("Autorizar edições" já aprova) |
-| `screen.capture` (Capturar a tela) | `screenshot`; `shell_run` com `CopyFromScreen` | `PRIVILEGED` | Pede **toda vez**: tudo o que estiver aberto aparece. PNG (máx. 1600 px) na pasta de anexos da conversa; só vai ao modelo se ele tiver visão |
-| `window.list` (Ver janelas abertas) | `window_list` | `READ_ONLY` | No modo "Perguntar", pede **uma vez por conversa** (o "só desta vez" vira concessão da conversa, `Permission::approval_covers_conversation`). Títulos vêm de outros programas: marcados como não confiáveis |
+| `screen.capture` (Capturar a tela) | `screenshot`; `shell_run` com `CopyFromScreen`/`PrintWindow`, Python (`ImageGrab`, `pyautogui.screenshot`, `mss`, `pyscreenshot`, `dxcam`), `scrot`/`grim`/`screencapture`/`gnome-screenshot` | `PRIVILEGED` | Pede **toda vez**: tudo o que estiver aberto aparece. PNG (máx. 1600 px) na pasta de anexos da conversa; só vai ao modelo se ele tiver visão. O resultado vai entre os marcadores de dado não confiável (o que aparece na tela foi escrito por outros) |
+| `window.list` (Ver janelas abertas) | `window_list` | `READ_ONLY` | No modo "Perguntar", pede **uma vez por conversa** (o "só desta vez" vira concessão da conversa, `Permission::approval_covers_conversation`). Títulos vêm de outros programas: marcados como não confiáveis. Depois de um resultado que tentou dar ordens, a concessão da conversa e o modo não valem mais para a lista: o cartão aparece de novo (`Permission::asks_again_after_injection`) |
 | `window.control` (Mover/minimizar janela) | `window_action` focus/minimize/maximize/restore | `DESTRUCTIVE` | Como abrir programa: só "Autorizar tudo" aprova sozinho |
 | `window.close` (Fechar janela) | `window_action` close | `PRIVILEGED` | Pede **toda vez**: pode haver trabalho não salvo |
 | `input.simulate` (Simular teclado/mouse) | `type_text`, `press_keys` | `PRIVILEGED` | Pede **toda vez** (regra já existente) |
+| `shell.hidden` (Script ou comando oculto) | `shell_run` que acha o comando por padrão (`& (gcm Get-Clipb*)`, `Get-Command *board`) ou escolhe o que roda em tempo de execução (`__import__(`, `importlib`, `exec(`, `eval(`) | `PRIVILEGED` | Pede **toda vez** (o nome do que roda não está no texto) |
 
 Regras de segurança da digitação (`type_text`/`press_keys`), testadas com um desktop falso:
 
 - A janela vem do título exato, do programa ou de um pedaço único do título; nome ambíguo volta
   ao modelo sem agir. O cartão mostra título e programa; a execução usa **a janela aprovada**
   (identificador e processo guardados no momento da aprovação), nunca uma busca nova.
-- O BURO traz a janela para a frente e, **imediatamente antes de cada pedaço de 32 caracteres e
-  de cada atalho**, confere se a janela em foco ainda é a aprovada (mesmo identificador e mesmo
-  processo). Se mudou, se não há janela em foco (UAC e tela de bloqueio ficam em outra área de
-  trabalho) ou se o Windows não deixou trazê-la para a frente, para e diz quanto foi enviado.
+- O cartão mostra **o texto inteiro** (até 4.000 caracteres) numa linha, cada Enter como ⏎ e cada
+  Tab como ⇥, com o aviso "aperta Enter N vez(es)". Um `press_keys` com atalho de colar (`ctrl+v`,
+  `ctrl+shift+v`, `shift+insert`) mostra no cartão o texto inteiro da área de transferência (ou
+  diz que ela não tem texto); mais de 4.000 caracteres é recusado. Logo antes de colar, o BURO
+  confere que a área de transferência ainda tem o que o cartão mostrou; se mudou, não cola. O
+  texto colado nunca volta ao modelo: se o usuário negar, o modelo recebe só "Apertar ctrl+v na
+  janela X" (`Tool::denial_label`), e a auditoria guarda a janela e as teclas.
+- Nunca digita nem aperta teclas em **terminais** (`cmd`, `powershell`, `pwsh`, `conhost`,
+  `OpenConsole`, `WindowsTerminal`, `wsl`, `bash`, `mintty`, `alacritty`, `wezterm`, `ConEmu`,
+  `PuTTY`…) nem na caixa **Executar** do Explorer: o texto viraria comando sem as conferências do
+  `shell_run`. Mover, minimizar ou capturar essas janelas continua permitido. O terminal
+  integrado de editores (VS Code) não é detectável pelo processo: lá vale o cartão de toda vez.
+- Nunca digita em programas que rodam **acima do BURO** (abertos como administrador ou
+  protegidos): o Windows (UIPI) descarta as teclas sem avisar e o `SendInput` diz que mandou. O
+  BURO compara o nível de integridade do processo da janela com o seu (`OpenProcessToken` +
+  `TokenIntegrityLevel`; se não consegue ler, conta como acima) e recusa com uma explicação, em
+  vez de dizer que digitou.
+- O BURO traz a janela para a frente e, **imediatamente antes de cada pedaço de até 32 caracteres,
+  de cada Enter e Tab e de cada atalho**, confere se a janela em foco ainda é a aprovada (mesmo
+  identificador e mesmo processo) e se o campo em foco não é de senha. Enter e Tab vão sozinhos,
+  com uma pausa depois, porque podem mudar o foco (outro campo, um diálogo, outra janela). Se
+  mudou, se não há janela em foco (UAC e tela de bloqueio ficam em outra área de trabalho) ou se
+  o Windows não deixou trazê-la para a frente, para e diz quanto foi enviado. Só trazer para a
+  frente (`window_action focus`) não envia teclas e não olha o campo de senha.
 - Nunca digita nem mexe na janela do próprio BURO nem em telas de segurança/credenciais do
   Windows (`consent.exe`, `CredentialUIBroker.exe`, `LogonUI.exe`, `LockApp.exe`, `credwiz.exe`,
   `SecHealthUI.exe`, `UserAccountControlSettings.exe`), nem com uma delas em foco.
@@ -109,8 +130,12 @@ Regras de segurança da digitação (`type_text`/`press_keys`), testadas com um 
   `ctrl+alt+delete` são recusados (mudariam de janela ou abririam telas do sistema); `alt+f4`
   manda usar `window_action close` (que pede toda vez). Até 4.000 caracteres e 10 atalhos.
 - Privacidade: o texto digitado, o conteúdo da área de transferência e as capturas nunca vão
-  para o log; a auditoria guarda a janela e o número de caracteres (nunca o texto). Programas
-  rodando como administrador ignoram as teclas (UIPI do Windows), e o BURO não tenta contornar.
+  para o log; a auditoria guarda a janela e o número de caracteres (nunca o texto).
+- Repetir é uma ação nova: as sete ferramentas (`Tool::repeatable`) rodam de novo com os mesmos
+  argumentos (um segundo Enter, outra captura depois de agir), em vez da nota "você já fez esta
+  chamada". Cada vez passa pelo cartão como antes.
+- `clipboard_write` grava o texto novo na memória antes de abrir e esvaziar a área de
+  transferência: uma falha ao alocar não apaga o que o usuário tinha copiado.
 
 Cenário E (deleção de arquivo exige confirmação) é coberto por
 `delete_always_requires_confirmation`.

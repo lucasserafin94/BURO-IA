@@ -489,15 +489,27 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
 
 - Modelos de nuvem usam sempre a janela inteira da ficha (ex.: 1 milhão de tokens no Claude), menos
   a resposta e uma margem; a opção "Janela de contexto" vale só para os modelos deste computador.
+  Num modelo pago, a janela de cada turno não passa do que os limites de gasto ainda cobrem pelo
+  preço cheio (`cloud::spend_window`): a conversa segue com a parte mais nova (e um resumo) em vez
+  de o limite recusar todo turno.
   Não muda o que sai do computador: a conversa já ia ao provedor escolhido pela pessoa; agora vai
   mais dela de uma vez. Uma conversa "só local" continua sem nuvem.
 - Pedidos ao Claude marcam o prefixo estável (ferramentas e prompt de sistema; a conversa antes da
-  última pergunta) com `cache_control: {type: "ephemeral"}`, no máximo 2 dos 4 pontos permitidos.
+  última pergunta, mais até dois pontos 18 blocos antes, para um passo do agente com muitas
+  ferramentas ainda achar o cache do passo anterior) com `cache_control: {type: "ephemeral"}`, no
+  máximo 4 pontos.
   A Anthropic guarda esse prefixo por 5 minutos para reaproveitar no próximo pedido (mesma chave,
   mesma organização); não é usado para nada além disso. O BURO guarda na memória, enquanto roda,
-  só a contagem de tokens em cache por conversa (para o aviso de custo), nunca conteúdo.
+  impressões digitais (hashes) e contagens de tokens do prefixo enviado por conversa, para o aviso
+  de custo contar o cache só quando o novo pedido começa igual; nunca conteúdo.
 - O medidor de gasto conta à parte os tokens lidos do cache (10% do preço de entrada) e gravados
   nele (125%); os limites de gasto continuam valendo, calculados com o preço cheio antes do envio
   (nunca por menos).
 - Compactação: cada modelo da conversa lê o que cabe na sua janela. Um resumo automático feito para
   um modelo menor não corta o maior; o resumo pedido pela pessoa sempre vale. Nada é apagado.
+- Compactar com um modelo de nuvem: o próprio modelo da conversa escreve o resumo, por um adaptador
+  com o mesmo medidor e os mesmos limites de gasto do chat (`cloud::adapter_for`); o custo vai para
+  o registro de gasto da conversa, na linha da compactação. Só vai ao provedor o que já ia (a
+  conversa com ele). Uma compactação automática que falha espera 10 minutos antes de tentar de novo
+  com o mesmo modelo, e anotações cortadas das mensagens nunca viram "resumo" quando o modelo não
+  respondeu nenhuma parte.

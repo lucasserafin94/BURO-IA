@@ -137,7 +137,7 @@ export function contextTitle(u: ContextUsage): string | undefined {
   if (!u.contextAuto) return undefined;
   if (u.runtime === 'cloud') {
     const max = u.modelMaxContext ? ` (${u.modelMaxContext.toLocaleString('pt-BR')} tokens)` : '';
-    return `Na nuvem o BURO usa o máximo do modelo${max}, menos o espaço da resposta e uma margem.`;
+    return `Na nuvem o BURO usa o máximo do modelo${max}, menos o espaço da resposta e uma margem; num modelo pago, até o que o limite de gasto cobre.`;
   }
   return 'Janela de contexto automática: o BURO escolhe pelo modelo';
 }

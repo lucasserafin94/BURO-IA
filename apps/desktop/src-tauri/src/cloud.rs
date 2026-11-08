@@ -13,8 +13,8 @@ use crate::state::{AppState, RuntimeModel};
 use buro_conversations::CloudUsage;
 use buro_core::{Capability, RuntimeKind};
 use buro_runtime::{
-    parse_cloud_ref, size_label, usd, CloudAdapter, CloudModelCard, CloudProvider, Dialect,
-    InstalledModel, Meter, ModelRole, Tier, UsageBar, UsageUnit,
+    parse_cloud_ref, size_label, usd, CachePrefix, CloudAdapter, CloudModelCard, CloudProvider,
+    Dialect, InstalledModel, Meter, ModelRole, Tier, UsageBar, UsageUnit,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -385,6 +385,69 @@ pub fn adapter_for(
     ))
 }
 
+/// Answer tokens the spending room keeps for the answer (see
+/// [`spend_window`]).
+const SPEND_ANSWER_TOKENS: f64 = 4096.0;
+/// The smallest window the spending room shrinks a cloud model to: below
+/// it the limit stops the answer anyway, with its own message.
+const MIN_SPEND_WINDOW: u32 = 8192;
+
+/// The window a paid cloud model can use with `left_usd` still allowed by
+/// the spending limits: a prompt the limit would refuse (it checks the
+/// prompt at full price, cache or not) is shortened instead, so the
+/// conversation goes on with its newest part (and a summary) rather than
+/// stopping on every turn.
+pub fn spend_window(price: &buro_runtime::Pricing, left_usd: f64, window: u32) -> u32 {
+    if price.input_per_million <= 0.0 {
+        return window;
+    }
+    let for_prompt = left_usd - SPEND_ANSWER_TOKENS * price.output_per_million / 1_000_000.0;
+    let tokens = (for_prompt.max(0.0) / (price.input_per_million / 1_000_000.0)).floor();
+    let tokens = if tokens >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        tokens as u32
+    };
+    window.min(tokens.max(MIN_SPEND_WINDOW))
+}
+
+/// The window of `model` for a turn in `conversation_id`: the model's
+/// ([`crate::model_presets::context_for`]: a cloud model's whole window),
+/// for a paid cloud model no larger than the spending limits still cover
+/// ([`spend_window`]).
+pub fn turn_context(
+    state: &AppState,
+    settings: &AppSettings,
+    model: &str,
+    conversation_id: Option<&str>,
+) -> u32 {
+    let window = crate::model_presets::context_for(state, settings, model);
+    let Some((provider, _)) = parse_cloud_ref(model) else {
+        return window;
+    };
+    let Some(mut price) = state.cloud.card(model).and_then(|c| c.pricing) else {
+        return window;
+    };
+    if price.is_free() {
+        return window;
+    }
+    let fast = conversation_id
+        .and_then(|c| crate::model_controls::cloud_choice(state, c, model))
+        .is_some_and(|c| c.fast);
+    if fast && provider == CloudProvider::Anthropic {
+        price.input_per_million *= 2.0;
+        price.output_per_million *= 2.0;
+    }
+    let Ok(s) = spend(state, conversation_id) else {
+        return window;
+    };
+    let mut left = cents(settings.cloud.daily_limit_cents) - s.today_usd;
+    if conversation_id.is_some() {
+        left = left.min(cents(settings.cloud.conversation_limit_cents) - s.conversation_usd);
+    }
+    spend_window(&price, left, window)
+}
+
 /// Logs what a request used (the spending limits read this log).
 pub fn record_usage(
     state: &AppState,
@@ -486,69 +549,110 @@ pub fn cost_notice_text(cost: f64, prompt_tokens: u64) -> String {
 const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// What the last Claude request of a conversation left in the provider's
-/// cache: when, for which model, how many prompt tokens (kept while the
-/// app runs; counts only, never content).
-static CACHE_SEEN: std::sync::Mutex<BTreeMap<String, (std::time::Instant, String, u64)>> =
-    std::sync::Mutex::new(BTreeMap::new());
+/// cache: when, for which model, and its cached prefix (fingerprints and
+/// token counts, never content; kept while the app runs).
+type CacheSeen = BTreeMap<String, (std::time::Instant, String, CachePrefix)>;
+static CACHE_SEEN: std::sync::Mutex<CacheSeen> = std::sync::Mutex::new(BTreeMap::new());
 
-/// Records what a finished turn left in the prompt cache (`meter`: the
-/// turn's requests).
-pub fn note_cache(conversation_id: &str, model: &str, meter: &Meter) {
-    let cached = (meter.cache.read + meter.cache.written) / u64::from(meter.requests.max(1));
+/// The cache prefix of a Claude request (Anthropic's Messages API) and its
+/// messages as Anthropic groups them; `None` for other models.
+pub fn claude_prefix(
+    reference: &str,
+    request: &buro_runtime::ChatRequest,
+) -> Option<(CachePrefix, Vec<serde_json::Value>)> {
+    parse_cloud_ref(reference)
+        .is_some_and(|(p, _)| p.dialect() == Dialect::Messages)
+        .then(|| buro_runtime::anthropic_cache_prefix(request))
+}
+
+/// Records what a finished turn left in the prompt cache: the prefix it
+/// sent (`prefix`), when the provider reported caching it (`meter`: the
+/// turn's requests). Anything else forgets the conversation's entry.
+pub fn note_cache(conversation_id: &str, model: &str, prefix: Option<&CachePrefix>, meter: &Meter) {
+    let cached = meter.cache.read + meter.cache.written > 0;
     if let Ok(mut seen) = CACHE_SEEN.lock() {
-        if cached == 0 {
-            seen.remove(conversation_id);
-        } else {
-            seen.insert(
-                conversation_id.to_string(),
-                (std::time::Instant::now(), model.to_string(), cached),
-            );
+        match prefix.filter(|p| cached && p.tokens() > 0) {
+            Some(p) => {
+                seen.insert(
+                    conversation_id.to_string(),
+                    (std::time::Instant::now(), model.to_string(), p.clone()),
+                );
+            }
+            None => {
+                seen.remove(conversation_id);
+            }
         }
     }
 }
 
-/// Prompt tokens of `model` still in the cache for this conversation.
-fn cached_now(conversation_id: &str, model: &str) -> Option<u64> {
-    let seen = CACHE_SEEN.lock().ok()?;
-    let (at, m, tokens) = seen.get(conversation_id)?;
-    (m == model && at.elapsed() < CACHE_TTL).then_some(*tokens)
+/// Prompt tokens of the request whose prefix is `next` (`messages`: its
+/// messages, see [`claude_prefix`]) that the cache of this conversation
+/// still serves: what the last request cached, when it was the same model,
+/// less than 5 minutes ago, and the new request starts with the same
+/// content (a trimmed oldest message or a changed system prompt is a miss).
+fn cached_now(
+    conversation_id: &str,
+    model: &str,
+    next: &CachePrefix,
+    messages: &[serde_json::Value],
+) -> u64 {
+    let Ok(seen) = CACHE_SEEN.lock() else {
+        return 0;
+    };
+    match seen.get(conversation_id) {
+        Some((at, m, prev)) if m == model && at.elapsed() < CACHE_TTL => {
+            prev.served_to(next, messages)
+        }
+        _ => 0,
+    }
 }
 
-/// Cost of sending `prompt_tokens` to Claude when `cached` of them are in
-/// the prompt cache: those are read at a tenth of the price, and the rest
-/// is written to it (a quarter more), ready for the next turn.
-pub fn cached_prompt_cost(price: &buro_runtime::Pricing, prompt_tokens: u64, cached: u64) -> f64 {
-    let read = cached.min(prompt_tokens);
+/// Cost of sending `prompt_tokens` to Claude, `prefix` of them before the
+/// last cache breakpoint and `read` of those already in the prompt cache:
+/// those are read at a tenth of the price, the rest of the prefix is
+/// written to the cache (a quarter more), ready for the next turn, and the
+/// tokens after the breakpoint (the latest turn) cost the normal price.
+pub fn cached_prompt_cost(
+    price: &buro_runtime::Pricing,
+    prompt_tokens: u64,
+    prefix: u64,
+    read: u64,
+) -> f64 {
+    let prefix = prefix.min(prompt_tokens);
+    let read = read.min(prefix);
     price.cost_cached(
         prompt_tokens,
         0,
         buro_runtime::Cache {
             read,
-            written: prompt_tokens - read,
+            written: prefix - read,
         },
     )
 }
 
 /// The cost notice of a Claude request, with the prompt cache: what this
-/// send costs (`cached` tokens already in the cache) and, when nothing is
-/// cached yet, what the next turn costs if it comes within 5 minutes.
+/// send costs (`read` of its `prefix` tokens already in the cache) and,
+/// when nothing is cached yet, what the next turn costs if it comes within
+/// 5 minutes.
 pub fn cached_notice_text(
     price: &buro_runtime::Pricing,
     prompt_tokens: u64,
-    cached: Option<u64>,
+    prefix: u64,
+    read: u64,
 ) -> String {
     let k = |t: u64| t.div_ceil(1000);
-    let cost = cached_prompt_cost(price, prompt_tokens, cached.unwrap_or(0));
-    let cache = match cached.filter(|c| *c > 0) {
-        Some(c) => format!(
+    let cost = cached_prompt_cost(price, prompt_tokens, prefix, read);
+    let cache = if read > 0 {
+        format!(
             " {} mil deles vêm do cache da Anthropic, que cobra 10% do preço por eles.",
-            k(c.min(prompt_tokens))
-        ),
-        None => format!(
+            k(read.min(prompt_tokens))
+        )
+    } else {
+        format!(
             " Respondendo em até 5 minutos, a conversa já enviada vem do cache da Anthropic \
              (10% do preço): o próximo envio sai por {}.",
-            usd_about(cached_prompt_cost(price, prompt_tokens, prompt_tokens))
-        ),
+            usd_about(cached_prompt_cost(price, prompt_tokens, prefix, prefix))
+        )
     };
     format!(
         "Este envio deve custar {} ({} mil tokens de contexto).{cache} Para gastar menos, \
@@ -588,6 +692,7 @@ pub fn cost_notice(
     conversation_id: &str,
     reference: &str,
     prompt_tokens: u64,
+    claude: Option<&(CachePrefix, Vec<serde_json::Value>)>,
 ) -> Option<String> {
     let mut price = state.cloud.card(reference)?.pricing?;
     let fast = crate::model_controls::cloud_choice(state, conversation_id, reference)
@@ -598,12 +703,12 @@ pub fn cost_notice(
     }
     // Claude: the prompt cache (BURO marks the stable prefix) changes the
     // cost; the level follows what this send should really cost.
-    if parse_cloud_ref(reference).is_some_and(|(p, _)| p.dialect() == Dialect::Messages) {
-        let cached = cached_now(conversation_id, reference);
-        let cost = cached_prompt_cost(&price, prompt_tokens, cached.unwrap_or(0));
+    if let Some((prefix, messages)) = claude {
+        let read = cached_now(conversation_id, reference, prefix, messages);
+        let cost = cached_prompt_cost(&price, prompt_tokens, prefix.tokens(), read);
         let level = cost_level_of(&price, prompt_tokens, cost);
         return should_tell_cost(conversation_id, level)
-            .then(|| cached_notice_text(&price, prompt_tokens, cached));
+            .then(|| cached_notice_text(&price, prompt_tokens, prefix.tokens(), read));
     }
     let level = cost_level(&price, prompt_tokens);
     should_tell_cost(conversation_id, level)
@@ -997,68 +1102,135 @@ mod tests {
     }
 
     #[test]
+    fn the_spending_limit_sizes_a_paid_cloud_window() {
+        // Claude Opus: US$ 5 / M input, 25 / M output.
+        let opus = Pricing {
+            input_per_million: 5.0,
+            output_per_million: 25.0,
+        };
+        // US$ 0,50 left: about 80k tokens of prompt after the answer's room,
+        // not the 1M window the limit would refuse on every turn.
+        let w = spend_window(&opus, 0.50, 1_000_000);
+        assert!((70_000..=80_000).contains(&w), "{w}");
+        // A prompt of that size fits what the limit allows.
+        let cost = opus.cost(u64::from(w), 4096);
+        assert!(cost <= 0.50 + 1e-9, "{cost}");
+        // Plenty left: the whole window.
+        assert_eq!(spend_window(&opus, 100.0, 1_000_000), 1_000_000);
+        // Nothing left: the floor (the limit then stops it with its message).
+        assert_eq!(spend_window(&opus, 0.0, 1_000_000), MIN_SPEND_WINDOW);
+        assert_eq!(spend_window(&opus, -1.0, 1_000_000), MIN_SPEND_WINDOW);
+        // Never above the model's window; free models are not sized.
+        assert_eq!(spend_window(&opus, 0.50, 32_768), 32_768);
+        let free = Pricing {
+            input_per_million: 0.0,
+            output_per_million: 0.0,
+        };
+        assert_eq!(spend_window(&free, 0.0, 1_000_000), 1_000_000);
+    }
+
+    #[test]
     fn claude_cost_counts_the_prompt_cache() {
         // Claude Sonnet: US$ 3 / M input.
         let sonnet = Pricing {
             input_per_million: 3.0,
             output_per_million: 15.0,
         };
-        // Nothing cached yet: written to the cache (a quarter more).
-        assert!((cached_prompt_cost(&sonnet, 400_000, 0) - 1.5).abs() < 1e-9);
-        // 390k of 400k from the cache: 390k at 10% + 10k written.
-        let c = cached_prompt_cost(&sonnet, 400_000, 390_000);
-        assert!((c - (390_000.0 * 0.3 + 10_000.0 * 3.75) / 1e6).abs() < 1e-9);
+        // Nothing cached yet: the prefix (390k) is written to the cache (a
+        // quarter more); the latest turn after it (10k) at the normal price.
+        let first = cached_prompt_cost(&sonnet, 400_000, 390_000, 0);
+        assert!((first - (390_000.0 * 3.75 + 10_000.0 * 3.0) / 1e6).abs() < 1e-9);
+        // The whole prefix from the cache: 390k at 10% + 10k plain.
+        let c = cached_prompt_cost(&sonnet, 400_000, 390_000, 390_000);
+        assert!((c - (390_000.0 * 0.3 + 10_000.0 * 3.0) / 1e6).abs() < 1e-9);
         assert!(c < 0.2);
-        let t = cached_notice_text(&sonnet, 400_000, Some(390_000));
+        let t = cached_notice_text(&sonnet, 400_000, 390_000, 390_000);
         assert!(
             t.starts_with("Este envio deve custar cerca de US$ 0,15 (400 mil tokens"),
             "{t}"
         );
         assert!(t.contains("390 mil deles vêm do cache da Anthropic"), "{t}");
-        let t = cached_notice_text(&sonnet, 400_000, None);
-        assert!(t.contains("cerca de US$ 1,50"), "{t}");
+        let t = cached_notice_text(&sonnet, 400_000, 390_000, 0);
+        assert!(t.contains("cerca de US$ 1,49"), "{t}");
         assert!(
-            t.contains("o próximo envio sai por cerca de US$ 0,12"),
+            t.contains("o próximo envio sai por cerca de US$ 0,15"),
             "{t}"
         );
         // The level follows the cached cost.
         assert_eq!(cost_level_of(&sonnet, 400_000, c), 1);
-        assert_eq!(cost_level(&sonnet, 400_000), 2);
+        assert_eq!(cost_level_of(&sonnet, 400_000, first), 2);
+    }
+
+    fn claude_request(turns: &[(buro_runtime::ChatRole, &str)]) -> buro_runtime::ChatRequest {
+        buro_runtime::ChatRequest {
+            model: "cloud:anthropic/claude-opus-5-5".into(),
+            messages: turns
+                .iter()
+                .map(|(role, c)| buro_runtime::ChatMessage {
+                    role: *role,
+                    content: (*c).to_string(),
+                })
+                .collect(),
+            temperature: None,
+            num_ctx: None,
+            think: None,
+            images: Vec::new(),
+            num_gpu: None,
+            effort: None,
+            sampling: Default::default(),
+        }
     }
 
     #[test]
-    fn the_cache_note_is_per_conversation_and_model() {
-        let m = Meter {
-            requests: 2,
-            prompt_tokens: 200_000,
+    fn the_cache_counts_only_when_the_prompt_starts_the_same() {
+        use buro_runtime::ChatRole::{Assistant as A, System as S, User as U};
+        let opus = "cloud:anthropic/claude-opus-5-5";
+        let long = "palavra ".repeat(4000);
+        let turn1 = claude_request(&[(S, "Regras."), (U, &long), (A, "R1"), (U, "P2")]);
+        let p1 = claude_prefix(opus, &turn1).unwrap();
+        let cached = Meter {
+            requests: 1,
             cache: buro_runtime::Cache {
-                read: 150_000,
-                written: 50_000,
+                read: 0,
+                written: 8000,
             },
             ..Default::default()
         };
-        note_cache("conv-cache", "cloud:anthropic/claude-opus-5-5", &m);
+        note_cache("conv-cache", opus, Some(&p1.0), &cached);
+        // The next turn continues the same conversation: served.
+        let turn2 = claude_request(&[
+            (S, "Regras."),
+            (U, &long),
+            (A, "R1"),
+            (U, "P2"),
+            (A, "R2"),
+            (U, "P3"),
+        ]);
+        let p2 = claude_prefix(opus, &turn2).unwrap();
+        assert_eq!(cached_now("conv-cache", opus, &p2.0, &p2.1), p1.0.tokens());
+        // The oldest message trimmed: only the system prompt is served.
+        let trimmed = claude_request(&[(S, "Regras."), (A, "R1"), (U, "P2"), (A, "R2"), (U, "P3")]);
+        let p3 = claude_prefix(opus, &trimmed).unwrap();
         assert_eq!(
-            cached_now("conv-cache", "cloud:anthropic/claude-opus-5-5"),
-            Some(100_000)
+            cached_now("conv-cache", opus, &p3.0, &p3.1),
+            p1.0.system_tokens
         );
+        // Another model, another conversation: nothing.
         assert_eq!(
-            cached_now("conv-cache", "cloud:anthropic/claude-sonnet-5-5"),
-            None
+            cached_now(
+                "conv-cache",
+                "cloud:anthropic/claude-sonnet-5-5",
+                &p2.0,
+                &p2.1
+            ),
+            0
         );
-        assert_eq!(
-            cached_now("conv-other", "cloud:anthropic/claude-opus-5-5"),
-            None
-        );
-        note_cache(
-            "conv-cache",
-            "cloud:anthropic/claude-opus-5-5",
-            &Meter::default(),
-        );
-        assert_eq!(
-            cached_now("conv-cache", "cloud:anthropic/claude-opus-5-5"),
-            None
-        );
+        assert_eq!(cached_now("conv-other", opus, &p2.0, &p2.1), 0);
+        // Not a Claude request: no prefix.
+        assert!(claude_prefix("cloud:openai/gpt-6-luna", &turn1).is_none());
+        // A turn that cached nothing forgets the entry.
+        note_cache("conv-cache", opus, Some(&p2.0), &Meter::default());
+        assert_eq!(cached_now("conv-cache", opus, &p2.0, &p2.1), 0);
     }
 
     #[test]

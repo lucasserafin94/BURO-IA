@@ -820,7 +820,9 @@ impl Round<'_> {
         let home = home_dir();
         let (registry, mcp_words) = tool_registry(state).await;
         // Same window as chat, so switching between the two never reloads.
-        let num_ctx = crate::model_presets::context_for(state, settings, &chosen.model.name);
+        // A paid cloud model: no larger than the spending limits cover.
+        let num_ctx =
+            crate::cloud::turn_context(state, settings, &chosen.model.name, Some(conversation_id));
         // A local model sees only the few tools that matter for this request,
         // so it picks the right one; a cloud model sees them all. The prompt
         // names only the MCP servers among them.
@@ -850,18 +852,21 @@ impl Round<'_> {
         let budget = num_ctx
             .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
         let mut messages = vec![AgentMessage::new("system", system)];
-        messages.extend(
+        // A cloud model keeps the start of its history in steps (prompt
+        // cache), see `build_history_stable`.
+        let history = if self.cloud.is_some() {
+            crate::commands::chat::build_history_stable(&compacted.recent, budget)
+        } else {
             build_history(&compacted.recent, budget)
-                .into_iter()
-                .map(|m| {
-                    let role = match m.role {
-                        ChatRole::System => "system",
-                        ChatRole::User => "user",
-                        ChatRole::Assistant => "assistant",
-                    };
-                    AgentMessage::new(role, m.content)
-                }),
-        );
+        };
+        messages.extend(history.into_iter().map(|m| {
+            let role = match m.role {
+                ChatRole::System => "system",
+                ChatRole::User => "user",
+                ChatRole::Assistant => "assistant",
+            };
+            AgentMessage::new(role, m.content)
+        }));
         if let Some(extra) = extra {
             messages.push(AgentMessage::new("user", extra));
         }

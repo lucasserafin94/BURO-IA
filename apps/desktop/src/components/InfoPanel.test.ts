@@ -102,6 +102,7 @@ describe('contextTitle', () => {
   };
   it('says the cloud uses the most the model takes', () => {
     expect(contextTitle({ ...u, contextAuto: true })).toContain('Na nuvem o BURO usa o máximo do modelo (1.000.000');
+    expect(contextTitle({ ...u, contextAuto: true })).toContain('até o que o limite de gasto cobre');
     expect(contextTitle({ ...u, runtime: 'llamaCpp', contextAuto: true })).toContain('automática');
     expect(contextTitle(u)).toBeUndefined();
   });

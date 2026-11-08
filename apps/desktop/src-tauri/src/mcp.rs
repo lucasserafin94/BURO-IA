@@ -26,6 +26,10 @@ pub struct McpRuntime {
     catalog: Result<Catalog, String>,
     /// When a request last tried again a server that had failed to start.
     retried: Mutex<HashMap<String, std::time::Instant>>,
+    /// Servers to try again in the background, never on a request's path
+    /// (the worker that starts them is set up at launch by
+    /// [`start_enabled`]; without it there is no retry).
+    retry_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
 }
 
 impl McpRuntime {
@@ -46,6 +50,7 @@ impl McpRuntime {
             servers: Mutex::new(servers),
             catalog,
             retried: Mutex::new(HashMap::new()),
+            retry_tx: Mutex::new(None),
         }
     }
 
@@ -339,6 +344,16 @@ pub fn start_enabled(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Ok(mut slot) = state.mcp.retry_tx.lock() {
+        *slot = Some(tx);
+    }
+    let worker = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(id) = rx.recv().await {
+            spawn_start(&worker, id);
+        }
+    });
     apply_to_engine(&state, &state.mcp.servers());
     let internet_on = state
         .settings()
@@ -364,10 +379,46 @@ fn retry_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool 
     last.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_FAILED_EVERY)
 }
 
+/// What a request does about one enabled server before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartNow {
+    /// Nothing: running, connecting, installing, or it cannot start now.
+    No,
+    /// Start it and wait: it is installed and only stopped (or its process
+    /// ended), so starting is quick and its tools serve this request.
+    Wait,
+    /// Try again in the background, without waiting: it failed before, and
+    /// another try (an install, a handshake that hangs, a host that is
+    /// down) can take minutes. This request goes on without it.
+    Background,
+}
+
+/// The decision for one server: its state, whether its process is still
+/// alive (for `Running`), whether it is installed, whether it can start
+/// now ([`can_start`]) and whether a retry is due ([`retry_due`]).
+fn start_now(
+    state: ServerState,
+    alive: bool,
+    installed: bool,
+    startable: bool,
+    retry_is_due: bool,
+) -> StartNow {
+    if !startable {
+        return StartNow::No;
+    }
+    match state {
+        ServerState::Failed if retry_is_due => StartNow::Background,
+        ServerState::Stopped if installed => StartNow::Wait,
+        ServerState::Running if installed && !alive => StartNow::Wait,
+        _ => StartNow::No,
+    }
+}
+
 /// Before an agent run: starts enabled servers that stopped or could not
-/// run before (the internet was turned on since), and tries again, at most
-/// every few minutes, those that failed to start. Failures are left in the
-/// server status; the request goes on without them.
+/// run before (the internet was turned on since), and tries again in the
+/// background, at most every few minutes, those that failed (installing
+/// first if the install failed). Failures are left in the server status;
+/// the request goes on without them.
 async fn ensure_running(state: &AppState) {
     let internet_on = state
         .settings()
@@ -389,21 +440,37 @@ async fn ensure_running(state: &AppState) {
     }
     for s in state.mcp.servers() {
         let st = state.mcp.host.status(&s.id).state;
-        let failed_due = st == ServerState::Failed && {
-            let now = std::time::Instant::now();
-            let mut retried = state.mcp.retried.lock().unwrap_or_else(|e| e.into_inner());
-            let due = retry_due(retried.get(&s.id).copied(), now);
-            if due {
-                retried.insert(s.id.clone(), now);
-            }
-            due
+        let alive = st == ServerState::Running && state.mcp.host.is_running(&s.id).await;
+        let now = std::time::Instant::now();
+        let due = st == ServerState::Failed && {
+            let retried = state.mcp.retried.lock().unwrap_or_else(|e| e.into_inner());
+            retry_due(retried.get(&s.id).copied(), now)
         };
-        let idle = matches!(st, ServerState::Stopped)
-            || failed_due
-            || (st == ServerState::Running && !state.mcp.host.is_running(&s.id).await);
-        if idle && state.mcp.host.is_installed(&s) && can_start(&s, internet_on) {
-            if let Err(e) = start_server(state, &s.id).await {
-                tracing::warn!(server = %s.id, error = %e.message, "MCP server did not start");
+        let installed = state.mcp.host.is_installed(&s);
+        match start_now(st, alive, installed, can_start(&s, internet_on), due) {
+            StartNow::No => {}
+            StartNow::Wait => {
+                if let Err(e) = start_server(state, &s.id).await {
+                    tracing::warn!(server = %s.id, error = %e.message, "MCP server did not start");
+                }
+            }
+            StartNow::Background => {
+                // Only stamped when a try is really queued.
+                let queued = state
+                    .mcp
+                    .retry_tx
+                    .lock()
+                    .ok()
+                    .and_then(|tx| tx.as_ref().map(|tx| tx.send(s.id.clone()).is_ok()))
+                    .unwrap_or(false);
+                if queued {
+                    state
+                        .mcp
+                        .retried
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(s.id.clone(), now);
+                }
             }
         }
     }
@@ -1110,6 +1177,53 @@ mod tests {
         let mut off = server("time", &[]);
         off.enabled = false;
         assert_eq!(section_for(&[off], &[], &failed), "");
+    }
+
+    /// A server that failed is only ever retried in the background, so it
+    /// never delays a request; one that only stopped is started and waited
+    /// for; nothing starts without its token or the internet it needs.
+    #[test]
+    fn start_decision_never_waits_on_a_failed_server() {
+        use ServerState::*;
+        for installed in [true, false] {
+            for alive in [true, false] {
+                assert_eq!(
+                    start_now(Failed, alive, installed, true, true),
+                    StartNow::Background
+                );
+                assert_eq!(
+                    start_now(Failed, alive, installed, true, false),
+                    StartNow::No
+                );
+                for due in [true, false] {
+                    // Never waited for.
+                    assert_ne!(
+                        start_now(Failed, alive, installed, true, due),
+                        StartNow::Wait
+                    );
+                    for st in [Stopped, Installing, Starting, Running, Failed] {
+                        // No token, or no internet for a remote server.
+                        assert_eq!(start_now(st, alive, installed, false, due), StartNow::No);
+                        // Not installed: never an install on the request's path.
+                        if !installed {
+                            assert_ne!(start_now(st, alive, false, true, due), StartNow::Wait);
+                        }
+                    }
+                }
+            }
+        }
+        // Stopped and installed: started now (quick), not an install.
+        assert_eq!(start_now(Stopped, false, true, true, false), StartNow::Wait);
+        assert_eq!(start_now(Stopped, false, false, true, false), StartNow::No);
+        // A process that ended under a Running state is restarted.
+        assert_eq!(start_now(Running, false, true, true, false), StartNow::Wait);
+        assert_eq!(start_now(Running, true, true, true, false), StartNow::No);
+        // Installing or connecting: left alone.
+        assert_eq!(
+            start_now(Installing, false, false, true, true),
+            StartNow::No
+        );
+        assert_eq!(start_now(Starting, false, true, true, true), StartNow::No);
     }
 
     #[test]

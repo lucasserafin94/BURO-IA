@@ -479,6 +479,8 @@ const WORD_PROBLEMS: &[&str] = &[
      minutos, ela entra? Explique passo a passo.",
     "Ana é mais velha que Bruno, que é mais novo que Carla. Carla tem 30 anos e Ana 25. Quem é \
      o mais novo? Mostre o raciocínio.",
+    "Um trem sai às 8h e chega às 11h30. Qual o horário de chegada se atrasar 20 minutos?",
+    "Um poema tem 3 estrofes de 4 linhas. Quantas linhas tem?",
 ];
 
 /// Real computer tasks, some with times or numbers: still the agent.
@@ -612,6 +614,33 @@ fn server_requests_with_dates_and_times_keep_their_server() {
              200?",
             "mcp:sqlite",
         ),
+        // "a que horas" with a place or a zone is a time-zone question.
+        ("Se aqui são 15h, a que horas é em Tóquio?", "mcp:time"),
+        ("a que horas é em Tóquio quando aqui são 15h?", "mcp:time"),
+        ("A que horas são agora em Nova York?", "mcp:time"),
+        ("A que horas é o jogo em Lisboa?", "mcp:time"),
+        // "prove" is not in "provedores"; a named table keeps SQLite.
+        (
+            "Quantos registros da tabela provedores têm mais de 100 e menos de 200?",
+            "mcp:sqlite",
+        ),
+        (
+            "Resolva passo a passo: quantas linhas da tabela vendas passam de 100 e de 200?",
+            "mcp:sqlite",
+        ),
+        (
+            "Quantas issues abertas têm mais de 3 comentários e 2 labels? Mostre o raciocínio.",
+            "mcp:github",
+        ),
+        // A follow-up about the previous answer that asks for live data.
+        (
+            "Explique a resposta anterior sobre o fuso de Tóquio e diga que horas são lá agora",
+            "mcp:time",
+        ),
+        (
+            "Verifique na sua resposta anterior se a tabela clientes tem 3 registros duplicados",
+            "mcp:sqlite",
+        ),
     ] {
         let to = servers_for(m, &catalog);
         assert!(to.iter().any(|s| s == server), "{m:?}: got {to:?}");
@@ -634,8 +663,45 @@ fn short_stories_are_not_sent_to_the_arbiter() {
         "pinta um gato laranja pra mim",
         "você pinta 3 gatos pra mim?",
         "abre o arquivo do relatório 2024?",
+        // After the assistant's name, an interjection or "e", an informal
+        // imperative is still a request.
+        "Buro, abre o Spotify e toca 2 músicas?",
+        "Ei, abre o jogo 2 pra mim?",
+        "Ana, abre o jogo 2 pra mim?",
+        "Abre o Excel e roda a macro 3?",
+        "Você pinta 3 gatos pra mim?",
     ] {
         assert!(needs_arbitration(m, NONE), "{m:?}");
+    }
+}
+
+#[test]
+fn agent_requests_with_reasoning_words_keep_their_route() {
+    let catalog = catalog_servers();
+    // Computer tasks that also ask for steps or carry numbers.
+    for m in [
+        "liste os arquivos da pasta Downloads passo a passo, de 2 em 2",
+        "rode o comando ipconfig no terminal e explique passo a passo as 3 primeiras linhas",
+    ] {
+        assert_eq!(classify_scored(m, NONE).intent, ComputerTask, "{m:?}");
+    }
+    // Server requests with story-like numbers and reasoning words.
+    for (m, server) in [
+        (
+            "Mostre o raciocínio: quantos commits do repo têm mais de 3 arquivos e 2 autores?",
+            "mcp:github",
+        ),
+        (
+            "Passo a passo: quantos arquivos de 2 MB e 3 MB há na pasta Documentos?",
+            "mcp:filesystem",
+        ),
+        (
+            "Quantas linhas tem a tabela clientes com mais de 3 e 4 pedidos?",
+            "mcp:sqlite",
+        ),
+    ] {
+        let to = servers_for(m, &catalog);
+        assert!(to.iter().any(|s| s == server), "{m:?}: got {to:?}");
     }
 }
 

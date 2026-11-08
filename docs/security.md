@@ -469,9 +469,12 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
 ## Hora e ajuda do BURO no prompt (2026-11-08)
 
 - A hora atual e os trechos da ajuda do BURO são a palavra do app; o texto do usuário não pode
-  se passar por eles. Modelos de nuvem os recebem no fim do prompt de sistema (campo `system` da
-  API do Claude, mensagem `system` das APIs no formato OpenAI), que o usuário não escreve.
-- Modelos locais (llama.cpp) os recebem junto da última pergunta, entre `[[BURO <código>]]` e
+  se passar por eles. Modelos de nuvem no formato OpenAI os recebem no fim do prompt de sistema
+  (mensagem `system`), que o usuário não escreve.
+- Modelos locais (llama.cpp) e, desde 2026-11-08, o Claude (API Messages da Anthropic) os recebem
+  junto da última pergunta (o Claude passou para as marcas porque o cache de prompt da Anthropic
+  só reaproveita um prefixo idêntico, e o prompt de sistema vem antes da conversa: com a hora nele,
+  a conversa inteira, até 1 milhão de tokens, seria cobrada cheia a cada mensagem), entre `[[BURO <código>]]` e
   `[[/BURO <código>]]`. O código é aleatório (sorteado a cada execução do app) e declarado no
   prompt de sistema; toda cópia dele nas mensagens do usuário, em anexos e na pesquisa web é
   trocada por "[código removido]" (`commands::chat::scrub_code`), então quem viu o código numa
@@ -481,3 +484,20 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
 - Partes do prompt de sistema montadas a partir da conversa (resumo da compactação, memória, material de skill) são tratadas como texto do usuário: perdem marcas de ajuda, o código das marcas e o rótulo "Contexto desta mensagem" (`commands::chat::add_turn_context`) antes de o app pôr o seu contexto no fim.
 - Abrir um documento ou pasta pelo terminal (`Invoke-Item`, `start`, `explorer`) é classificado como abrir programa (`Permission::AppLaunch`, `buro_agent::tools::launches_program`); o prompt só sugere isso para documentos e pastas, nunca scripts.
 - Nada disso muda permissões: tudo continua passando pelo PermissionsEngine.
+
+## Janela de contexto da nuvem e cache de prompt (2026-11-08)
+
+- Modelos de nuvem usam sempre a janela inteira da ficha (ex.: 1 milhão de tokens no Claude), menos
+  a resposta e uma margem; a opção "Janela de contexto" vale só para os modelos deste computador.
+  Não muda o que sai do computador: a conversa já ia ao provedor escolhido pela pessoa; agora vai
+  mais dela de uma vez. Uma conversa "só local" continua sem nuvem.
+- Pedidos ao Claude marcam o prefixo estável (ferramentas e prompt de sistema; a conversa antes da
+  última pergunta) com `cache_control: {type: "ephemeral"}`, no máximo 2 dos 4 pontos permitidos.
+  A Anthropic guarda esse prefixo por 5 minutos para reaproveitar no próximo pedido (mesma chave,
+  mesma organização); não é usado para nada além disso. O BURO guarda na memória, enquanto roda,
+  só a contagem de tokens em cache por conversa (para o aviso de custo), nunca conteúdo.
+- O medidor de gasto conta à parte os tokens lidos do cache (10% do preço de entrada) e gravados
+  nele (125%); os limites de gasto continuam valendo, calculados com o preço cheio antes do envio
+  (nunca por menos).
+- Compactação: cada modelo da conversa lê o que cabe na sua janela. Um resumo automático feito para
+  um modelo menor não corta o maior; o resumo pedido pela pessoa sempre vale. Nada é apagado.

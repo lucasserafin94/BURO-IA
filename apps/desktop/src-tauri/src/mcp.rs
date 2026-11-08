@@ -24,8 +24,9 @@ pub struct McpRuntime {
     store: McpStore,
     servers: Mutex<Vec<ServerConfig>>,
     catalog: Result<Catalog, String>,
-    /// When a request last tried again a server that had failed to start.
-    retried: Mutex<HashMap<String, std::time::Instant>>,
+    /// When a request last tried again a server that had failed to start,
+    /// and how many times in a row.
+    retried: Mutex<HashMap<String, Retry>>,
     /// Servers to try again in the background, never on a request's path
     /// (the worker that starts them is set up at launch by
     /// [`start_enabled`]; without it there is no retry).
@@ -295,6 +296,7 @@ pub async fn start_server(state: &AppState, id: &str) -> CmdResult<()> {
         )
         .await
         .map_err(mcp_err)?;
+    rt.forget_retries(id);
     let found = classify_tools(&defs, &rt.curated(&cfg));
     rt.update(state, id, |s| {
         s.update_tools(found);
@@ -369,14 +371,53 @@ pub fn start_enabled(app: &AppHandle) {
 /// Longest a request waits for servers that are still connecting.
 const STARTING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How often a request tries again a server that failed to start (a slow
-/// first download, a timeout, a network drop at launch).
+/// How long a request waits before trying again a server that failed to
+/// start (a slow first download, a timeout, a network drop at launch); each
+/// try after that waits three times longer.
 const RETRY_FAILED_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+/// Automatic tries after a failure. Past them the server stays "Falhou"
+/// until the person starts it again (or BURO restarts): a failure that
+/// keeps happening does not run an install every few minutes forever.
+const MAX_AUTO_RETRIES: u32 = 3;
+
+/// The automatic tries of a server that failed.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    at: std::time::Instant,
+    tries: u32,
+}
+
 /// Whether a server that failed may be tried again now: never tried by a
-/// request, or the last try was [`RETRY_FAILED_EVERY`] ago.
-fn retry_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    last.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_FAILED_EVERY)
+/// request, or the wait after the last try is over (5, 15, 45 minutes),
+/// and never past [`MAX_AUTO_RETRIES`].
+fn retry_due(last: Option<Retry>, now: std::time::Instant) -> bool {
+    let Some(r) = last else {
+        return true;
+    };
+    if r.tries >= MAX_AUTO_RETRIES {
+        return false;
+    }
+    let wait = RETRY_FAILED_EVERY.saturating_mul(3u32.saturating_pow(r.tries.saturating_sub(1)));
+    now.saturating_duration_since(r.at) >= wait
+}
+
+/// The record after one more automatic try.
+fn next_retry(last: Option<Retry>, now: std::time::Instant) -> Retry {
+    Retry {
+        at: now,
+        tries: last.map_or(1, |r| r.tries.saturating_add(1)),
+    }
+}
+
+impl McpRuntime {
+    /// The person (or a success) starts the count of automatic tries over.
+    fn forget_retries(&self, id: &str) {
+        self.retried
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
 }
 
 /// What a request does about one enabled server before it runs.
@@ -464,12 +505,9 @@ async fn ensure_running(state: &AppState) {
                     .and_then(|tx| tx.as_ref().map(|tx| tx.send(s.id.clone()).is_ok()))
                     .unwrap_or(false);
                 if queued {
-                    state
-                        .mcp
-                        .retried
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(s.id.clone(), now);
+                    let mut retried = state.mcp.retried.lock().unwrap_or_else(|e| e.into_inner());
+                    let next = next_retry(retried.get(&s.id).copied(), now);
+                    retried.insert(s.id.clone(), next);
                 }
             }
         }
@@ -905,6 +943,7 @@ pub async fn mcp_add_manual(
 #[tauri::command]
 pub fn mcp_start(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<McpOverview> {
     state.mcp.get(&id)?;
+    state.mcp.forget_retries(&id);
     spawn_start(&app, id);
     Ok(overview(&state))
 }
@@ -927,6 +966,7 @@ pub async fn mcp_set_enabled(
         Ok(())
     })?;
     if enabled {
+        state.mcp.forget_retries(&id);
         spawn_start(&app, id);
     } else {
         state.mcp.host.stop(&id).await;
@@ -1002,6 +1042,7 @@ pub fn mcp_set_secret(
     }
     crate::secrets::set(&secret_name(&id, &key), value)?;
     if cfg.enabled {
+        state.mcp.forget_retries(&id);
         spawn_start(&app, id);
     }
     Ok(overview(&state))
@@ -1230,8 +1271,35 @@ mod tests {
     fn a_failed_server_is_retried_only_every_few_minutes() {
         let now = std::time::Instant::now();
         assert!(retry_due(None, now));
-        assert!(!retry_due(Some(now), now));
-        let later = now + RETRY_FAILED_EVERY;
-        assert!(retry_due(Some(now), later));
+        let first = next_retry(None, now);
+        assert_eq!(first.tries, 1);
+        assert!(!retry_due(Some(first), now));
+        assert!(retry_due(Some(first), now + RETRY_FAILED_EVERY));
+        // Each try waits three times longer than the one before.
+        let t2 = now + RETRY_FAILED_EVERY;
+        let second = next_retry(Some(first), t2);
+        assert_eq!(second.tries, 2);
+        assert!(!retry_due(Some(second), t2 + RETRY_FAILED_EVERY));
+        assert!(retry_due(Some(second), t2 + RETRY_FAILED_EVERY * 3));
+        let t3 = t2 + RETRY_FAILED_EVERY * 3;
+        let third = next_retry(Some(second), t3);
+        assert_eq!(third.tries, MAX_AUTO_RETRIES);
+        // The third try was the last one.
+        assert!(!retry_due(Some(third), t3 + RETRY_FAILED_EVERY * 9));
+    }
+
+    /// A failure that keeps happening (the install that cannot finish) is
+    /// not tried again forever: after the cap, only the person restarts it.
+    #[test]
+    fn automatic_retries_stop_after_the_cap() {
+        let now = std::time::Instant::now();
+        let mut r = None;
+        for _ in 0..MAX_AUTO_RETRIES {
+            r = Some(next_retry(r, now));
+        }
+        let day = std::time::Duration::from_secs(24 * 3600);
+        assert!(!retry_due(r, now + day * 30));
+        // Forgotten (the person starts it, or it ran): due again.
+        assert!(retry_due(None, now));
     }
 }

@@ -241,13 +241,13 @@ impl Runtimes {
         .map_err(|e| McpError::Install(e.to_string()))?;
         let dir = self.dir(kind);
         let tmp = dir.with_extension("tmp");
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&tmp, "MCP runtime staging");
         let (f, t) = (file.clone(), tmp.clone());
         tokio::task::spawn_blocking(move || buro_model_manager::archive::extract(&f, &t))
             .await
             .map_err(|e| McpError::Install(e.to_string()))?
             .map_err(|e| McpError::Install(e.to_string()))?;
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&dir, "old MCP runtime");
         std::fs::rename(&tmp, &dir)?;
         let _ = std::fs::remove_file(&file);
         let bin = self.binary(kind).ok_or_else(|| {
@@ -307,7 +307,12 @@ impl Runtimes {
         if let Ok(p) = std::env::join_paths(path) {
             env.push(("PATH".into(), p.to_string_lossy().into_owned()));
         }
-        let at = |p: &str| self.root.join(p).display().to_string();
+        // The folder as the disk has it, one separator style throughout:
+        // `uv` links `cpython-3.12-…` to the Python it installs, and that
+        // link must point at a folder that really exists (see
+        // [`physical_dir`]).
+        let base = physical_dir(&self.root);
+        let at = |p: &str| join_parts(&base, p).display().to_string();
         env.extend(
             [
                 ("BUN_INSTALL", at("runtimes/bun-home")),
@@ -333,6 +338,95 @@ impl Runtimes {
         );
         env
     }
+}
+
+impl Runtimes {
+    /// Folder where `uv` keeps the Pythons it downloads.
+    pub fn python_dir(&self) -> PathBuf {
+        join_parts(&physical_dir(&self.root), "runtimes/python")
+    }
+
+    /// Removes the version links (`cpython-3.12-…`, junctions or symlinks)
+    /// whose target is gone, so `uv` makes them again; a real Python folder
+    /// is never touched. Returns how many went.
+    pub fn remove_stale_python_links(&self) -> usize {
+        let mut removed = 0;
+        for p in stale_links(&self.python_dir()) {
+            // A junction (or directory symlink) goes with `remove_dir`,
+            // which removes the link only, never what it pointed to.
+            if std::fs::remove_dir(&p).is_ok() || std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            tracing::info!(removed, "removed broken Python version links");
+        }
+        removed
+    }
+}
+
+/// `cpython-*` entries of `dir` that are links (junctions count) whose
+/// target does not exist.
+fn stale_links(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("cpython-"))
+        .map(|e| e.path())
+        .filter(|p| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+                && std::fs::metadata(p).is_err()
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether a `uv` failure is the Python version link it could not make.
+pub fn python_link_failed(message: &str) -> bool {
+    message.contains("minor version link")
+}
+
+/// The folder as the disk really has it, when it exists.
+///
+/// A program started from inside a packaged (MSIX) app on Windows (BURO
+/// opened by another app) has its writes under `%LOCALAPPDATA%` stored in
+/// that package's private copy. Files read back fine through the usual
+/// path, but a junction that `uv` makes points at the usual path, which
+/// does not exist on disk: "Missing expected target directory for Python
+/// minor version link". The final path of the opened folder is the real
+/// one. Anywhere else it is the same folder.
+pub fn physical_dir(p: &Path) -> PathBuf {
+    match std::fs::canonicalize(p) {
+        Ok(c) => strip_verbatim(&c),
+        Err(_) => p.to_path_buf(),
+    }
+}
+
+/// `\\?\C:\x` → `C:\x` and `\\?\UNC\srv\share` → `\\srv\share`: the plain
+/// form every program accepts. Other forms stay as they are.
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+/// `base` joined with each part of a `/`-separated relative path, so the
+/// result uses the system separator only.
+fn join_parts(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|c| !c.is_empty())
+        .fold(base.to_path_buf(), |acc, c| acc.join(c))
 }
 
 /// First file called `name` under `dir`, at most `depth` levels down.
@@ -384,6 +478,103 @@ mod tests {
         assert!(env
             .iter()
             .all(|(k, _)| !k.contains("TOKEN") && !k.contains("KEY")));
+    }
+
+    #[test]
+    fn paths_use_one_separator_style() {
+        let base = PathBuf::from("root");
+        let p = join_parts(&base, "runtimes/python");
+        assert_eq!(p, base.join("runtimes").join("python"));
+        if cfg!(windows) {
+            let r = Runtimes::new(PathBuf::from(r"C:\nao-existe-buro\mcp"));
+            let env = r.env();
+            for k in ["UV_PYTHON_INSTALL_DIR", "UV_CACHE_DIR", "UV_TOOL_DIR"] {
+                let v = &env.iter().find(|(a, _)| a == k).unwrap().1;
+                assert!(!v.contains('/'), "{k}={v}");
+            }
+        }
+    }
+
+    #[test]
+    fn verbatim_prefix_is_removed() {
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\C:\Users\x\mcp")),
+            PathBuf::from(r"C:\Users\x\mcp")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\UNC\srv\share\mcp")),
+            PathBuf::from(r"\\srv\share\mcp")
+        );
+        let guid = r"\\?\Volume{1}\mcp";
+        assert_eq!(strip_verbatim(Path::new(guid)), PathBuf::from(guid));
+        assert_eq!(
+            strip_verbatim(Path::new("/home/x")),
+            PathBuf::from("/home/x")
+        );
+    }
+
+    #[test]
+    fn physical_dir_of_an_existing_folder_is_absolute_and_plain() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = physical_dir(dir.path());
+        assert!(p.is_absolute());
+        assert!(!p.display().to_string().starts_with(r"\\?\"));
+        assert!(p.is_dir());
+        // A folder that does not exist is left as given.
+        let missing = dir.path().join("nao-existe");
+        assert_eq!(physical_dir(&missing), missing);
+    }
+
+    #[test]
+    fn only_broken_version_links_are_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Runtimes::new(dir.path().join("root"));
+        std::fs::create_dir_all(r.root().join("runtimes").join("python")).unwrap();
+        let py = r.python_dir();
+        let real = py.join("cpython-3.12.15-windows-x86_64-none");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("python.exe"), b"x").unwrap();
+        let good = py.join("cpython-3.12-good");
+        let broken = py.join("cpython-3.12-broken");
+        let gone = dir.path().join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        if !make_dir_link(&real, &good) || !make_dir_link(&gone, &broken) {
+            return; // links cannot be made here
+        }
+        std::fs::remove_dir(&gone).unwrap();
+        assert_eq!(stale_links(&py), vec![broken.clone()]);
+        // A real folder named like a link never counts.
+        std::fs::create_dir_all(py.join("cpython-3.11-real")).unwrap();
+        assert_eq!(stale_links(&py), vec![broken.clone()]);
+        assert!(stale_links(&dir.path().join("nada")).is_empty());
+        // Removing it takes the link only.
+        assert_eq!(r.remove_stale_python_links(), 1);
+        assert!(real.join("python.exe").is_file());
+        assert!(good.join("python.exe").is_file());
+        assert!(stale_links(&py).is_empty());
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn the_version_link_failure_is_recognised() {
+        assert!(python_link_failed(
+            r"error: Missing expected target directory for Python minor version link at `C:\x`"
+        ));
+        assert!(!python_link_failed("error: No solution found"));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 
 use crate::catalog::{fill_args, Launch, SecretTarget};
 use crate::config::ServerConfig;
-use crate::runtime::{RuntimeKind, Runtimes};
+use crate::runtime::{python_link_failed, RuntimeKind, Runtimes};
 use crate::{McpError, McpResult};
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool as ToolDef};
 use rmcp::service::RunningService;
@@ -242,19 +242,20 @@ impl McpHost {
                 if venv.exists() {
                     std::fs::remove_dir_all(&venv)?;
                 }
-                run_to_end(
-                    &uv,
-                    &[
-                        "venv".into(),
-                        "--python".into(),
-                        python.clone(),
-                        venv.display().to_string(),
-                    ],
-                    &dir,
-                    &env,
-                    cancel,
-                )
-                .await?;
+                let args = venv_args(python, &venv);
+                let mut made = run_to_end(&uv, &args, &dir, &env, cancel).await;
+                // A Python version link left broken by an earlier try:
+                // removed (the link only) and one more try.
+                if let Err(McpError::Install(msg)) = &made {
+                    if python_link_failed(msg) {
+                        self.runtimes.remove_stale_python_links();
+                        if venv.exists() {
+                            std::fs::remove_dir_all(&venv)?;
+                        }
+                        made = run_to_end(&uv, &args, &dir, &env, cancel).await;
+                    }
+                }
+                made.map_err(|e| python_error(e, python))?;
                 let mut args = vec![
                     "pip".into(),
                     "install".into(),
@@ -567,6 +568,29 @@ fn pypi_marker(launch: &Launch) -> String {
     }
 }
 
+/// `uv venv --python <version> <venv>`.
+fn venv_args(python: &str, venv: &Path) -> Vec<String> {
+    vec![
+        "venv".into(),
+        "--python".into(),
+        python.to_string(),
+        venv.display().to_string(),
+    ]
+}
+
+/// A Python that could not be prepared, said plainly; `uv`'s own last
+/// lines stay as the detail.
+fn python_error(e: McpError, python: &str) -> McpError {
+    match e {
+        McpError::Install(msg) if python_link_failed(&msg) => McpError::Install(format!(
+            "não foi possível preparar o Python {python} na pasta do BURO: o Windows não deixou \
+             criar o atalho da versão. Tente instalar de novo; se continuar, abra o BURO pelo \
+             menu Iniciar (não por dentro de outro aplicativo). Detalhe: {msg}"
+        )),
+        other => other,
+    }
+}
+
 fn venv_bin(server_dir: &Path, name: &str) -> PathBuf {
     let venv = server_dir.join("venv");
     if cfg!(windows) {
@@ -682,5 +706,44 @@ async fn run_to_end(
         Err(McpError::Install(
             tail[tail.len().saturating_sub(4)..].join(" | "),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn venv_is_made_with_the_pinned_python() {
+        let venv = PathBuf::from("srv").join("time").join("venv");
+        assert_eq!(
+            venv_args("3.12", &venv),
+            vec![
+                "venv".to_string(),
+                "--python".into(),
+                "3.12".into(),
+                venv.display().to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_python_link_failure_is_explained_in_portuguese() {
+        let raw = McpError::Install(
+            "error: Missing expected target directory for Python minor version link at `x`".into(),
+        );
+        let msg = python_error(raw, "3.12").to_string();
+        assert!(
+            msg.contains("não foi possível preparar o Python 3.12"),
+            "{msg}"
+        );
+        assert!(msg.contains("minor version link"), "{msg}");
+        // Anything else is left as it was.
+        let other = python_error(McpError::Install("No solution found".into()), "3.12");
+        assert_eq!(other.to_string(), "falha ao instalar: No solution found");
+        assert!(matches!(
+            python_error(McpError::Cancelled, "3.12"),
+            McpError::Cancelled
+        ));
     }
 }

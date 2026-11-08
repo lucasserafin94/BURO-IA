@@ -263,7 +263,18 @@ Um servidor MCP é código de terceiros que o agente pode acionar. Controles:
 - **Runtimes portáteis fixados.** `bun` 1.4.3 e `uv` 0.13.1 são baixados por HTTPS com
   tamanho e sha256 fixados no código para a pasta do BURO. O Python vem pelo `uv` para a mesma
   pasta (`UV_PYTHON_PREFERENCE=only-managed`, sem registro do Windows, sem PATH). Scripts de
-  instalação de dependências npm não rodam (padrão do bun).
+  instalação de dependências npm não rodam (padrão do bun). As pastas do `uv` são passadas pelo
+  caminho real do disco (importa quando o BURO roda dentro de um app empacotado, cuja escrita
+  em `%LOCALAPPDATA%` vai para a cópia do pacote). Se a junção de versão do Python falhar, o
+  BURO remove só junções `cpython-*` cujo destino não existe (nunca segue a junção, nunca
+  apaga a pasta do Python) e tenta uma vez mais. Falhas são tentadas de novo sozinhas no
+  máximo 3 vezes (5, 15 e 45 min).
+- **Limpeza automática nunca apaga modelo.** O BURO apaga pastas sozinho só para trocar o
+  motor (llama.cpp, imagem, voz, runtimes MCP: pastas de staging, versão antiga, extração).
+  Essas limpezas passam por `buro_model_manager::cleanup`: uma pasta que contém um `.gguf`,
+  `.safetensors` ou `.bin` maior que 50 MB, ou ao lado de um manifesto `.verified`, não é
+  apagada (aviso no log); junções e links não são seguidos; o que é apagado vai para o log
+  (só o caminho e o motivo). Um modelo só sai quando a pessoa apaga aquele modelo.
 - **Versões fixadas.** Pacote e versão exatos; pacotes PyPI também fixam a data mais nova de
   dependência (`excludeNewer`), então o `uv` resolve as mesmas versões sempre. Servidores
   manuais exigem versão exata; os PyPI ficam com a data do dia em que foram adicionados.

@@ -6,6 +6,7 @@ import type {
   AgentEvent,
   AgentStep,
   ApprovalRequest,
+  RouteRecord,
 } from '@buro/shared-types';
 
 /** Effort / fast mode picked before the conversation exists (saved on the first message). */
@@ -69,6 +70,9 @@ interface UiState {
   /** Opens the activity panel on that conversation's work, even one in the background. */
   showActivity: (conversationId: string | null) => void;
   setModelOverride: (model: string | null) => void;
+  /** The model-switch bar closed ("Manter tudo" or ×), per conversation: the switch it was about. */
+  switchDismissed: Record<string, string>;
+  dismissSwitch: (conversationId: string, key: string) => void;
   controlsDraft: ControlsDraft | null;
   setControlsDraft: (d: ControlsDraft | null) => void;
   togglePanel: () => void;
@@ -101,6 +105,9 @@ export const useUi = create<UiState>((set) => ({
       modelOverride: model,
       modelOverrides: { ...s.modelOverrides, [s.activeConversationId ?? '']: model },
     })),
+  switchDismissed: {},
+  dismissSwitch: (conversationId, key) =>
+    set((s) => ({ switchDismissed: { ...s.switchDismissed, [conversationId]: key } })),
   controlsDraft: null,
   setControlsDraft: (d) => set({ controlsDraft: d }),
   togglePanel: () =>
@@ -164,6 +171,8 @@ export interface StreamState {
   steps: AgentStep[];
   /** Action waiting for the user's confirmation. */
   approval: ApprovalRequest | null;
+  /** How the running turn was routed (the "Depuração" panel). */
+  route: RouteRecord | null;
   /** Step of a long-running message (image generation). */
   progress: { label: string; current: number | null; total: number | null } | null;
   /** Steps already finished in this message (model load, …), with how long each took. */
@@ -183,6 +192,7 @@ interface ChatStore {
     model: string,
     runtime: string,
     media?: 'image' | 'video' | null,
+    route?: RouteRecord | null,
   ) => void;
   delta: (conversationId: string, text: string) => void;
   progress: (conversationId: string, label: string, current: number | null, total: number | null) => void;
@@ -206,6 +216,7 @@ const empty: StreamState = {
   media: null,
   steps: [],
   approval: null,
+  route: null,
 };
 
 function without<T>(record: Record<string, T>, key: string): Record<string, T> {
@@ -218,11 +229,19 @@ export const useChat = create<ChatStore>((set) => ({
     set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: text, startedAt: Date.now() } } })),
   beginRedo: (cid) =>
     set((s) => ({ streams: { ...s.streams, [cid]: { ...empty, pendingUserText: '', startedAt: Date.now() } } })),
-  started: (cid, assistantId, model, runtime, media = null) =>
+  started: (cid, assistantId, model, runtime, media = null, route = null) =>
     set((s) => ({
       streams: {
         ...s.streams,
-        [cid]: { ...empty, assistantId, model, runtime, media, startedAt: s.streams[cid]?.startedAt ?? Date.now() },
+        [cid]: {
+          ...empty,
+          assistantId,
+          model,
+          runtime,
+          media,
+          route,
+          startedAt: s.streams[cid]?.startedAt ?? Date.now(),
+        },
       },
     })),
   delta: (cid, text) =>

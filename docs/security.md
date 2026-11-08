@@ -576,6 +576,8 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
   continuam virando texto comum. Resultados de ferramentas seguem entre os marcadores de dado
   não confiável.
 - Partes do prompt de sistema montadas a partir da conversa (resumo da compactação, memória, material de skill) são tratadas como texto do usuário: perdem marcas de ajuda, o código das marcas e o rótulo "Contexto desta mensagem" (`commands::chat::add_turn_context`) antes de o app pôr o seu contexto no fim.
+- O registro de rota de cada resposta (`plan.route`, painel Depuração) guarda só fatos do roteamento: intenção, confiança, o que decidiu, id da skill, nome do servidor MCP, nomes das ferramentas chamadas com ok/falhou e tempos. Nunca a mensagem, argumentos ou saída das ferramentas. Fica no banco local, junto do plano que já existia.
+- `switch_model_context` (barra de troca de modelo) só cria uma compactação ou um corte da conversa (nada é apagado; auditoria `context.compact` / `context.cutoff`) e não passa pelo PermissionsEngine porque não toca arquivos, shell nem rede: o resumo é escrito por um modelo local; para modelo da nuvem ele recusa. Com uma resposta em andamento na conversa ele não faz nada e pede para esperar.
 - Abrir um documento ou pasta pelo terminal (`Invoke-Item`, `start`, `explorer`) é classificado como abrir programa (`Permission::AppLaunch`, `buro_agent::tools::launches_program`); o prompt só sugere isso para documentos e pastas, nunca scripts.
 - Nada disso muda permissões: tudo continua passando pelo PermissionsEngine.
 

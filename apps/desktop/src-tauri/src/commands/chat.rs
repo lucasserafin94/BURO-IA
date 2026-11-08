@@ -1684,6 +1684,44 @@ pub async fn answer_turn(
     .await
 }
 
+/// The route record of a turn once the router decided (see `crate::route`).
+/// The source is the strongest reason: a skill, an MCP server, then the
+/// arbiter's verdict when it changed the route, else the rules. Later steps
+/// (delegation, tools, a media card) update it.
+fn route_record(
+    plan: &ExecutionPlan,
+    scored: &buro_capability_router::Classification,
+    skill: Option<String>,
+    mcp: Option<String>,
+    arbiter: Option<buro_capability_router::ArbiterNote>,
+    routing_ms: u64,
+) -> buro_capability_router::RouteRecord {
+    use buro_capability_router::RouteSource;
+    let source = if skill.is_some() {
+        RouteSource::Skill
+    } else if mcp.is_some() {
+        RouteSource::Mcp
+    } else if arbiter.as_ref().is_some_and(|a| a.used) {
+        RouteSource::Arbiter
+    } else {
+        RouteSource::Rules
+    };
+    // The plan's intent may differ from the classification (a skill, a
+    // memory command or an MCP server re-plan it); the confidence is the
+    // classification's only when they agree.
+    let confidence = if plan.intent == scored.intent {
+        scored.confidence
+    } else {
+        1.0
+    };
+    let mut r =
+        buro_capability_router::RouteRecord::new(plan.intent, confidence, source, routing_ms);
+    r.skill = skill;
+    r.mcp = mcp;
+    r.arbiter = arbiter;
+    r
+}
+
 /// Capabilities BURO can install on demand and then resume the request.
 const INSTALLABLE: [Capability; 6] = [
     Capability::ImageGeneration,
@@ -1789,6 +1827,8 @@ async fn orchestrate_turn(
     };
     let send: &(dyn Fn(ChatEvent) + Send + Sync) = &send;
     let text = user_message.content.clone();
+    // For the route record (`crate::route`): how long routing took.
+    let turn_clock = std::time::Instant::now();
     // A WhatsApp contact other than the owner: plain conversation only (no
     // agent, skills, tasks, memory, settings, internet or the owner's data).
     let guest = crate::whatsapp::is_guest(state, &conversation_id);
@@ -1838,6 +1878,7 @@ async fn orchestrate_turn(
     // rules, with no model involved.
     if files.is_empty() && !guest && !turn_options().chat_only {
         if let Some(notice) = crate::tasks::handle_chat(state, &conversation_id, &text)? {
+            let notice = crate::route::retag(state, &conversation_id, notice, "task", turn_clock);
             send(ChatEvent::Notice { message: notice });
             return Ok(());
         }
@@ -1874,16 +1915,17 @@ async fn orchestrate_turn(
         if let Some(action) =
             crate::app_actions::parse(&text, &settings, model_max, current, cloud_model)
         {
-            let m = state.store()?.add_message_with_meta(
+            let m = crate::route::shortcut_notice(
+                state,
                 &conversation_id,
-                Role::Notice,
                 &format!("{}\n\nQuer que eu mude agora?", action.explain),
-                MessageStatus::Complete,
                 Some(serde_json::json!({
                     "type": "appAction",
                     "patch": action.patch,
                     "label": action.label,
                 })),
+                "appAction",
+                turn_clock,
             )?;
             send(ChatEvent::Notice { message: m });
             return Ok(());
@@ -1921,7 +1963,11 @@ async fn orchestrate_turn(
             Role::Notice,
             &content,
             MessageStatus::Complete,
-            Some(serde_json::json!({ "type": "memory" })),
+            Some(crate::route::tag(
+                Some(serde_json::json!({ "type": "memory" })),
+                "memory",
+                crate::route::ms(turn_clock),
+            )),
         )?;
         drop(store);
         send(ChatEvent::Notice { message: m });
@@ -1929,26 +1975,30 @@ async fn orchestrate_turn(
     // "Quero que você crie" with no object: ask what, instead of letting
     // the model invent something it did not make.
     if files.is_empty() && memory_cmd.is_none() && buro_capability_router::vague_create(&text) {
-        let m = state.store()?.add_message(
+        let m = crate::route::shortcut_notice(
+            state,
             &conversation_id,
-            Role::Notice,
             "O que você quer que eu crie? Escreva o pedido completo, por exemplo:\n\
              - **Imagem:** \"crie uma imagem de um gato astronauta\"\n\
              - **Vídeo curto:** \"crie um vídeo de um cachorro correndo na praia\"\n\
              - **Texto:** \"escreva um e-mail pedindo uma reunião na sexta\"\n\
              - **Site ou código:** \"crie o código HTML de uma página para minha padaria\"",
-            MessageStatus::Complete,
+            None,
+            "vagueCreate",
+            turn_clock,
         )?;
         send(ChatEvent::Notice { message: m });
         return Ok(());
     }
     // "Que dia é hoje?" has an exact answer: the clock, not the model.
     if let Some(q) = buro_capability_router::clock_question(&text).filter(|_| files.is_empty()) {
-        let m = state.store()?.add_message(
+        let m = crate::route::shortcut_notice(
+            state,
             &conversation_id,
-            Role::Notice,
             &clock_answer(q, chrono::Local::now()),
-            MessageStatus::Complete,
+            None,
+            "clock",
+            turn_clock,
         )?;
         send(ChatEvent::Notice { message: m });
         return Ok(());
@@ -1957,11 +2007,13 @@ async fn orchestrate_turn(
     if let Some((expr, value)) =
         buro_capability_router::arithmetic(&text).filter(|_| files.is_empty())
     {
-        let m = state.store()?.add_message(
+        let m = crate::route::shortcut_notice(
+            state,
             &conversation_id,
-            Role::Notice,
             &format!("**{expr} = {}**", format_number(value)),
-            MessageStatus::Complete,
+            None,
+            "arithmetic",
+            turn_clock,
         )?;
         send(ChatEvent::Notice { message: m });
         return Ok(());
@@ -1997,17 +2049,21 @@ async fn orchestrate_turn(
             crate::apps::OpenOutcome::NotFound => None,
         };
         if let Some(content) = content {
-            let m = state.store()?.add_message(
+            let m = crate::route::shortcut_notice(
+                state,
                 &conversation_id,
-                Role::Notice,
                 &content,
-                MessageStatus::Complete,
+                None,
+                "appQuery",
+                turn_clock,
             )?;
             send(ChatEvent::Notice { message: m });
             return Ok(());
         }
     }
     let mut scored = buro_capability_router::classify_scored(&text, &kinds);
+    // What the arbiter answered, when it was asked (route record).
+    let mut arbiter_note: Option<buro_capability_router::ArbiterNote> = None;
     let mut exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
     // Skills are chosen by rules before anything else: they are the
     // reliable path, whatever model is installed.
@@ -2033,6 +2089,11 @@ async fn orchestrate_turn(
         )
         .await
         {
+            arbiter_note = Some(buro_capability_router::ArbiterNote {
+                intent: v.intent,
+                confidence: buro_capability_router::percent(v.confidence),
+                used: v.intent != Intent::Conversation,
+            });
             if v.intent != Intent::Conversation {
                 // Arbitration runs without attachments: no photo to edit.
                 let intent = if v.intent == Intent::ImageEditing {
@@ -2061,9 +2122,16 @@ async fn orchestrate_turn(
             true,
         )
         .await;
-        scored = crate::arbiter::combine(&scored, verdict.as_ref());
+        let combined = crate::arbiter::combine(&scored, verdict.as_ref());
+        arbiter_note = verdict.map(|v| buro_capability_router::ArbiterNote {
+            intent: v.intent,
+            confidence: buro_capability_router::percent(v.confidence),
+            used: combined != scored,
+        });
+        scored = combined;
         exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
     }
+    let mut mcp_server: Option<String> = None;
     // A request about a connected MCP server ("quantas tabelas tem o
     // banco?") is work for the agent, even when it reads like a question.
     if skill.is_none()
@@ -2074,8 +2142,9 @@ async fn orchestrate_turn(
         )
     {
         match crate::mcp::route(state, &text) {
-            crate::mcp::McpRoute::Agent => {
+            crate::mcp::McpRoute::Agent(server) => {
                 exec_plan = buro_capability_router::plan_intent(Intent::ComputerTask, &available);
+                mcp_server = Some(server);
             }
             crate::mcp::McpRoute::NeedsInternet(name) => {
                 let m = state.store()?.add_message(
@@ -2101,6 +2170,14 @@ async fn orchestrate_turn(
         exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
     }
     tracing::info!(intent = ?exec_plan.intent, missing = ?exec_plan.missing, skill = ?skill.as_ref().map(|s| &s.skill.id), "routed message");
+    exec_plan.route = Some(Box::new(route_record(
+        &exec_plan,
+        &scored,
+        skill.as_ref().map(|s| s.skill.id.clone()),
+        mcp_server,
+        arbiter_note,
+        crate::route::ms(turn_clock),
+    )));
 
     if let Some(sk) = &skill {
         // A skill that cannot run says exactly what is missing, with a
@@ -2185,7 +2262,12 @@ async fn orchestrate_turn(
             }
             crate::media_confirm::defer(offer, &user_message);
             media_card_waits = true;
+            let mut route = exec_plan.route.take();
+            if let Some(r) = route.as_mut() {
+                r.source = buro_capability_router::RouteSource::MediaCard;
+            }
             exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
+            exec_plan.route = route;
         }
     }
 
@@ -2276,6 +2358,9 @@ async fn orchestrate_turn(
             crate::delegate::Route::Cloud => {}
             crate::delegate::Route::Parked => return Ok(()),
             crate::delegate::Route::Local(executor) => {
+                if let Some(r) = exec_plan.route.as_mut() {
+                    r.source = buro_capability_router::RouteSource::Delegation;
+                }
                 let Some(num_gpu) =
                     memory_gate(state, &executor, &conversation_id, &user_message, send).await?
                 else {
@@ -2500,6 +2585,12 @@ async fn orchestrate_turn(
     let mut recent = compacted.recent;
     ask_last(&mut recent, &user_message);
 
+    // A cloud model with BURO's tools on offer decides itself.
+    if with_tools && cloud.is_some() {
+        if let Some(r) = exec_plan.route.as_mut() {
+            r.source = buro_capability_router::RouteSource::ToolPath;
+        }
+    }
     // 4. Assistant placeholder.
     let assistant = state.store()?.add_message(
         &conversation_id,
@@ -3395,7 +3486,8 @@ _({})_",
         if let Some(meta) = &acted_meta {
             store.set_message_meta(&assistant.id, meta)?;
         }
-        let mut plan_json = serde_json::to_value(&exec_plan)?;
+        let mut plan_json =
+            crate::route::plan_json(&exec_plan, acted_meta.as_ref(), first_token_ms)?;
         if let Some(engine) = &engine {
             plan_json["engine"] = serde_json::json!(engine);
         }

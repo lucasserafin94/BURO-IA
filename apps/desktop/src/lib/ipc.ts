@@ -23,6 +23,7 @@ import type {
   CommandError,
   CompactResult,
   Compaction,
+  SwitchChoice,
   ContextUsage,
   ConversationContext,
   Conversation,
@@ -268,6 +269,9 @@ export const api = {
     invoke<CompactResult[]>('compact_context', { conversationId, model, member }),
   undoCompaction: (conversationId: string, compactionId: string) =>
     invoke<Compaction>('undo_compaction', { conversationId, compactionId }),
+  /** The bar after switching models: a summary by the new model, or a cutoff ("Começar do zero aqui"). */
+  switchModelContext: (conversationId: string, model: string, choice: SwitchChoice) =>
+    invoke<CompactResult>('switch_model_context', { conversationId, model, choice }),
 
   // outputs
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),

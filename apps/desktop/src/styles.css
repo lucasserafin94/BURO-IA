@@ -3730,3 +3730,65 @@ svg.flip {
 .msg.user .msg-time {
   text-align: right;
 }
+
+/* Model switch bar (above the composer) */
+.switch-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 13px;
+}
+.switch-bar-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.switch-bar-text span {
+  flex: 1;
+}
+.switch-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Route record ("Depuração" panel, answer details) */
+.route-tools {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.route-tools .failed {
+  color: var(--danger);
+}
+.debug-turns {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.debug-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+.debug-turn-head {
+  text-align: left;
+}
+.debug-turn-q {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

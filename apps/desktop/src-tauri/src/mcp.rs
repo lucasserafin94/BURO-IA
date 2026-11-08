@@ -675,8 +675,9 @@ fn section_for(
 pub enum McpRoute {
     /// Nothing points at a server.
     None,
-    /// The request is about an enabled server: the agent handles it.
-    Agent,
+    /// The request is about an enabled server (its name): the agent
+    /// handles it.
+    Agent(String),
     /// It is about a server that needs the internet, which is off.
     NeedsInternet(String),
 }
@@ -700,7 +701,7 @@ pub fn route(state: &AppState, text: &str) -> McpRoute {
             if s.needs_internet && !internet_on {
                 blocked = Some(s.name.clone());
             } else {
-                return McpRoute::Agent;
+                return McpRoute::Agent(s.name.clone());
             }
         }
     }

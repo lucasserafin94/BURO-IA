@@ -65,6 +65,105 @@ pub struct ExecutionPlan {
     pub missing: Vec<Capability>,
     /// The capability whose model should generate the final answer text.
     pub primary: Capability,
+    /// How the turn was routed, for the "Depuração" panel and the answer
+    /// details. Absent in plans stored before it existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<Box<RouteRecord>>,
+}
+
+/// What decided the route of a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteSource {
+    /// The rules' classification.
+    Rules,
+    /// The loaded model's verdict changed the rules' route.
+    Arbiter,
+    /// A skill matched by rules.
+    Skill,
+    /// A request about a connected MCP server (the agent).
+    Mcp,
+    /// A cloud model answering with BURO's tools on offer.
+    ToolPath,
+    /// A local model does the work and the cloud model checks it.
+    Delegation,
+    /// A media request answered as conversation while its card waits.
+    MediaCard,
+    /// A rule answered without a model (clock, arithmetic, tasks, …).
+    Shortcut,
+}
+
+/// A tool called during the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteTool {
+    pub name: String,
+    pub ok: bool,
+}
+
+/// What the arbiter (the loaded model, from a closed list) answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArbiterNote {
+    pub intent: Intent,
+    /// 0..=100.
+    pub confidence: u8,
+    /// Whether the verdict changed the route.
+    pub used: bool,
+}
+
+/// The route of one turn: intent, how sure, what decided it, and timings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteRecord {
+    pub intent: Intent,
+    /// 0..=100, from [`classify_scored`] (or the arbiter).
+    pub confidence: u8,
+    pub source: RouteSource,
+    /// Which rule answered (`clock`, `arithmetic`, `task`, …) for a shortcut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    /// The MCP server the request pointed at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<String>,
+    pub tools: Vec<RouteTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arbiter: Option<ArbiterNote>,
+    /// From the message arriving to the route being decided.
+    pub routing_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<u64>,
+}
+
+/// A 0..1 confidence as a percentage.
+pub fn percent(confidence: f32) -> u8 {
+    (confidence.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+impl RouteRecord {
+    pub fn new(intent: Intent, confidence: f32, source: RouteSource, routing_ms: u64) -> Self {
+        Self {
+            intent,
+            confidence: percent(confidence),
+            source,
+            shortcut: None,
+            skill: None,
+            mcp: None,
+            tools: Vec::new(),
+            arbiter: None,
+            routing_ms,
+            first_token_ms: None,
+        }
+    }
+
+    /// A rule that answered on its own, before any model.
+    pub fn shortcut(kind: &str, routing_ms: u64) -> Self {
+        let mut r = Self::new(Intent::Conversation, 1.0, RouteSource::Shortcut, routing_ms);
+        r.shortcut = Some(kind.to_string());
+        r
+    }
 }
 
 impl ExecutionPlan {
@@ -1361,6 +1460,7 @@ pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> Executio
         steps,
         missing,
         primary,
+        route: None,
     }
 }
 
@@ -1719,5 +1819,39 @@ mod tests {
         assert_eq!(p.intent, Intent::Conversation);
         let p = plan_for("Como você está hoje?", &[Capability::Chat]);
         assert_eq!(p.intent, Intent::Conversation);
+    }
+
+    #[test]
+    fn the_route_record_is_serialized_only_when_there_is_one() {
+        let mut p = plan_for("Olá", &[Capability::Chat]);
+        let v = serde_json::to_value(&p).unwrap();
+        // Plans stored before the record existed look the same.
+        assert!(v.get("route").is_none());
+        let mut r = RouteRecord::new(Intent::Conversation, 0.904, RouteSource::ToolPath, 12);
+        r.tools.push(RouteTool {
+            name: "read_file".into(),
+            ok: true,
+        });
+        r.arbiter = Some(ArbiterNote {
+            intent: Intent::ImageGeneration,
+            confidence: 70,
+            used: false,
+        });
+        p.route = Some(Box::new(r));
+        let v = serde_json::to_value(&p).unwrap();
+        let route = &v["route"];
+        assert_eq!(route["intent"], "conversation");
+        assert_eq!(route["confidence"], 90);
+        assert_eq!(route["source"], "tool-path");
+        assert_eq!(route["tools"][0]["name"], "read_file");
+        assert_eq!(route["arbiter"]["intent"], "imageGeneration");
+        assert_eq!(route["routingMs"], 12);
+        assert!(route.get("skill").is_none() && route.get("firstTokenMs").is_none());
+        let s = serde_json::to_value(RouteRecord::shortcut("clock", 3)).unwrap();
+        assert_eq!(s["source"], "shortcut");
+        assert_eq!(s["shortcut"], "clock");
+        assert_eq!(s["confidence"], 100);
+        assert_eq!(percent(1.7), 100);
+        assert_eq!(percent(-1.0), 0);
     }
 }

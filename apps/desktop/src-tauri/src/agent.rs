@@ -1102,7 +1102,7 @@ pub async fn run(
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
-            plan: serde_json::to_value(plan)?,
+            plan: crate::route::plan_json(plan, Some(&meta), None)?,
             model: Some(chosen.model.name.clone()),
             runtime: Some(chosen.runtime.to_string()),
             locality: if cloud.is_some() { "CLOUD" } else { "LOCAL" }.into(),
@@ -1543,7 +1543,7 @@ pub async fn run_delegated(
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
-            plan: serde_json::to_value(plan)?,
+            plan: crate::route::plan_json(plan, Some(&meta), None)?,
             model: Some(executor.model.name.clone()),
             runtime: Some(executor.runtime.to_string()),
             locality: cloud.locality.into(),

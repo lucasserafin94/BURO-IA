@@ -54,6 +54,7 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
         e.data.model,
         e.data.runtime,
         e.data.plan.primary === 'VIDEO_GENERATION' ? 'video' : e.data.runtime === 'sdCpp' ? 'image' : null,
+        e.data.plan.route ?? null,
       );
       void qc.invalidateQueries({ queryKey: ['conversations'] });
       break;

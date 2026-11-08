@@ -743,6 +743,14 @@ async fn run_call(
         decision_label,
     );
     let images = out.images.iter().map(|p| p.display().to_string()).collect();
+    // Images reach a model that can see, and they cannot be checked for
+    // instructions (a screenshot of a hostile page, a picture from a
+    // server): treated as orders, like images in the request
+    // (`OutsideInput::of`).
+    if ctx.tool_ctx.vision && !out.images.is_empty() {
+        *tainted = true;
+        *orders = true;
+    }
     let Some(origin) = tool.untrusted_origin(&call.arguments) else {
         return finish_with(out.ok, out.summary, out.content, decision_label, images);
     };

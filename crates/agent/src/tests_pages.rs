@@ -186,6 +186,119 @@ async fn reading_pages_asks_after_orders_in_the_request_or_below_full() {
     assert_eq!(asked, 1);
 }
 
+/// A screenshot tool: an image of whatever is on screen, which may be a
+/// hostile page, and no text to check.
+struct Shot(std::path::PathBuf);
+#[async_trait]
+impl Tool for Shot {
+    fn name(&self) -> &str {
+        "captura"
+    }
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "captura".into(),
+            description: "Captura a tela".into(),
+            parameters: json!({"type":"object","properties":{}}),
+        }
+    }
+    fn untrusted_origin(&self, _a: &serde_json::Value) -> Option<String> {
+        Some("captura da tela".into())
+    }
+    fn intent(&self, _a: &serde_json::Value, _c: &ToolContext) -> Result<Intent, String> {
+        Ok(Intent {
+            permission: Permission::BrowserNavigate,
+            target: "tela".into(),
+            summary: "Capturando a tela".into(),
+        })
+    }
+    async fn run(
+        &self,
+        _a: &serde_json::Value,
+        _c: &ToolContext,
+        _k: &CancellationToken,
+    ) -> ToolOutput {
+        ToolOutput {
+            ok: true,
+            summary: "Capturou a tela".into(),
+            content: String::new(),
+            images: vec![self.0.clone()],
+        }
+    }
+}
+
+/// An image a model that can see reads cannot be checked for orders: on
+/// "Total", with the page grant for this conversation, the next page read
+/// asks; a model that cannot see never gets the image, and nothing changes.
+#[tokio::test]
+async fn an_image_shown_to_the_model_counts_as_orders() {
+    for vision in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("tela.png");
+        std::fs::write(&png, b"PNG").unwrap();
+        let mut tools = default_tools();
+        tools.register(Arc::new(Shot(png))).unwrap();
+        tools
+            .register(Arc::new(Page("pagina", "Previsão: sol.")))
+            .unwrap();
+        let mut engine = PermissionsEngine::new();
+        engine
+            .grant(
+                &PermissionRequest {
+                    permission: Permission::BrowserNavigate,
+                    conversation_id: Some("c1".into()),
+                    target: String::new(),
+                },
+                GrantScope::Conversation,
+            )
+            .unwrap();
+        let perms = Mutex::new(engine);
+        let tool_ctx = ToolContext {
+            home: dir.path().to_path_buf(),
+            internet: InternetLevel::Full,
+            search: Vec::new(),
+            use_trash: false,
+            artifacts_dir: dir.path().join(".buro-artifacts"),
+            vision,
+            browser: None,
+        };
+        let deny = Deny(StdMutex::new(0));
+        let llm = Script(StdMutex::new(vec![
+            call("captura", json!({})),
+            call("pagina", json!({})),
+            answer("ok"),
+        ]));
+        let r = run_agent(
+            &llm,
+            AgentContext {
+                tools: &tools,
+                tool_ctx: &tool_ctx,
+                permissions: &perms,
+                conversation_id: "c1",
+                approver: &deny,
+                on_event: &|_| {},
+                on_audit: &|_, _, _| {},
+                max_steps: 6,
+                untrusted_input: false,
+                outside_orders: false,
+                native_calls: true,
+            },
+            vec![AgentMessage::new("user", "Veja a tela")],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let d: Vec<String> = r.steps.iter().map(|s| s.decision.clone()).collect();
+        assert_eq!(d[0], "allowed", "{d:?}");
+        if vision {
+            assert_eq!(d[1], "denied_by_user", "{d:?}");
+            assert_eq!(*deny.0.lock().unwrap(), 1);
+        } else {
+            assert_eq!(d[1], "allowed", "{d:?}");
+            assert_eq!(*deny.0.lock().unwrap(), 0);
+        }
+    }
+}
+
 #[test]
 fn outside_input_is_data_unless_it_gives_orders() {
     assert_eq!(OutsideInput::of(&["", " "], false), OutsideInput::None);

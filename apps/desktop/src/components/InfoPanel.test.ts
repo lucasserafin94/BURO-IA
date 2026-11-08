@@ -7,7 +7,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 
-import { contextSegments, fmtTokens } from './InfoPanel';
+import { contextSegments, contextTitle, fmtTokens } from './InfoPanel';
 
 describe('fmtTokens', () => {
   it('shows thousands as k and millions as M, with a decimal comma', () => {
@@ -80,5 +80,29 @@ describe('contextSegments', () => {
     });
     expect(segs.map((s) => s.key)).toEqual(['messages', 'summary', 'system', 'reserved', 'free']);
     expect(segs.reduce((a, s) => a + s.pct, 0)).toBeCloseTo(100, 5);
+  });
+});
+
+describe('contextTitle', () => {
+  const u = {
+    model: 'cloud:anthropic/claude-opus-4-7',
+    modelName: null,
+    runtime: 'cloud' as const,
+    contextWindow: 795_600,
+    modelMaxContext: 1_000_000,
+    systemTokens: 0,
+    messageTokens: 0,
+    reservedTokens: 1024,
+    freeTokens: 0,
+    messagesIncluded: 0,
+    messagesTotal: 0,
+    lastMeasuredPromptTokens: null,
+    estimated: true,
+    ...noCompaction,
+  };
+  it('says the cloud uses the most the model takes', () => {
+    expect(contextTitle({ ...u, contextAuto: true })).toContain('Na nuvem o BURO usa o máximo do modelo (1.000.000');
+    expect(contextTitle({ ...u, runtime: 'llamaCpp', contextAuto: true })).toContain('automática');
+    expect(contextTitle(u)).toBeUndefined();
   });
 });

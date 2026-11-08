@@ -62,6 +62,17 @@ describe('contextReport', () => {
     expect(r).toContain('Resumo das mensagens antigas: 1.200');
     expect(r).toContain('Sem compactar: 9.800');
   });
+  it('says a cloud model uses its whole window', () => {
+    const r = contextReport({
+      ...base,
+      runtime: 'cloud',
+      contextAuto: true,
+      contextWindow: 795_600,
+      modelMaxContext: 1_000_000,
+    });
+    expect(r).toContain('· máximo do modelo');
+    expect(r).not.toContain('aumente em Ajustes');
+  });
 });
 
 describe('messageTime', () => {

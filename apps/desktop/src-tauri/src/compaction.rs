@@ -8,7 +8,13 @@
 //! Runs by itself near the end of the window (before the request goes to
 //! the model), from the "Compactar agora" button, or from the chat
 //! ("compacte a conversa"). Works with 8k windows and 3B models: a history
-//! too long for one call is summarized in parts first.
+//! too long for one call is summarized in parts first (map-reduce, each
+//! call sized for the summarizing model's window).
+//!
+//! Models of different sizes share a conversation: each one reads as much
+//! of it as fits its own window ([`view`]). Claude (1M) after a local 16k
+//! model reads the whole messages again, not the summary written for the
+//! small one; the small one gets a summary sized for it.
 //!
 //! State is per model of the conversation (`member`): today one, the
 //! conversation's model; a team of models (Guru) gets one entry each.
@@ -95,20 +101,68 @@ pub fn prompt_section(summary: &str) -> String {
     )
 }
 
-pub fn view(store: &Store, conversation_id: &str, messages: Vec<Message>) -> PromptView {
-    let compaction = store
-        .active_compaction(conversation_id, MAIN_MEMBER)
-        .ok()
-        .flatten();
-    let Some(c) = compaction else {
-        return view_none(messages);
-    };
-    let recent = after(&messages, Some(&c)).to_vec();
-    PromptView {
-        section: prompt_section(&c.summary),
-        recent,
-        compaction: Some(c),
+/// Tokens the messages (and a summary) may take in a `window` that already
+/// carries `system_tokens` of instructions, before automatic compaction
+/// starts ([`AUTO_AT_PERCENT`], the answer's room kept free).
+pub fn history_room(window: u32, system_tokens: u32) -> u32 {
+    let at = u64::from(window) * u64::from(AUTO_AT_PERCENT) / 100;
+    u32::try_from(at)
+        .unwrap_or(u32::MAX)
+        .saturating_sub(system_tokens.saturating_add(ANSWER_RESERVE))
+}
+
+/// What a model with `room` tokens for the conversation (see
+/// [`history_room`]) reads of it. Each model of a conversation sees as much
+/// of it as fits its own window, whatever model wrote the summaries:
+/// - a summary the person asked for ("Compactar agora", "compacte a
+///   conversa") always stands: it was their choice;
+/// - otherwise, when the whole history fits, the messages themselves (a
+///   summary written for a smaller model never cuts a larger one down);
+/// - when it does not fit, the oldest summary of the chain whose text plus
+///   the messages after it fit (the most messages whole), else the newest
+///   one (automatic compaction then writes a smaller one for this model).
+pub fn view(store: &Store, conversation_id: &str, messages: Vec<Message>, room: u32) -> PromptView {
+    let compactions: Vec<Compaction> = store
+        .list_compactions(conversation_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.member == MAIN_MEMBER && c.undone_at.is_none())
+        .collect();
+    match pick(&compactions, &messages, room) {
+        Some(c) => {
+            let recent = after(&messages, Some(&c)).to_vec();
+            PromptView {
+                section: prompt_section(&c.summary),
+                recent,
+                compaction: Some(c),
+            }
+        }
+        None => view_none(messages),
     }
+}
+
+/// The compaction of `stack` (oldest first, none undone) that a model with
+/// `room` tokens reads, see [`view`]; `None`: the whole messages.
+pub fn pick(stack: &[Compaction], messages: &[Message], room: u32) -> Option<Compaction> {
+    let active = stack.last()?;
+    // From the person's last own compaction on: an older summary would
+    // bring back what they asked to condense.
+    let own = stack.iter().rposition(|c| !c.automatic);
+    if own.is_none() && tokens_of(messages) <= room {
+        return None;
+    }
+    stack[own.unwrap_or(0)..]
+        .iter()
+        .find(|c| {
+            // A compaction whose last message is gone covers nothing.
+            messages.iter().any(|m| m.id == c.through_message_id)
+                && estimate_tokens(&prompt_section(&c.summary))
+                    .saturating_add(tokens_of(after(messages, Some(c))))
+                    <= room
+        })
+        .unwrap_or(active)
+        .clone()
+        .into()
 }
 
 /// No compaction (a conversation not created yet).
@@ -126,9 +180,14 @@ pub fn can_compact(recent: &[Message], window: u32) -> bool {
 }
 
 /// [`view`] from the app state (no summary when the store is unavailable).
-pub fn for_prompt(state: &AppState, conversation_id: &str, messages: Vec<Message>) -> PromptView {
+pub fn for_prompt(
+    state: &AppState,
+    conversation_id: &str,
+    messages: Vec<Message>,
+    room: u32,
+) -> PromptView {
     match state.store() {
-        Ok(store) => view(&store, conversation_id, messages),
+        Ok(store) => view(&store, conversation_id, messages, room),
         Err(_) => view_none(messages),
     }
 }
@@ -458,22 +517,114 @@ pub fn lost_lines(source: &str, merged: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+/// One call to the model that writes a summary: (system, user) → its
+/// answer, `None` when it gave none. Boxed, so the several calls of a long
+/// history stay off the turn's stack.
+pub trait Asker: Sync {
+    fn ask<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, Option<String>>;
+}
+
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// The conversation's model through its runtime.
+struct ModelAsker<'a> {
+    state: &'a AppState,
+    settings: &'a AppSettings,
+    model: &'a RuntimeModel,
+    cancel: &'a CancellationToken,
+}
+
+impl Asker for ModelAsker<'_> {
+    fn ask<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(crate::longtext::ask(
+            self.state,
+            self.settings,
+            self.model,
+            system,
+            user,
+            self.cancel,
+        ))
+    }
+}
+
+const SHRINK_SYSTEM: &str = "Você reescreve, mais curtas, anotações fiéis de uma conversa entre o \
+usuário e o BURO (o assistente), para outra etapa montar um resumo. Tire repetições e palavras \
+sobrando, mas mantenha TODOS os fatos, nomes, números, valores, datas, caminhos de arquivos, links, \
+comandos, decisões, preferências e pedidos em aberto, copiados exatamente. Sem introdução.";
+
+/// Characters of one part whose request (with `system` and an answer of
+/// `answer` tokens) fits a `window`: 70% of what is left, never below 600
+/// tokens' worth.
+fn part_chars(window: u32, system: &str, answer: u32) -> usize {
+    let tokens = window.saturating_sub(estimate_tokens(system) + answer + 400) / 10 * 7;
+    (f64::from(tokens.max(600)) * 3.2) as usize
+}
+
+/// `text` brought down to `max_tokens` by the model in parts that each fit
+/// its `window` (map-reduce: every round condenses each part, then joins
+/// them; a few rounds at most, then whatever is left over is cut).
+async fn shrink(
+    asker: &dyn Asker,
+    text: String,
+    max_tokens: u32,
+    window: u32,
+    target: u32,
+    status: &(dyn Fn(String) + Send + Sync),
+    cancel: &CancellationToken,
+) -> String {
+    let mut current = text;
+    for _ in 0..4 {
+        if estimate_tokens(&current) <= max_tokens || cancel.is_cancelled() {
+            return current;
+        }
+        let parts =
+            crate::longtext::split_parts(&current, part_chars(window, SHRINK_SYSTEM, target));
+        let total = parts.len();
+        let mut out = Vec::with_capacity(total);
+        for (i, part) in parts.iter().enumerate() {
+            if cancel.is_cancelled() {
+                break;
+            }
+            status(format!("Condensando as anotações ({}/{total})", i + 1));
+            let user = format!("Anotações, parte {}/{total}:\n{part}", i + 1);
+            let short = asker
+                .ask(SHRINK_SYSTEM, &user)
+                .await
+                .map(|s| clean_summary(&s))
+                .filter(|s| !s.is_empty() && s.len() < part.len());
+            out.push(short.unwrap_or_else(|| part.clone()));
+        }
+        let next = out.join("\n");
+        if next.len() >= current.len() {
+            break;
+        }
+        current = next;
+    }
+    if estimate_tokens(&current) <= max_tokens {
+        return current;
+    }
+    // Last resort: keep what fits rather than failing.
+    current
+        .chars()
+        .take((f64::from(max_tokens.saturating_sub(10)) * 3.2) as usize)
+        .collect()
+}
+
 /// The summary of `messages` and, when there is one, the earlier summary
 /// it continues. The earlier one is never rewritten by the model (a model
 /// asked to fold it in dropped it whole) unless the two together get too
 /// long; then they are merged, and data lines the merge lost are copied back.
-#[allow(clippy::too_many_arguments)]
+/// `window` is the summarizing model's: every call fits it, even when the
+/// earlier summary was written by a model with a much larger one.
 async fn summarize(
-    state: &AppState,
-    settings: &AppSettings,
-    model: &RuntimeModel,
+    asker: &dyn Asker,
     previous: Option<&str>,
     messages: &[Message],
     window: u32,
     status: &(dyn Fn(String) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Option<String> {
-    let new = summarize_messages(state, settings, model, messages, window, status, cancel).await?;
+    let new = Box::pin(summarize_messages(asker, messages, window, status, cancel)).await?;
     let Some(prev) = previous else {
         return Some(new);
     };
@@ -482,23 +633,37 @@ async fn summarize(
     if estimate_tokens(&joined) <= target * 2 {
         return Some(joined);
     }
+    // The merge request must fit this model: an earlier summary written for
+    // a larger window is condensed first.
+    let room = window
+        .saturating_sub(estimate_tokens(MERGE_SYSTEM) + target + 400)
+        .saturating_sub(estimate_tokens(&new));
+    let prev = if estimate_tokens(prev) > room {
+        Box::pin(shrink(
+            asker,
+            prev.to_string(),
+            room.max(400),
+            window,
+            target,
+            status,
+            cancel,
+        ))
+        .await
+    } else {
+        prev.to_string()
+    };
     status("Juntando com o resumo anterior".into());
-    let merged = crate::longtext::ask(
-        state,
-        settings,
-        model,
-        MERGE_SYSTEM,
-        &format!(
-            "Resumo mais antigo:\n{prev}\n\nResumo mais novo:\n{new}\n\nEscreva agora o resumo \
-             único, com as seções pedidas."
-        ),
-        cancel,
-    )
-    .await
-    .map(|m| clean_summary(&m))
-    .filter(|m| !m.is_empty());
+    let request = format!(
+        "Resumo mais antigo:\n{prev}\n\nResumo mais novo:\n{new}\n\nEscreva agora o resumo \
+         único, com as seções pedidas."
+    );
+    let merged = asker
+        .ask(MERGE_SYSTEM, &request)
+        .await
+        .map(|m| clean_summary(&m))
+        .filter(|m| !m.is_empty());
     let Some(mut merged) = merged else {
-        return Some(joined);
+        return Some(format!("{prev}\n\n---\n**Depois disso:**\n\n{new}"));
     };
     let lost = lost_lines(&joined, &merged, target as usize * 35 / 10 / 2);
     if !lost.is_empty() {
@@ -510,12 +675,11 @@ async fn summarize(
     Some(merged)
 }
 
-/// Writes the summary of `messages` with the conversation's model. Too long
-/// for one call → notes per part first.
+/// Writes the summary of `messages`. Too long for one call of the
+/// summarizing model (`window`) → map-reduce: notes per part sized for that
+/// window, condensed in parts until they fit one call, then the summary.
 async fn summarize_messages(
-    state: &AppState,
-    settings: &AppSettings,
-    model: &RuntimeModel,
+    asker: &dyn Asker,
     messages: &[Message],
     window: u32,
     status: &(dyn Fn(String) + Send + Sync),
@@ -527,20 +691,12 @@ async fn summarize_messages(
     let whole = transcript(messages);
     let summary = if estimate_tokens(&whole) <= room {
         status("Resumindo as mensagens antigas".into());
-        crate::longtext::ask(
-            state,
-            settings,
-            model,
-            SUMMARY_SYSTEM,
-            &final_request(&whole, target, false),
-            cancel,
-        )
-        .await?
+        asker
+            .ask(SUMMARY_SYSTEM, &final_request(&whole, target, false))
+            .await?
     } else {
         // Parts sized so each note call fits the window with its answer.
-        let part_tokens =
-            window.saturating_sub(estimate_tokens(NOTES_SYSTEM) + target + 400) / 10 * 7;
-        let parts = transcript_parts(messages, (part_tokens.max(600) as f64 * 3.2) as usize);
+        let parts = transcript_parts(messages, part_chars(window, NOTES_SYSTEM, target));
         let total = parts.len();
         let mut notes = Vec::with_capacity(total);
         for (i, part) in parts.iter().enumerate() {
@@ -548,45 +704,30 @@ async fn summarize_messages(
                 return None;
             }
             status(format!("Resumindo em partes ({}/{total})", i + 1));
-            let note = crate::longtext::ask(
-                state,
-                settings,
-                model,
-                NOTES_SYSTEM,
-                &format!("Trecho {}/{total} da conversa:\n{part}", i + 1),
-                cancel,
-            )
-            .await;
+            let user = format!("Trecho {}/{total} da conversa:\n{part}", i + 1);
+            let note = asker.ask(NOTES_SYSTEM, &user).await;
             // A part that fails keeps its beginning instead of vanishing.
             notes.push(note.unwrap_or_else(|| part.chars().take(800).collect()));
         }
-        let mut notes = notes.join("\n");
-        let fits = room.max(400);
-        if estimate_tokens(&notes) > fits {
-            notes = crate::longtext::fit(
-                state,
-                settings,
-                model,
-                &notes,
-                fits,
-                "Resumir a conversa sem perder fatos, nomes, números, arquivos, decisões e pedidos em aberto",
-                status,
-                cancel,
-            )
-            .await;
+        let notes = Box::pin(shrink(
+            asker,
+            notes.join("\n"),
+            room.max(400),
+            window,
+            target,
+            status,
+            cancel,
+        ))
+        .await;
+        if cancel.is_cancelled() {
+            return None;
         }
         status("Juntando o resumo".into());
-        crate::longtext::ask(
-            state,
-            settings,
-            model,
-            SUMMARY_SYSTEM,
-            &final_request(&notes, target, true),
-            cancel,
-        )
-        .await
-        // The notes themselves are a faithful (longer) summary.
-        .unwrap_or(notes)
+        asker
+            .ask(SUMMARY_SYSTEM, &final_request(&notes, target, true))
+            .await
+            // The notes themselves are a faithful (longer) summary.
+            .unwrap_or(notes)
     };
     let mut summary = clean_summary(&summary);
     let extra = missing_details(messages, &summary, (target as usize * 35 / 10) * 4 / 10);
@@ -758,16 +899,20 @@ pub async fn compact(
         }
     };
     crate::memory::keep_only(state, &chosen.model.name).await;
-    let summary = summarize(
+    let asker = ModelAsker {
         state,
         settings,
-        chosen,
+        model: chosen,
+        cancel,
+    };
+    let summary = Box::pin(summarize(
+        &asker,
         previous.as_ref().map(|p| p.summary.as_str()),
         old,
         window,
         &progress,
         cancel,
-    )
+    ))
     .await;
     let store = state.store()?;
     let Some(summary) = summary.filter(|s| !s.trim().is_empty() && !cancel.is_cancelled()) else {
@@ -864,25 +1009,39 @@ pub async fn before_request(
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
     cancel: &CancellationToken,
 ) -> PromptView {
-    let v = for_prompt(state, conversation_id, messages);
+    // This model's own room: a summary written for a smaller model is not
+    // used when the messages fit (see `view`).
     let window = crate::model_presets::context_for(state, settings, &chosen.model.name);
-    let prompt =
-        system_tokens + estimate_tokens(&v.section) + tokens_of(&v.recent) + ANSWER_RESERVE;
+    let room = history_room(window, system_tokens);
+    let v = for_prompt(state, conversation_id, messages, room);
+    let used = estimate_tokens(&v.section).saturating_add(tokens_of(&v.recent));
     let paused = state
         .store()
         .map(|s| auto_paused(&s, conversation_id))
         .unwrap_or(true);
-    if prompt * 100 <= window * AUTO_AT_PERCENT || paused {
+    if used <= room || paused {
         return v;
     }
-    tracing::info!(prompt, window, "context near the limit; compacting");
-    match compact(state, settings, chosen, conversation_id, true, emit, cancel).await {
+    tracing::info!(used, room, window, "context near the limit; compacting");
+    // Boxed: summarizing a long history in parts is a large future, and
+    // the chat turn runs on a small stack.
+    match Box::pin(compact(
+        state,
+        settings,
+        chosen,
+        conversation_id,
+        true,
+        emit,
+        cancel,
+    ))
+    .await
+    {
         Ok(Outcome::Done(_)) => {
             let messages = state
                 .store()
                 .and_then(|s| Ok(s.list_messages(conversation_id)?))
                 .unwrap_or_default();
-            for_prompt(state, conversation_id, messages)
+            for_prompt(state, conversation_id, messages, room)
         }
         Ok(Outcome::Skipped(_)) => v,
         Err(e) => {
@@ -1080,10 +1239,12 @@ pub async fn start_in_background(
     let ready = {
         let store = state.store()?;
         store.get_conversation(&conversation_id)?;
+        // Room 0: from the newest compaction, as `compact` cuts.
         let v = view(
             &store,
             &conversation_id,
             store.list_messages(&conversation_id)?,
+            0,
         );
         can_compact(&v.recent, window)
     };
@@ -1335,7 +1496,7 @@ mod tests {
                 .unwrap();
         }
         let msgs = store.list_messages(&c.id).unwrap();
-        let v = view(&store, &c.id, msgs.clone());
+        let v = view(&store, &c.id, msgs.clone(), 0);
         assert!(v.section.is_empty() && v.recent.len() == 6);
         let comp = store
             .add_compaction(
@@ -1350,7 +1511,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        let v = view(&store, &c.id, msgs.clone());
+        let v = view(&store, &c.id, msgs.clone(), 0);
         assert!(v.section.contains("Atlas"));
         assert_eq!(
             v.recent
@@ -1361,7 +1522,7 @@ mod tests {
         );
         assert!(!auto_paused(&store, &c.id));
         store.undo_compaction(&c.id, &comp.id).unwrap();
-        let v = view(&store, &c.id, msgs);
+        let v = view(&store, &c.id, msgs, 0);
         assert!(v.section.is_empty() && v.recent.len() == 6);
         // After an undo the automatic one waits for a manual compaction.
         assert!(auto_paused(&store, &c.id));
@@ -1468,5 +1629,194 @@ mod tests {
         assert!(!is_compact_request("o que é compactar o contexto?"));
         assert!(!is_compact_request("resuma a conversa"));
         assert!(!is_compact_request("compacte esta pasta em zip"));
+    }
+
+    /// A conversation of `n` messages of about `words` words each, stored.
+    fn stored(n: usize, words: usize) -> (Store, String, Vec<Message>) {
+        let store = Store::open_in_memory().unwrap();
+        let c = store.create_conversation("c").unwrap();
+        for i in 0..n {
+            let role = if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            store
+                .add_message(
+                    &c.id,
+                    role,
+                    &format!("mensagem {i} {}", "palavra ".repeat(words)),
+                    MessageStatus::Complete,
+                )
+                .unwrap();
+        }
+        let msgs = store.list_messages(&c.id).unwrap();
+        (store, c.id, msgs)
+    }
+
+    fn auto_compaction(store: &Store, id: &str, through: &Message, summary: &str) -> Compaction {
+        store
+            .add_compaction(
+                id,
+                MAIN_MEMBER,
+                Some("llamacpp:pequeno/q4"),
+                &through.id,
+                2,
+                summary,
+                1000,
+                estimate_tokens(summary),
+                true,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn the_whole_history_goes_when_it_fits_the_model() {
+        // 40 messages of ~100 tokens: about 4k tokens in all.
+        let (store, id, msgs) = stored(40, 60);
+        let total = tokens_of(&msgs);
+        // A small local model compacted automatically.
+        auto_compaction(&store, &id, &msgs[29], "Resumo do modelo pequeno.");
+        // Claude (1M): the raw messages, the summary ignored.
+        let big = history_room(795_600, 3000);
+        let v = view(&store, &id, msgs.clone(), big);
+        assert!(v.section.is_empty() && v.compaction.is_none());
+        assert_eq!(v.recent.len(), 40);
+        assert!(total <= big);
+        // The small model (8k) does not fit them: summary + recent, within
+        // its room.
+        let small = history_room(4096, 300);
+        assert!(total > small);
+        let v = view(&store, &id, msgs.clone(), small);
+        assert!(v.section.contains("Resumo do modelo pequeno"));
+        assert_eq!(v.recent.len(), 10);
+        assert!(estimate_tokens(&v.section) + tokens_of(&v.recent) <= small);
+        // Back to Claude: the whole history again.
+        let v = view(&store, &id, msgs, big);
+        assert!(v.section.is_empty() && v.recent.len() == 40);
+    }
+
+    #[test]
+    fn a_larger_model_gets_the_oldest_summary_that_fits() {
+        let (store, id, msgs) = stored(60, 60);
+        // Claude's compaction kept 40 messages whole; the small model's,
+        // after it, keeps 6.
+        auto_compaction(&store, &id, &msgs[19], "Resumo do Claude.");
+        auto_compaction(
+            &store,
+            &id,
+            &msgs[53],
+            "Resumo do Claude.\nResumo do pequeno.",
+        );
+        let all = tokens_of(&msgs);
+        let forty = tokens_of(&msgs[20..]);
+        // A room between 40 messages and the whole history: Claude's
+        // summary and its 40 messages, not the small model's 6.
+        let room = forty + 400;
+        assert!(all > room);
+        let v = view(&store, &id, msgs.clone(), room);
+        assert_eq!(v.recent.len(), 40);
+        assert_eq!(v.section, prompt_section("Resumo do Claude."));
+        // A tiny room: the newest, smallest view.
+        let v = view(&store, &id, msgs, 10);
+        assert_eq!(v.recent.len(), 6);
+    }
+
+    #[test]
+    fn a_summary_the_person_asked_for_always_stands() {
+        let (store, id, msgs) = stored(20, 10);
+        store
+            .add_compaction(
+                &id,
+                MAIN_MEMBER,
+                None,
+                &msgs[13].id,
+                14,
+                "Resumo pedido.",
+                400,
+                10,
+                false,
+            )
+            .unwrap();
+        let v = view(&store, &id, msgs.clone(), u32::MAX);
+        assert!(v.section.contains("Resumo pedido"));
+        assert_eq!(v.recent.len(), 6);
+        // An automatic one after it does not bring the older messages back.
+        auto_compaction(&store, &id, &msgs[15], "Resumo pedido. E mais.");
+        let v = view(&store, &id, msgs, u32::MAX);
+        assert!(v.section.contains("Resumo pedido"));
+        assert!(v.recent.len() <= 6);
+    }
+
+    /// A summarizing model with a small window: records every request and
+    /// answers with short notes.
+    struct FakeModel {
+        window: u32,
+        calls: Mutex<Vec<(String, u32)>>,
+    }
+
+    impl Asker for FakeModel {
+        fn ask<'a>(&'a self, system: &'a str, user: &'a str) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async move {
+                let tokens = estimate_tokens(system) + estimate_tokens(user);
+                if let Ok(mut c) = self.calls.lock() {
+                    c.push((system.chars().take(20).collect(), tokens));
+                }
+                // A request larger than the window fails, as an engine
+                // refuses it.
+                if tokens > self.window {
+                    return None;
+                }
+                let head: String = user.chars().take(120).collect();
+                Some(format!("- anotado: {head}"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_history_larger_than_the_summarizer_is_summarized_in_parts() {
+        // ~60k tokens of conversation, a summarizer with a 4k window.
+        let msgs = talk(300, 120);
+        assert!(tokens_of(&msgs) > 40_000);
+        let model = FakeModel {
+            window: 4096,
+            calls: Mutex::new(Vec::new()),
+        };
+        let cancel = CancellationToken::new();
+        let summary = summarize(&model, None, &msgs, 4096, &|_| {}, &cancel)
+            .await
+            .unwrap();
+        assert!(!summary.is_empty());
+        let calls = model.calls.lock().unwrap().clone();
+        // Many note calls, then the final summary, every one within the
+        // summarizer's window.
+        assert!(calls.len() > 10, "{}", calls.len());
+        assert!(
+            calls.iter().all(|(_, t)| *t <= 4096),
+            "{:?}",
+            calls.iter().map(|c| c.1).max()
+        );
+        assert!(calls.last().unwrap().0.starts_with("Você resume"));
+        // A summary written by a larger model, merged by the small one: the
+        // merge request fits too.
+        let big_previous = "- fato antigo importante 123\n".repeat(1500);
+        let model = FakeModel {
+            window: 4096,
+            calls: Mutex::new(Vec::new()),
+        };
+        let merged = summarize(
+            &model,
+            Some(&big_previous),
+            &msgs[..4],
+            4096,
+            &|_| {},
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(!merged.is_empty());
+        let calls = model.calls.lock().unwrap().clone();
+        assert!(calls.iter().all(|(_, t)| *t <= 4096));
+        assert!(calls.iter().any(|(s, _)| s.starts_with("Você junta")));
     }
 }

@@ -607,9 +607,10 @@ function Advanced({ settings }: { settings: AppSettings }) {
         <div>
           <div className="field-label">Janela de contexto</div>
           <div className="field-help">
-            Quanto da conversa o modelo enxerga de uma vez. Janelas maiores lembram mais, mas usam mais memória da placa
-            de vídeo. Limitada ao máximo de cada modelo. No automático, o BURO usa a janela do modelo na nuvem (até 200
-            mil tokens) e, neste computador, a maior que cabe na placa de vídeo.
+            Quanto da conversa os modelos deste computador enxergam de uma vez. Janelas maiores lembram mais, mas usam
+            mais memória da placa de vídeo. Limitada ao máximo de cada modelo; no automático, a maior que cabe na placa
+            de vídeo. Na nuvem o BURO usa o máximo do modelo (até 1 milhão de tokens no Claude), qualquer que seja esta
+            opção; quando a conversa passa para um modelo menor, as mensagens antigas viram um resumo só para ele.
           </div>
         </div>
         <select

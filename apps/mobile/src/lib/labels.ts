@@ -79,7 +79,7 @@ export function contextReport(u: ContextUsage): string {
   return [
     `${u.modelName ?? u.model ?? 'Modelo'}${u.runtime ? ` · ${u.runtime}` : ''}`,
     `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}${
-      u.contextAuto ? ' · janela automática' : ''
+      u.contextAuto ? (u.runtime === 'cloud' ? ' · máximo do modelo' : ' · janela automática') : ''
     }`,
     '',
     `Instruções e memória: ${n(u.systemTokens)} (${pct(u.systemTokens)})`,

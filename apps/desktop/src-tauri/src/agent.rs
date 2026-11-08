@@ -821,8 +821,6 @@ impl Round<'_> {
         let (registry, mcp_words) = tool_registry(state).await;
         // Same window as chat, so switching between the two never reloads.
         let num_ctx = crate::model_presets::context_for(state, settings, &chosen.model.name);
-        let compacted =
-            crate::compaction::for_prompt(state, conversation_id, self.history.to_vec());
         // A local model sees only the few tools that matter for this request,
         // so it picks the right one; a cloud model sees them all. The prompt
         // names only the MCP servers among them.
@@ -837,8 +835,18 @@ impl Round<'_> {
         let tools = registry.only(&offered);
         let system = system_prompt(&home, settings.internet, registry.get(APP_OPEN).is_some())
             + &crate::user_memory::prompt_section(state)
-            + &crate::mcp::prompt_section(state, &tools.infos())
-            + &compacted.section;
+            + &crate::mcp::prompt_section(state, &tools.infos());
+        // As much of the conversation as this model's window holds.
+        let compacted = crate::compaction::for_prompt(
+            state,
+            conversation_id,
+            self.history.to_vec(),
+            crate::compaction::history_room(
+                num_ctx,
+                crate::commands::chat::estimate_tokens(&system) + 3 * ANSWER_RESERVE,
+            ),
+        );
+        let system = system + &compacted.section;
         let budget = num_ctx
             .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
         let mut messages = vec![AgentMessage::new("system", system)];

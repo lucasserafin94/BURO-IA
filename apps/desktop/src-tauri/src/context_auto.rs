@@ -1,11 +1,12 @@
-//! The "Automático" context window (the default): BURO picks it per model.
-//! - Cloud: the model's own window (from its card) less the answer it may
-//!   write and a margin for BURO's rough token count, capped at
-//!   [`CLOUD_AUTO_CEILING`] so a long conversation is not resent whole on
-//!   every turn; [`CLOUD_AUTO_FALLBACK`] when the card does not say. Cloud
-//!   adapters never read `num_ctx` (it only sizes BURO's own trimming), so
-//!   a large value costs no reload.
-//! - Local llama.cpp: the largest window, from the model's maximum down in
+//! The context window BURO picks per model.
+//! - Cloud (always, whatever the app-wide setting says: that setting is
+//!   for the models on this computer): the model's whole window (from its
+//!   card, e.g. 1,000,000 tokens) less the answer it may write and a margin
+//!   for BURO's rough token count; [`CLOUD_AUTO_FALLBACK`] when the card
+//!   does not say. Cloud adapters never read `num_ctx` (it only sizes BURO's
+//!   own trimming), so a large value costs no reload; resending a long
+//!   history is made cheaper by the provider's prompt cache (Claude).
+//! - Local llama.cpp, on "Automático": the largest window, from the model's maximum down in
 //!   powers of two to [`LOCAL_AUTO_FLOOR`], whose memory plan fits the
 //!   GPU's static budget with a margin and the f16 cache (never what is
 //!   free right now, so the value is the same every turn and the model is
@@ -19,9 +20,6 @@ use buro_runtime::KvCacheType;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// Largest automatic window for a cloud model (a larger one is a choice
-/// the person makes).
-pub const CLOUD_AUTO_CEILING: u32 = 200_000;
 /// Cloud model whose window is unknown.
 pub const CLOUD_AUTO_FALLBACK: u32 = 128_000;
 /// Local model whose window cannot be planned (and Ollama).
@@ -37,11 +35,11 @@ const CLOUD_OUTPUT_FALLBACK: u32 = 8192;
 /// undercounts code, numbers and non-Latin text.
 const CLOUD_ESTIMATE_PERCENT: u64 = 85;
 
-/// Automatic window of a cloud model whose card says `card_context` and
-/// `max_output`: the provider counts the prompt plus the longest answer the
-/// request allows against the window, so that answer (at most half the
-/// window) and a margin for the estimate stay free.
-pub fn cloud_auto(card_context: Option<u32>, max_output: Option<u32>) -> u32 {
+/// Window of a cloud model whose card says `card_context` and
+/// `max_output`: all of it, except that the provider counts the prompt plus
+/// the longest answer the request allows against the window, so that
+/// answer (at most half the window) and a margin for the estimate stay free.
+pub fn cloud_window(card_context: Option<u32>, max_output: Option<u32>) -> u32 {
     let window = card_context
         .filter(|c| *c > 0)
         .unwrap_or(CLOUD_AUTO_FALLBACK);
@@ -50,9 +48,14 @@ pub fn cloud_auto(card_context: Option<u32>, max_output: Option<u32>) -> u32 {
         .unwrap_or(CLOUD_OUTPUT_FALLBACK)
         .min(window / 2);
     let usable = u64::from(window - answer) * CLOUD_ESTIMATE_PERCENT / 100;
-    u32::try_from(usable)
-        .unwrap_or(u32::MAX)
-        .clamp(MIN_CONTEXT, CLOUD_AUTO_CEILING)
+    u32::try_from(usable).unwrap_or(u32::MAX).max(MIN_CONTEXT)
+}
+
+/// The window of the cloud model `model` (before its own load override,
+/// which still wins): the most the model takes, see [`cloud_window`].
+pub fn cloud_context(state: &AppState, model: &str, model_max: Option<u32>) -> u32 {
+    let max_output = state.cloud.card(model).and_then(|c| c.max_output_tokens);
+    cloud_window(model_max, max_output)
 }
 
 /// Windows the local search tries, largest first: the model's maximum,
@@ -119,8 +122,7 @@ pub fn auto_context(
     load: &LoadSettings,
 ) -> u32 {
     if buro_runtime::is_cloud_ref(model) {
-        let max_output = state.cloud.card(model).and_then(|c| c.max_output_tokens);
-        cloud_auto(model_max, max_output)
+        cloud_context(state, model, model_max)
     } else if buro_llama::parse_ref(model).is_some() {
         crate::memory::auto_context_local(state, settings, model, model_max, load)
     } else {
@@ -135,31 +137,30 @@ mod tests {
     use crate::settings::CONTEXT_AUTO;
 
     #[test]
-    fn cloud_uses_the_model_window_up_to_a_ceiling() {
+    fn cloud_uses_the_whole_model_window() {
         // Claude (200k, answers up to 64k): the answer and the margin stay
         // free.
-        assert_eq!(cloud_auto(Some(200_000), Some(64_000)), 115_600);
-        // Gemini (1M): the ceiling.
-        assert_eq!(
-            cloud_auto(Some(1_048_576), Some(65_536)),
-            CLOUD_AUTO_CEILING
-        );
+        assert_eq!(cloud_window(Some(200_000), Some(64_000)), 115_600);
+        // Claude with 1M: no ceiling any more, the model's whole window.
+        assert_eq!(cloud_window(Some(1_000_000), Some(64_000)), 795_600);
+        // Gemini (1M).
+        assert_eq!(cloud_window(Some(1_048_576), Some(65_536)), 835_584);
         // GPT-4o on OpenRouter (128k, 16k answers): a 120k-token document
         // no longer goes whole; it is condensed like before.
-        let gpt = cloud_auto(Some(128_000), Some(16_384));
+        let gpt = cloud_window(Some(128_000), Some(16_384));
         assert_eq!(gpt, 94_873);
         assert!(gpt + 16_384 < 128_000);
         // Answer size unknown: 8k kept free.
-        assert_eq!(cloud_auto(Some(32_768), None), 20_889);
+        assert_eq!(cloud_window(Some(32_768), None), 20_889);
         // An answer as long as the window keeps half of it.
-        assert_eq!(cloud_auto(Some(32_768), Some(32_768)), 13_926);
+        assert_eq!(cloud_window(Some(32_768), Some(32_768)), 13_926);
         // Window unknown: the fallback, with the same reserve.
-        assert_eq!(cloud_auto(None, None), 101_836);
-        assert_eq!(cloud_auto(Some(0), None), 101_836);
+        assert_eq!(cloud_window(None, None), 101_836);
+        assert_eq!(cloud_window(Some(0), None), 101_836);
         // Every value leaves the answer room inside the window.
         for (w, o) in [(4096, 4096), (200_000, 128_000), (2_000_000, 8192)] {
-            let v = cloud_auto(Some(w), Some(o));
-            assert!((MIN_CONTEXT..=CLOUD_AUTO_CEILING).contains(&v));
+            let v = cloud_window(Some(w), Some(o));
+            assert!(v >= MIN_CONTEXT);
             assert!(v + o.min(w / 2) <= w);
         }
     }

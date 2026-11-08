@@ -86,12 +86,15 @@ fn context_number(t: &str) -> Option<u32> {
 }
 
 /// `current` is the window in use with the chosen model (BURO's pick when
-/// the setting is "Automático").
+/// the setting is "Automático"). `cloud`: the chosen model runs in the
+/// cloud, where the window is always the most the model takes; the setting
+/// only sizes the models on this computer, so no size is offered for it.
 pub fn parse(
     text: &str,
     s: &AppSettings,
     model_max: Option<u32>,
     current: u32,
+    cloud: bool,
 ) -> Option<AppAction> {
     let t = normalize(text);
     if t.len() > 200 {
@@ -150,14 +153,19 @@ pub fn parse(
         // automático está pequeno, aumente para 64k" asks for 64k.
         let sized = context_number(&t).is_some()
             || has(&t, &["aument", "diminu", "reduz", "dobr", "maior", "menor"]);
+        // A cloud model already reads the most it can, and the setting
+        // does not change it: nothing to confirm (the guide says so).
+        if cloud && sized {
+            return None;
+        }
         if !sized && has(&t, &["automatic"]) {
             return (!s.context_auto()).then(|| {
                 AppAction {
                 patch: json!({ "contextWindow": crate::settings::CONTEXT_AUTO }),
                 label: "Usar contexto automático".into(),
                 explain: explain(
-                    "no automático o BURO escolhe pelo modelo (na nuvem, a janela do modelo; neste \
-                     computador, a maior que cabe na placa de vídeo).",
+                    "no automático o BURO usa, neste computador, a maior janela que cabe na placa de \
+                     vídeo (na nuvem ele sempre usa o máximo do modelo).",
                 ),
             }
             });
@@ -301,7 +309,7 @@ mod tests {
     /// With the window in use the setting gives (no model plan here).
     fn parse(text: &str, s: &AppSettings, model_max: Option<u32>) -> Option<AppAction> {
         let current = crate::commands::chat::effective_context(s, model_max);
-        super::parse(text, s, model_max, current)
+        super::parse(text, s, model_max, current, false)
     }
 
     #[test]
@@ -312,16 +320,16 @@ mod tests {
         };
         // Claude on auto uses 200k: "aumente" goes to the explicit maximum,
         // never down to twice the old default.
-        let a = super::parse("aumente o contexto", &auto, Some(200_000), 200_000).unwrap();
+        let a = super::parse("aumente o contexto", &auto, Some(200_000), 200_000, false).unwrap();
         assert_eq!(a.patch, json!({ "contextWindow": 131_072 }));
         assert!(a.explain.contains("automático"));
         // A local model on auto at 32k: "diminua" halves what is in use.
-        let a = super::parse("diminua o contexto", &auto, Some(131_072), 32_768).unwrap();
+        let a = super::parse("diminua o contexto", &auto, Some(131_072), 32_768, false).unwrap();
         assert_eq!(a.patch, json!({ "contextWindow": 16_384 }));
-        let a = super::parse("quero contexto de 64k", &auto, Some(131_072), 32_768).unwrap();
+        let a = super::parse("quero contexto de 64k", &auto, Some(131_072), 32_768, false).unwrap();
         assert_eq!(a.patch, json!({ "contextWindow": 65_536 }));
         // Already at the maximum: nothing to offer.
-        assert!(super::parse("aumente o contexto", &auto, Some(131_072), 131_072).is_none());
+        assert!(super::parse("aumente o contexto", &auto, Some(131_072), 131_072, false).is_none());
         // Back to automatic from an explicit value; nothing when already on.
         let a = parse("deixe o contexto automático", &s(), None).unwrap();
         assert_eq!(a.patch, json!({ "contextWindow": 0 }));
@@ -332,6 +340,7 @@ mod tests {
             &auto,
             Some(131_072),
             32_768,
+            false,
         )
         .unwrap();
         assert_eq!(a.patch, json!({ "contextWindow": 65_536 }));
@@ -340,9 +349,33 @@ mod tests {
             &auto,
             Some(131_072),
             32_768,
+            false,
         )
         .unwrap();
         assert_eq!(a.patch, json!({ "contextWindow": 16_384 }));
+    }
+
+    #[test]
+    fn a_cloud_model_gets_no_size_offer() {
+        let auto = AppSettings {
+            context_window: crate::settings::CONTEXT_AUTO,
+            ..s()
+        };
+        // Claude reads 1M already; the setting would not change it.
+        for t in [
+            "aumente o contexto",
+            "diminua o contexto",
+            "quero contexto de 64k",
+        ] {
+            assert!(super::parse(t, &auto, Some(1_000_000), 795_600, true).is_none());
+            assert!(super::parse(t, &s(), Some(1_000_000), 795_600, true).is_none());
+        }
+        // Back to automatic is still about the models on this computer.
+        let a = super::parse("deixe o contexto automático", &s(), None, 795_600, true).unwrap();
+        assert_eq!(a.patch, json!({ "contextWindow": 0 }));
+        assert!(a
+            .explain
+            .contains("na nuvem ele sempre usa o máximo do modelo"));
     }
 
     #[test]

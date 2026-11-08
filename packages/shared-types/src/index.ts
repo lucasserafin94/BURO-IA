@@ -760,7 +760,10 @@ export interface ContextUsage {
   modelName: string | null;
   runtime: RuntimeKind | null;
   contextWindow: number;
-  /** The setting is "Automático": `contextWindow` is BURO's pick for this model. */
+  /**
+   * `contextWindow` is BURO's pick for this model: the setting is "Automático" (local), or the model
+   * runs in the cloud (always the most the model takes). False when the model has its own override.
+   */
   contextAuto: boolean;
   modelMaxContext: number | null;
   systemTokens: number;

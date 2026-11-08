@@ -154,7 +154,10 @@ export default function Settings() {
               />
             </Row>
             <Row last>
-              <Label title="Janela de contexto" detail="Maior lembra mais da conversa e usa mais memória de vídeo." />
+              <Label
+                title="Janela de contexto"
+                detail="Modelos do computador: maior lembra mais da conversa e usa mais memória de vídeo. Na nuvem o BURO usa o máximo do modelo."
+              />
             </Row>
             <Row last>
               <Segmented<string>

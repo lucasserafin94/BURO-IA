@@ -405,9 +405,14 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          ferramentas, o app confirma sozinho). Nunca diga que já mudou algo.\n\
          - Estado agora: internet {internet}; ações no computador: {perms}; {context}; {voice}.{missing}",
         context = if settings.context_auto() {
-            "contexto automático (o BURO escolhe pelo modelo)".to_string()
+            "contexto: na nuvem, o máximo do modelo; neste computador, automático (o maior que cabe \
+             na placa de vídeo)"
+                .to_string()
         } else {
-            format!("contexto de {} mil tokens", settings.context_window / 1024)
+            format!(
+                "contexto: na nuvem, o máximo do modelo; neste computador, {} mil tokens",
+                settings.context_window / 1024
+            )
         },
         menu = crate::help::settings_menu(),
         rule = crate::help::MENU_RULE,
@@ -1103,7 +1108,12 @@ pub async fn get_context_usage(
         Some(id) => {
             let store = state.store()?;
             (
-                crate::compaction::view(&store, id, messages.clone()),
+                crate::compaction::view(
+                    &store,
+                    id,
+                    messages.clone(),
+                    crate::compaction::history_room(window, system_tokens),
+                ),
                 crate::compaction::auto_paused(&store, id),
             )
         }
@@ -1139,8 +1149,12 @@ pub async fn get_context_usage(
         }),
         runtime: chosen.as_ref().map(|c| c.runtime),
         context_window: window,
-        // A model's own load override wins over "Automático".
-        context_auto: settings.context_auto()
+        // A model's own load override wins over "Automático". A cloud
+        // model always uses its whole window (BURO's pick, not the setting).
+        context_auto: (settings.context_auto()
+            || chosen
+                .as_ref()
+                .is_some_and(|c| buro_runtime::is_cloud_ref(&c.model.name)))
             && chosen.as_ref().is_none_or(|c| {
                 crate::model_presets::preset_for(&state, &c.model.name)
                     .load
@@ -1779,7 +1793,12 @@ async fn orchestrate_turn(
             || effective_context(&settings, model_max),
             |m| crate::model_presets::context_for(state, &settings, &m.model.name),
         );
-        if let Some(action) = crate::app_actions::parse(&text, &settings, model_max, current) {
+        let cloud_model = for_action
+            .as_ref()
+            .is_some_and(|m| buro_runtime::is_cloud_ref(&m.model.name));
+        if let Some(action) =
+            crate::app_actions::parse(&text, &settings, model_max, current, cloud_model)
+        {
             let m = state.store()?.add_message_with_meta(
                 &conversation_id,
                 Role::Notice,
@@ -4801,7 +4820,7 @@ mod tests {
         ] {
             assert!(g.contains(phrase), "{phrase}");
             assert!(
-                crate::app_actions::parse(phrase, &s, Some(131_072), 8192).is_some(),
+                crate::app_actions::parse(phrase, &s, Some(131_072), 8192, false).is_some(),
                 "{phrase}"
             );
         }

@@ -15,26 +15,45 @@ export interface ModelSwitch {
   answerId: string;
 }
 
+/** Runtimes that never write chat answers (as stored in `Execution.runtime`). */
+const MEDIA_RUNTIMES = new Set(['stable-diffusion.cpp', 'sdCpp', 'whisper.cpp', 'whisperCpp', 'piper']);
+
+/**
+ * The chat model behind one finished answer, or `null` when the answer says
+ * nothing about it. Image and video answers record the media model, which was
+ * never picked for the chat. A delegated answer records the local executor,
+ * while the model the person picked is the cloud reviewer.
+ */
+export function answerModel(m: Message): string | null {
+  if (m.role !== 'assistant' || m.status === 'streaming' || !m.execution?.model) return null;
+  const meta = m.meta;
+  if (meta?.type === 'image' || meta?.type === 'video') return null;
+  if (meta?.type === 'agent' && meta.delegation) return meta.delegation.reviewerRef || null;
+  const runtime = m.execution.runtime;
+  if (runtime && MEDIA_RUNTIMES.has(runtime)) return null;
+  return m.execution.model;
+}
+
 /**
  * Whether the model picked now differs from the one that wrote the last
- * answer. Nothing when "Automático" is picked (the model is only known per
- * turn), when there is no answer yet, or when a compaction or a cutoff
+ * chat answer. Nothing when "Automático" is picked (the model is only known
+ * per turn), when there is no answer yet, or when a compaction or a cutoff
  * already came after that answer (the context was already dealt with).
  */
 export function modelSwitchFrom(messages: Message[], picked: string | null): ModelSwitch | null {
   if (!picked) return null;
   let i = messages.length - 1;
   let answer: Message | undefined;
+  let from: string | null = null;
   for (; i >= 0; i--) {
     const m = messages[i];
-    if (m?.role === 'assistant' && m.status !== 'streaming' && m.execution?.model) {
+    from = m ? answerModel(m) : null;
+    if (m && from) {
       answer = m;
       break;
     }
   }
-  if (!answer) return null;
-  const from = answer.execution?.model;
-  if (!from || from === picked) return null;
+  if (!answer || !from || from === picked) return null;
   const handled = messages
     .slice(i + 1)
     .some((m) => m.meta?.type === 'compaction' && (m.meta.status === 'active' || m.meta.status === 'running'));

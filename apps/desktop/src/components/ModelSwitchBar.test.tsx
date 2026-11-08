@@ -75,6 +75,52 @@ describe('modelSwitchFrom', () => {
   });
 });
 
+describe('answers that do not count as the chat model', () => {
+  it('skips an image or video answer and looks at the chat answer before it', () => {
+    const image = msg('a2', 'assistant', {
+      execution: { ...exec('sd-turbo'), runtime: 'stable-diffusion.cpp' },
+      meta: { type: 'image', status: 'done', model: 'sd-turbo' },
+    });
+    const list = [...talk('qwen3-8b'), msg('u2', 'user'), image];
+    // Picker still on qwen3-8b: the image model was never picked.
+    expect(modelSwitchFrom(list, 'qwen3-8b')).toBeNull();
+    expect(modelSwitchFrom(list, 'gemma3-12b')).toEqual({ from: 'qwen3-8b', answerId: 'a1' });
+    // Only an image answer: nothing to compare against.
+    expect(modelSwitchFrom([msg('u1', 'user'), image], 'qwen3-8b')).toBeNull();
+    const video = msg('a3', 'assistant', {
+      execution: { ...exec('wan-video'), runtime: 'cloud' },
+      meta: { type: 'video', status: 'done' },
+    });
+    expect(modelSwitchFrom([msg('u1', 'user'), video], 'qwen3-8b')).toBeNull();
+  });
+
+  it('counts a delegated answer as the cloud model that was picked, not the local executor', () => {
+    const delegated = msg('a1', 'assistant', {
+      execution: { ...exec('qwen3-8b'), runtime: 'llama.cpp' },
+      meta: {
+        type: 'agent',
+        status: 'done',
+        steps: [],
+        delegation: {
+          executor: 'Qwen3 8B',
+          executorRef: 'qwen3-8b',
+          reviewer: 'Claude',
+          reviewerRef: 'cloud:anthropic/claude',
+          verdict: 'approved',
+          rounds: 1,
+          localTokens: 0,
+          cloudTokens: 0,
+          problems: [],
+          userMessageId: 'u1',
+        },
+      },
+    });
+    const list = [msg('u1', 'user'), delegated];
+    expect(modelSwitchFrom(list, 'cloud:anthropic/claude')).toBeNull();
+    expect(modelSwitchFrom(list, 'gemma3-12b')?.from).toBe('cloud:anthropic/claude');
+  });
+});
+
 describe('ModelSwitchBar', () => {
   beforeEach(() => {
     mocked.mockReset();

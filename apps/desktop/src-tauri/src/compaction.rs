@@ -124,6 +124,34 @@ pub fn cutoff_section() -> String {
         .to_string()
 }
 
+/// The system-prompt section of a summary written after a cutoff: what came
+/// before the cutoff is still out with no summary, and only the part after
+/// it is summarized. It never claims the whole conversation is summarized.
+pub fn after_cutoff_section(summary: &str) -> String {
+    format!(
+        "
+
+## Início desta conversa
+A pedido do usuário, a conversa recomeçou a partir de um          ponto: as mensagens anteriores a esse ponto continuam no histórico dele, mas não fazem          parte do que você leu e não existe resumo delas. Se ele citar algo dessa parte, diga que          ela ficou de fora do seu contexto e peça que ele repita o que for preciso.
+
+## O que          já foi dito depois do recomeço
+As mensagens entre o recomeço e agora estão resumidas          abaixo, fielmente. Tudo o que está aqui foi dito pelo usuário ou por você nesta mesma          conversa: quando ele perguntar algo que está aqui, responda direto com o dado. As          mensagens depois deste resumo estão inteiras.
+
+{summary}"
+    )
+}
+
+/// Whether the summary `c` was written after a cutoff that still applies.
+/// A summary made while a cutoff was in effect starts after it (it never
+/// continues the cutoff), and a cutoff cannot be undone while a newer
+/// compaction covers it: so an earlier cutoff not undone means `c` only
+/// summarizes what came after it.
+pub fn follows_cutoff(all: &[Compaction], c: &Compaction) -> bool {
+    all.iter()
+        .take_while(|p| p.id != c.id)
+        .any(|p| p.cutoff && p.member == c.member && p.undone_at.is_none())
+}
+
 pub fn view(store: &Store, conversation_id: &str, messages: Vec<Message>) -> PromptView {
     let compaction = store
         .active_compaction(conversation_id, MAIN_MEMBER)
@@ -133,12 +161,18 @@ pub fn view(store: &Store, conversation_id: &str, messages: Vec<Message>) -> Pro
         return view_none(messages);
     };
     let recent = after(&messages, Some(&c)).to_vec();
+    let section = if c.cutoff {
+        cutoff_section()
+    } else if follows_cutoff(
+        &store.list_compactions(conversation_id).unwrap_or_default(),
+        &c,
+    ) {
+        after_cutoff_section(&c.summary)
+    } else {
+        prompt_section(&c.summary)
+    };
     PromptView {
-        section: if c.cutoff {
-            cutoff_section()
-        } else {
-            prompt_section(&c.summary)
-        },
+        section,
         recent,
         compaction: Some(c),
     }
@@ -902,6 +936,9 @@ pub fn start_fresh(
     };
     let store = state.store()?;
     let messages = store.list_messages(conversation_id)?;
+    if let Some(why) = busy_reason(&messages, generating(state, conversation_id)) {
+        return Ok(Outcome::Skipped(why.into()));
+    }
     let active = store.active_compaction(conversation_id, MAIN_MEMBER)?;
     let Some(span) = cutoff_span(&messages, active.as_ref()) else {
         return Ok(Outcome::Skipped(
@@ -942,6 +979,26 @@ pub fn start_fresh(
     Ok(Outcome::Done(c))
 }
 
+/// Why the switch bar's buttons must wait: a turn still running (an answer
+/// streaming, an image or an agent working, from the desktop, the phone or a
+/// background job). A cutoff placed now would end on the unfinished turn and
+/// leave its question and answer out; a summary would miss the answer.
+pub fn busy_reason(messages: &[Message], generating: bool) -> Option<&'static str> {
+    (generating || crate::commands::history::turn_in_progress(messages)).then_some(
+        "Espere a resposta em andamento terminar (ou clique em \"Parar\") e tente de novo.",
+    )
+}
+
+/// A turn is registered for the conversation (it may not have stored its
+/// placeholder yet).
+fn generating(state: &AppState, conversation_id: &str) -> bool {
+    state
+        .generations
+        .lock()
+        .map(|g| g.contains_key(conversation_id))
+        .unwrap_or(true)
+}
+
 /// What a cutoff placed now leaves out.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CutoffSpan {
@@ -974,23 +1031,26 @@ pub fn cutoff_span(messages: &[Message], active: Option<&Compaction>) -> Option<
 }
 
 /// After an undo, automatic compaction waits for a manual one: the person
-/// asked for the whole messages back.
+/// asked for the whole messages back. A cutoff placed later ("Começar do
+/// zero aqui") is such a later action too: the messages the person wanted
+/// whole are out of the prompt anyway, and what comes after the cutoff must
+/// still fit the window. Undoing a cutoff pauses nothing (a cutoff is not
+/// about the window).
 pub fn auto_paused(store: &Store, conversation_id: &str) -> bool {
-    // A cutoff is not about the window: undoing one pauses nothing.
     let all: Vec<Compaction> = store
         .list_compactions(conversation_id)
         .unwrap_or_default()
         .into_iter()
-        .filter(|c| !c.cutoff)
+        .filter(|c| c.member == MAIN_MEMBER)
         .collect();
     let last_undo = all
         .iter()
-        .filter(|c| c.member == MAIN_MEMBER)
+        .filter(|c| !c.cutoff)
         .filter_map(|c| c.undone_at)
         .max();
     let last_made = all
         .iter()
-        .filter(|c| c.member == MAIN_MEMBER && c.undone_at.is_none())
+        .filter(|c| c.undone_at.is_none())
         .map(|c| c.created_at)
         .max();
     match (last_undo, last_made) {
@@ -1300,8 +1360,8 @@ pub enum SwitchChoice {
 }
 
 /// The bar's buttons: a summary of everything so far written by the new
-/// model, or a cutoff. Not a turn (like "Compactar agora"): an answer that
-/// is streaming is not stopped by it.
+/// model, or a cutoff. Not a turn (like "Compactar agora"): it never stops
+/// an answer that is streaming, and it waits ([`busy_reason`]) while one is.
 #[tauri::command]
 pub async fn switch_model_context(
     app: tauri::AppHandle,
@@ -1315,6 +1375,14 @@ pub async fn switch_model_context(
     let outcome = match choice {
         SwitchChoice::Fresh => start_fresh(&state, &conversation_id, Some(&model), &emit)?,
         SwitchChoice::Summarize => {
+            let messages = state.store()?.list_messages(&conversation_id)?;
+            if let Some(why) = busy_reason(&messages, generating(&state, &conversation_id)) {
+                return Ok(CompactResult {
+                    compacted: false,
+                    message: Some(why.into()),
+                    compaction: None,
+                });
+            }
             if buro_runtime::is_cloud_ref(&model) {
                 return Err(CommandError::invalid(
                     "Ainda não implementado: o resumo para um modelo de nuvem. Use \"Começar do \
@@ -1764,6 +1832,122 @@ mod tests {
             .unwrap();
         let span = cutoff_span(&msgs, Some(&summary)).unwrap();
         assert_eq!(span.count, 4);
+    }
+
+    fn six_messages(store: &Store) -> (String, Vec<Message>) {
+        let c = store.create_conversation("c").unwrap();
+        for i in 0..6 {
+            let role = if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            };
+            store
+                .add_message(&c.id, role, &format!("m{i}"), MessageStatus::Complete)
+                .unwrap();
+        }
+        let msgs = store.list_messages(&c.id).unwrap();
+        (c.id, msgs)
+    }
+
+    #[test]
+    fn a_summary_after_a_cutoff_still_says_the_earlier_part_has_no_summary() {
+        let store = Store::open_in_memory().unwrap();
+        let (cid, msgs) = six_messages(&store);
+        let cut = store
+            .add_cutoff(&cid, MAIN_MEMBER, Some("novo"), &msgs[1].id, 2, 20)
+            .unwrap();
+        // Auto or "Compactar agora" later: a summary of the post-cutoff part only.
+        let summary = store
+            .add_compaction(
+                &cid,
+                MAIN_MEMBER,
+                Some("novo"),
+                &msgs[3].id,
+                2,
+                "O projeto se chama Atlas.",
+                20,
+                5,
+                true,
+            )
+            .unwrap();
+        let v = view(&store, &cid, msgs.clone());
+        assert_eq!(
+            v.compaction.as_ref().map(|c| c.id.as_str()),
+            Some(summary.id.as_str())
+        );
+        assert!(v.section.contains("não existe resumo"));
+        assert!(v.section.contains("Atlas"));
+        assert!(!v.section.contains("As primeiras mensagens desta conversa"));
+        assert_eq!(v.section, after_cutoff_section("O projeto se chama Atlas."));
+        assert_eq!(
+            v.recent
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["m4", "m5"]
+        );
+        // Undoing the summary brings the cutoff back as it was.
+        store.undo_compaction(&cid, &summary.id).unwrap();
+        assert_eq!(view(&store, &cid, msgs.clone()).section, cutoff_section());
+        // Once the cutoff itself is undone, a new summary is an ordinary one.
+        store.undo_compaction(&cid, &cut.id).unwrap();
+        store
+            .add_compaction(
+                &cid,
+                MAIN_MEMBER,
+                None,
+                &msgs[3].id,
+                4,
+                "Atlas",
+                40,
+                5,
+                false,
+            )
+            .unwrap();
+        assert_eq!(view(&store, &cid, msgs).section, prompt_section("Atlas"));
+    }
+
+    #[test]
+    fn a_cutoff_after_an_undo_resumes_automatic_compaction() {
+        let store = Store::open_in_memory().unwrap();
+        let (cid, msgs) = six_messages(&store);
+        let summary = store
+            .add_compaction(
+                &cid,
+                MAIN_MEMBER,
+                None,
+                &msgs[1].id,
+                2,
+                "Atlas",
+                20,
+                5,
+                true,
+            )
+            .unwrap();
+        store.undo_compaction(&cid, &summary.id).unwrap();
+        assert!(auto_paused(&store, &cid));
+        // "Começar do zero aqui" is the person's later action.
+        let cut = store
+            .add_cutoff(&cid, MAIN_MEMBER, Some("novo"), &msgs[3].id, 4, 40)
+            .unwrap();
+        assert!(!auto_paused(&store, &cid));
+        // Undoing the cutoff goes back to the paused state after the undo.
+        store.undo_compaction(&cid, &cut.id).unwrap();
+        assert!(auto_paused(&store, &cid));
+    }
+
+    #[test]
+    fn the_switch_buttons_wait_for_a_running_turn() {
+        let done = talk(2, 3);
+        assert!(busy_reason(&done, false).is_none());
+        // Registered but no placeholder stored yet (a turn from the phone).
+        assert!(busy_reason(&done, true).is_some());
+        let mut streaming = talk(2, 3);
+        let mut placeholder = msg("p", Role::Assistant, "");
+        placeholder.status = MessageStatus::Streaming;
+        streaming.push(placeholder);
+        assert!(busy_reason(&streaming, false).is_some());
     }
 
     #[test]

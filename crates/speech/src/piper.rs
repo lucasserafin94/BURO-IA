@@ -224,12 +224,12 @@ impl PiperEngine {
         let staging = target.with_extension("staging");
         let (a, s) = (archive.clone(), staging.clone());
         tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_dir_all(&s);
+            let _ = buro_model_manager::cleanup::remove_dir_all_auto(&s, "voice engine staging");
             extract(&a, &s)
         })
         .await
         .map_err(|e| RuntimeError::Remote(e.to_string()))??;
-        let _ = std::fs::remove_dir_all(&target);
+        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&target, "old voice engine");
         std::fs::rename(&staging, &target)
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar a voz: {e}")))?;
         let _ = std::fs::remove_file(&archive);

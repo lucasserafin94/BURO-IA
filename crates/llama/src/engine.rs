@@ -857,7 +857,10 @@ impl LlamaEngine {
         let staging_task = staging.clone();
         let files_task = files.clone();
         tokio::task::spawn_blocking(move || -> RuntimeResult<()> {
-            let _ = std::fs::remove_dir_all(&staging_task);
+            let _ = buro_model_manager::cleanup::remove_dir_all_auto(
+                &staging_task,
+                "llama.cpp engine staging",
+            );
             for (i, f) in files_task.iter().enumerate() {
                 // Extra archives (CUDA runtime DLLs) go next to the binary.
                 let into = if i == 0 {
@@ -874,7 +877,7 @@ impl LlamaEngine {
         .await
         .map_err(err)??;
         std::fs::write(staging.join(".package"), package.id).map_err(err)?;
-        let _ = std::fs::remove_dir_all(&target);
+        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&target, "old llama.cpp engine");
         std::fs::rename(&staging, &target)
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar o motor: {e}")))?;
         for f in files {

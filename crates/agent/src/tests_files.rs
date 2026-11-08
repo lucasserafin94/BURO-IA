@@ -532,3 +532,325 @@ fn new_file_tools_are_registered_with_portuguese_descriptions() {
     let read = reg.get("fs_read").unwrap().spec().description;
     assert!(read.contains("PDF") && read.contains(".docx"), "{read}");
 }
+
+// ------------------------------------------- moves, copies and their risks
+
+/// Sets the Windows OFFLINE attribute, as a OneDrive file that is only in
+/// the cloud has (reading it would download it).
+#[cfg(windows)]
+fn mark_cloud_only(p: &Path) {
+    let st = std::process::Command::new("attrib")
+        .arg("+O")
+        .arg(p)
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+/// Moving (or deleting) a folder that holds a protected area would leave
+/// that area where nothing protects it.
+#[tokio::test]
+async fn folders_holding_protected_areas_are_not_moved_or_deleted() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let protect = h
+        .join("AppData")
+        .join("Roaming")
+        .join("Microsoft")
+        .join("Protect");
+    std::fs::create_dir_all(&protect).unwrap();
+    std::fs::write(protect.join("chave"), "k").unwrap();
+    for from in ["AppData/Roaming", "AppData/Roaming/Microsoft", "AppData"] {
+        let e = tools::FsMove
+            .intent(&json!({"from": from, "to": "r"}), &c)
+            .unwrap_err();
+        assert!(e.contains("área protegida"), "{from}: {e}");
+        let out = tools::FsMove
+            .run(
+                &json!({"from": from, "to": "r"}),
+                &c,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(!out.ok, "{from}");
+        let e = tools::FsDelete
+            .intent(&json!({"path": from}), &c)
+            .unwrap_err();
+        assert!(e.contains("área protegida"), "{from}: {e}");
+    }
+    assert!(protect.join("chave").is_file());
+    // A sibling without protected parts moves normally.
+    std::fs::create_dir_all(h.join("AppData").join("Roaming").join("Jogo")).unwrap();
+    let out = run(
+        &tools::FsMove,
+        json!({"from": "AppData/Roaming/Jogo", "to": "Jogo"}),
+        &c,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+    // A copy is allowed: the protected part is left out and reported.
+    let out = run(
+        &tools::FsCopy,
+        json!({"from": "AppData/Roaming", "to": "copia"}),
+        &c,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+    assert!(out.content.contains("não copiado"), "{}", out.content);
+    assert!(!h.join("copia").join("Microsoft").join("Protect").exists());
+}
+
+/// Only a rename that fails because the destination is on another disk
+/// becomes copy + remove. A locked file or a denied access is an error.
+#[test]
+fn only_another_disk_falls_back_to_copying() {
+    use std::io::{Error, ErrorKind};
+    assert!(tools::crosses_devices(&Error::from(
+        ErrorKind::CrossesDevices
+    )));
+    let raw = if cfg!(windows) { 17 } else { 18 };
+    assert!(tools::crosses_devices(&Error::from_raw_os_error(raw)));
+    for k in [
+        ErrorKind::PermissionDenied,
+        ErrorKind::ResourceBusy,
+        ErrorKind::NotFound,
+    ] {
+        assert!(!tools::crosses_devices(&Error::from(k)), "{k:?}");
+    }
+    // ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION (a file open in Word).
+    assert!(!tools::crosses_devices(&Error::from_raw_os_error(5)));
+    assert!(!tools::crosses_devices(&Error::from_raw_os_error(32)));
+}
+
+/// The move between disks: when the copy leaves anything out (a link, a
+/// protected entry, a file only in the cloud), nothing is removed.
+#[test]
+fn move_by_copy_never_loses_what_it_could_not_copy() {
+    let (_d, h) = home();
+    let src = h.join("projeto");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("a.txt"), "a").unwrap();
+    std::fs::write(src.join("sub").join("b.txt"), "b").unwrap();
+    std::fs::create_dir_all(src.join(".ssh")).unwrap();
+    std::fs::write(src.join(".ssh").join("id_ed25519"), "segredo").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(h.join("fora"), src.join("link")).unwrap();
+    let dst = h.join("outro-disco").join("projeto");
+    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    let e = tools::move_by_copy(&src, &dst, tools::COPY_LIMITS, false).unwrap_err();
+    assert!(e.contains("nada foi movido"), "{e}");
+    assert!(!dst.exists(), "the partial copy is removed");
+    assert_eq!(
+        std::fs::read_to_string(src.join(".ssh").join("id_ed25519")).unwrap(),
+        "segredo"
+    );
+    assert!(src.join("a.txt").is_file() && src.join("sub").join("b.txt").is_file());
+    #[cfg(unix)]
+    assert!(std::fs::symlink_metadata(src.join("link")).is_ok());
+
+    // Nothing left out: copied, then the original removed.
+    std::fs::remove_dir_all(src.join(".ssh")).unwrap();
+    #[cfg(unix)]
+    std::fs::remove_file(src.join("link")).unwrap();
+    let st = tools::move_by_copy(&src, &dst, tools::COPY_LIMITS, false).unwrap();
+    assert_eq!((st.files, st.skipped), (2, 0));
+    assert!(!src.exists());
+    assert_eq!(
+        std::fs::read_to_string(dst.join("sub").join("b.txt")).unwrap(),
+        "b"
+    );
+
+    // A file only in the cloud is not downloaded to be moved.
+    #[cfg(windows)]
+    {
+        let nuvem = h.join("nuvem");
+        std::fs::create_dir_all(&nuvem).unwrap();
+        std::fs::write(nuvem.join("c.txt"), "c").unwrap();
+        mark_cloud_only(&nuvem.join("c.txt"));
+        let to = h.join("outro-disco").join("nuvem");
+        assert!(tools::move_by_copy(&nuvem, &to, tools::COPY_LIMITS, false).is_err());
+        assert!(nuvem.join("c.txt").is_file() && !to.exists());
+    }
+}
+
+/// A copy that hits the cap half-way leaves nothing behind.
+#[test]
+fn a_copy_stopped_by_the_cap_is_removed() {
+    let (_d, h) = home();
+    let src = h.join("muitos");
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..5 {
+        std::fs::write(src.join(format!("{i}.txt")), "12345").unwrap();
+    }
+    let dst = h.join("copia");
+    let e = tools::copy_fresh(
+        &src,
+        &dst,
+        CopyLimits {
+            files: 2,
+            bytes: 1_000,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("grande demais") && e.contains("nada foi copiado"),
+        "{e}"
+    );
+    assert!(!dst.exists());
+    let e = tools::move_by_copy(
+        &src,
+        &dst,
+        CopyLimits {
+            files: 100,
+            bytes: 12,
+        },
+        false,
+    )
+    .unwrap_err();
+    assert!(e.contains("grande demais"), "{e}");
+    assert!(!dst.exists());
+    assert_eq!(std::fs::read_dir(&src).unwrap().count(), 5, "source intact");
+    // Within the caps the whole folder is copied.
+    let st = tools::copy_fresh(&src, &dst, tools::COPY_LIMITS).unwrap();
+    assert_eq!((st.files, st.bytes, st.skipped), (5, 25, 0));
+}
+
+/// The move card says how much is moved.
+#[test]
+fn moving_a_folder_shows_its_size() {
+    let (_d, h) = home();
+    std::fs::create_dir_all(h.join("fotos")).unwrap();
+    std::fs::write(h.join("fotos").join("a.jpg"), "123").unwrap();
+    std::fs::write(h.join("fotos").join("b.jpg"), "456").unwrap();
+    let i = tools::FsMove
+        .intent(&json!({"from": "fotos", "to": "viagem"}), &ctx(&h))
+        .unwrap();
+    assert!(i.summary.contains("2 arquivos"), "{}", i.summary);
+}
+
+/// Changing only the case of a name is a rename on Windows; on a
+/// case-sensitive disk `A.txt` is another file and is not replaced.
+#[tokio::test]
+async fn case_only_rename_never_replaces_another_file() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    std::fs::write(h.join("a.txt"), "minúsculo").unwrap();
+    let args = json!({"from": "a.txt", "to": "A.txt"});
+    if cfg!(windows) {
+        let out = run(&tools::FsMove, args, &c).await;
+        assert!(out.ok, "{}", out.content);
+        let names: Vec<String> = std::fs::read_dir(&h)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"A.txt".to_string()), "{names:?}");
+    } else {
+        std::fs::write(h.join("A.txt"), "MAIÚSCULO").unwrap();
+        let e = tools::FsMove.intent(&args, &c).unwrap_err();
+        assert!(e.contains("overwrite: true"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(h.join("A.txt")).unwrap(),
+            "MAIÚSCULO"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn grep_and_copy_skip_files_only_in_the_cloud() {
+    let (_d, h) = home();
+    std::fs::write(h.join("local.txt"), "contrato").unwrap();
+    std::fs::write(h.join("nuvem.txt"), "contrato").unwrap();
+    mark_cloud_only(&h.join("nuvem.txt"));
+    let r = tools::grep_tree(
+        &h,
+        "contrato",
+        tools::GREP_LIMITS,
+        deadline(),
+        &CancellationToken::new(),
+    );
+    assert_eq!(r.hits.len(), 1, "{:?}", r.hits);
+    assert_eq!(r.skipped_cloud, 1);
+    assert_eq!(tools::measure(&h, tools::COPY_LIMITS).unwrap().0, 1);
+}
+
+// ------------------------------------------ fs_read: wrapping and limits
+
+/// The path as written decides whether the text is wrapped as untrusted;
+/// a path that only becomes a document once resolved is not read.
+#[tokio::test]
+async fn a_document_reached_by_another_spelling_is_not_read_unwrapped() {
+    crate::documents::set_reader(Arc::new(FakeReader));
+    let (_d, h) = home();
+    let c = ctx(&h);
+    std::fs::write(h.join("fatura.pdf"), b"%PDF-1.4").unwrap();
+    // Windows ignores a trailing dot; elsewhere a link hides the name.
+    #[cfg(windows)]
+    let alias = "fatura.pdf.";
+    #[cfg(unix)]
+    let alias = {
+        std::os::unix::fs::symlink(h.join("fatura.pdf"), h.join("notas")).unwrap();
+        "notas"
+    };
+    assert!(default_tools()
+        .get("fs_read")
+        .unwrap()
+        .untrusted_origin(&json!({"path": alias}))
+        .is_none());
+    let out = tools::FsRead
+        .run(&json!({"path": alias}), &c, &CancellationToken::new())
+        .await;
+    assert!(!out.ok, "{}", out.content);
+    assert!(!out.content.contains("texto de"), "{}", out.content);
+    assert!(out.content.contains("fatura.pdf"), "{}", out.content);
+}
+
+/// Stands for a PDF whose extraction takes too long.
+struct SlowReader;
+impl DocumentReader for SlowReader {
+    fn read(&self, _path: &Path, _max_chars: usize) -> Result<DocumentText, String> {
+        std::thread::sleep(Duration::from_secs(3));
+        Ok(DocumentText {
+            text: "tarde demais".into(),
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_slow_document_does_not_hold_the_turn() {
+    let (_d, h) = home();
+    let p = h.join("enorme.pdf");
+    std::fs::write(&p, b"%PDF-1.4").unwrap();
+    let started = Instant::now();
+    let out = tools::read_document(
+        Arc::new(SlowReader),
+        &p,
+        Duration::from_millis(100),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        !out.ok && out.content.contains("abandonada"),
+        "{}",
+        out.content
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // "Parar" stops the wait as well.
+    let cancel = CancellationToken::new();
+    let stopper = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stopper.cancel();
+    });
+    let out =
+        tools::read_document(Arc::new(SlowReader), &p, Duration::from_secs(60), &cancel).await;
+    assert!(
+        !out.ok && out.content.contains("cancelada"),
+        "{}",
+        out.content
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(tools::DOCUMENT_TIMEOUT, Duration::from_secs(30));
+}

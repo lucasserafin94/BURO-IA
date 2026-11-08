@@ -173,52 +173,130 @@ pub fn is_protected(p: &Path) -> bool {
     protected_with(p, APP_DATA.get().map(PathBuf::as_path))
 }
 
+const DENY_PREFIX: [&str; 11] = [
+    "c:/windows",
+    "c:/program files",
+    "c:/programdata",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/boot",
+    "/system",
+    "/library",
+    "/private",
+];
+
+const DENY_PART: [&str; 21] = [
+    "/.ssh",
+    "/.gnupg",
+    "/.aws",
+    "/.azure",
+    "/.kube",
+    "/appdata/roaming/microsoft/credentials",
+    "/appdata/roaming/microsoft/protect",
+    "/appdata/local/microsoft/credentials",
+    "/library/keychains",
+    "/.password-store",
+    "/.git-credentials",
+    "/.netrc",
+    "/.docker/config.json",
+    "/.cargo/credentials",
+    "/.config/gh",
+    "/.buro-keys",
+    // Browser profiles: saved passwords, cookies of logged-in sites.
+    "/appdata/local/google/chrome/user data",
+    "/appdata/local/microsoft/edge/user data",
+    "/appdata/local/bravesoftware/brave-browser/user data",
+    "/appdata/roaming/mozilla/firefox/profiles",
+    "/appdata/roaming/opera software",
+];
+
 fn protected_with(p: &Path, app_data: Option<&Path>) -> bool {
     if app_data.is_some_and(|d| inside(p, d)) {
         return true;
     }
     let s = lower(p);
-    let deny_prefix = [
-        "c:/windows",
-        "c:/program files",
-        "c:/programdata",
-        "/etc",
-        "/bin",
-        "/sbin",
-        "/usr",
-        "/boot",
-        "/system",
-        "/library",
-        "/private",
-    ];
-    let deny_part = [
-        "/.ssh",
-        "/.gnupg",
-        "/.aws",
-        "/.azure",
-        "/.kube",
-        "/appdata/roaming/microsoft/credentials",
-        "/appdata/roaming/microsoft/protect",
-        "/appdata/local/microsoft/credentials",
-        "/library/keychains",
-        "/.password-store",
-        "/.git-credentials",
-        "/.netrc",
-        "/.docker/config.json",
-        "/.cargo/credentials",
-        "/.config/gh",
-        "/.buro-keys",
-        // Browser profiles: saved passwords, cookies of logged-in sites.
-        "/appdata/local/google/chrome/user data",
-        "/appdata/local/microsoft/edge/user data",
-        "/appdata/local/bravesoftware/brave-browser/user data",
-        "/appdata/roaming/mozilla/firefox/profiles",
-        "/appdata/roaming/opera software",
-    ];
-    deny_prefix
+    DENY_PREFIX
         .iter()
         .any(|d| s == *d || s.starts_with(&format!("{d}/")))
-        || deny_part.iter().any(|d| s.contains(d))
+        || DENY_PART.iter().any(|d| s.contains(d))
+}
+
+/// Whether a protected area lies inside `p` and would stop being protected
+/// if `p` were moved or renamed: BURO's data folder, a system root, or a
+/// location protected by where it sits (`AppData/Roaming/Microsoft/Protect`
+/// is protected; after moving `AppData/Roaming` to `~/r`, `~/r/Microsoft/
+/// Protect` would not be). Moving or deleting `p` is refused then.
+pub fn contains_protected(p: &Path) -> bool {
+    contains_protected_with(p, APP_DATA.get().map(PathBuf::as_path))
+}
+
+fn contains_protected_with(p: &Path, app_data: Option<&Path>) -> bool {
+    if protected_with(p, app_data) || app_data.is_some_and(|d| inside(d, p)) {
+        return true;
+    }
+    if DENY_PREFIX.iter().any(|d| inside(Path::new(d), p)) {
+        return true;
+    }
+    let s = lower(p);
+    let tail: Vec<&str> = s.split('/').filter(|c| !c.is_empty()).collect();
+    DENY_PART.iter().any(|d| {
+        let parts: Vec<&str> = d.split('/').filter(|c| !c.is_empty()).collect();
+        // The first `k` parts of the protected location are the last `k`
+        // parts of `p`: the rest of it may be inside `p`.
+        (1..parts.len()).any(|k| {
+            tail.len() >= k
+                && tail[tail.len() - k..] == parts[..k]
+                && exists_ignoring_case(p, &parts[k..])
+        })
+    })
+}
+
+/// Whether `base/parts…` exists, comparing names without case (the deny
+/// list is lowercase). The last part matches as a prefix, like the deny
+/// list does (`/opera software` covers `Opera Software Stable`).
+fn exists_ignoring_case(base: &Path, parts: &[&str]) -> bool {
+    let Some((first, rest)) = parts.split_first() else {
+        return true;
+    };
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return false;
+    };
+    rd.flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        let hit = if rest.is_empty() {
+            name.starts_with(first)
+        } else {
+            name == *first
+        };
+        hit && exists_ignoring_case(&e.path(), rest)
+    })
+}
+
+/// A OneDrive (or other cloud) file whose content is not on this computer:
+/// reading it downloads it. Windows file attributes OFFLINE,
+/// RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
+pub fn cloud_only_attributes(attributes: u32) -> bool {
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    attributes & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+/// Whether the file's content is only in the cloud (see
+/// [`cloud_only_attributes`]). Always false outside Windows.
+pub fn is_cloud_only(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        cloud_only_attributes(meta.file_attributes())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// The user's main folders (Documents, Desktop, Downloads, …, also inside
@@ -382,6 +460,53 @@ mod tests {
                 .join("User Data")
                 .join("Default")
         ));
+    }
+
+    /// Moving or deleting a folder that holds a protected area would leave
+    /// that area where nothing protects it.
+    #[test]
+    fn folders_holding_protected_areas_are_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = real_path(dir.path());
+        // BURO's data folder inside the moved folder.
+        let roaming = h.join("AppData").join("Roaming");
+        let data = roaming.join("ai.buro.desktop");
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(contains_protected_with(&roaming, Some(&data)));
+        assert!(contains_protected_with(&h.join("AppData"), Some(&data)));
+        assert!(!contains_protected_with(&h.join("projeto"), Some(&data)));
+        // A location protected by where it sits (DPAPI keys, browser profile).
+        let protect = roaming.join("Microsoft").join("Protect");
+        std::fs::create_dir_all(&protect).unwrap();
+        assert!(contains_protected_with(&roaming, None));
+        assert!(contains_protected_with(&roaming.join("Microsoft"), None));
+        assert!(contains_protected_with(&protect, None));
+        let chrome = h
+            .join("AppData")
+            .join("Local")
+            .join("Google")
+            .join("Chrome");
+        std::fs::create_dir_all(chrome.join("User Data").join("Default")).unwrap();
+        assert!(contains_protected_with(&chrome, None));
+        assert!(contains_protected_with(chrome.parent().unwrap(), None));
+        // Without the protected part on disk, the folder is ordinary.
+        let other = h.join("AppData").join("Local").join("Programs");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!contains_protected_with(&other, None));
+        let docker = h.join(".docker");
+        std::fs::create_dir_all(&docker).unwrap();
+        assert!(!contains_protected_with(&docker, None));
+        std::fs::write(docker.join("config.json"), "{}").unwrap();
+        assert!(contains_protected_with(&docker, None));
+    }
+
+    #[test]
+    fn cloud_only_files_are_recognised_by_their_attributes() {
+        assert!(cloud_only_attributes(0x0040_0000)); // RECALL_ON_DATA_ACCESS
+        assert!(cloud_only_attributes(0x0004_0000 | 0x20)); // RECALL_ON_OPEN
+        assert!(cloud_only_attributes(0x1000)); // OFFLINE
+        assert!(!cloud_only_attributes(0x20)); // ARCHIVE: on disk
+        assert!(!cloud_only_attributes(0x0008_0000)); // PINNED: kept on disk
     }
 
     /// BURO's own data folder: writing mcp/servers.json there would start a

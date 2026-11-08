@@ -6,6 +6,7 @@
 //! reasoning is never exposed — only operational activity (which tool,
 //! what it is doing, the result).
 
+pub mod documents;
 pub mod paths;
 pub mod tools;
 pub mod untrusted;
@@ -616,3 +617,5 @@ fn images_for_model(paths: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_files;

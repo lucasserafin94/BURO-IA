@@ -77,6 +77,45 @@ describe('AgentSettings', () => {
     expect(screen.getByText('Script ou comando oculto')).toBeInTheDocument();
     expect(screen.getByText('Consulta no terminal (só leitura)')).toBeInTheDocument();
   });
+
+  it('names the clipboard, screen and window actions in Portuguese', async () => {
+    const entry = (id: number, action: string, target: string): AuditEntry => ({
+      id,
+      at: '2026-11-08T10:00:00Z',
+      actor: 'agent',
+      action,
+      target,
+      decision: 'approved_by_user',
+      details: null,
+    });
+    mocked.mockImplementation(async (cmd: string) =>
+      cmd === 'list_audit_log'
+        ? [
+            entry(1, 'ClipboardRead', 'área de transferência'),
+            entry(2, 'ClipboardWrite', '12 caracteres'),
+            entry(3, 'ScreenCapture', 'tela inteira'),
+            entry(4, 'WindowList', 'janelas abertas'),
+            entry(5, 'WindowControl', '"Sem título - Bloco de Notas" (notepad.exe)'),
+            entry(6, 'WindowClose', '"Relatório - Word" (WINWORD.EXE)'),
+          ]
+        : null,
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AgentSettings />
+      </QueryClientProvider>,
+    );
+    for (const label of [
+      'Ler área de transferência',
+      'Copiar para a área de transferência',
+      'Capturar a tela',
+      'Ver janelas abertas',
+      'Mover/minimizar janela',
+      'Fechar janela',
+    ]) {
+      expect(await screen.findByText(label)).toBeInTheDocument();
+    }
+  });
 });
 
 describe('AudioSettings', () => {

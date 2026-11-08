@@ -671,6 +671,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "buro-computer"
+version = "0.4.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "buro-conversations"
 version = "0.4.0"
 dependencies = [
@@ -702,6 +710,7 @@ dependencies = [
  "buro-api-server",
  "buro-browser",
  "buro-capability-router",
+ "buro-computer",
  "buro-conversations",
  "buro-core",
  "buro-hardware",
@@ -728,6 +737,7 @@ dependencies = [
  "keyring",
  "log",
  "pdf-extract",
+ "png",
  "qrcode",
  "quick-xml",
  "reqwest 0.12.28",
@@ -889,6 +899,7 @@ name = "buro-permissions"
 version = "0.4.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

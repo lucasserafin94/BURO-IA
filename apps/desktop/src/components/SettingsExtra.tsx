@@ -111,6 +111,12 @@ const ACTION_LABEL: Record<string, string> = {
   AppLaunch: 'Abrir programa',
   InputSimulation: 'Simular teclado/mouse',
   HiddenCommand: 'Script ou comando oculto',
+  ClipboardRead: 'Ler área de transferência',
+  ClipboardWrite: 'Copiar para a área de transferência',
+  ScreenCapture: 'Capturar a tela',
+  WindowList: 'Ver janelas abertas',
+  WindowControl: 'Mover/minimizar janela',
+  WindowClose: 'Fechar janela',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
   BrowserInput: 'Clicar/digitar em site',
@@ -167,7 +173,14 @@ export function AgentSettings() {
         </li>
         <li>
           <b>Digitar ou clicar em outros programas</b> (teclado ou mouse simulado): pede toda vez, mesmo com
-          &quot;Autorizar tudo&quot;.
+          &quot;Autorizar tudo&quot;. Antes de cada tecla o BURO confere se a janela aprovada ainda está na frente e
+          para se não estiver; nunca digita na própria janela nem em telas de senha do Windows.
+        </li>
+        <li>
+          <b>Ler a área de transferência, capturar a tela e fechar janelas</b> (só no Windows): pede toda vez, mesmo com
+          &quot;Autorizar tudo&quot;. Copiar um texto para a área de transferência é como criar um arquivo; trazer,
+          minimizar ou maximizar uma janela, como abrir um programa; ver a lista de janelas abertas pede uma vez por
+          conversa.
         </li>
         <li>
           <b>Internet</b>: segue o botão do globo (desligada, limitada ou total).

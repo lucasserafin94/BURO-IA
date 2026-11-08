@@ -280,7 +280,8 @@ pub async fn run_agent(
                 break;
             }
             let key = (call.name.clone(), call.arguments.clone());
-            if done_calls.contains(&key) {
+            let repeatable = ctx.tools.get(&call.name).is_some_and(|t| t.repeatable());
+            if !repeatable && done_calls.contains(&key) {
                 repeats += 1;
                 messages.push(AgentMessage::tool_result(&call.name, REPEAT_NOTE));
                 continue;
@@ -460,10 +461,16 @@ fn denial_answer(steps: &[StepRecord], batch_start: usize) -> String {
 
 /// What a call was going to do, in the words of its permission card.
 fn describe_call(ctx: &AgentContext<'_>, call: &ToolCall) -> String {
-    ctx.tools
-        .get(&call.name)
-        .and_then(|t| t.intent(&call.arguments, ctx.tool_ctx).ok())
-        .map(|i| format!("{} ({})", i.summary.trim(), call.name))
+    let Some(tool) = ctx.tools.get(&call.name) else {
+        return call.name.clone();
+    };
+    tool.denial_label(&call.arguments)
+        .or_else(|| {
+            tool.intent(&call.arguments, ctx.tool_ctx)
+                .ok()
+                .map(|i| i.summary)
+        })
+        .map(|s| format!("{} ({})", s.trim(), call.name))
         .unwrap_or_else(|| call.name.clone())
 }
 
@@ -633,7 +640,7 @@ async fn run_call(
     // until some text actually tries to give orders.
     if *tainted
         && decision == Decision::Allow
-        && intent.permission.risk() >= RiskLevel::SafeAction
+        && intent.permission.asks_again_after_injection()
         && (*orders || !reads_pages(ctx.tool_ctx, &intent))
     {
         decision = Decision::Ask;
@@ -697,7 +704,12 @@ async fn run_call(
                 }
                 a => {
                     // After an injection attempt a "yes" covers this call only.
-                    let scope = if a == ApprovalAnswer::AllowConversation && !*tainted {
+                    // Some actions are asked once per conversation (the open
+                    // windows' list): the person's "yes" covers the rest of it.
+                    let for_conversation = a == ApprovalAnswer::AllowConversation
+                        || (a == ApprovalAnswer::AllowOnce
+                            && intent.permission.approval_covers_conversation());
+                    let scope = if for_conversation && !*tainted {
                         GrantScope::Conversation
                     } else {
                         GrantScope::Once

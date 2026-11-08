@@ -14,6 +14,7 @@ mod cloud_image;
 mod code_outputs;
 mod commands;
 mod compaction;
+mod computer;
 mod context_auto;
 mod custom_models;
 mod delegate;

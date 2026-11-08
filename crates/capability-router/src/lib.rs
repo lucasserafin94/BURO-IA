@@ -379,6 +379,31 @@ const COMPUTER: &[&str] = &[
     "in my folder",
     "my files",
     "run the command",
+    // The computer tools (clipboard, screen, windows, typing).
+    "area de transferencia",
+    "o que eu copiei",
+    "tire um print",
+    "tira um print",
+    "capture a tela",
+    "captura da minha tela",
+    "faca uma captura de tela",
+    "tire uma captura de tela",
+    "veja minha tela",
+    "veja a minha tela",
+    "olhe minha tela",
+    "olhe a minha tela",
+    "janelas abertas",
+    "minimize a janela",
+    "maximize a janela",
+    "restaure a janela",
+    "feche a janela",
+    "digite no ",
+    "digite na ",
+    "escreva no bloco de notas",
+    "escreve no bloco de notas",
+    "aperte enter",
+    "aperta enter",
+    "pressione enter",
 ];
 /// Imperative verbs that move or copy something ("copie a planilha …").
 const TRANSFER_VERBS: &[&str] = &[
@@ -1504,6 +1529,30 @@ mod tests {
         ] {
             assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
         }
+    }
+
+    /// Clipboard, screen, windows and typing are work on the computer.
+    #[test]
+    fn computer_tool_requests_go_to_the_agent() {
+        for m in [
+            "leia o que está na área de transferência",
+            "copie para a área de transferência o meu endereço",
+            "tire um print da tela",
+            "veja minha tela e diga o que está aberto",
+            "quais janelas abertas eu tenho?",
+            "minimize a janela do Word",
+            "feche a janela do bloco de notas",
+            "digite no bloco de notas: lista de compras",
+            "escreva no bloco de notas um poema curto",
+            "aperte enter no Word",
+        ] {
+            assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
+        }
+        // Talking about windows is not acting on them.
+        assert_ne!(
+            classify("o que é uma janela de contexto em LLMs?", &[]),
+            Intent::ComputerTask
+        );
     }
 
     /// "pendrive" or "para a pasta" alone is not an order to move files.

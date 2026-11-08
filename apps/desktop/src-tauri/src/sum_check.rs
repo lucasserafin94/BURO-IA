@@ -29,8 +29,9 @@ const FUNCTION_WORDS: &[&str] = &[
     "sen", "cos", "tan", "half", "double", "root", "square", "average",
 ];
 
-/// Words after a result that change what its number means ("18 mil",
-/// "2,07 milhões", "25 por cento", "1 MB", "1 hora"): the step is skipped.
+/// Words after a result that rescale its number ("18 mil", "2,07 milhões",
+/// "25 por cento", "1 MB", "10 dúzias"): the number alone is not the result,
+/// so the step is skipped.
 const SCALE_WORDS: &[&str] = &[
     "mil",
     "milhão",
@@ -78,57 +79,6 @@ const SCALE_WORDS: &[&str] = &[
     "gbps",
     "bit",
     "bits",
-    "h",
-    "hora",
-    "horas",
-    "hour",
-    "hours",
-    "min",
-    "minuto",
-    "minutos",
-    "minute",
-    "minutes",
-    "s",
-    "seg",
-    "segundo",
-    "segundos",
-    "second",
-    "seconds",
-    "ms",
-    "dia",
-    "dias",
-    "day",
-    "days",
-    "semana",
-    "semanas",
-    "week",
-    "weeks",
-    "mês",
-    "mes",
-    "meses",
-    "month",
-    "months",
-    "ano",
-    "anos",
-    "year",
-    "years",
-    "km",
-    "m",
-    "cm",
-    "m²",
-    "km²",
-    "ha",
-    "kg",
-    "g",
-    "mg",
-    "t",
-    "ton",
-    "tonelada",
-    "toneladas",
-    "l",
-    "litro",
-    "litros",
-    "ml",
     "dúzia",
     "duzia",
     "dúzias",
@@ -137,7 +87,78 @@ const SCALE_WORDS: &[&str] = &[
     "dezenas",
     "centena",
     "centenas",
-    "vezes",
+];
+
+const HOUR: &[f64] = &[60.0, 3600.0, 24.0];
+const MINUTE: &[f64] = &[60.0, 60_000.0];
+const SECOND: &[f64] = &[60.0, 1000.0];
+const DAY: &[f64] = &[24.0, 1440.0, 7.0, 30.0];
+const WEEK: &[f64] = &[7.0, 4.0];
+const MONTH: &[f64] = &[30.0, 4.0, 12.0];
+const YEAR: &[f64] = &[12.0, 365.0, 52.0];
+const DISTANCE: &[f64] = &[10.0, 100.0, 1000.0, 100_000.0];
+const AREA: &[f64] = &[100.0, 10_000.0, 1_000_000.0];
+const MASS: &[f64] = &[1000.0, 1_000_000.0];
+const VOLUME: &[f64] = &[1000.0];
+const NONE: &[f64] = &[];
+
+/// Ordinary units after a result ("45 horas", "3 km"): the number is still
+/// checked as written, but it may also be the left side converted from a
+/// related unit ("2 × 30 = 1 hora" is 60 minutes, "500 × 4 = 2 km" is
+/// 2.000 m), so each unit lists the factors to the units next to it.
+const UNIT_WORDS: &[(&str, &[f64])] = &[
+    ("h", HOUR),
+    ("hora", HOUR),
+    ("horas", HOUR),
+    ("hour", HOUR),
+    ("hours", HOUR),
+    ("min", MINUTE),
+    ("minuto", MINUTE),
+    ("minutos", MINUTE),
+    ("minute", MINUTE),
+    ("minutes", MINUTE),
+    ("s", SECOND),
+    ("seg", SECOND),
+    ("segundo", SECOND),
+    ("segundos", SECOND),
+    ("second", SECOND),
+    ("seconds", SECOND),
+    ("ms", SECOND),
+    ("dia", DAY),
+    ("dias", DAY),
+    ("day", DAY),
+    ("days", DAY),
+    ("semana", WEEK),
+    ("semanas", WEEK),
+    ("week", WEEK),
+    ("weeks", WEEK),
+    ("mês", MONTH),
+    ("mes", MONTH),
+    ("meses", MONTH),
+    ("month", MONTH),
+    ("months", MONTH),
+    ("ano", YEAR),
+    ("anos", YEAR),
+    ("year", YEAR),
+    ("years", YEAR),
+    ("km", DISTANCE),
+    ("m", DISTANCE),
+    ("cm", DISTANCE),
+    ("m²", AREA),
+    ("km²", AREA),
+    ("ha", AREA),
+    ("kg", MASS),
+    ("g", MASS),
+    ("mg", MASS),
+    ("t", MASS),
+    ("ton", MASS),
+    ("tonelada", MASS),
+    ("toneladas", MASS),
+    ("l", VOLUME),
+    ("litro", VOLUME),
+    ("litros", VOLUME),
+    ("ml", VOLUME),
+    ("vezes", NONE),
 ];
 
 /// Characters an arithmetic expression in an answer is made of.
@@ -330,8 +351,9 @@ fn left_side(text: &str) -> Option<String> {
     Some(left)
 }
 
-/// Right side of a step: the arithmetic right after "=".
-fn right_side(text: &str) -> Option<String> {
+/// Right side of a step: the arithmetic right after "=", with the
+/// conversion factors of the unit written after it (none without a unit).
+fn right_side(text: &str) -> Option<(String, &'static [f64])> {
     let chars: Vec<char> = text.chars().collect();
     let mut e = 0;
     // "= 1.300, 300 + 200 = …": a comma before a space ends the result.
@@ -343,6 +365,7 @@ fn right_side(text: &str) -> Option<String> {
     }
     let mut right: String = chars[..e].iter().collect();
     let mut cut = false;
+    let mut factors: &'static [f64] = NONE;
     // "1.200 (a resposta…": the remark is not part of the result.
     if balance(&right) > 0 {
         let at = right.find('(')?;
@@ -356,7 +379,8 @@ fn right_side(text: &str) -> Option<String> {
             return None;
         }
     }
-    // "= 18 mil", "= 25 por cento", "= 1 MB": a scale or a unit follows.
+    // "= 18 mil", "= 25 por cento", "= 1 MB": a scale follows; "= 45 horas":
+    // a unit follows, and the number may be converted to it.
     if !cut {
         let rest: String = chars[e..].iter().collect();
         if rest.starts_with(|c: char| c.is_alphabetic()) {
@@ -371,6 +395,9 @@ fn right_side(text: &str) -> Option<String> {
                 || (first == "per" && second == "cent")
             {
                 return None;
+            }
+            if let Some((_, f)) = UNIT_WORDS.iter().find(|(w, _)| *w == first) {
+                factors = f;
             }
         }
     }
@@ -387,17 +414,24 @@ fn right_side(text: &str) -> Option<String> {
     if !(first.is_ascii_digit() || first == '(' || MINUS.contains(&first)) {
         return None;
     }
-    Some(right)
+    Some((right, factors))
 }
 
 /// Whether `got` is `want` as written: rounded to the places it shows. Only
 /// a left side with a division or a power (`inexact`) may carry rounded
-/// intermediate steps, so only then is a relative 0,5% allowed; a sum of
-/// centavos must be right to the centavo. A percent claim may be the
+/// intermediate steps, so only then is a relative 0,5% allowed; otherwise the
+/// claim must be right to the most places either side uses, so a sum of
+/// centavos must be right to the centavo even when the claim drops them
+/// ("49,90 × 3 = 150" is wrong). A percent claim may be the
 /// fraction ("9 / 25 = 36%") or already times 100 ("30 / 120 × 100 = 25%").
 fn agrees(want: &Evaluation, got: &Evaluation, inexact: bool) -> bool {
     let near = |w: f64, g: f64, unit: f64| {
-        let mut tolerance = 0.5 * 10f64.powi(-(got.decimals as i32)) * unit + 1e-9;
+        let places = if inexact {
+            got.decimals
+        } else {
+            got.decimals.max(want.decimals)
+        };
+        let mut tolerance = 0.5 * 10f64.powi(-(places as i32)) * unit + 1e-9;
         if inexact && w.fract().abs() > 1e-9 {
             tolerance = tolerance.max(w.abs() * 0.005);
         }
@@ -409,6 +443,22 @@ fn agrees(want: &Evaluation, got: &Evaluation, inexact: bool) -> bool {
     } else {
         near(want.value, got.value, 1.0)
     }
+}
+
+/// Whether the claim is `want` converted to the unit after it by one of
+/// `factors`, either way ("2 × 30 = 1 hora", "1,5 × 2 = 180 min"). A
+/// conversion is rounded, so the relative 0,5% applies.
+fn converted(want: &Evaluation, got: &Evaluation, factors: &[f64]) -> bool {
+    factors.iter().any(|f| {
+        [want.value / f, want.value * f].into_iter().any(|value| {
+            let scaled = Evaluation {
+                value,
+                decimals: got.decimals,
+                ..*want
+            };
+            agrees(&scaled, got, true)
+        })
+    })
 }
 
 /// `want` and the claim in the claim's units (the percent number when the
@@ -465,14 +515,14 @@ pub fn format_in(v: f64, style: NumberStyle) -> String {
 /// The step between two pieces of a line split at "=", if it is wrong.
 fn check(before: &str, after: &str) -> Option<WrongStep> {
     let left = left_side(before)?;
-    let right = right_side(after)?;
+    let (right, factors) = right_side(after)?;
     let inexact = left.contains(['/', '÷', '^']);
     let mut readings: Vec<(Evaluation, Evaluation, NumberStyle)> = Vec::new();
     for style in [NumberStyle::Brazilian, NumberStyle::English] {
         for l in sign_readings(&left) {
             for r in sign_readings(&right) {
                 if let (Some(a), Some(b)) = (evaluate_in(&l, style), evaluate_in(&r, style)) {
-                    if agrees(&a, &b, inexact) {
+                    if agrees(&a, &b, inexact) || converted(&a, &b, factors) {
                         return None;
                     }
                     readings.push((a, b, style));
@@ -707,6 +757,35 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_result_followed_by_a_unit_is_still_found() {
+        for (line, want) in [
+            ("8 × 22 = 186 horas", 176.0),
+            ("500 × 4 = 3 km", 2000.0),
+            ("3 × 2 = 7 kg", 6.0),
+            ("12 × 4 = 50 semanas", 48.0),
+            ("12 × 30 = 340 dias", 360.0),
+            ("8 × 5 = 45 horas", 40.0),
+            ("2 × 3 = 7 vezes", 6.0),
+        ] {
+            let w = wrong(line);
+            assert_eq!(w.len(), 1, "{line}: {w:?}");
+            assert_eq!(w[0].want, want, "{line}");
+        }
+        // Right as written, or right once converted to the unit.
+        for line in [
+            "8 × 22 = 176 horas",
+            "2 × 45 = 1,5 horas",
+            "1,5 × 2 = 180 min",
+            "250 × 4 = 1 kg",
+            "12 × 30 = 360 dias",
+            "3 × 4 = 1 ano",
+            "5 × 200 = 1 litro",
+        ] {
+            assert!(wrong(line).is_empty(), "{line}: {:?}", wrong(line));
+        }
+    }
+
+    #[test]
     fn centavos_must_be_right_to_the_centavo() {
         let w = wrong("R$ 1.234,50 + R$ 10,25 = R$ 1.240,00");
         assert_eq!(w.len(), 1);
@@ -718,9 +797,18 @@ mod tests {
             "1,15 × 1,15 = 1,32",
             "1.234,56 × 12% = 148,15",
             "1.000 / 7 = 142,86",
+            "R$ 49,90 × 3 = R$ 149,7",
+            "590,40 + 630 = 1.220,40",
         ] {
             assert!(wrong(line).is_empty(), "{line}: {:?}", wrong(line));
         }
+        // A claim that drops the centavos must still be right to the centavo.
+        let w = wrong("R$ 49,90 × 3 = R$ 150");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].shown, "149,70");
+        let w = wrong("R$ 590,40 + R$ 630 = R$ 1.220");
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].shown, "1.220,40");
     }
 
     #[test]

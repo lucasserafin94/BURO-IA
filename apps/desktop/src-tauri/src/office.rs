@@ -1094,11 +1094,115 @@ fn sheet(
     Ok(false)
 }
 
+/// The agent's `fs_read` for documents on disk: the same extractors and
+/// caps as the attachments (Office/OpenDocument here, PDF by
+/// `pdf_extract`). Registered in `buro_agent::documents`.
+pub struct DocumentFiles;
+
+impl buro_agent::documents::DocumentReader for DocumentFiles {
+    fn read(
+        &self,
+        path: &Path,
+        max_chars: usize,
+    ) -> Result<buro_agent::documents::DocumentText, String> {
+        use buro_agent::documents::DocumentText;
+        let (text, cut) = if let Some(format) = Format::from_path(path) {
+            let d = extract(path, format, max_chars).map_err(|e| e.to_string())?;
+            (d.text, d.truncated)
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            let t = pdf_extract::extract_text(path)
+                .map_err(|e| format!("não foi possível ler o PDF ({e})"))?;
+            (t, false)
+        } else {
+            return Err("tipo de documento que o BURO não lê".into());
+        };
+        Ok(DocumentText {
+            truncated: cut || text.chars().count() > max_chars,
+            text: text.chars().take(max_chars).collect(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
+
+    /// A one-page PDF with `text` in Helvetica (offsets computed).
+    fn tiny_pdf(text: &str) -> Vec<u8> {
+        let stream = format!("BT /F1 18 Tf 72 720 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, o) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for off in offsets {
+            out.extend(format!("{off:010} 00000 n \n").bytes());
+        }
+        out.extend(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .bytes(),
+        );
+        out
+    }
+
+    /// `fs_read` reads a Word file and a PDF written to disk.
+    #[test]
+    fn agent_reads_documents_on_disk() {
+        use buro_agent::documents::DocumentReader;
+        let dir = tempfile::tempdir().unwrap();
+        let docx = dir.path().join("contrato.docx");
+        let body = format!(
+            r#"<w:document {W}><w:body><w:p><w:r><w:t>Cláusula primeira</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        std::fs::write(
+            &docx,
+            build(&[("word/document.xml", body.as_str())]).into_inner(),
+        )
+        .unwrap();
+        let d = DocumentFiles.read(&docx, 1_000).unwrap();
+        assert_eq!(d.text, "Cláusula primeira");
+        assert!(!d.truncated);
+        let d = DocumentFiles.read(&docx, 5).unwrap();
+        assert!(d.truncated);
+
+        let pdf = dir.path().join("Recibo.PDF");
+        std::fs::write(&pdf, tiny_pdf("Recibo de aluguel")).unwrap();
+        let d = DocumentFiles.read(&pdf, 1_000).unwrap();
+        assert!(d.text.contains("Recibo de aluguel"), "{:?}", d.text);
+        let d = DocumentFiles.read(&pdf, 6).unwrap();
+        assert!(d.text.chars().count() <= 6, "{:?}", d.text);
+        assert!(d.truncated);
+
+        // Damaged files are an error, not a crash.
+        let bad = dir.path().join("ruim.xlsx");
+        std::fs::write(&bad, b"isto nao e um zip").unwrap();
+        assert!(DocumentFiles.read(&bad, 100).is_err());
+        assert!(DocumentFiles.read(&dir.path().join("a.txt"), 100).is_err());
+    }
 
     fn build(parts: &[(&str, &str)]) -> Cursor<Vec<u8>> {
         let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));

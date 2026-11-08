@@ -47,7 +47,35 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "excluir",
             "lixeira",
             "renomeie",
+            "renomeia",
+            "renomear",
             "mova",
+            "mover",
+            // Copy, create folder (fs_copy, fs_mkdir).
+            "copie",
+            "copiar",
+            "duplique",
+            "crie a pasta",
+            "crie uma pasta",
+            "criar a pasta",
+            "criar uma pasta",
+            "nova pasta",
+            // Search inside files (fs_grep).
+            "dentro dos arquivos",
+            "dentro do arquivo",
+            "dentro de arquivos",
+            "conteudo dos arquivos",
+            "procure o texto",
+            "procure a palavra",
+            "busque o texto",
+            "busque a palavra",
+            // Documents on disk (fs_read).
+            "pdf",
+            ".xlsx",
+            ".pptx",
+            ".odt",
+            ".ods",
+            ".odp",
             "area de trabalho",
             "downloads",
             "desktop",
@@ -188,6 +216,10 @@ const PT_EN: &[(&str, &str)] = &[
     ("colunas", "schema"),
     ("edite", "edit"),
     ("mova", "move"),
+    ("mover", "move"),
+    ("copie", "copy"),
+    ("copiar", "copy"),
+    ("renomeie", "rename"),
 ];
 
 fn with_english(words: Vec<String>) -> Vec<String> {
@@ -333,10 +365,18 @@ mod tests {
             ("fs_read", "Lê um arquivo de texto.", "files"),
             ("fs_search", "Procura arquivos/pastas pelo nome.", "files"),
             (
+                "fs_grep",
+                "Procura um texto dentro do conteúdo dos arquivos.",
+                "files",
+            ),
+            (
                 "fs_write",
                 "Cria ou substitui um arquivo de texto.",
                 "files",
             ),
+            ("fs_mkdir", "Cria uma pasta.", "files"),
+            ("fs_move", "Move ou renomeia um arquivo ou pasta.", "files"),
+            ("fs_copy", "Copia um arquivo ou pasta.", "files"),
             ("fs_delete", "Exclui um arquivo ou pasta.", "files"),
             ("shell_run", "Executa um comando no terminal.", "shell"),
             (
@@ -479,8 +519,39 @@ mod tests {
     #[test]
     fn nothing_matches_falls_back_to_files_and_terminal() {
         let s = select_tools("faça aquilo de novo", &builtins(), 10);
-        assert_eq!(s.len(), 6);
+        assert_eq!(s.len(), 10);
         assert!(s.iter().all(|n| n.starts_with("fs_") || n == "shell_run"));
+        assert!(s.contains(&"shell_run".to_string()), "{s:?}");
+    }
+
+    /// Moving, copying, creating folders, searching inside files and
+    /// reading documents get the file tools, the asked one among them.
+    #[test]
+    fn file_operations_get_their_tools() {
+        for (msg, tool) in [
+            ("mova o relatório para a pasta Projetos", "fs_move"),
+            ("renomeie foto1.jpg para praia.jpg", "fs_move"),
+            ("copie a planilha para o pendrive", "fs_copy"),
+            ("copiar notas.txt para backup", "fs_copy"),
+            ("crie a pasta Viagem 2026 nos documentos", "fs_mkdir"),
+            ("crie uma pasta chamada Fotos", "fs_mkdir"),
+            (
+                "procure o texto \"fatura vencida\" dentro dos arquivos da pasta Documentos",
+                "fs_grep",
+            ),
+            ("quais arquivos têm a palavra contrato dentro?", "fs_grep"),
+            ("leia o PDF do contrato", "fs_read"),
+            ("resuma o relatorio.xlsx", "fs_read"),
+        ] {
+            let s = select_tools(msg, &builtins(), MAX_TOOLS);
+            assert!(s.contains(&tool.to_string()), "{msg}: {s:?}");
+            assert!(!s.iter().any(|n| n.starts_with("browser")), "{msg}: {s:?}");
+        }
+        // The asked operation comes before the others of the family.
+        let s = select_tools("copie o arquivo a.txt", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "fs_copy", "{s:?}");
+        let s = select_tools("mova o arquivo a.txt para b", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "fs_move", "{s:?}");
     }
 
     #[test]
@@ -514,5 +585,27 @@ mod tests {
         // "bancos" is not "banco" followed by a word boundary in "embancado".
         assert!(!points_at("conte uma piada", &mcp));
         assert!(!points_at("o desembancado", &mcp));
+    }
+
+    /// The same requests reach the agent (and so these tools). "Leia o
+    /// PDF" alone does not: it may be the attached one.
+    #[test]
+    fn file_operations_go_to_the_agent() {
+        for m in [
+            "mova o relatório para a pasta Projetos",
+            "renomeie foto1.jpg para praia.jpg",
+            "copie a planilha para o pendrive",
+            "copie notas.txt para a pasta backup",
+            "crie a pasta Viagem 2026 nos documentos",
+            "procure o texto \"fatura vencida\" dentro dos arquivos da pasta Documentos",
+            "leia o PDF contrato.pdf na minha área de trabalho",
+            "resuma o relatorio.xlsx da pasta Downloads",
+        ] {
+            assert_eq!(crate::classify(m, &[]), crate::Intent::ComputerTask, "{m}");
+        }
+        assert_ne!(
+            crate::classify("leia o PDF anexado", &[crate::AttachmentKind::Document]),
+            crate::Intent::ComputerTask
+        );
     }
 }

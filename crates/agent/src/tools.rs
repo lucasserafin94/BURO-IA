@@ -231,9 +231,23 @@ impl Tool for FsRead {
     fn spec(&self) -> ToolSpec {
         spec(
             "fs_read",
-            "Lê um arquivo de texto (código, txt, md, csv, json…).",
+            "Lê um arquivo: texto e código (txt, md, csv, json…) ou documentos PDF, Word \
+             (.docx), Excel (.xlsx), PowerPoint (.pptx) e OpenDocument (.odt, .ods, .odp).",
             json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
         )
+    }
+    /// A document's text was written by whoever made the file: it is
+    /// wrapped and checked like a web page.
+    fn untrusted_origin(&self, args: &Value) -> Option<String> {
+        let p = Path::new(args.get("path").and_then(Value::as_str)?);
+        crate::documents::is_document(p).then(|| {
+            format!(
+                "documento {}",
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )
+        })
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         let p = readable(arg(args, "path")?, &ctx.home).map_err(|e| e.to_string())?;
@@ -243,10 +257,34 @@ impl Tool for FsRead {
             summary: format!("Lendo {}", p.display()),
         })
     }
-    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
-        let Ok(p) = readable(arg(args, "path").unwrap_or(""), &ctx.home) else {
+    async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
+        let raw = arg(args, "path").unwrap_or("");
+        let Ok(p) = readable(raw, &ctx.home) else {
             return ToolOutput::err("caminho inválido");
         };
+        // Whether the text is wrapped as untrusted is decided from the path
+        // as written (`untrusted_origin`); a link or a spelling Windows
+        // ignores ("a.pdf.") must not read a document unwrapped.
+        if crate::documents::is_document(&p) != crate::documents::is_document(Path::new(raw)) {
+            return ToolOutput::err(format!(
+                "o caminho indicado leva a {}; para ler esse arquivo, use esse caminho",
+                p.display()
+            ));
+        }
+        if crate::documents::is_legacy_office(&p) {
+            return ToolOutput::err(
+                "o arquivo está no formato antigo do Office (.doc, .xls ou .ppt), que o BURO não \
+                 lê; peça ao usuário para salvá-lo como .docx, .xlsx ou .pptx",
+            );
+        }
+        if crate::documents::is_document(&p) {
+            let Some(reader) = crate::documents::reader() else {
+                return ToolOutput::err(
+                    "ler este tipo de documento ainda não está disponível aqui",
+                );
+            };
+            return read_document(reader, &p, DOCUMENT_TIMEOUT, cancel).await;
+        }
         match tokio::fs::read(&p).await {
             Ok(bytes) if bytes.iter().take(4096).any(|b| *b == 0) => {
                 ToolOutput::err("o arquivo é binário")
@@ -260,6 +298,58 @@ impl Tool for FsRead {
             }
             Err(e) => ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
         }
+    }
+}
+
+/// Longest a document's text extraction may take: a pathological PDF must
+/// not hold the turn (the blocking thread is abandoned, the turn goes on).
+pub const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Text of a PDF or Office document, through the reader the app
+/// registered. Gives up after `timeout` or when the turn is cancelled.
+pub(crate) async fn read_document(
+    reader: Arc<dyn crate::documents::DocumentReader>,
+    p: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    match tokio::fs::metadata(p).await {
+        Ok(m) if m.len() > crate::documents::MAX_DOCUMENT_BYTES => {
+            return ToolOutput::err(format!(
+                "o documento é grande demais (máximo {} MB)",
+                crate::documents::MAX_DOCUMENT_BYTES / (1024 * 1024)
+            ))
+        }
+        Ok(_) => {}
+        Err(e) => return ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
+    }
+    let path = p.to_path_buf();
+    let task = tokio::task::spawn_blocking(move || reader.read(&path, MAX_READ_CHARS));
+    let read = tokio::select! {
+        r = tokio::time::timeout(timeout, task) => match r {
+            Ok(Ok(read)) => read,
+            Ok(Err(_)) => Err("a leitura do documento falhou".into()),
+            Err(_) => Err(format!(
+                "a leitura passou de {} segundos e foi abandonada (o documento pode ser \
+                 complexo demais)",
+                timeout.as_secs()
+            )),
+        },
+        () = cancel.cancelled() => return ToolOutput::err("leitura cancelada"),
+    };
+    match read {
+        Ok(doc) => {
+            let cut = doc.truncated || doc.text.chars().count() > MAX_READ_CHARS;
+            let mut text: String = doc.text.chars().take(MAX_READ_CHARS).collect();
+            if text.trim().is_empty() {
+                text =
+                    "o documento não tem texto (pode ser só imagem, como um PDF escaneado)".into();
+            } else if cut {
+                text.push_str("\n[… documento truncado]");
+            }
+            ToolOutput::ok(format!("Leu {}", p.display()), text)
+        }
+        Err(e) => ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
     }
 }
 
@@ -462,6 +552,7 @@ impl Tool for FsDelete {
                 p.display()
             ));
         }
+        protected_inside(&p, "excluída")?;
         Ok(Intent {
             permission: Permission::FilesystemDelete,
             target: p.display().to_string(),
@@ -472,6 +563,9 @@ impl Tool for FsDelete {
         let Ok(p) = writable(arg(args, "path").unwrap_or(""), &ctx.home) else {
             return ToolOutput::err("destino inválido");
         };
+        if let Err(e) = protected_inside(&p, "excluída") {
+            return ToolOutput::err(e);
+        }
         let res = if ctx.use_trash {
             trash::delete(&p).map_err(|e| e.to_string())
         } else if p.is_dir() {
@@ -486,6 +580,866 @@ impl Tool for FsDelete {
             ),
             Err(e) => ToolOutput::err(format!("não foi possível excluir: {e}")),
         }
+    }
+}
+
+/// Permission and card line for creating or changing `dest`. A file the
+/// system runs by itself (Startup folder, shell profiles) is a command run
+/// later: it takes the terminal's permission, as in `fs_write`.
+fn write_intent(dest: &Path, ctx: &ToolContext, target: String, summary: String) -> Intent {
+    if crate::paths::is_autostart(dest, &ctx.home) {
+        return Intent {
+            permission: Permission::ShellExecute,
+            target,
+            summary: format!(
+                "{summary} — num lugar que roda sozinho (ao entrar no sistema ou abrir o terminal)"
+            ),
+        };
+    }
+    Intent {
+        permission: Permission::FilesystemWrite,
+        target,
+        summary,
+    }
+}
+
+/// Same file or folder on disk: both exist and are the same entry
+/// (`a.txt` and `A.txt` on Windows). On a case-sensitive disk (Linux)
+/// they are two different files.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (ma, mb);
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+    }
+}
+
+/// Refuses moving or deleting a folder that holds a protected area: once
+/// moved, the area would sit where nothing protects it.
+fn protected_inside(p: &Path, verb: &str) -> Result<(), String> {
+    if crate::paths::contains_protected(p) {
+        return Err(format!(
+            "{} contém uma área protegida (dados do BURO, do sistema, chaves, senhas ou perfis \
+             de navegador) e não pode ser {verb} inteira. Use só as subpastas que o usuário \
+             indicar.",
+            p.display()
+        ));
+    }
+    Ok(())
+}
+
+fn flag(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool) == Some(true)
+}
+
+/// Most files and bytes one `fs_copy` (or a move between disks) copies.
+pub const MAX_COPY_FILES: usize = 2_000;
+pub const MAX_COPY_BYTES: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CopyLimits {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+pub const COPY_LIMITS: CopyLimits = CopyLimits {
+    files: MAX_COPY_FILES,
+    bytes: MAX_COPY_BYTES,
+};
+
+fn too_big(limits: CopyLimits) -> String {
+    format!(
+        "grande demais para copiar de uma vez (máximo {} arquivos e {} MB); copie as \
+         subpastas separadamente",
+        limits.files,
+        limits.bytes / (1024 * 1024)
+    )
+}
+
+/// Entries a copy leaves out: links and junctions, protected areas, and
+/// files whose content is only in the cloud (copying them would download
+/// them).
+fn skipped_by_copy(p: &Path, meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+        || crate::paths::is_protected(p)
+        || (meta.is_file() && crate::paths::is_cloud_only(meta))
+}
+
+/// Files and bytes under `p`, refusing past the limits. Entries a copy
+/// leaves out are not counted.
+pub fn measure(p: &Path, limits: CopyLimits) -> Result<(usize, u64), String> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| e.to_string())?;
+        if skipped_by_copy(&cur, &meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            let rd = std::fs::read_dir(&cur).map_err(|e| e.to_string())?;
+            stack.extend(rd.flatten().map(|e| e.path()));
+        } else {
+            files += 1;
+            bytes = bytes.saturating_add(meta.len());
+            if files > limits.files || bytes > limits.bytes {
+                return Err(too_big(limits));
+            }
+        }
+    }
+    Ok((files, bytes))
+}
+
+/// What a copy did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyStats {
+    pub files: usize,
+    pub bytes: u64,
+    /// Entries left out (see [`skipped_by_copy`]).
+    pub skipped: usize,
+}
+
+fn copy_tree(src: &Path, dst: &Path, limits: CopyLimits) -> Result<CopyStats, String> {
+    let mut st = CopyStats::default();
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((from, to)) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&from).map_err(|e| e.to_string())?;
+        if skipped_by_copy(&from, &meta) {
+            st.skipped += 1;
+            continue;
+        }
+        if meta.is_dir() {
+            std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+            let rd = std::fs::read_dir(&from).map_err(|e| e.to_string())?;
+            for e in rd.flatten() {
+                stack.push((e.path(), to.join(e.file_name())));
+            }
+        } else {
+            st.files += 1;
+            st.bytes = st.bytes.saturating_add(meta.len());
+            if st.files > limits.files || st.bytes > limits.bytes {
+                return Err(too_big(limits));
+            }
+            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(st)
+}
+
+fn remove_any(p: &Path) -> std::io::Result<()> {
+    if p.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    }
+}
+
+/// Copies `src` (file or folder) to `dst`, which does not exist yet, within
+/// the limits. Entries a copy leaves out are skipped and counted. On an
+/// error the partial copy is removed (it is BURO's own, just made).
+pub(crate) fn copy_fresh(src: &Path, dst: &Path, limits: CopyLimits) -> Result<CopyStats, String> {
+    copy_tree(src, dst, limits).map_err(|e| {
+        if dst.exists() && remove_any(dst).is_err() {
+            format!("{e} (a cópia parcial ficou em {})", dst.display())
+        } else {
+            format!("{e} (nada foi copiado)")
+        }
+    })
+}
+
+/// A rename that failed because the destination is on another disk. Any
+/// other failure (a file open in another program, no access) is reported
+/// as is: copying and removing the source then could lose what the copy
+/// left out.
+pub(crate) fn crosses_devices(e: &std::io::Error) -> bool {
+    // ERROR_NOT_SAME_DEVICE on Windows, EXDEV elsewhere.
+    const NOT_SAME_DEVICE: i32 = if cfg!(windows) { 17 } else { 18 };
+    e.kind() == std::io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(NOT_SAME_DEVICE)
+}
+
+/// Moves `from` to `to` on another disk: copies, and only when nothing was
+/// left out removes the original (to the Recycle Bin when `use_trash`).
+/// Otherwise the copy is removed and the original stays untouched.
+pub(crate) fn move_by_copy(
+    from: &Path,
+    to: &Path,
+    limits: CopyLimits,
+    use_trash: bool,
+) -> Result<CopyStats, String> {
+    let st = copy_fresh(from, to, limits)?;
+    if st.skipped > 0 {
+        let _ = remove_any(to);
+        return Err(format!(
+            "{} item(ns) da origem não podem ser copiados para outro disco (atalhos ou links, \
+             áreas protegidas ou arquivos que estão só na nuvem); nada foi movido nem apagado",
+            st.skipped
+        ));
+    }
+    let removed = if use_trash {
+        trash::delete(from).map_err(|e| e.to_string())
+    } else {
+        remove_any(from).map_err(|e| e.to_string())
+    };
+    removed.map_err(|e| {
+        format!(
+            "a cópia ficou em {}, mas a origem não pôde ir para a Lixeira: {e}",
+            to.display()
+        )
+    })?;
+    Ok(st)
+}
+
+/// " (3 arquivos, 1.2 MB)" for a folder, "" for a file.
+fn folder_size(p: &Path) -> String {
+    if !p.is_dir() {
+        return String::new();
+    }
+    match measure(p, COPY_LIMITS) {
+        Ok((files, bytes)) => format!(
+            " ({files} arquivo{}, {:.1} MB)",
+            if files == 1 { "" } else { "s" },
+            bytes as f64 / 1_048_576.0
+        ),
+        Err(_) => format!(
+            " (mais de {} arquivos ou {} MB)",
+            COPY_LIMITS.files,
+            COPY_LIMITS.bytes / (1024 * 1024)
+        ),
+    }
+}
+
+/// Source and destination of a move or copy, checked: the destination
+/// (and a moved source) inside the user's folders, never a folder into
+/// itself, never over a folder, never over a file unless `overwrite`.
+#[derive(Debug)]
+struct Transfer {
+    from: PathBuf,
+    to: PathBuf,
+    overwrite: bool,
+    /// Only the case of the name changes (`a.txt` → `A.txt`).
+    case_only: bool,
+}
+
+fn transfer(args: &Value, ctx: &ToolContext, copy: bool) -> Result<Transfer, String> {
+    let raw_from = arg(args, "from")?;
+    // A copy only reads the source; a move removes it from where it was.
+    let from = if copy {
+        readable(raw_from, &ctx.home)
+    } else {
+        writable(raw_from, &ctx.home)
+    }
+    .map_err(|e| e.to_string())?;
+    if !from.exists() {
+        return Err(format!("{} não existe", from.display()));
+    }
+    if !copy && crate::paths::is_main_folder(&from, &ctx.home) {
+        return Err(format!(
+            "{} é uma pasta principal do usuário e não pode ser movida nem renomeada. Mova só \
+             os arquivos ou subpastas que o usuário indicar.",
+            from.display()
+        ));
+    }
+    if !copy {
+        protected_inside(&from, "movida nem renomeada")?;
+    }
+    let raw_to = arg(args, "to")?;
+    let mut to = writable(raw_to, &ctx.home).map_err(|e| e.to_string())?;
+    let mut case_only = false;
+    if same_path(&from, &to) {
+        // Renaming only the case: the real path hides the new spelling.
+        let name = crate::paths::resolve(raw_to, &ctx.home)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_os_string()));
+        let same_name_but_case = |n: &std::ffi::OsStr| {
+            from.file_name().is_some_and(|f| {
+                f != n && f.to_string_lossy().to_lowercase() == n.to_string_lossy().to_lowercase()
+            })
+        };
+        match (name, from.parent()) {
+            (Some(n), Some(parent)) if !copy && same_name_but_case(&n) => {
+                to = parent.join(n);
+                case_only = true;
+            }
+            _ => return Err("a origem e o destino são o mesmo".into()),
+        }
+    } else if to.is_dir() {
+        // "Mova a.txt para a pasta Projetos": into the folder.
+        let Some(name) = from.file_name() else {
+            return Err("origem inválida".into());
+        };
+        let inner = to.join(name);
+        to = writable(&inner.display().to_string(), &ctx.home).map_err(|e| e.to_string())?;
+        if same_path(&from, &to) {
+            return Err(format!("{} já está nessa pasta", from.display()));
+        }
+    }
+    if from.is_dir() && !case_only && crate::paths::inside(&to, &from) {
+        return Err("não é possível colocar uma pasta dentro dela mesma".into());
+    }
+    let overwrite = flag(args, "overwrite");
+    if to.exists() && !case_only {
+        if to.is_dir() || from.is_dir() {
+            return Err(format!(
+                "{} já existe e o BURO não substitui pastas. Escolha outro nome.",
+                to.display()
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "{} já existe. Escolha outro nome ou, se o usuário pediu para substituir, chame \
+                 de novo com overwrite: true.",
+                to.display()
+            ));
+        }
+    }
+    Ok(Transfer {
+        from,
+        to,
+        overwrite,
+        case_only,
+    })
+}
+
+/// Before replacing `to`: the old file goes to the Recycle Bin.
+fn clear_target(t: &Transfer, ctx: &ToolContext) -> Result<(), String> {
+    if t.case_only || !t.overwrite || !t.to.exists() {
+        return Ok(());
+    }
+    if ctx.use_trash {
+        trash::delete(&t.to).map_err(|e| e.to_string())
+    } else {
+        std::fs::remove_file(&t.to).map_err(|e| e.to_string())
+    }
+}
+
+fn make_parent(p: &Path) -> Result<(), String> {
+    match p.parent() {
+        Some(parent) => std::fs::create_dir_all(parent)
+            .map_err(|e| format!("não foi possível criar a pasta de destino: {e}")),
+        None => Ok(()),
+    }
+}
+
+const REPLACING: &str = " (substituindo o arquivo que já existe, que vai para a Lixeira)";
+
+pub struct FsMove;
+#[async_trait]
+impl Tool for FsMove {
+    fn name(&self) -> &str {
+        "fs_move"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "fs_move",
+            "Move ou renomeia um arquivo ou pasta dentro das pastas do usuário. Se \"to\" for uma \
+             pasta que já existe, o item vai para dentro dela. Nunca substitui o que já existe, \
+             a menos que overwrite seja true (o arquivo antigo vai para a Lixeira). Pede \
+             autorização.",
+            json!({"type":"object","properties":{"from":{"type":"string","description":"Arquivo ou pasta de origem"},"to":{"type":"string","description":"Novo caminho ou pasta de destino"},"overwrite":{"type":"boolean","description":"Substituir um arquivo que já existe no destino"}},"required":["from","to"]}),
+        )
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        let t = transfer(args, ctx, false)?;
+        let verb = if t.from.parent() == t.to.parent() {
+            "Renomear"
+        } else {
+            "Mover"
+        };
+        let replace = if t.overwrite && !t.case_only && t.to.exists() {
+            REPLACING
+        } else {
+            ""
+        };
+        let size = folder_size(&t.from);
+        Ok(write_intent(
+            &t.to,
+            ctx,
+            format!("{} → {}", t.from.display(), t.to.display()),
+            format!(
+                "{verb} {}{size} para {}{replace}",
+                t.from.display(),
+                t.to.display()
+            ),
+        ))
+    }
+    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
+        let t = match transfer(args, ctx, false) {
+            Ok(t) => t,
+            Err(e) => return ToolOutput::err(e),
+        };
+        if let Err(e) = clear_target(&t, ctx).and_then(|()| make_parent(&t.to)) {
+            return ToolOutput::err(format!("não foi possível mover: {e}"));
+        }
+        let moved = match std::fs::rename(&t.from, &t.to) {
+            Ok(()) => Ok(()),
+            // Another disk: copy, then the original goes to the Recycle Bin.
+            Err(e) if !t.case_only && crosses_devices(&e) => {
+                let (from, to, trash) = (t.from.clone(), t.to.clone(), ctx.use_trash);
+                tokio::task::spawn_blocking(move || move_by_copy(&from, &to, COPY_LIMITS, trash))
+                    .await
+                    .unwrap_or_else(|_| Err("a cópia foi interrompida".into()))
+                    .map(|_| ())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        match moved {
+            Ok(()) => ToolOutput::ok(
+                format!("Moveu para {}", t.to.display()),
+                format!("ok: {} → {}", t.from.display(), t.to.display()),
+            ),
+            Err(e) => ToolOutput::err(format!("não foi possível mover: {e}")),
+        }
+    }
+}
+
+pub struct FsCopy;
+#[async_trait]
+impl Tool for FsCopy {
+    fn name(&self) -> &str {
+        "fs_copy"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "fs_copy",
+            "Copia um arquivo ou pasta para dentro das pastas do usuário (até 2000 arquivos e \
+             1 GB por vez). Se \"to\" for uma pasta que já existe, a cópia vai para dentro dela. \
+             Nunca substitui o que já existe, a menos que overwrite seja true. Pede autorização.",
+            json!({"type":"object","properties":{"from":{"type":"string","description":"Arquivo ou pasta de origem"},"to":{"type":"string","description":"Caminho da cópia ou pasta de destino"},"overwrite":{"type":"boolean","description":"Substituir um arquivo que já existe no destino"}},"required":["from","to"]}),
+        )
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        let t = transfer(args, ctx, true)?;
+        measure(&t.from, COPY_LIMITS)?;
+        let what = folder_size(&t.from);
+        let replace = if t.overwrite && t.to.exists() {
+            REPLACING
+        } else {
+            ""
+        };
+        Ok(write_intent(
+            &t.to,
+            ctx,
+            format!("{} → {}", t.from.display(), t.to.display()),
+            format!(
+                "Copiar {}{what} para {}{replace}",
+                t.from.display(),
+                t.to.display()
+            ),
+        ))
+    }
+    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
+        let t = match transfer(args, ctx, true) {
+            Ok(t) => t,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let (from, to) = (t.from.clone(), t.to.clone());
+        if let Err(e) = measure(&from, COPY_LIMITS) {
+            return ToolOutput::err(format!("não foi possível copiar: {e}"));
+        }
+        if let Err(e) = clear_target(&t, ctx).and_then(|()| make_parent(&to)) {
+            return ToolOutput::err(format!("não foi possível copiar: {e}"));
+        }
+        let r = tokio::task::spawn_blocking(move || copy_fresh(&from, &to, COPY_LIMITS))
+            .await
+            .unwrap_or_else(|_| Err("a cópia foi interrompida".into()));
+        match r {
+            Ok(st) => ToolOutput::ok(
+                format!("Copiou para {}", t.to.display()),
+                format!(
+                    "ok: {} → {} ({} arquivo(s), {} bytes){}",
+                    t.from.display(),
+                    t.to.display(),
+                    st.files,
+                    st.bytes,
+                    if st.skipped > 0 {
+                        format!(
+                            "; {} item(ns) não copiado(s): atalhos ou links, áreas protegidas \
+                             ou arquivos que estão só na nuvem",
+                            st.skipped
+                        )
+                    } else {
+                        String::new()
+                    }
+                ),
+            ),
+            Err(e) => ToolOutput::err(format!("não foi possível copiar: {e}")),
+        }
+    }
+}
+
+pub struct FsMkdir;
+#[async_trait]
+impl Tool for FsMkdir {
+    fn name(&self) -> &str {
+        "fs_mkdir"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "fs_mkdir",
+            "Cria uma pasta (e as pastas intermediárias que faltarem) dentro das pastas do \
+             usuário. Pede autorização.",
+            json!({"type":"object","properties":{"path":{"type":"string","description":"Pasta a criar, ex.: ~/Documentos/Projetos/2026"}},"required":["path"]}),
+        )
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        let p = writable(arg(args, "path")?, &ctx.home).map_err(|e| e.to_string())?;
+        if p.is_dir() {
+            return Err(format!("a pasta {} já existe", p.display()));
+        }
+        if p.exists() {
+            return Err(format!("já existe um arquivo chamado {}", p.display()));
+        }
+        Ok(write_intent(
+            &p,
+            ctx,
+            p.display().to_string(),
+            format!("Criar a pasta {}", p.display()),
+        ))
+    }
+    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
+        let Ok(p) = writable(arg(args, "path").unwrap_or(""), &ctx.home) else {
+            return ToolOutput::err("destino inválido");
+        };
+        match std::fs::create_dir_all(&p) {
+            Ok(()) => ToolOutput::ok(
+                format!("Criou a pasta {}", p.display()),
+                format!("ok: pasta {} criada", p.display()),
+            ),
+            Err(e) => ToolOutput::err(format!("não foi possível criar a pasta: {e}")),
+        }
+    }
+}
+
+/// Limits of one `fs_grep`.
+#[derive(Debug, Clone, Copy)]
+pub struct GrepLimits {
+    /// Most files read.
+    pub files: usize,
+    /// Larger files are skipped.
+    pub file_bytes: u64,
+    /// Most bytes read in all.
+    pub total_bytes: u64,
+    /// Most matching lines returned.
+    pub results: usize,
+}
+
+pub const GREP_LIMITS: GrepLimits = GrepLimits {
+    files: 3_000,
+    file_bytes: 2 * 1024 * 1024,
+    total_bytes: 100 * 1024 * 1024,
+    results: 100,
+};
+
+/// Extensions never read by `fs_grep`: binaries, media, archives and
+/// documents (their text is not plain; `fs_read` reads documents).
+const BINARY_EXTS: &[&str] = &[
+    "exe",
+    "dll",
+    "so",
+    "dylib",
+    "bin",
+    "msi",
+    "iso",
+    "img",
+    "zip",
+    "7z",
+    "rar",
+    "gz",
+    "tgz",
+    "bz2",
+    "xz",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "bmp",
+    "webp",
+    "ico",
+    "tif",
+    "tiff",
+    "heic",
+    "mp3",
+    "wav",
+    "flac",
+    "ogg",
+    "m4a",
+    "mp4",
+    "mkv",
+    "avi",
+    "mov",
+    "webm",
+    "pdf",
+    "doc",
+    "docx",
+    "xls",
+    "xlsx",
+    "ppt",
+    "pptx",
+    "odt",
+    "ods",
+    "odp",
+    "gguf",
+    "safetensors",
+    "onnx",
+    "pt",
+    "db",
+    "sqlite",
+    "class",
+    "jar",
+    "pyc",
+    "o",
+    "obj",
+    "lib",
+    "a",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+];
+
+const GREP_LINE_CHARS: usize = 200;
+
+#[derive(Debug, Default)]
+pub struct GrepReport {
+    /// `caminho:linha: trecho`
+    pub hits: Vec<String>,
+    pub files_read: usize,
+    pub files_with_hits: usize,
+    pub skipped_binary: usize,
+    /// Files only in the cloud (OneDrive): reading them would download them.
+    pub skipped_cloud: usize,
+    /// Why the search stopped early, if it did.
+    pub stopped: Option<&'static str>,
+}
+
+/// The line, or about `GREP_LINE_CHARS` characters of it around the match.
+fn snippet(line: &str, lower: &str, q: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= GREP_LINE_CHARS {
+        return line.trim().to_string();
+    }
+    let at = lower
+        .find(q)
+        .map(|b| lower[..b].chars().count())
+        .unwrap_or(0);
+    let start = at.saturating_sub(60).min(chars.len());
+    let end = (start + GREP_LINE_CHARS).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    s.trim().to_string()
+}
+
+fn grep_file(path: &Path, q: &str, limits: GrepLimits, r: &mut GrepReport, read_bytes: &mut u64) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if BINARY_EXTS.contains(&ext.as_str()) {
+        r.skipped_binary += 1;
+        return;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if crate::paths::is_cloud_only(&meta) {
+        r.skipped_cloud += 1;
+        return;
+    }
+    if meta.len() > limits.file_bytes {
+        return;
+    }
+    if read_bytes.saturating_add(meta.len()) > limits.total_bytes {
+        r.stopped = Some("limite de bytes lidos");
+        return;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    *read_bytes += bytes.len() as u64;
+    r.files_read += 1;
+    if bytes.iter().take(8192).any(|b| *b == 0) {
+        r.skipped_binary += 1;
+        return;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut found = false;
+    for (n, line) in text.lines().enumerate() {
+        let lower = line.to_lowercase();
+        if lower.contains(q) {
+            found = true;
+            r.hits.push(format!(
+                "{}:{}: {}",
+                path.display(),
+                n + 1,
+                snippet(line, &lower, q)
+            ));
+            if r.hits.len() >= limits.results {
+                r.stopped = Some("limite de resultados");
+                break;
+            }
+        }
+    }
+    if found {
+        r.files_with_hits += 1;
+    }
+}
+
+/// Lines containing `query` (literal, case-insensitive) in the text files
+/// under `root`, or in `root` itself when it is a file. Hidden and
+/// protected entries, dependency folders and binaries are skipped.
+pub fn grep_tree(
+    root: &Path,
+    query: &str,
+    limits: GrepLimits,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> GrepReport {
+    let q = query.to_lowercase();
+    let mut r = GrepReport::default();
+    let mut read_bytes = 0u64;
+    if root.is_file() {
+        grep_file(root, &q, limits, &mut r, &mut read_bytes);
+        return r;
+    }
+    let mut stack = vec![(root.to_path_buf(), 0u32)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            if r.stopped.is_some() {
+                return r;
+            }
+            if cancel.is_cancelled() {
+                r.stopped = Some("cancelada");
+                return r;
+            }
+            if Instant::now() > deadline {
+                r.stopped = Some("limite de tempo");
+                return r;
+            }
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let path = e.path();
+            if name.starts_with('.') || crate::paths::is_protected(&path) {
+                continue;
+            }
+            let Ok(kind) = e.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if depth < 8 && !SKIP_DIRS.contains(&name.as_str()) {
+                    stack.push((path, depth + 1));
+                }
+            } else if kind.is_file() {
+                if r.files_read >= limits.files {
+                    r.stopped = Some("limite de arquivos lidos");
+                    return r;
+                }
+                grep_file(&path, &q, limits, &mut r, &mut read_bytes);
+            }
+        }
+    }
+    r
+}
+
+fn grep_root(args: &Value, ctx: &ToolContext) -> Result<PathBuf, String> {
+    readable(
+        args.get("root").and_then(Value::as_str).unwrap_or("~"),
+        &ctx.home,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub struct FsGrep;
+#[async_trait]
+impl Tool for FsGrep {
+    fn name(&self) -> &str {
+        "fs_grep"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "fs_grep",
+            "Procura um texto DENTRO do conteúdo dos arquivos de texto e de código de uma pasta \
+             (padrão: pasta do usuário), sem diferenciar maiúsculas. Devolve arquivo, número da \
+             linha e trecho. Não lê binários nem PDF/Office (para esses, use fs_read).",
+            json!({"type":"object","properties":{"query":{"type":"string","description":"Texto exato a procurar"},"root":{"type":"string","description":"Pasta (ou arquivo) onde procurar"}},"required":["query"]}),
+        )
+    }
+    /// The lines found were written by whoever made the files.
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some("conteúdo de arquivos do computador".into())
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        let q = arg(args, "query")?;
+        let root = grep_root(args, ctx)?;
+        if !root.exists() {
+            return Err(format!("{} não existe", root.display()));
+        }
+        Ok(Intent {
+            permission: Permission::FilesystemRead,
+            target: root.display().to_string(),
+            summary: format!(
+                "Procurando o texto \"{q}\" dentro dos arquivos de {}",
+                root.display()
+            ),
+        })
+    }
+    async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
+        let q = arg(args, "query").unwrap_or("").to_string();
+        let root = match grep_root(args, ctx) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let cancel = cancel.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            grep_tree(&root, &q, GREP_LIMITS, deadline, &cancel)
+        })
+        .await
+        .unwrap_or_default();
+        let mut head = format!(
+            "{} ocorrência(s) em {} arquivo(s); {} arquivo(s) lido(s)",
+            r.hits.len(),
+            r.files_with_hits,
+            r.files_read
+        );
+        if r.skipped_binary > 0 {
+            head.push_str(&format!(", {} binário(s) ignorado(s)", r.skipped_binary));
+        }
+        if r.skipped_cloud > 0 {
+            head.push_str(&format!(
+                ", {} arquivo(s) só na nuvem ignorado(s)",
+                r.skipped_cloud
+            ));
+        }
+        if let Some(why) = r.stopped {
+            head.push_str(&format!(" — a busca parou antes do fim ({why})"));
+        }
+        let body = if r.hits.is_empty() {
+            format!("{head}\nnenhum resultado")
+        } else {
+            format!("{head}\n{}", r.hits.join("\n"))
+        };
+        ToolOutput::ok(format!("{} ocorrência(s)", r.hits.len()), body)
     }
 }
 
@@ -1827,11 +2781,15 @@ pub fn usable_at(tool: &ToolInfo, internet: InternetLevel) -> bool {
 /// The built-in tool set.
 pub fn default_tools() -> ToolRegistry {
     let mut r = ToolRegistry::default();
-    let builtins: [Arc<dyn Tool>; 15] = [
+    let builtins: [Arc<dyn Tool>; 19] = [
         Arc::new(FsList),
         Arc::new(FsRead),
         Arc::new(FsSearch),
+        Arc::new(FsGrep),
         Arc::new(FsWrite),
+        Arc::new(FsMkdir),
+        Arc::new(FsMove),
+        Arc::new(FsCopy),
         Arc::new(FsDelete),
         Arc::new(ShellRun),
         Arc::new(AppSearch),

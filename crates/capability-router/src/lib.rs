@@ -268,14 +268,45 @@ const COMPUTER: &[&str] = &[
     "mova os arquivos",
     "copie o arquivo",
     "copie a pasta",
+    "copie os arquivos",
     "crie um arquivo",
     "crie uma pasta",
+    "crie a pasta",
+    "criar a pasta",
+    "criar uma pasta",
+    "dentro dos arquivos",
     "salve um arquivo",
     "renomeie",
     "in my folder",
     "my files",
     "run the command",
 ];
+/// Imperative verbs that move or copy something ("copie a planilha …").
+const TRANSFER_VERBS: &[&str] = &[
+    "mova ",
+    "copie ",
+    "transfira ",
+    "salve ",
+    "coloque ",
+    "passe ",
+];
+/// Where it goes. Alone they are not a file task: "como formatar um
+/// pendrive?" is a question and "um script que copia os logs para a pasta
+/// backup" is code.
+const TRANSFER_PLACES: &[&str] = &[
+    "para a pasta",
+    "pra pasta",
+    "para o pendrive",
+    "pro pendrive",
+    "no pendrive",
+];
+
+/// A file task: one of the [`COMPUTER`] phrases, or an order to move or
+/// copy something to a folder or a pendrive.
+fn computer_task(t: &str) -> bool {
+    any(t, COMPUTER) || (any(t, TRANSFER_VERBS) && any(t, TRANSFER_PLACES))
+}
+
 const CODING: &[&str] = &[
     "codigo",
     "programa ",
@@ -406,7 +437,7 @@ fn rules_after_media(t: &str, has_image: bool, has_audio: bool) -> Intent {
     if any(&t, SPEECH_OUT) {
         return Intent::SpeechSynthesis;
     }
-    if any(&t, COMPUTER) {
+    if computer_task(&t) {
         return Intent::ComputerTask;
     }
     if any(&t, BROWSER) || (t.contains("http") && any(&t, &["abra", "acesse", "open"])) {
@@ -561,7 +592,7 @@ const SERVER_TARGETS: &[&str] = &[
 /// "a que horas terminam?") are part of the story.
 pub fn word_problem(message: &str) -> bool {
     let t = format!(" {} ", normalize(message));
-    !any(&t, COMPUTER)
+    !computer_task(&t)
         && !any(&t, BROWSER)
         && !any(&t, SERVER_TARGETS)
         && number_count(&t) >= 2
@@ -1373,6 +1404,41 @@ mod tests {
         ] {
             assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
         }
+    }
+
+    /// "pendrive" or "para a pasta" alone is not an order to move files.
+    #[test]
+    fn talking_about_folders_and_pendrives_is_not_a_file_task() {
+        assert_eq!(
+            classify("como formatar um pendrive em FAT32?", &[]),
+            Intent::Conversation
+        );
+        assert_ne!(
+            classify("qual o melhor pendrive para comprar em 2026?", &[]),
+            Intent::ComputerTask
+        );
+        assert_eq!(
+            classify(
+                "escreva um script python que copia os logs para a pasta backup",
+                &[]
+            ),
+            Intent::Coding
+        );
+        assert_eq!(
+            classify(
+                "que nome dou para a pasta com essas fotos?",
+                &[AttachmentKind::Image]
+            ),
+            Intent::ImageUnderstanding
+        );
+        assert_eq!(
+            classify("copie a planilha para o pendrive", &[]),
+            Intent::ComputerTask
+        );
+        assert_eq!(
+            classify("salve o relatório na pasta de downloads", &[]),
+            Intent::ComputerTask
+        );
     }
 
     #[test]

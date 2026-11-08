@@ -16,8 +16,9 @@ export function stepKind(tool: string): { icon: IconName; label: string } {
   if (tool === 'shell_run') return { icon: 'chip', label: 'Terminal' };
   if (tool === 'app_search' || tool === 'app_install') return { icon: 'download', label: 'Programa' };
   if (tool === 'fs_delete') return { icon: 'trash', label: 'Apagar' };
-  if (tool === 'fs_write') return { icon: 'edit', label: 'Arquivo' };
-  if (tool === 'fs_list' || tool === 'fs_search') return { icon: 'folder', label: 'Pasta' };
+  if (tool === 'fs_write' || tool === 'fs_move' || tool === 'fs_copy') return { icon: 'edit', label: 'Arquivo' };
+  if (tool === 'fs_list' || tool === 'fs_search' || tool === 'fs_grep' || tool === 'fs_mkdir')
+    return { icon: 'folder', label: 'Pasta' };
   if (tool === 'fs_read') return { icon: 'file', label: 'Arquivo' };
   if (tool.startsWith('browser_')) return { icon: 'globe', label: 'Navegador' };
   if (tool.startsWith('web_')) return { icon: 'globe', label: 'Internet' };

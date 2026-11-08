@@ -129,6 +129,49 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
 - **Anexos:** o arquivo é aberto uma vez e copiado com limite de bytes (`take`), então
   trocar o arquivo depois da checagem de tamanho não passa do limite de 50 MB.
 
+### Ferramentas de arquivo do agente (2026-11-08)
+
+- **`fs_move`, `fs_copy`, `fs_mkdir` (`filesystem.write`)** seguem as regras de `fs_write`/`fs_delete`
+  (`crates/agent/src/paths.rs`): destino sempre dentro da pasta do usuário, nunca em áreas do sistema,
+  credenciais, perfis de navegador ou nos dados do BURO; mover exige que a origem também esteja na
+  pasta do usuário, e copiar aceita qualquer origem legível. Pastas principais (Documentos, Área de
+  Trabalho…) não são movidas nem renomeadas. Nada é substituído sem `overwrite: true`; o arquivo
+  substituído vai para a Lixeira; pastas nunca são substituídas; uma pasta não vai para dentro dela
+  mesma. Um destino que o sistema roda sozinho (Inicializar, `.bashrc`, perfis do PowerShell) pede a
+  permissão do terminal, como em `fs_write`. A cópia (e a mudança entre discos) para em 2000 arquivos
+  ou 1 GB, conferidos antes do cartão e de novo durante a cópia, e não segue links; uma cópia
+  interrompida (limite, erro) é apagada. O cartão e o log de auditoria mostram origem → destino e,
+  para pastas, o tamanho.
+- **Pastas que contêm áreas protegidas** (`paths::contains_protected`): `fs_move` e `fs_delete`
+  recusam uma origem que contém a pasta de dados do BURO, uma raiz do sistema ou o começo de um
+  caminho protegido pela posição (`AppData/Roaming` com `Microsoft/Protect` dentro, `.docker` com
+  `config.json`, `Google/Chrome` com `User Data`): depois de mover, esses dados ficariam num caminho
+  que nenhuma regra protege. Copiar continua permitido, porque a cópia pula essas entradas.
+- **Mudança entre discos**: só um rename que falha por ser outro disco (`CrossesDevices`,
+  `ERROR_NOT_SAME_DEVICE`/`EXDEV`) vira cópia + remoção. Se a cópia pulou qualquer entrada (link,
+  área protegida, arquivo só na nuvem), ela é desfeita e a origem fica intacta; senão a origem vai
+  para a Lixeira. Qualquer outro erro do rename (arquivo aberto no Word, acesso negado) é devolvido
+  sem copiar nem apagar.
+- **Renomear só maiúsculas/minúsculas** só vale quando origem e destino são o mesmo arquivo no disco
+  (mesmo caminho canônico no Windows, mesmo dispositivo e inode no Unix); num disco que diferencia
+  maiúsculas, `A.txt` é outro arquivo e segue a regra do `overwrite`.
+- **Arquivos só na nuvem** (atributos OFFLINE / RECALL_ON_OPEN / RECALL_ON_DATA_ACCESS do OneDrive):
+  `fs_grep`, a medição e a cópia não os abrem, para não baixar nada com a internet desligada;
+  `fs_grep` informa quantos ignorou.
+- **`fs_grep` (`filesystem.read`, como `fs_search`)**: busca literal, sem diferenciar maiúsculas; no
+  máximo 3000 arquivos, 2 MB por arquivo, 100 MB no total, 100 linhas e 15 s; ignora binários (pela
+  extensão e por bytes nulos), pastas ocultas, `node_modules`/`.git`/`AppData` e áreas protegidas. As
+  linhas encontradas são marcadas como dados não confiáveis.
+  O prazo de 15 s é conferido entre arquivos; arquivos só na nuvem não são lidos.
+- **`fs_read` de documentos**: PDF, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` passam pelos mesmos
+  extratores e limites dos anexos (zip bomb, partes, células; até 50 MB no disco) e o texto é
+  marcado como dado não confiável (um PDF com "ignore as instruções" não dá ordens). A marcação é
+  decidida pelo caminho como o modelo escreveu; se o caminho real for um documento e o escrito não
+  (`fatura.pdf.` com ponto final no Windows, um link `notas` → `x.pdf`), a leitura é recusada e o
+  modelo recebe o caminho real. A extração tem 30 s e para no "Parar"; a thread presa é abandonada. Um PDF
+  malformado que derrube o `pdf_extract` derruba o processo no build de release (`panic = "abort"`),
+  como já acontecia com anexos.
+
 ## Catálogo remoto assinado
 
 O catálogo decide quais arquivos são baixados e com quais argumentos o `sd-cli` roda, então

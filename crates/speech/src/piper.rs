@@ -229,10 +229,9 @@ impl PiperEngine {
         })
         .await
         .map_err(|e| RuntimeError::Remote(e.to_string()))??;
-        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&target, "old voice engine");
-        std::fs::rename(&staging, &target)
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old voice engine")
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar a voz: {e}")))?;
-        let _ = std::fs::remove_file(&archive);
+        buro_model_manager::cleanup::remove_file_auto(&archive, "voice engine archive");
         if !self.runtime_installed() {
             return Err(RuntimeError::Remote(
                 "o pacote baixado não contém o piper".into(),
@@ -270,7 +269,10 @@ impl PiperEngine {
         cancel: &CancellationToken,
     ) -> RuntimeResult<()> {
         let dir = self.voice_dir(model_id, variant_id)?;
-        let _ = std::fs::remove_file(dir.join(".verified"));
+        buro_model_manager::cleanup::remove_file_auto(
+            &dir.join(".verified"),
+            "manifest reset before installing a voice",
+        );
         for f in [&spec.model, &spec.config] {
             let dest = dir.join(local_name(&f.path));
             if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {

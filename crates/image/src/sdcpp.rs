@@ -316,10 +316,9 @@ impl SdCppEngine {
         tokio::task::spawn_blocking(move || extract_zip(&zip_for_task, &staging_for_task))
             .await
             .map_err(|e| RuntimeError::Remote(e.to_string()))??;
-        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&target, "old image engine");
-        std::fs::rename(&staging, &target)
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old image engine")
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar o motor: {e}")))?;
-        let _ = std::fs::remove_file(&zip_path);
+        buro_model_manager::cleanup::remove_file_auto(&zip_path, "image engine archive");
         if !self.runtime_installed() {
             return Err(RuntimeError::Remote(
                 "o pacote baixado não contém o sd-cli".into(),
@@ -363,7 +362,10 @@ impl SdCppEngine {
         cancel: &CancellationToken,
     ) -> RuntimeResult<()> {
         let dir = self.model_dir(model_id, variant_id)?;
-        let _ = std::fs::remove_file(dir.join(".verified"));
+        buro_model_manager::cleanup::remove_file_auto(
+            &dir.join(".verified"),
+            "manifest reset before installing a model",
+        );
         for f in &spec.files {
             let dest = dir.join(local_name(&f.path));
             if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {

@@ -1,12 +1,16 @@
 //! Automatic cleanup that never takes a model.
 //!
 //! BURO removes folders on its own only to replace an engine or a voice
-//! runtime it downloads (staging folders, old versions, extracted archives).
-//! A model is removed only when the person deletes that model. As a safety
-//! net, these helpers refuse to remove anything that holds a model file:
-//! a `.gguf`, `.safetensors` or `.bin` that is bigger than
-//! [`BIG_MODEL_FILE`] or sits next to a `.verified` manifest. What they do
-//! remove is logged (the path only, never contents).
+//! runtime it downloads (staging folders, old versions, extracted archives),
+//! and files only to restart a download (`.part`), reset a manifest
+//! (`.verified`) before a reinstall, or drop a downloaded archive. A model
+//! is removed only when the person deletes that model. As a safety net,
+//! these helpers refuse to remove anything that holds a model file: a
+//! `.gguf`, `.safetensors` or `.bin` that is bigger than [`BIG_MODEL_FILE`]
+//! or sits next to a `.verified` manifest. What they do remove is logged
+//! (the path only, never contents). The llama.cpp conversation caches
+//! (`slots/*.bin`, often bigger than 50 MB, outside the model folders) are
+//! evicted by their own budget, not through these helpers.
 
 use std::path::{Path, PathBuf};
 
@@ -96,6 +100,46 @@ pub fn remove_dir_all_auto(dir: &Path, why: &str) -> bool {
     }
 }
 
+/// An engine folder that could not be replaced.
+#[derive(Debug, thiserror::Error)]
+pub enum ReplaceError {
+    /// The old folder holds a model file, so it is kept (and the new one
+    /// is not put in its place).
+    #[error(
+        "a pasta {dir} tem um arquivo de modelo ({model}), e o BURO não apaga modelos sozinho. \
+         Tire o modelo dessa pasta e tente de novo"
+    )]
+    HoldsModel { dir: String, model: String },
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Puts `staging` (a freshly unpacked engine) in place of `target`. The
+/// old `target` goes through [`remove_dir_all_auto`]; when it holds a model
+/// it is kept, the staging folder is removed (nothing is left behind) and
+/// the error says why, instead of the rename failing with a vague message.
+pub fn replace_dir_auto(staging: &Path, target: &Path, why: &str) -> Result<(), ReplaceError> {
+    let is_link = std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
+    if !is_link && target.is_dir() {
+        if let Some(model) = find_model_file(target) {
+            tracing::warn!(
+                dir = %target.display(),
+                model = %model.display(),
+                why,
+                "engine not replaced: the old folder holds a model file"
+            );
+            remove_dir_all_auto(staging, "staging of an engine that was not replaced");
+            return Err(ReplaceError::HoldsModel {
+                dir: target.display().to_string(),
+                model: model.display().to_string(),
+            });
+        }
+    }
+    remove_dir_all_auto(target, why);
+    std::fs::rename(staging, target)?;
+    Ok(())
+}
+
 /// Removes one file, unless it is a model file. Returns whether it is
 /// gone.
 pub fn remove_file_auto(path: &Path, why: &str) -> bool {
@@ -164,6 +208,67 @@ mod tests {
         assert!(nested.join("x.gguf").is_file());
         assert!(!remove_file_auto(&nested.join("x.gguf"), "test"));
         assert!(nested.join("x.gguf").is_file());
+    }
+
+    #[test]
+    fn an_engine_folder_with_a_model_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("b1234");
+        std::fs::create_dir_all(&target).unwrap();
+        sparse(&target.join("modelo.gguf"), BIG_MODEL_FILE + 1);
+        let staging = dir.path().join("b1234.staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("llama-server.exe"), b"x").unwrap();
+        let e = replace_dir_auto(&staging, &target, "test").unwrap_err();
+        assert!(matches!(e, ReplaceError::HoldsModel { .. }));
+        let msg = e.to_string();
+        assert!(msg.contains("não apaga modelos"), "{msg}");
+        assert!(msg.contains("modelo.gguf"), "{msg}");
+        // The model stays; the staging folder is not left behind.
+        assert!(target.join("modelo.gguf").is_file());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn an_engine_folder_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("b1234");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("old.dll"), b"x").unwrap();
+        let staging = dir.path().join("b1234.staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("llama-server.exe"), b"x").unwrap();
+        replace_dir_auto(&staging, &target, "test").unwrap();
+        assert!(target.join("llama-server.exe").is_file());
+        assert!(!target.join("old.dll").exists());
+        assert!(!staging.exists());
+        // First install: no old folder.
+        let fresh = dir.path().join("novo");
+        let st2 = dir.path().join("novo.staging");
+        std::fs::create_dir_all(&st2).unwrap();
+        replace_dir_auto(&st2, &fresh, "test").unwrap();
+        assert!(fresh.is_dir());
+        // Nothing to put in place: an I/O error, not a panic.
+        let e = replace_dir_auto(&dir.path().join("nada"), &dir.path().join("x"), "test");
+        assert!(matches!(e, Err(ReplaceError::Io(_))));
+    }
+
+    #[test]
+    fn partial_downloads_and_manifests_go_but_weights_with_a_manifest_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = dir.path().join("variant");
+        std::fs::create_dir_all(&v).unwrap();
+        let part = v.join("model.gguf.part");
+        sparse(&part, BIG_MODEL_FILE + 1);
+        let manifest = v.join(MANIFEST);
+        std::fs::write(&manifest, b"{}").unwrap();
+        let weights = v.join("model.gguf");
+        std::fs::write(&weights, b"x").unwrap();
+        // A partial download is not weights, whatever its size.
+        assert!(remove_file_auto(&part, "test"));
+        assert!(!remove_file_auto(&weights, "test"));
+        assert!(remove_file_auto(&manifest, "test"));
+        assert!(weights.is_file());
     }
 
     #[test]

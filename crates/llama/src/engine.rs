@@ -770,7 +770,10 @@ impl LlamaEngine {
     pub fn adopt_local(&self, reference: &str, src: &Path) -> RuntimeResult<u64> {
         let dir = self.model_dir(reference)?;
         std::fs::create_dir_all(&dir).map_err(err)?;
-        let _ = std::fs::remove_file(dir.join(MANIFEST));
+        buro_model_manager::cleanup::remove_file_auto(
+            &dir.join(MANIFEST),
+            "manifest reset before adopting a model",
+        );
         let name = src
             .file_name()
             .and_then(|n| n.to_str())
@@ -877,11 +880,10 @@ impl LlamaEngine {
         .await
         .map_err(err)??;
         std::fs::write(staging.join(".package"), package.id).map_err(err)?;
-        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&target, "old llama.cpp engine");
-        std::fs::rename(&staging, &target)
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old llama.cpp engine")
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar o motor: {e}")))?;
         for f in files {
-            let _ = std::fs::remove_file(f);
+            buro_model_manager::cleanup::remove_file_auto(&f, "llama.cpp engine archive");
         }
         if self.binary_for(flavor).is_none() {
             return Err(RuntimeError::Remote(
@@ -957,7 +959,10 @@ impl LlamaEngine {
     ) -> RuntimeResult<()> {
         let (hf, quantization, family) = self.catalog_entry(reference)?;
         let dir = self.model_dir(reference)?;
-        let _ = std::fs::remove_file(dir.join(MANIFEST));
+        buro_model_manager::cleanup::remove_file_auto(
+            &dir.join(MANIFEST),
+            "manifest reset before installing a model",
+        );
         let mut files = vec![(
             hf.file.clone(),
             hf.size.unwrap_or(0),

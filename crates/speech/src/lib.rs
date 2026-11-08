@@ -234,10 +234,9 @@ impl WhisperEngine {
         tokio::task::spawn_blocking(move || extract(&a, &s, asset.kind))
             .await
             .map_err(|e| RuntimeError::Remote(e.to_string()))??;
-        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&target, "old speech engine");
-        std::fs::rename(&staging, &target)
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old speech engine")
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar a voz: {e}")))?;
-        let _ = std::fs::remove_file(&archive);
+        buro_model_manager::cleanup::remove_file_auto(&archive, "speech engine archive");
         if find_in(&target, binary_name(), 2).is_none() {
             return Err(RuntimeError::Remote(
                 "o pacote baixado não contém o whisper-cli".into(),

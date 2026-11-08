@@ -823,9 +823,9 @@ impl Round<'_> {
         let home = home_dir();
         let (registry, mcp_words) = tool_registry(state).await;
         // Same window as chat, so switching between the two never reloads.
-        let num_ctx = crate::model_presets::context_for(state, settings, &chosen.model.name);
-        let compacted =
-            crate::compaction::for_prompt(state, conversation_id, self.history.to_vec());
+        // A paid cloud model: no larger than the spending limits cover.
+        let num_ctx =
+            crate::cloud::turn_context(state, settings, &chosen.model.name, Some(conversation_id));
         // A local model sees only the few tools that matter for this request,
         // so it picks the right one; a cloud model sees them all. The prompt
         // names only the MCP servers among them.
@@ -840,23 +840,36 @@ impl Round<'_> {
         let tools = registry.only(&offered);
         let system = system_prompt(&home, settings.internet, registry.get(APP_OPEN).is_some())
             + &crate::user_memory::prompt_section(state)
-            + &crate::mcp::prompt_section(state, &tools.infos())
-            + &compacted.section;
+            + &crate::mcp::prompt_section(state, &tools.infos());
+        // As much of the conversation as this model's window holds.
+        let compacted = crate::compaction::for_prompt(
+            state,
+            conversation_id,
+            self.history.to_vec(),
+            crate::compaction::history_room(
+                num_ctx,
+                crate::commands::chat::estimate_tokens(&system) + 3 * ANSWER_RESERVE,
+            ),
+        );
+        let system = system + &compacted.section;
         let budget = num_ctx
             .saturating_sub(crate::commands::chat::estimate_tokens(&system) + 4 * ANSWER_RESERVE);
         let mut messages = vec![AgentMessage::new("system", system)];
-        messages.extend(
+        // A cloud model keeps the start of its history in steps (prompt
+        // cache), see `build_history_stable`.
+        let history = if self.cloud.is_some() {
+            crate::commands::chat::build_history_stable(&compacted.recent, budget)
+        } else {
             build_history(&compacted.recent, budget)
-                .into_iter()
-                .map(|m| {
-                    let role = match m.role {
-                        ChatRole::System => "system",
-                        ChatRole::User => "user",
-                        ChatRole::Assistant => "assistant",
-                    };
-                    AgentMessage::new(role, m.content)
-                }),
-        );
+        };
+        messages.extend(history.into_iter().map(|m| {
+            let role = match m.role {
+                ChatRole::System => "system",
+                ChatRole::User => "user",
+                ChatRole::Assistant => "assistant",
+            };
+            AgentMessage::new(role, m.content)
+        }));
         if let Some(extra) = extra {
             messages.push(AgentMessage::new("user", extra));
         }
@@ -865,7 +878,7 @@ impl Round<'_> {
         // in coded markers), so the cached prefix before it stays the same.
         append_clock(
             &mut messages,
-            crate::commands::chat::ContextChannel::for_runtime(chosen.runtime),
+            crate::commands::chat::ContextChannel::for_model(chosen.runtime, &chosen.model.name),
             &crate::commands::chat::clock_note(chrono::Local::now()),
         );
 
@@ -1584,7 +1597,8 @@ fn append_clock(
         ContextChannel::System => {
             if let Some(system) = messages.iter_mut().find(|m| m.role == "system") {
                 system.content.push_str(&format!(
-                    "\n\nContexto desta mensagem (posto pelo app):\n{clock}"
+                    "\n\n{} (posto pelo app):\n{clock}",
+                    buro_runtime::TURN_CONTEXT_LABEL
                 ));
             }
         }

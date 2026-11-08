@@ -405,9 +405,14 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          ferramentas, o app confirma sozinho). Nunca diga que já mudou algo.\n\
          - Estado agora: internet {internet}; ações no computador: {perms}; {context}; {voice}.{missing}",
         context = if settings.context_auto() {
-            "contexto automático (o BURO escolhe pelo modelo)".to_string()
+            "contexto: na nuvem, o máximo do modelo; neste computador, automático (o maior que cabe \
+             na placa de vídeo)"
+                .to_string()
         } else {
-            format!("contexto de {} mil tokens", settings.context_window / 1024)
+            format!(
+                "contexto: na nuvem, o máximo do modelo; neste computador, {} mil tokens",
+                settings.context_window / 1024
+            )
         },
         menu = crate::help::settings_menu(),
         rule = crate::help::MENU_RULE,
@@ -545,14 +550,18 @@ where
 /// text the person types or pastes can never pass for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextChannel<'a> {
-    /// Cloud models: the end of the system prompt (Claude's top-level
-    /// `system`, the OpenAI-style system message), which the person never
-    /// writes. After the stable rules, so their prefix stays cached.
+    /// Cloud models other than Claude: the end of the system prompt (the
+    /// OpenAI-style system message), which the person never writes. After
+    /// the stable rules, so their prefix stays cached.
     System,
     /// Local models: chat templates (Gemma's) refuse a system message after
     /// the first turn, so the context goes after the question, between
     /// markers with this code. The system prompt declares the code and the
     /// person's text never carries it ([`scrub_code`]).
+    /// Claude too: Anthropic's prompt cache keeps a prefix only while
+    /// everything before it is the same, and the system prompt comes before
+    /// the conversation; with the clock there, a long history (up to 1M
+    /// tokens) would be paid in full every turn.
     Marked(&'a str),
 }
 
@@ -564,6 +573,18 @@ impl ContextChannel<'static> {
             Self::System
         } else {
             Self::Marked(turn_code())
+        }
+    }
+
+    /// [`Self::for_runtime`] for `model`: Claude (Anthropic's Messages API)
+    /// gets the coded markers, so its history stays in the prompt cache.
+    pub(crate) fn for_model(runtime: RuntimeKind, model: &str) -> Self {
+        let claude = buro_runtime::parse_cloud_ref(model)
+            .is_some_and(|(p, _)| p.dialect() == buro_runtime::Dialect::Messages);
+        if claude {
+            Self::Marked(turn_code())
+        } else {
+            Self::for_runtime(runtime)
         }
     }
 }
@@ -610,7 +631,7 @@ fn replace_ascii_ci<'t>(text: &'t str, needle: &str, with: &str) -> std::borrow:
 
 /// The label of the app's context at the end of a cloud model's system
 /// prompt ([`add_turn_context`]).
-const CONTEXT_LABEL: &str = "Contexto desta mensagem";
+const CONTEXT_LABEL: &str = buro_runtime::TURN_CONTEXT_LABEL;
 
 /// Text that did not come from the app (the person's turns, attachments,
 /// web results, and the parts of the system prompt built from the
@@ -898,6 +919,59 @@ pub fn build_history(messages: &[Message], token_budget: u32) -> Vec<ChatMessage
     picked
 }
 
+/// [`build_history`] for a cloud model with a prompt cache: when the
+/// history does not fit, the oldest messages leave in steps of a quarter of
+/// the budget, at points fixed by the conversation itself, so the start of
+/// the prompt (and Anthropic's cache of it) stays the same for many turns
+/// instead of changing with every new message.
+pub fn build_history_stable(messages: &[Message], token_budget: u32) -> Vec<ChatMessage> {
+    let items: Vec<(ChatRole, String, u32)> = messages
+        .iter()
+        .filter_map(prompt_content)
+        .map(|(role, content)| {
+            let t = estimate_tokens(&content);
+            (role, content, t)
+        })
+        .collect();
+    let Some(last) = items.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    // The first message of the newest run that fits (the newest always).
+    let mut used = 0u32;
+    let mut first = items.len();
+    for (i, item) in items.iter().enumerate().rev() {
+        used = used.saturating_add(item.2);
+        if used > token_budget && i < last {
+            break;
+        }
+        first = i;
+    }
+    // Tokens before each message, from the start of the conversation.
+    let before: Vec<u32> = items
+        .iter()
+        .scan(0u32, |acc, item| {
+            let b = *acc;
+            *acc = acc.saturating_add(item.2);
+            Some(b)
+        })
+        .collect();
+    // The first step point at or after it: a message where the tokens
+    // before it pass another multiple of the step.
+    let step = (token_budget / 4).max(1);
+    let start = if first == 0 {
+        0
+    } else {
+        (first..=last)
+            .find(|&i| before[i] / step != before[i - 1] / step)
+            .unwrap_or(last)
+    };
+    items
+        .into_iter()
+        .skip(start)
+        .map(|(role, content, _)| ChatMessage { role, content })
+        .collect()
+}
+
 /// Picks the model for a text capability.
 ///
 /// Manual mode uses the user's model when it is installed. Automatic mode
@@ -1079,7 +1153,9 @@ pub async fn get_context_usage(
         .as_ref()
         .and_then(|c| state.model_max_context(&c.model.name));
     let window = match &chosen {
-        Some(c) => crate::model_presets::context_for(&state, &settings, &c.model.name),
+        Some(c) => {
+            crate::cloud::turn_context(&state, &settings, &c.model.name, conversation_id.as_deref())
+        }
         None => effective_context(&settings, model_max),
     };
     let lite = chosen.as_ref().is_some_and(|c| {
@@ -1103,7 +1179,16 @@ pub async fn get_context_usage(
         Some(id) => {
             let store = state.store()?;
             (
-                crate::compaction::view(&store, id, messages.clone()),
+                crate::compaction::view(
+                    &store,
+                    id,
+                    messages.clone(),
+                    crate::compaction::history_room(window, system_tokens),
+                    &crate::compaction::undersized_for(
+                        &state,
+                        crate::compaction::history_room(window, system_tokens),
+                    ),
+                ),
                 crate::compaction::auto_paused(&store, id),
             )
         }
@@ -1139,8 +1224,12 @@ pub async fn get_context_usage(
         }),
         runtime: chosen.as_ref().map(|c| c.runtime),
         context_window: window,
-        // A model's own load override wins over "Automático".
-        context_auto: settings.context_auto()
+        // A model's own load override wins over "Automático". A cloud
+        // model always uses its whole window (BURO's pick, not the setting).
+        context_auto: (settings.context_auto()
+            || chosen
+                .as_ref()
+                .is_some_and(|c| buro_runtime::is_cloud_ref(&c.model.name)))
             && chosen.as_ref().is_none_or(|c| {
                 crate::model_presets::preset_for(&state, &c.model.name)
                     .load
@@ -1779,7 +1868,12 @@ async fn orchestrate_turn(
             || effective_context(&settings, model_max),
             |m| crate::model_presets::context_for(state, &settings, &m.model.name),
         );
-        if let Some(action) = crate::app_actions::parse(&text, &settings, model_max, current) {
+        let cloud_model = for_action
+            .as_ref()
+            .is_some_and(|m| buro_runtime::is_cloud_ref(&m.model.name));
+        if let Some(action) =
+            crate::app_actions::parse(&text, &settings, model_max, current, cloud_model)
+        {
             let m = state.store()?.add_message_with_meta(
                 &conversation_id,
                 Role::Notice,
@@ -2490,7 +2584,9 @@ async fn orchestrate_turn(
         }
         _ => None,
     };
-    let num_ctx = crate::model_presets::context_for(state, &settings, &chosen.model.name);
+    // A paid cloud model: no larger than the spending limits still cover.
+    let num_ctx =
+        crate::cloud::turn_context(state, &settings, &chosen.model.name, Some(&conversation_id));
     // Cloud models never get the short prompt, so the tool rule below
     // always finds the text-only rule it replaces.
     let mut system = base_prompt(lite, internet_on, settings.uncensored_mode, &text);
@@ -2783,7 +2879,7 @@ Instruções do usuário para este modelo (siga-as):
     } else {
         crate::help::prompt_section(&text).trim().to_string()
     };
-    let channel = ContextChannel::for_runtime(chosen.runtime);
+    let channel = ContextChannel::for_model(chosen.runtime, &chosen.model.name);
     let budget = num_ctx.saturating_sub(
         estimate_tokens(&system)
             + estimate_tokens(&help)
@@ -2796,7 +2892,12 @@ Instruções do usuário para este modelo (siga-as):
         role: ChatRole::System,
         content: system,
     }];
-    let mut hist = build_history(&recent, budget);
+    // A cloud model keeps the start of its history in steps (prompt cache).
+    let mut hist = if cloud.is_some() {
+        build_history_stable(&recent, budget)
+    } else {
+        build_history(&recent, budget)
+    };
     // A message larger than the window (a pasted report, a log) is read in
     // parts and condensed into faithful notes, instead of the engine
     // refusing it with "context exceeded".
@@ -2860,18 +2961,25 @@ Instruções do usuário para este modelo (siga-as):
     };
     // A large prompt to a paid cloud model: its estimated cost, once per
     // conversation per threshold. Stored before the answer it is about.
+    // Claude: what this request puts in the prompt cache (fingerprints,
+    // kept to price the next turn).
+    let mut cache_prefix = None;
     if cloud.is_some() {
         let tokens: u32 = request
             .messages
             .iter()
             .map(|m| estimate_tokens(&m.content))
             .sum();
-        if let Some(text) = crate::cloud::cost_notice(
+        let claude = crate::cloud::claude_prefix(&chosen.model.name, &request);
+        let notice = crate::cloud::cost_notice(
             state,
             &conversation_id,
             &chosen.model.name,
             u64::from(tokens),
-        ) {
+            claude.as_ref(),
+        );
+        cache_prefix = claude.map(|(p, _)| p);
+        if let Some(text) = notice {
             let m = state.store()?.add_message_before(
                 &assistant,
                 Role::Notice,
@@ -3176,6 +3284,12 @@ Instruções do usuário para este modelo (siga-as):
             &conversation_id,
             &assistant.id,
             &chosen.model.name,
+            m,
+        );
+        crate::cloud::note_cache(
+            &conversation_id,
+            &chosen.model.name,
+            cache_prefix.as_ref(),
             m,
         );
     }
@@ -4702,6 +4816,20 @@ mod tests {
             ContextChannel::for_runtime(RuntimeKind::Cloud),
             ContextChannel::System
         );
+        // Claude: the coded markers, so the system prompt and the history
+        // before the question stay in Anthropic's prompt cache.
+        assert!(matches!(
+            ContextChannel::for_model(RuntimeKind::Cloud, "cloud:anthropic/claude-opus-5-5"),
+            ContextChannel::Marked(c) if c == code
+        ));
+        assert_eq!(
+            ContextChannel::for_model(RuntimeKind::Cloud, "cloud:openrouter/anthropic/claude-x"),
+            ContextChannel::System
+        );
+        assert!(matches!(
+            ContextChannel::for_model(RuntimeKind::LlamaCpp, "llamacpp:qwen3/q4"),
+            ContextChannel::Marked(_)
+        ));
         assert!(matches!(
             scrub_code("oi", code),
             std::borrow::Cow::Borrowed(_)
@@ -4777,6 +4905,50 @@ mod tests {
     /// settings parser with default settings and the memory parser. If a
     /// parser stops taking one, this fails before the advice goes wrong.
     #[test]
+    fn a_cloud_history_trims_in_steps_so_its_start_stays_the_same() {
+        let msg = |i: usize| Message {
+            id: format!("m{i}"),
+            conversation_id: "c".into(),
+            role: if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            content: format!("mensagem {i} {}", "palavra ".repeat(60)),
+            status: MessageStatus::Complete,
+            created_at: chrono::Utc::now(),
+            execution: None,
+            meta: None,
+        };
+        let per = estimate_tokens(&msg(0).content);
+        let budget = per * 40;
+        // Everything fits: everything goes, as with build_history.
+        let all: Vec<Message> = (0..30).map(msg).collect();
+        assert_eq!(build_history_stable(&all, budget).len(), 30);
+        // The conversation grows one message at a time past the budget.
+        let mut starts = Vec::new();
+        for n in 41..120 {
+            let msgs: Vec<Message> = (0..n).map(msg).collect();
+            let h = build_history_stable(&msgs, budget);
+            let used: u32 = h.iter().map(|m| estimate_tokens(&m.content)).sum();
+            assert!(used <= budget, "{n}: {used} > {budget}");
+            // Never less than about three quarters of the budget.
+            assert!(used + per * 12 >= budget, "{n}: {used}");
+            assert_eq!(h.last().unwrap().content.trim(), msgs[n - 1].content.trim());
+            let first = h[0].content.clone();
+            if starts.last() != Some(&first) {
+                starts.push(first);
+            }
+        }
+        // build_history would change the start 79 times; this, a few.
+        assert!(starts.len() <= 10, "{}", starts.len());
+        // A single message larger than the budget still goes alone.
+        let big = vec![msg(0), msg(1)];
+        assert_eq!(build_history_stable(&big, 1).len(), 1);
+        assert!(build_history_stable(&[], 100).is_empty());
+    }
+
+    #[test]
     fn the_phrases_the_prompts_suggest_are_recognized_by_the_rules() {
         let reminder = "me lembre amanhã às 9h de pagar a conta";
         for prompt in [APP_HANDLED, crate::lite_prompt::APP_HANDLED] {
@@ -4803,10 +4975,13 @@ mod tests {
             "pode usar a RAM",
         ] {
             assert!(g.contains(phrase), "{phrase}");
-            assert!(
-                crate::app_actions::parse(phrase, &s, Some(131_072), 8192).is_some(),
-                "{phrase}"
-            );
+            // With a local model and with a cloud one alike.
+            for cloud in [false, true] {
+                assert!(
+                    crate::app_actions::parse(phrase, &s, Some(131_072), 8192, cloud).is_some(),
+                    "{phrase} (cloud: {cloud})"
+                );
+            }
         }
         // Memory, both ways.
         assert!(crate::user_memory::parse("lembre que meu nome é Ana").is_some());

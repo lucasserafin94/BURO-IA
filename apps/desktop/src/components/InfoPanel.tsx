@@ -132,6 +132,16 @@ function Environment() {
 }
 
 /** Share of the window, as "42%". */
+/** Hover text of the window: who picked it. */
+export function contextTitle(u: ContextUsage): string | undefined {
+  if (!u.contextAuto) return undefined;
+  if (u.runtime === 'cloud') {
+    const max = u.modelMaxContext ? ` (${u.modelMaxContext.toLocaleString('pt-BR')} tokens)` : '';
+    return `Na nuvem o BURO usa o máximo do modelo${max}, menos o espaço da resposta e uma margem; num modelo pago, até o que o limite de gasto cobre.`;
+  }
+  return 'Janela de contexto automática: o BURO escolhe pelo modelo';
+}
+
 const pctOf = (tokens: number, total: number) => `${Math.round((tokens / Math.max(total, 1)) * 100)}%`;
 
 /** What is compacted, before and after, and the summary/undo controls. */
@@ -196,9 +206,9 @@ function ContextMember({
       {titled && <div className="ip-member-name">{u.modelName ?? u.model ?? 'Modelo'}</div>}
       <div className="ip-ctx-top">
         <strong>{pct}% usado</strong>
-        <span title={u.contextAuto ? 'Janela de contexto automática: o BURO escolhe pelo modelo' : undefined}>
+        <span title={contextTitle(u)}>
           {fmtTokens(used)} / {fmtTokens(u.contextWindow)}
-          {u.contextAuto ? ' · Automático' : ''}
+          {u.contextAuto ? (u.runtime === 'cloud' ? ' · máximo do modelo' : ' · Automático') : ''}
         </span>
       </div>
       <div className="ip-bar" role="img" aria-label={`Contexto ${pct}% usado`}>

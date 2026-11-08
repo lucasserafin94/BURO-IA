@@ -56,6 +56,7 @@ fn classify(cmd: &str, cwd: &Path, home: &Path) -> bool {
     };
     let env = Env { cwd, home };
     let mut lister_before = false;
+    let mut process_before = false;
     for (i, stage) in stages.iter().enumerate() {
         let Some(Token::Word(name)) = stage.first() else {
             return false;
@@ -65,6 +66,9 @@ fn classify(cmd: &str, cwd: &Path, home: &Path) -> bool {
         }
         let name = name.text.to_ascii_lowercase();
         let args = &stage[1..];
+        if process_before && names_window_titles(args) {
+            return false;
+        }
         let ok = if i == 0 {
             reader(&name, args, &env) || formatter(&name, args, false, &env)
         } else {
@@ -79,8 +83,29 @@ fn classify(cmd: &str, cwd: &Path, home: &Path) -> bool {
         ) {
             lister_before = true;
         }
+        if matches!(name.as_str(), "get-process" | "ps" | "gps") {
+            process_before = true;
+        }
     }
     true
+}
+
+/// Whether a stage after a process reader could bring out window titles
+/// (`MainWindowTitle`): they name documents, chats and sites, so reading
+/// them is `window_list`'s permission, never a free read. Refused: naming
+/// the property, any wildcard (`*`, `Main*`, `?`), and `PSObject`, which
+/// walks every property without naming one.
+fn names_window_titles(args: &[Token]) -> bool {
+    args.iter().any(|t| {
+        let text = match t {
+            Token::Word(w) => w.text.to_ascii_lowercase(),
+            Token::Block(b) => b.to_ascii_lowercase(),
+        };
+        text.contains("mainwindow")
+            || text.contains("psobject")
+            || text.contains('*')
+            || text.contains('?')
+    })
 }
 
 /// Environment for git when a read-only command runs: a repository's own
@@ -1408,6 +1433,18 @@ mod tests {
             "Get-Content x | Set-Content y",
             "Get-Content notas.txt | Out-File y",
             "Get-Process | Tee-Object y",
+            // Window titles are window_list's permission.
+            "Get-Process | Select-Object Name,MainWindowTitle",
+            "Get-Process | Select-Object -Property MainWindowTitle",
+            "Get-Process | Select-Object -ExpandProperty MainWindowTitle",
+            "gps | Format-List *",
+            "Get-Process | Format-Table -Property *",
+            "Get-Process | Format-List Main*",
+            "Get-Process | Select-Object Name,MainWindow?itle",
+            "Get-Process | Where-Object MainWindowTitle -like 'x'",
+            "Get-Process | Where-Object { $_.MainWindowTitle -ne '' }",
+            "Get-Process | Where-Object { $_.PSObject.Properties.Value -match 'x' }",
+            "ps | Sort-Object MainWindowTitle | Select-Object Name",
             "Get-ChildItem | Add-Content y",
             "gci | % { rm $_ }",
             "gci | ForEach-Object { Remove-Item $_ }",

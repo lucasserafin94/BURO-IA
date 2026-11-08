@@ -748,16 +748,50 @@ fn terminal_clipboard_and_screen_need_their_permission() {
         perm("$g=[Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0,0,0,0,$s)"),
         Permission::ScreenCapture
     );
-    // Names that only look like `gcb` are not clipboard reads: a plain
-    // command (one that only reads, like listing a folder, runs without a
-    // card).
+    // Names that only look like `gcb` are not clipboard reads.
     for cmd in ["Set-Clipboard 'oi'", "Get-ChildItem gcbx", "echo gcb2"] {
-        assert!(
-            matches!(perm(cmd), Permission::ShellExecute | Permission::ShellRead),
-            "{cmd}"
+        assert_ne!(perm(cmd), Permission::ClipboardRead, "{cmd}");
+    }
+    // Writing the clipboard and `echo` are plain commands; listing a
+    // folder only reads (without a card on Windows, where the read-only
+    // check runs; elsewhere every command asks).
+    assert_eq!(perm("Set-Clipboard 'oi'"), Permission::ShellExecute);
+    assert_eq!(perm("echo gcb2"), Permission::ShellExecute);
+    assert!(matches!(
+        perm("Get-ChildItem gcbx"),
+        Permission::ShellExecute | Permission::ShellRead
+    ));
+    if !cfg!(windows) {
+        assert_eq!(perm("Get-ChildItem gcbx"), Permission::ShellExecute);
+    }
+}
+
+/// Window titles name documents, chats and sites: the terminal reads them
+/// only with `window_list`'s card, never as a free read-only command.
+#[test]
+fn terminal_window_titles_are_not_a_free_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let perm = |cmd: &str| {
+        tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap()
+            .permission
+    };
+    for cmd in [
+        "Get-Process | Select-Object MainWindowTitle",
+        "Get-Process | Select-Object Name,MainWindowTitle",
+        "Get-Process | Format-List *",
+        "gps | Where-Object { $_.MainWindowTitle -ne '' }",
+    ] {
+        assert_ne!(perm(cmd), Permission::ShellRead, "{cmd}");
+    }
+    if cfg!(windows) {
+        assert_eq!(
+            perm("Get-Process | Select-Object Name,Id"),
+            Permission::ShellRead
         );
     }
-    assert_eq!(perm("Set-Clipboard 'oi'"), Permission::ShellExecute);
 }
 
 /// A program run directly (by its path, an .exe, a shortcut or a windowed

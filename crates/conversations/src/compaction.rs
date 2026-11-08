@@ -206,12 +206,66 @@ impl Store {
         }
         Ok(c)
     }
+
+    /// Marks several compactions undone together, at the same instant (a
+    /// cutoff and the automatic summaries written after it): all or none.
+    /// Returns them as they are now, in the order given.
+    pub fn undo_compactions(
+        &self,
+        conversation_id: &str,
+        ids: &[&str],
+    ) -> StoreResult<Vec<Compaction>> {
+        let at = now();
+        let tx = self.conn.unchecked_transaction()?;
+        for id in ids {
+            let n = tx.execute(
+                "UPDATE context_compactions SET undone_at = ?3
+                 WHERE id = ?1 AND conversation_id = ?2 AND undone_at IS NULL",
+                params![id, conversation_id, at],
+            )?;
+            if n == 0 {
+                return Err(StoreError::Invalid(format!("compaction {id} not undone")));
+            }
+        }
+        tx.commit()?;
+        ids.iter().map(|id| self.get_compaction(id)).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MessageStatus, Role};
+
+    #[test]
+    fn several_compactions_are_undone_together_or_not_at_all() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let other = s.create_conversation("o").unwrap();
+        let m1 = s
+            .add_message(&c.id, Role::User, "a", MessageStatus::Complete)
+            .unwrap();
+        let m2 = s
+            .add_message(&c.id, Role::User, "b", MessageStatus::Complete)
+            .unwrap();
+        let cut = s
+            .add_cutoff(&c.id, MAIN_MEMBER, Some("m"), &m1.id, 1, 10)
+            .unwrap();
+        let sum = s
+            .add_compaction(&c.id, MAIN_MEMBER, Some("m"), &m2.id, 1, "r", 10, 2, true)
+            .unwrap();
+        // Another conversation's id: nothing changes.
+        assert!(s
+            .undo_compactions(&other.id, &[cut.id.as_str(), sum.id.as_str()])
+            .is_err());
+        assert!(s.active_compaction(&c.id, MAIN_MEMBER).unwrap().is_some());
+        let done = s
+            .undo_compactions(&c.id, &[cut.id.as_str(), sum.id.as_str()])
+            .unwrap();
+        assert!(done[0].undone_at.is_some());
+        assert_eq!(done[0].undone_at, done[1].undone_at);
+        assert!(s.active_compaction(&c.id, MAIN_MEMBER).unwrap().is_none());
+    }
 
     #[test]
     fn compactions_stack_and_undo_brings_back_the_previous_one() {

@@ -173,7 +173,8 @@ pub fn after_cutoff_section(summary: &str) -> String {
 /// Whether the summary `c` was written after a cutoff that still applies.
 /// A summary made while a cutoff was in effect starts after it (it never
 /// continues the cutoff), and a cutoff cannot be undone while a newer
-/// compaction covers it: so an earlier cutoff not undone means `c` only
+/// summary the person asked for covers it (automatic summaries after it
+/// are undone with it): so an earlier cutoff not undone means `c` only
 /// summarizes what came after it.
 pub fn follows_cutoff(all: &[Compaction], c: &Compaction) -> bool {
     all.iter()
@@ -978,15 +979,36 @@ pub fn clean_summary(text: &str) -> String {
 
 // ---------------------------------------------------------- compaction
 
-/// Status of a compaction for the line in the conversation.
+/// Status of a compaction for the line in the conversation. A cutoff
+/// followed only by automatic summaries is still "active": it is still
+/// every model's floor, and it can be undone (see [`undo_rows`]).
 fn status_of(store: &Store, c: &Compaction) -> &'static str {
     if c.undone_at.is_some() {
         return "undone";
     }
     match store.active_compaction(&c.conversation_id, &c.member) {
         Ok(Some(a)) if a.id == c.id => "active",
+        Ok(Some(_)) if c.cutoff => match automatic_after(store, c) {
+            Some(_) => "active",
+            None => "superseded",
+        },
         _ => "superseded",
     }
+}
+
+/// The compactions in force after `c` (same member), when all of them are
+/// automatic; `None` when a summary the person asked for (or another
+/// cutoff) follows it.
+fn automatic_after(store: &Store, c: &Compaction) -> Option<Vec<Compaction>> {
+    let later: Vec<Compaction> = store
+        .list_compactions(&c.conversation_id)
+        .ok()?
+        .into_iter()
+        .skip_while(|p| p.id != c.id)
+        .skip(1)
+        .filter(|p| p.member == c.member && p.undone_at.is_none())
+        .collect();
+    later.iter().all(|p| p.automatic).then_some(later)
 }
 
 pub fn notice_text(c: &Compaction, status: &str) -> String {
@@ -1416,10 +1438,19 @@ pub fn auto_paused(store: &Store, conversation_id: &str) -> bool {
         .into_iter()
         .filter(|c| c.member == MAIN_MEMBER)
         .collect();
+    // An automatic summary undone together with the cutoff it followed
+    // (same instant, see `undo_rows`) was not the person asking for the
+    // whole messages back: undoing a cutoff pauses nothing.
+    let with_cutoff = |i: usize, c: &Compaction| {
+        all[..i]
+            .iter()
+            .any(|p| p.cutoff && p.undone_at.is_some() && p.undone_at == c.undone_at)
+    };
     let last_undo = all
         .iter()
-        .filter(|c| !c.cutoff)
-        .filter_map(|c| c.undone_at)
+        .enumerate()
+        .filter(|(i, c)| !c.cutoff && !with_cutoff(*i, c))
+        .filter_map(|(_, c)| c.undone_at)
         .max();
     let last_made = all
         .iter()
@@ -1879,16 +1910,7 @@ pub fn undo(
     compaction_id: &str,
 ) -> CmdResult<Compaction> {
     let store = state.store()?;
-    let current = store.get_compaction(compaction_id)?;
-    if current.conversation_id != conversation_id {
-        return Err(CommandError::invalid("Compactação de outra conversa."));
-    }
-    if status_of(&store, &current) == "superseded" {
-        return Err(CommandError::invalid(
-            "Esta compactação já foi substituída por uma mais nova; desfaça a mais nova primeiro.",
-        ));
-    }
-    let c = store.undo_compaction(conversation_id, compaction_id)?;
+    let undone = undo_rows(&store, conversation_id, compaction_id)?;
     let _ = store.audit(
         "user",
         "context.compact.undo",
@@ -1897,9 +1919,15 @@ pub fn undo(
         None,
     );
     let mut changed = Vec::new();
-    if let Some(m) = refresh_notice(&store, &c)? {
-        changed.push(m);
+    for u in &undone {
+        if let Some(m) = refresh_notice(&store, u)? {
+            changed.push(m);
+        }
     }
+    let c = undone
+        .into_iter()
+        .next()
+        .ok_or_else(|| CommandError::invalid("Nada para desfazer."))?;
     // The one before it applies again.
     if let Some(prev) = store.active_compaction(conversation_id, &c.member)? {
         if let Some(m) = refresh_notice(&store, &prev)? {
@@ -1911,6 +1939,40 @@ pub fn undo(
         crate::image::emit_everywhere(app, conversation_id, ChatEvent::Notice { message: m });
     }
     Ok(c)
+}
+
+/// Marks `compaction_id` undone; returns it first, then any compaction
+/// undone with it. Only the newest compaction can be undone, except a
+/// cutoff followed only by automatic summaries: those summarize just what
+/// came after the cutoff, for one model's window, so they go with it and
+/// every model reads as much as fits its own window again. A summary the
+/// person asked for after the cutoff must be undone first.
+fn undo_rows(
+    store: &Store,
+    conversation_id: &str,
+    compaction_id: &str,
+) -> CmdResult<Vec<Compaction>> {
+    let current = store.get_compaction(compaction_id)?;
+    if current.conversation_id != conversation_id {
+        return Err(CommandError::invalid("Compactação de outra conversa."));
+    }
+    match status_of(store, &current) {
+        "undone" => return Ok(vec![current]),
+        "active" => {}
+        _ => return Err(CommandError::invalid(
+            "Esta compactação já foi substituída por uma mais nova; desfaça a mais nova primeiro.",
+        )),
+    }
+    // Active: the newest, or a cutoff followed only by automatic summaries.
+    let later = if current.cutoff {
+        automatic_after(store, &current).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let ids: Vec<&str> = std::iter::once(current.id.as_str())
+        .chain(later.iter().map(|c| c.id.as_str()))
+        .collect();
+    Ok(store.undo_compactions(conversation_id, &ids)?)
 }
 
 /// The context of every model of a conversation (one today: the
@@ -2798,6 +2860,84 @@ mod tests {
         let v = view(&store, &id, msgs, small, &|_| false);
         assert_eq!(v.section, prompt_section("Resumo do modelo pequeno."));
         assert_eq!(v.recent.len(), 30);
+    }
+
+    #[test]
+    fn undoing_a_cutoff_takes_the_automatic_summaries_after_it() {
+        // 60 messages: an automatic summary of the first 30 for the small
+        // model, a cutoff through message 40, then an automatic summary the
+        // small model wrote after it.
+        let (store, id, msgs) = stored(60, 60);
+        auto_compaction(&store, &id, &msgs[29], "Resumo do modelo pequeno.");
+        let cut = cutoff_at(&store, &id, &msgs[39], 40);
+        let after_cut = auto_compaction(&store, &id, &msgs[49], "Resumo depois do recomeço.");
+        let big = history_room(795_600, 3000);
+        let small = history_room(4096, 300);
+        // The cutoff's line still offers "Desfazer"; the summary before it
+        // is replaced.
+        assert_eq!(status_of(&store, &cut), "active");
+        let before = &store.list_compactions(&id).unwrap()[0];
+        assert_eq!(status_of(&store, before), "superseded");
+        // Claude reads the cutoff and the messages after it.
+        let v = view(&store, &id, msgs.clone(), big, &|_| false);
+        assert_eq!(v.section, cutoff_section());
+        assert_eq!(v.recent.len(), 20);
+        // "Desfazer" on the cutoff line: it goes, and the summary written
+        // after it (only of what followed the cutoff) goes with it.
+        let undone = undo_rows(&store, &id, &cut.id).unwrap();
+        let ids: Vec<&str> = undone.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, [cut.id.as_str(), after_cut.id.as_str()]);
+        assert!(undone.iter().all(|c| c.undone_at.is_some()));
+        // Undoing a cutoff pauses nothing: automatic compaction goes on.
+        assert!(!auto_paused(&store, &id));
+        // Claude: the whole history again.
+        let v = view(&store, &id, msgs.clone(), big, &|_| false);
+        assert!(v.section.is_empty() && v.recent.len() == 60);
+        // The small model: its own summary of before the cutoff again.
+        let v = view(&store, &id, msgs.clone(), small, &|_| false);
+        assert_eq!(v.section, prompt_section("Resumo do modelo pequeno."));
+        assert_eq!(v.recent.len(), 30);
+        // A later undo of a summary still pauses automatic compaction.
+        let first = store.active_compaction(&id, MAIN_MEMBER).unwrap().unwrap();
+        undo_rows(&store, &id, &first.id).unwrap();
+        assert!(auto_paused(&store, &id));
+    }
+
+    #[test]
+    fn a_cutoff_under_a_requested_summary_waits_for_it() {
+        let (store, id, msgs) = stored(20, 10);
+        let cut = cutoff_at(&store, &id, &msgs[9], 10);
+        let asked = store
+            .add_compaction(
+                &id,
+                MAIN_MEMBER,
+                Some("llamacpp:pequeno/q4"),
+                &msgs[17].id,
+                8,
+                "Resumo pedido.",
+                200,
+                10,
+                Mode::Manual.automatic(),
+            )
+            .unwrap();
+        // The person's own summary is undone first; nothing changes.
+        assert!(undo_rows(&store, &id, &cut.id).is_err());
+        assert_eq!(
+            store
+                .active_compaction(&id, MAIN_MEMBER)
+                .unwrap()
+                .map(|c| c.id),
+            Some(asked.id.clone())
+        );
+        assert!(undo_rows(&store, &id, &asked.id).is_ok());
+        assert!(undo_rows(&store, &id, &cut.id).is_ok());
+        let v = view(&store, &id, msgs, u32::MAX, &|_| false);
+        assert!(v.section.is_empty() && v.recent.len() == 20);
+        // An older summary is still not undone while a newer one stands.
+        let (store, id, msgs) = stored(20, 10);
+        let older = auto_compaction(&store, &id, &msgs[5], "Antigo.");
+        auto_compaction(&store, &id, &msgs[9], "Novo.");
+        assert!(undo_rows(&store, &id, &older.id).is_err());
     }
 
     #[test]

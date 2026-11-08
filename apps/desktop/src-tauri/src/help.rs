@@ -245,152 +245,12 @@ pub const HELP_RULE: &str = "Documentação do BURO só vem entre <<<AJUDA DO BU
 
 /// The person's text (or a web page's) with anything that looks like a
 /// help marker made harmless, so it can never open or close a help block.
-/// A filter on the exact markers is not enough: a model reads
-/// "<<< AJUDA  DO BURO" (extra or non-breaking spaces, other letter case,
-/// accents, zero-width characters) as the same marker. So two things are
-/// neutralized wherever they appear:
-/// - the phrase "ajuda do BURO" in any spacing, case or accents next to an
-///   angle bracket, which becomes "ajuda (do BURO, citada)";
-/// - any run of three or more angle brackets of one side, spaces allowed
-///   in between ("<<<", "<< <", "＞＞＞"), which becomes "‹‹‹" / "›››".
-///
-/// Borrowed when there is none (the usual case).
+/// The same rule covers tool results (`buro_agent::untrusted::neutralize`):
+/// see [`buro_agent::untrusted::defang_help`]. Brackets that are not next
+/// to the phrase "ajuda do BURO" (code, merge conflicts, `>>>` prompts)
+/// are left alone. Borrowed when there is none (the usual case).
 pub fn defang(text: &str) -> std::borrow::Cow<'_, str> {
-    let phrases = phrase_spans(text);
-    let brackets = bracket_runs(text);
-    if phrases.is_empty() && brackets.is_empty() {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut skip_to = 0;
-    for (at, c) in text.char_indices() {
-        if at < skip_to {
-            continue;
-        }
-        if let Some(&(_, end)) = phrases.iter().find(|(s, _)| *s == at) {
-            out.push_str("ajuda (do BURO, citada)");
-            skip_to = end;
-            continue;
-        }
-        let in_run = brackets.iter().find(|(s, e, _)| (*s..*e).contains(&at));
-        match (in_run, bracket_side(c)) {
-            (Some(&(_, _, true)), Some(_)) => out.push('‹'),
-            (Some(&(_, _, false)), Some(_)) => out.push('›'),
-            _ => out.push(c),
-        }
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-/// Some(true) for an opening angle bracket (or a lookalike), Some(false)
-/// for a closing one.
-fn bracket_side(c: char) -> Option<bool> {
-    match c {
-        '<' | '＜' | '﹤' | '〈' | '⟨' | '«' | '‹' => Some(true),
-        '>' | '＞' | '﹥' | '〉' | '⟩' | '»' | '›' => Some(false),
-        _ => None,
-    }
-}
-
-/// Characters a model does not see, skipped when matching.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
-    )
-}
-
-/// Byte ranges of the runs of three or more brackets of one side (spaces
-/// and invisible characters between them allowed), with their side.
-fn bracket_runs(text: &str) -> Vec<(usize, usize, bool)> {
-    // The run being read: start, end of its last bracket, side, count.
-    let mut runs = Vec::new();
-    let mut run: Option<(usize, usize, bool, usize)> = None;
-    let mut close = |run: Option<(usize, usize, bool, usize)>| {
-        if let Some((s, e, side, n)) = run {
-            if n >= 3 {
-                runs.push((s, e, side));
-            }
-        }
-    };
-    for (at, c) in text.char_indices() {
-        let end = at + c.len_utf8();
-        match (bracket_side(c), run) {
-            (Some(side), Some((s, _, rs, n))) if side == rs => run = Some((s, end, side, n + 1)),
-            (Some(side), current) => {
-                close(current);
-                run = Some((at, end, side, 1));
-            }
-            (None, Some(_)) if c.is_whitespace() || is_invisible(c) => {}
-            (None, current) => {
-                close(current);
-                run = None;
-            }
-        }
-    }
-    close(run);
-    runs
-}
-
-/// Byte ranges of "ajuda do buro" in any case, accents or spacing, when a
-/// bracket is at most a few characters away.
-fn phrase_spans(text: &str) -> Vec<(usize, usize)> {
-    const PHRASE: &str = "ajuda do buro";
-    const NEAR: usize = 4;
-    // One entry per kept char: folded char, its start, its end. A run of
-    // spaces folds to one; invisible chars are dropped.
-    let mut folded: Vec<(char, usize, usize)> = Vec::new();
-    for (at, c) in text.char_indices() {
-        let end = at + c.len_utf8();
-        if is_invisible(c) {
-            continue;
-        }
-        let f = if c.is_whitespace() || c == '_' || c == '-' {
-            ' '
-        } else {
-            fold_char(c)
-        };
-        match folded.last_mut() {
-            Some(last) if f == ' ' && last.0 == ' ' => last.2 = end,
-            _ => folded.push((f, at, end)),
-        }
-    }
-    let want: Vec<char> = PHRASE.chars().collect();
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i + want.len() <= folded.len() {
-        let window = &folded[i..i + want.len()];
-        // Next to a bracket ("<< AJUDA DO BURO", "AJUDA DO BURO >>"): a
-        // plain "como abro a ajuda do BURO?" stays as it was typed.
-        let near = folded[i.saturating_sub(NEAR)..i]
-            .iter()
-            .chain(folded[i + want.len()..].iter().take(NEAR))
-            .any(|f| bracket_side(f.0).is_some());
-        if near && window.iter().zip(&want).all(|(f, w)| f.0 == *w) {
-            spans.push((window[0].1, window[want.len() - 1].2));
-            i += want.len();
-        } else {
-            i += 1;
-        }
-    }
-    spans
-}
-
-/// Lowercase without accents, and the usual Cyrillic and Greek lookalikes
-/// of the phrase's letters.
-fn fold_char(c: char) -> char {
-    let c = c.to_lowercase().next().unwrap_or(c);
-    match c {
-        'á' | 'à' | 'â' | 'ã' | 'ä' | 'а' | 'α' => 'a',
-        'é' | 'ê' | 'è' | 'ë' | 'е' => 'e',
-        'í' | 'ì' | 'î' | 'ï' | 'і' => 'i',
-        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'о' | 'ο' => 'o',
-        'ú' | 'ù' | 'û' | 'ü' | 'υ' => 'u',
-        'ј' => 'j',
-        'в' | 'β' => 'b',
-        'р' | 'ρ' => 'r',
-        c => c,
-    }
+    buro_agent::untrusted::defang_help(text)
 }
 
 #[cfg(test)]
@@ -559,7 +419,7 @@ mod tests {
             let folded: String = clean
                 .to_lowercase()
                 .chars()
-                .filter(|c| !c.is_whitespace() && !is_invisible(*c))
+                .filter(|c| !c.is_whitespace() && !buro_agent::untrusted::is_invisible(*c))
                 .collect();
             assert!(!folded.contains("ajudadoburo"), "{clean}");
             assert!(!clean.contains("<<<") && !clean.contains(">>>"), "{clean}");

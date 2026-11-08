@@ -37,7 +37,12 @@ porque não há ferramentas agentic na Fase 1.
   pesquisa/anexo no pedido), o modelo recebe uma última vez **sem ferramentas** (histórico sem
   estrutura de chamadas, resultados marcados como dado) com o aviso de qual ação foi negada, para
   responder com o que já tem e dizer o que não conseguiu fazer; uma chamada nessa resposta (nativa
-  ou escrita como texto) nunca roda e vira o texto fixo. Sem material, só o texto fixo.
+  ou escrita como texto) nunca roda e vira o texto fixo. Sem material, só o texto fixo. Nessa
+  última vez, todo resultado de ferramenta (também `fs_read`, `fs_list`, `fs_search` e
+  `shell_run`, não só web e navegador) vai entre os marcadores de dado não confiável, e um
+  "Aviso do BURO" escrito dentro dele vira "aviso (citado) do BURO": um arquivo lido não consegue
+  imitar o aviso do BURO. O resultado da ação negada diz só que ela não foi feita e não será
+  tentada de novo (não convida mais a "seguir por outro caminho").
 - **`app.launch` (Abrir programa, `DESTRUCTIVE`)**: a ferramenta `app_open` e os comandos de
   `shell_run` que abrem programas (`Start-Process`/`saps`, `start`, `Invoke-Item`/`ii`,
   `explorer <alvo>`, `cmd /c start`, `rundll32`, `[Diagnostics.Process]::Start`,

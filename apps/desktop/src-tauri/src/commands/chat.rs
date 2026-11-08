@@ -3664,7 +3664,9 @@ mod tests {
         for meta in parked(TurnOptions {
             chat_only: true,
             ..Default::default()
-        }).await {
+        })
+        .await
+        {
             assert!(resume_options(&meta).chat_only, "{meta}");
             assert_eq!(meta["status"], "waiting");
         }

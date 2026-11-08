@@ -331,9 +331,10 @@ const COMPUTER_RULES: &str = "Área de transferência: para ler o texto copiado,
      Para focar, minimizar, maximizar, restaurar ou fechar uma janela, chame window_action com o \
      título exato ou o programa (de window_list). \
      Para digitar em outro programa, chame type_text com a janela e o texto (o BURO traz a \
-     janela para a frente e confere antes de digitar); nunca digite senhas. \
+     janela para a frente e confere antes de digitar); nunca digite senhas, nem em terminais \
+     (para comandos, use shell_run). \
      Para teclas e atalhos (\"ctrl+s\", \"enter\", \"tab\"), chame press_keys com a janela e as \
-     teclas; a tecla Windows não é aceita. ";
+     teclas; a tecla Windows não é aceita e um ctrl+v mostra ao usuário o que será colado. ";
 
 /// An installed chat model that supports function calling: the one the chat would use when it can, otherwise the best
 /// other one.

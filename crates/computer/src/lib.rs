@@ -87,7 +87,7 @@ pub fn supported() -> bool {
 #[cfg(windows)]
 pub use win::{
     capture_screen, capture_window, clipboard_text, close, focus, focused_is_password, foreground,
-    send_combo, send_text, set_clipboard_text, show, windows,
+    runs_above_buro, send_combo, send_text, set_clipboard_text, show, windows,
 };
 
 #[cfg(not(windows))]
@@ -110,6 +110,9 @@ mod other {
         Err(ComputerError::Unsupported)
     }
     pub fn focused_is_password(_handle: isize) -> bool {
+        false
+    }
+    pub fn runs_above_buro(_pid: u32) -> bool {
         false
     }
     pub fn send_text(_text: &str) -> Result<()> {
@@ -159,5 +162,10 @@ mod tests {
         println!("{} janelas", list.len());
         assert!(list.iter().all(|w| !w.title.is_empty()));
         println!("em foco: {:?}", foreground().map(|w| w.process));
+        // BURO's own process is never above itself.
+        assert!(!runs_above_buro(std::process::id()));
+        for w in list.iter().take(10) {
+            println!("{}: acima do BURO = {}", w.process, runs_above_buro(w.pid));
+        }
     }
 }

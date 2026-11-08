@@ -39,6 +39,12 @@ struct Fake {
     /// Focus requests do nothing (Windows refused).
     refuse_focus: bool,
     password: bool,
+    /// The focused field turns into a password box from this check on
+    /// (1-based count of `focused_is_password` calls).
+    password_from_check: Option<usize>,
+    password_checks: AtomicUsize,
+    /// The window's program runs as administrator.
+    elevated: bool,
     typed: Mutex<String>,
     combos: Mutex<Vec<Combo>>,
     clipboard: Mutex<Option<String>>,
@@ -74,7 +80,11 @@ impl Desktop for Fake {
         Ok(())
     }
     fn focused_is_password(&self, _w: &WindowInfo) -> bool {
-        self.password
+        let n = self.password_checks.fetch_add(1, Ordering::SeqCst) + 1;
+        self.password || self.password_from_check.is_some_and(|from| n >= from)
+    }
+    fn above_buro(&self, _w: &WindowInfo) -> bool {
+        self.elevated
     }
     fn send_text(&self, text: &str) -> Result<(), ComputerError> {
         self.typed.lock().unwrap().push_str(text);
@@ -253,10 +263,17 @@ fn nothing_is_typed_when_focus_fails_or_a_password_box_has_focus() {
         password: true,
         ..fake()
     });
-    assert!(press_into(&pc(f2.clone()), &n, &combos, &CancellationToken::new()).is_err());
+    assert!(press_into(
+        &pc(f2.clone()),
+        &n,
+        &combos,
+        None,
+        &CancellationToken::new()
+    )
+    .is_err());
     assert!(f2.combos.lock().unwrap().is_empty());
     assert_eq!(
-        press_into(&pc(f.clone()), &n, &combos, &CancellationToken::new()),
+        press_into(&pc(f.clone()), &n, &combos, None, &CancellationToken::new()),
         Ok(1)
     );
 }
@@ -694,4 +711,285 @@ fn real_window_list() {
         let r = resolve_window(&list, &first.title, std::process::id());
         println!("{:?}", r.map(|w| w.process));
     }
+}
+
+// ------------------------------------------------- review: input safety
+
+fn terminals() -> Vec<WindowInfo> {
+    vec![
+        win(60, 600, "Windows PowerShell", "powershell.exe"),
+        win(61, 601, "Prompt de Comando", "cmd.exe"),
+        win(62, 602, "Terminal", "WindowsTerminal.exe"),
+        win(63, 603, "PowerShell 7", "pwsh.exe"),
+        win(64, 604, "Executar", "explorer.exe"),
+    ]
+}
+
+/// Text typed into a terminal (or the "Executar" box) runs as a command
+/// without shell_run's checks: typing and keys there are refused; moving
+/// the window is not.
+#[tokio::test]
+async fn terminals_and_the_run_box_never_get_typed_text_or_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path(), false);
+    let mut windows = open_windows();
+    windows.extend(terminals());
+    let f = Arc::new(Fake {
+        windows,
+        ..Default::default()
+    });
+    let typing = TypeText::new(pc(f.clone()));
+    let keys = PressKeys::new(pc(f.clone()));
+    let action = WindowAction::new(pc(f.clone()));
+    for t in terminals() {
+        assert!(is_terminal(&t), "{}", t.process);
+        let e = typing
+            .intent(&json!({"window": t.title, "text": "dir"}), &c)
+            .unwrap_err();
+        assert!(e.contains("terminal") && e.contains("shell_run"), "{e}");
+        let e = keys
+            .intent(&json!({"window": t.title, "keys": "ctrl+v enter"}), &c)
+            .unwrap_err();
+        assert!(e.contains("terminal"), "{e}");
+        // Bringing it to the front is fine.
+        let args = json!({"window": t.title, "action": "focus"});
+        assert!(action.intent(&args, &c).is_ok());
+        // Even an approved window that turned out to be a terminal gets
+        // nothing at input time.
+        let s = type_into(&pc(f.clone()), &t, "dir", &CancellationToken::new()).unwrap_err();
+        assert!(s.reason.contains("terminal"), "{s:?}");
+    }
+    assert!(f.typed.lock().unwrap().is_empty());
+    assert!(f.combos.lock().unwrap().is_empty());
+    // Explorer's other windows are not the Run box.
+    assert!(!is_terminal(&win(65, 605, "Documentos", "explorer.exe")));
+    assert!(!is_terminal(&notepad()));
+}
+
+/// The card shows every character that will be typed, line breaks as ⏎,
+/// with a warning that Enter will be pressed.
+#[test]
+fn the_type_card_shows_the_whole_text_and_warns_about_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path(), false);
+    let f = Arc::new(fake());
+    let typing = TypeText::new(pc(f));
+    let text = format!(
+        "# anotações da reunião de hoje {}\nRemove-Item -Recurse -Force $HOME\\Documents\n",
+        "x".repeat(80)
+    );
+    let i = typing
+        .intent(&json!({"window": "notepad", "text": text}), &c)
+        .unwrap();
+    assert!(
+        i.summary.contains("Remove-Item -Recurse -Force"),
+        "{}",
+        i.summary
+    );
+    assert!(i.summary.contains('⏎'), "{}", i.summary);
+    assert!(i.summary.contains("Enter 2 vez"), "{}", i.summary);
+    assert!(!i.summary.contains('\n'), "{}", i.summary);
+    let i = typing
+        .intent(&json!({"window": "notepad", "text": "nome\tsobrenome"}), &c)
+        .unwrap();
+    assert!(i.summary.contains("nome ⇥ sobrenome"), "{}", i.summary);
+    assert!(i.summary.contains("Tab 1 vez"), "{}", i.summary);
+    let i = typing
+        .intent(&json!({"window": "notepad", "text": "só uma linha"}), &c)
+        .unwrap();
+    assert!(!i.summary.contains("Atenção"), "{}", i.summary);
+}
+
+#[test]
+fn typed_text_breaks_at_every_enter_and_tab() {
+    assert_eq!(
+        type_pieces("alice\thunter2"),
+        vec!["alice", "\t", "hunter2"]
+    );
+    assert_eq!(
+        type_pieces("a\r\nb\n\nc"),
+        vec!["a", "\r\n", "b", "\n", "\n", "c"]
+    );
+    let long = "a".repeat(TYPE_CHUNK_CHARS + 5);
+    let p = type_pieces(&long);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].chars().count(), TYPE_CHUNK_CHARS);
+    assert_eq!(p.concat(), long);
+    assert!(type_pieces("").is_empty());
+}
+
+/// A Tab that moves the focus into a password box stops the typing before
+/// the next character: the check runs again after every Tab and Enter.
+#[test]
+fn a_tab_into_a_password_box_stops_before_the_password() {
+    let n = notepad();
+    // Checks: after focusing (1), before "alice" (2), before Tab (3),
+    // before "hunter2" (4): the Tab moved into a password box.
+    let f = Arc::new(Fake {
+        password_from_check: Some(4),
+        ..fake()
+    });
+    let s = type_into(
+        &pc(f.clone()),
+        &n,
+        "alice\thunter2",
+        &CancellationToken::new(),
+    )
+    .unwrap_err();
+    assert_eq!(*f.typed.lock().unwrap(), "alice\t");
+    assert_eq!(s.sent, 6);
+    assert!(s.reason.contains("senha"), "{s:?}");
+    // An Enter that brings another window to the front: what follows is
+    // not sent.
+    let other = win(20, 200, "Relatório.docx - Word", "WINWORD.EXE");
+    let f = Arc::new(Fake {
+        front: Mutex::new(vec![
+            Some(n.clone()),
+            Some(n.clone()),
+            Some(n.clone()),
+            Some(n.clone()),
+            Some(other),
+        ]),
+        ..fake()
+    });
+    let s = type_into(
+        &pc(f.clone()),
+        &n,
+        "start\nsegredo",
+        &CancellationToken::new(),
+    )
+    .unwrap_err();
+    assert_eq!(*f.typed.lock().unwrap(), "start\n");
+    assert!(s.reason.contains("mudou"), "{s:?}");
+}
+
+/// Windows drops keys sent to a program opened as administrator while
+/// SendInput still reports them sent: BURO refuses instead of claiming it
+/// typed.
+#[tokio::test]
+async fn programs_opened_as_administrator_are_refused_not_faked() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path(), false);
+    let f = Arc::new(Fake {
+        elevated: true,
+        ..fake()
+    });
+    let typing = TypeText::new(pc(f.clone()));
+    let e = typing
+        .intent(&json!({"window": "notepad", "text": "oi"}), &c)
+        .unwrap_err();
+    assert!(e.contains("administrador"), "{e}");
+    let keys = PressKeys::new(pc(f.clone()));
+    assert!(keys
+        .intent(&json!({"window": "notepad", "keys": "ctrl+s"}), &c)
+        .unwrap_err()
+        .contains("administrador"));
+    let s = type_into(&pc(f.clone()), &notepad(), "oi", &CancellationToken::new()).unwrap_err();
+    assert!(s.reason.contains("administrador"), "{s:?}");
+    assert!(f.typed.lock().unwrap().is_empty());
+    // Moving the window still works.
+    let action = WindowAction::new(pc(f.clone()));
+    let args = json!({"window": "notepad", "action": "focus"});
+    action.intent(&args, &c).unwrap();
+    assert!(action.run(&args, &c, &CancellationToken::new()).await.ok);
+}
+
+/// Focusing sends no key: a password box in the window does not stop it.
+#[tokio::test]
+async fn focusing_a_window_with_a_password_box_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path(), false);
+    let f = Arc::new(Fake {
+        password: true,
+        ..fake()
+    });
+    let action = WindowAction::new(pc(f.clone()));
+    let args = json!({"window": "notepad", "action": "focus"});
+    action.intent(&args, &c).unwrap();
+    let o = action.run(&args, &c, &CancellationToken::new()).await;
+    assert!(o.ok, "{o:?}");
+    // Typing there is still refused.
+    let s = type_into(&pc(f.clone()), &notepad(), "x", &CancellationToken::new()).unwrap_err();
+    assert!(s.reason.contains("senha"), "{s:?}");
+}
+
+/// A paste shows on the card what it pastes; the model is never told; a
+/// clipboard that changed after the card pastes nothing.
+#[tokio::test]
+async fn a_paste_shows_the_clipboard_on_the_card_and_checks_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path(), false);
+    let f = Arc::new(Fake {
+        clipboard: Mutex::new(Some("linha 1\nRemove-Item -Recurse ~".into())),
+        ..fake()
+    });
+    let keys = PressKeys::new(pc(f.clone()));
+    let args = json!({"window": "notepad", "keys": "ctrl+v enter"});
+    let i = keys.intent(&args, &c).unwrap();
+    assert!(
+        i.summary.contains("linha 1 ⏎ Remove-Item -Recurse ~"),
+        "{}",
+        i.summary
+    );
+    assert!(i.summary.contains("Enter 1 vez"), "{}", i.summary);
+    // Never in the audit log, never back to the model on a denial.
+    assert!(!i.target.contains("Remove-Item"), "{}", i.target);
+    let label = keys.denial_label(&args).unwrap();
+    assert!(
+        !label.contains("Remove-Item") && label.contains("ctrl+v"),
+        "{label}"
+    );
+    let o = keys.run(&args, &c, &CancellationToken::new()).await;
+    assert!(o.ok, "{o:?}");
+    assert_eq!(f.combos.lock().unwrap().len(), 2);
+
+    // Changed between the card and the paste: nothing is pressed.
+    f.combos.lock().unwrap().clear();
+    keys.intent(&args, &c).unwrap();
+    *f.clipboard.lock().unwrap() = Some("outra coisa".into());
+    let o = keys.run(&args, &c, &CancellationToken::new()).await;
+    assert!(!o.ok && o.content.contains("mudou"), "{o:?}");
+    assert!(f.combos.lock().unwrap().is_empty());
+
+    // Longer than the card can show: refused.
+    *f.clipboard.lock().unwrap() = Some("z".repeat(TYPE_MAX_CHARS + 1));
+    assert!(keys.intent(&args, &c).unwrap_err().contains("longo demais"));
+    // No text (an image): said so on the card.
+    *f.clipboard.lock().unwrap() = None;
+    let i = keys
+        .intent(&json!({"window": "notepad", "keys": "shift+insert"}), &c)
+        .unwrap();
+    assert!(i.summary.contains("não tem texto"), "{}", i.summary);
+    // Keys without a paste do not read the clipboard.
+    let i = keys
+        .intent(&json!({"window": "notepad", "keys": "ctrl+s"}), &c)
+        .unwrap();
+    assert!(
+        !i.summary.contains("área de transferência"),
+        "{}",
+        i.summary
+    );
+    for (k, paste) in [
+        ("ctrl+v", true),
+        ("ctrl+shift+v", true),
+        ("shift+insert", true),
+        ("ctrl+c", false),
+        ("ctrl+insert", false),
+        ("v", false),
+    ] {
+        let c = parse_keys(k).unwrap()[0];
+        assert_eq!(is_paste(&c), paste, "{k}");
+    }
+}
+
+/// Every computer tool may run again with the same arguments (a second
+/// Enter, a new screenshot); the capture counts as outside data.
+#[test]
+fn computer_tools_repeat_and_captures_are_outside_data() {
+    let f = Arc::new(fake());
+    for t in tools(pc(f.clone())) {
+        assert!(t.repeatable(), "{}", t.name());
+    }
+    let shot = Screenshot::new(pc(f));
+    assert!(shot.untrusted_origin(&json!({"target": "tela"})).is_some());
 }

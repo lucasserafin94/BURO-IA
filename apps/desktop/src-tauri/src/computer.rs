@@ -9,8 +9,12 @@
 //! goes out, BURO brings the approved window to the front and checks, right
 //! before each piece of input, that the window in front is still that one
 //! (handle and process); if not, it stops. It never types into its own
-//! window, into Windows' security and credential prompts, or into a classic
-//! password box. The text typed, the clipboard and the pictures are never
+//! window, into Windows' security and credential prompts, into a classic
+//! password box, into a terminal (commands go through `shell_run`, which
+//! shows them whole and asks the terminal's permission) or into a program
+//! opened as administrator (Windows would drop the keys silently). The card
+//! shows the whole text, line breaks included, and what a paste shortcut
+//! would paste. The text typed, the clipboard and the pictures are never
 //! logged; the audit log gets the window and a character count.
 //!
 //! Windows only: on other systems the tools are not registered.
@@ -40,6 +44,37 @@ pub const SHOT_MAX_EDGE: u32 = 1600;
 /// Windows listed to the model, at most.
 const WINDOW_LIST_MAX: usize = 60;
 
+/// Terminals: text typed there runs as a command, without the checks
+/// `shell_run` makes. Never typed into.
+const TERMINAL_PROCESSES: &[&str] = &[
+    "cmd",
+    "powershell",
+    "powershell_ise",
+    "pwsh",
+    "conhost",
+    "openconsole",
+    "windowsterminal",
+    "wt",
+    "wsl",
+    "wslhost",
+    "bash",
+    "mintty",
+    "alacritty",
+    "wezterm-gui",
+    "conemu",
+    "conemu64",
+    "cmder",
+    "putty",
+    "kitty",
+    "hyper",
+    "tabby",
+    "warp",
+];
+
+/// The "Executar" box (Win+R) belongs to Explorer: what is typed there
+/// runs as a command too.
+const RUN_DIALOG_TITLES: &[&str] = &["executar", "run"];
+
 /// Windows' security and credential prompts: never typed into nor moved.
 const CREDENTIAL_PROCESSES: &[&str] = &[
     "consent",
@@ -62,6 +97,9 @@ pub trait Desktop: Send + Sync {
     fn show(&self, w: &WindowInfo, cmd: ShowCommand) -> Result<(), ComputerError>;
     fn close(&self, w: &WindowInfo) -> Result<(), ComputerError>;
     fn focused_is_password(&self, w: &WindowInfo) -> bool;
+    /// The window's program runs above BURO (as administrator): Windows
+    /// drops the keys BURO sends it.
+    fn above_buro(&self, w: &WindowInfo) -> bool;
     fn send_text(&self, text: &str) -> Result<(), ComputerError>;
     fn send_combo(&self, combo: Combo) -> Result<(), ComputerError>;
     fn clipboard_text(&self, max_units: usize) -> Result<String, ComputerError>;
@@ -91,6 +129,9 @@ impl Desktop for System {
     }
     fn focused_is_password(&self, w: &WindowInfo) -> bool {
         buro_computer::focused_is_password(w.handle)
+    }
+    fn above_buro(&self, w: &WindowInfo) -> bool {
+        buro_computer::runs_above_buro(w.pid)
     }
     fn send_text(&self, text: &str) -> Result<(), ComputerError> {
         buro_computer::send_text(text)
@@ -171,6 +212,36 @@ fn program(name: &str) -> String {
 /// the lock screen).
 pub fn is_credential_ui(process: &str) -> bool {
     CREDENTIAL_PROCESSES.contains(&program(process).as_str())
+}
+
+/// A terminal, or the "Executar" box: what is typed there runs.
+pub fn is_terminal(w: &WindowInfo) -> bool {
+    let p = program(&w.process);
+    TERMINAL_PROCESSES.contains(&p.as_str())
+        || (p == "explorer" && RUN_DIALOG_TITLES.contains(&w.title.trim().to_lowercase().as_str()))
+}
+
+/// Windows that never get typed text or keys (they may still be listed,
+/// moved and captured): terminals, and programs above BURO.
+pub fn refuse_input(pc: &Pc, w: &WindowInfo) -> Result<(), String> {
+    if is_terminal(w) {
+        return Err(format!(
+            "{} é um terminal (ou a caixa Executar): o BURO não digita nem aperta teclas em \
+             terminais, porque o texto viraria um comando sem a conferência do shell_run. \
+             Para rodar um comando, use shell_run, que mostra o comando inteiro e pede a \
+             permissão certa.",
+            label(w)
+        ));
+    }
+    if pc.desktop.above_buro(w) {
+        return Err(format!(
+            "{} é de um programa aberto como administrador: o Windows não deixa outros \
+             programas digitarem nele (as teclas sumiriam sem aviso). Peça ao usuário que \
+             digite ele mesmo, ou que abra o programa sem ser como administrador.",
+            label(w)
+        ));
+    }
+    Ok(())
 }
 
 /// How a window is named on the card and to the model.
@@ -287,10 +358,23 @@ pub fn check_input_target(
     Ok(())
 }
 
-/// The check before each piece of input, the password box included.
-fn ready_for_input(pc: &Pc, w: &WindowInfo) -> Result<(), String> {
+/// What the window in front is checked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Only brought to the front: no key is sent.
+    Focus,
+    /// Keys are sent next: no terminal, nothing above BURO, no password box.
+    Input,
+}
+
+/// The check right before each piece of input (or after focusing).
+fn ready_for(pc: &Pc, w: &WindowInfo, purpose: Purpose) -> Result<(), String> {
     let front = pc.desktop.foreground();
     check_input_target(w, front.as_ref(), pc.own_pid)?;
+    if purpose == Purpose::Focus {
+        return Ok(());
+    }
+    refuse_input(pc, w)?;
     if pc.desktop.focused_is_password(w) {
         return Err(
             "o campo em foco é de senha: o BURO não digita senhas; peça ao usuário que \
@@ -301,8 +385,12 @@ fn ready_for_input(pc: &Pc, w: &WindowInfo) -> Result<(), String> {
     Ok(())
 }
 
+fn ready_for_input(pc: &Pc, w: &WindowInfo) -> Result<(), String> {
+    ready_for(pc, w, Purpose::Input)
+}
+
 /// Brings the window to the front and waits until it is there.
-fn bring_to_front(pc: &Pc, w: &WindowInfo) -> Result<(), String> {
+fn bring_to_front(pc: &Pc, w: &WindowInfo, purpose: Purpose) -> Result<(), String> {
     pc.desktop.focus(w).map_err(|e| e.to_string())?;
     for _ in 0..5 {
         std::thread::sleep(pc.settle);
@@ -314,7 +402,7 @@ fn bring_to_front(pc: &Pc, w: &WindowInfo) -> Result<(), String> {
             break;
         }
     }
-    ready_for_input(pc, w).map_err(|e| {
+    ready_for(pc, w, purpose).map_err(|e| {
         format!(
             "{e}. O Windows pode não ter deixado trazer a janela para a frente: peça ao \
              usuário que clique nela e tente de novo."
@@ -329,8 +417,51 @@ pub struct Stopped {
     pub reason: String,
 }
 
-/// Types `text` into the approved window, a few characters at a time,
-/// checking the window in front before each piece.
+/// Keys in typed text that can move the focus: Enter (a dialog, a new
+/// window, a form sent) and Tab (the next field, maybe a password box).
+fn is_break(c: char) -> bool {
+    matches!(c, '\n' | '\t' | '\r')
+}
+
+/// The text in the pieces it is typed in: runs of at most
+/// [`TYPE_CHUNK_CHARS`] characters, and each Enter (`\r\n` included) or
+/// Tab alone, so the window in front is checked again after it.
+pub fn type_pieces(text: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut run = String::new();
+    let mut run_len = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_break(c) {
+            if !run.is_empty() {
+                pieces.push(std::mem::take(&mut run));
+                run_len = 0;
+            }
+            let mut b = c.to_string();
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+                b.push('\n');
+            }
+            pieces.push(b);
+            continue;
+        }
+        run.push(c);
+        run_len += 1;
+        if run_len == TYPE_CHUNK_CHARS {
+            pieces.push(std::mem::take(&mut run));
+            run_len = 0;
+        }
+    }
+    if !run.is_empty() {
+        pieces.push(run);
+    }
+    pieces
+}
+
+/// Types `text` into the approved window piece by piece (see
+/// [`type_pieces`]), checking the window in front, and its focused field,
+/// right before each piece; after an Enter or a Tab it waits for the focus
+/// to settle first.
 pub fn type_into(
     pc: &Pc,
     w: &WindowInfo,
@@ -338,35 +469,71 @@ pub fn type_into(
     cancel: &CancellationToken,
 ) -> Result<usize, Stopped> {
     let stop = |sent: usize, reason: String| Stopped { sent, reason };
-    bring_to_front(pc, w).map_err(|e| stop(0, e))?;
-    let chars: Vec<char> = text.chars().collect();
+    bring_to_front(pc, w, Purpose::Input).map_err(|e| stop(0, e))?;
     let mut sent = 0;
-    for piece in chars.chunks(TYPE_CHUNK_CHARS) {
+    for piece in type_pieces(text) {
         if cancel.is_cancelled() {
             return Err(stop(sent, "interrompido".into()));
         }
         ready_for_input(pc, w).map_err(|e| stop(sent, e))?;
-        let piece: String = piece.iter().collect();
         pc.desktop
             .send_text(&piece)
             .map_err(|e| stop(sent, e.to_string()))?;
         sent += piece.chars().count();
+        if piece.chars().any(is_break) {
+            std::thread::sleep(pc.settle);
+        }
     }
     Ok(sent)
 }
 
+/// What was on the clipboard when a paste was approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Clip {
+    Text(String),
+    /// No text: an image or files, or nothing.
+    NoText,
+}
+
+/// The clipboard now, as shown on a paste card. Longer text than the card
+/// can show is refused.
+pub fn clipboard_for_paste(pc: &Pc) -> Result<Clip, String> {
+    match pc.desktop.clipboard_text(TYPE_MAX_CHARS * 2 + 2) {
+        Ok(t) if t.chars().count() > TYPE_MAX_CHARS => Err(format!(
+            "a área de transferência tem mais de {TYPE_MAX_CHARS} caracteres, longo demais \
+             para mostrar no cartão de autorização: o BURO não cola esse texto. Peça ao \
+             usuário que cole ele mesmo."
+        )),
+        Ok(t) => Ok(Clip::Text(t)),
+        Err(ComputerError::NoText) => Ok(Clip::NoText),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Presses the shortcuts in the approved window, checking before each.
+/// Before a paste shortcut, the clipboard must still hold what the card
+/// showed (`paste`); otherwise it stops.
 pub fn press_into(
     pc: &Pc,
     w: &WindowInfo,
     combos: &[Combo],
+    paste: Option<&Clip>,
     cancel: &CancellationToken,
 ) -> Result<usize, Stopped> {
     let stop = |sent: usize, reason: String| Stopped { sent, reason };
-    bring_to_front(pc, w).map_err(|e| stop(0, e))?;
+    bring_to_front(pc, w, Purpose::Input).map_err(|e| stop(0, e))?;
     for (i, c) in combos.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(stop(i, "interrompido".into()));
+        }
+        if is_paste(c) {
+            let now = clipboard_for_paste(pc).map_err(|e| stop(i, e))?;
+            if paste != Some(&now) {
+                return Err(stop(
+                    i,
+                    "a área de transferência mudou depois da autorização: não colei".into(),
+                ));
+            }
         }
         ready_for_input(pc, w).map_err(|e| stop(i, e))?;
         pc.desktop
@@ -429,6 +596,11 @@ pub fn combo_text(c: &Combo, key: &str) -> String {
     }
     parts.push(key);
     parts.join("+")
+}
+
+/// Ctrl+V, Ctrl+Shift+V and Shift+Insert: they paste the clipboard.
+pub fn is_paste(c: &Combo) -> bool {
+    (c.ctrl && !c.alt && c.vk == 0x56) || (c.shift && !c.ctrl && !c.alt && c.vk == 0x2D)
 }
 
 /// Shortcuts that switch windows or open system screens: the input would
@@ -613,6 +785,34 @@ fn first_chars(s: &str, max: usize) -> (String, bool) {
     (head, it.next().is_some())
 }
 
+/// The whole text for the card, on one line: each Enter shows as ⏎ and
+/// each Tab as ⇥, so nothing hides on a second line.
+pub fn shown_whole(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "")
+        .replace('\n', " ⏎ ")
+        .replace('\t', " ⇥ ")
+}
+
+/// The card's warning for typed or pasted text that presses Enter or Tab.
+pub fn key_warning(s: &str) -> String {
+    let enters = s.replace("\r\n", "\n").matches(['\n', '\r']).count();
+    let tabs = s.matches('\t').count();
+    let mut w = String::new();
+    if enters > 0 {
+        w.push_str(&format!(
+            " Atenção: aperta Enter {enters} vez(es) (⏎); em muitos programas Enter envia ou \
+             confirma."
+        ));
+    }
+    if tabs > 0 {
+        w.push_str(&format!(
+            " Aperta Tab {tabs} vez(es) (⇥), que muda de campo."
+        ));
+    }
+    w
+}
+
 /// A short, one-line preview of model-written text for the card.
 fn preview(s: &str) -> String {
     let one_line = s.replace(['\r', '\n'], " ");
@@ -658,6 +858,9 @@ pub struct ClipboardRead(Pc);
 impl Tool for ClipboardRead {
     fn name(&self) -> &str {
         "clipboard_read"
+    }
+    fn repeatable(&self) -> bool {
+        true
     }
     fn spec(&self) -> buro_runtime::ToolSpec {
         buro_runtime::ToolSpec {
@@ -735,6 +938,9 @@ impl ClipboardWrite {
 impl Tool for ClipboardWrite {
     fn name(&self) -> &str {
         "clipboard_write"
+    }
+    fn repeatable(&self) -> bool {
+        true
     }
     fn spec(&self) -> buro_runtime::ToolSpec {
         buro_runtime::ToolSpec {
@@ -853,6 +1059,14 @@ impl Tool for Screenshot {
     fn group(&self) -> String {
         "screen".into()
     }
+    /// Whatever is on screen was written by others (a page, a chat).
+    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
+        Some("captura de tela".into())
+    }
+    fn repeatable(&self) -> bool {
+        true
+    }
+
     fn intent(&self, args: &Value, _ctx: &ToolContext) -> Result<Intent, String> {
         let target = self.target(args)?;
         let (what, summary) = match &target {
@@ -941,6 +1155,9 @@ pub struct WindowList(Pc);
 impl Tool for WindowList {
     fn name(&self) -> &str {
         "window_list"
+    }
+    fn repeatable(&self) -> bool {
+        true
     }
     fn spec(&self) -> buro_runtime::ToolSpec {
         buro_runtime::ToolSpec {
@@ -1052,6 +1269,9 @@ impl Tool for WindowAction {
     fn name(&self) -> &str {
         "window_action"
     }
+    fn repeatable(&self) -> bool {
+        true
+    }
     fn spec(&self) -> buro_runtime::ToolSpec {
         buro_runtime::ToolSpec {
             name: "window_action".into(),
@@ -1120,7 +1340,7 @@ impl Tool for WindowAction {
         let r = tokio::task::spawn_blocking(move || -> Result<String, String> {
             match op {
                 WindowOp::Focus => {
-                    bring_to_front(&pc, &w2)?;
+                    bring_to_front(&pc, &w2, Purpose::Focus)?;
                     Ok("trouxe para a frente".into())
                 }
                 WindowOp::Show(cmd) => {
@@ -1186,6 +1406,9 @@ impl Tool for TypeText {
     fn name(&self) -> &str {
         "type_text"
     }
+    fn repeatable(&self) -> bool {
+        true
+    }
     fn spec(&self) -> buro_runtime::ToolSpec {
         buro_runtime::ToolSpec {
             name: "type_text".into(),
@@ -1214,16 +1437,19 @@ impl Tool for TypeText {
             window_query(args)?,
             self.pc.own_pid,
         )?;
+        refuse_input(&self.pc, &w)?;
         self.approved.set(args, &w);
         let n = t.chars().count();
         Ok(Intent {
             permission: Permission::InputSimulation,
             // The audit log gets the window and the size, never the text.
             target: format!("{} · {n} caracteres", label(&w)),
+            // The whole text: nothing typed is left off the card.
             summary: format!(
-                "Digitar na janela {} ({n} caracteres): \"{}\"",
+                "Digitar na janela {} ({n} caracteres): \"{}\"{}",
                 label(&w),
-                preview(t)
+                shown_whole(t),
+                key_warning(t)
             ),
         })
     }
@@ -1264,6 +1490,8 @@ impl Tool for TypeText {
 pub struct PressKeys {
     pc: Pc,
     approved: Approved,
+    /// What the card showed would be pasted, for the call it approved.
+    paste: Mutex<Option<(Value, Clip)>>,
 }
 
 impl PressKeys {
@@ -1271,6 +1499,15 @@ impl PressKeys {
         Self {
             pc,
             approved: Approved::default(),
+            paste: Mutex::new(None),
+        }
+    }
+
+    fn take_paste(&self, args: &Value) -> Option<Clip> {
+        let mut g = self.paste.lock().ok()?;
+        match g.take() {
+            Some((a, c)) if a == *args => Some(c),
+            _ => None,
         }
     }
 }
@@ -1279,6 +1516,9 @@ impl PressKeys {
 impl Tool for PressKeys {
     fn name(&self) -> &str {
         "press_keys"
+    }
+    fn repeatable(&self) -> bool {
+        true
     }
     fn spec(&self) -> buro_runtime::ToolSpec {
         buro_runtime::ToolSpec {
@@ -1309,17 +1549,55 @@ impl Tool for PressKeys {
             window_query(args)?,
             self.pc.own_pid,
         )?;
+        refuse_input(&self.pc, &w)?;
+        // A paste puts on the screen whatever the clipboard holds (maybe a
+        // text the assistant put there): the card shows it whole. The model
+        // never gets it back (see `denial_label`).
+        let pasted = if combos.iter().any(is_paste) {
+            let clip = clipboard_for_paste(&self.pc)?;
+            let what = match &clip {
+                Clip::Text(t) => format!(
+                    " Vai colar o texto da área de transferência ({} caracteres): \"{}\".{}",
+                    t.chars().count(),
+                    shown_whole(t),
+                    key_warning(t)
+                ),
+                Clip::NoText => " Vai colar o que está na área de transferência, que não tem \
+                                texto (pode ser uma imagem ou arquivos)."
+                    .to_string(),
+            };
+            if let Ok(mut g) = self.paste.lock() {
+                *g = Some((args.clone(), clip));
+            }
+            what
+        } else {
+            String::new()
+        };
         self.approved.set(args, &w);
         let shown = preview(keys.trim());
         Ok(Intent {
             permission: Permission::InputSimulation,
             target: format!("{} · {shown}", label(&w)),
             summary: format!(
-                "Apertar {shown} na janela {} ({} tecla(s) ou atalho(s))",
+                "Apertar {shown} na janela {} ({} tecla(s) ou atalho(s)).{pasted}",
                 label(&w),
                 combos.len()
             ),
         })
+    }
+    /// The card may show the clipboard's text: a denial names only the keys
+    /// and the window to the model.
+    fn denial_label(&self, args: &Value) -> Option<String> {
+        let keys = args.get("keys").and_then(Value::as_str).unwrap_or_default();
+        let window = args
+            .get("window")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Some(format!(
+            "Apertar {} na janela \"{}\"",
+            preview(keys.trim()),
+            preview(window.trim())
+        ))
     }
     async fn run(
         &self,
@@ -1334,10 +1612,17 @@ impl Tool for PressKeys {
         let Some(w) = self.approved.take(args) else {
             return fail(NOT_APPROVED);
         };
+        let paste = self.take_paste(args);
+        if combos.iter().any(is_paste) && paste.is_none() {
+            return fail(NOT_APPROVED);
+        }
         let total = combos.len();
         let pc = self.pc.clone();
         let (w2, cancel) = (w.clone(), cancel.clone());
-        let r = tokio::task::spawn_blocking(move || press_into(&pc, &w2, &combos, &cancel)).await;
+        let r = tokio::task::spawn_blocking(move || {
+            press_into(&pc, &w2, &combos, paste.as_ref(), &cancel)
+        })
+        .await;
         match r {
             Ok(Ok(n)) => out(
                 true,

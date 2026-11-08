@@ -9,7 +9,7 @@ use std::ptr::null_mut;
 use std::time::Duration;
 
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -17,6 +17,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
     HBITMAP, HDC, SRCCOPY,
+};
+use windows_sys::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::Xps::PrintWindow;
 use windows_sys::Win32::System::DataExchange::{
@@ -27,8 +31,8 @@ use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
@@ -273,6 +277,74 @@ pub fn focused_is_password(handle: isize) -> bool {
     class_name(gui.hwndFocus).to_lowercase().contains("edit") && style & ES_PASSWORD != 0
 }
 
+/// The mandatory integrity level (the RID: 0x2000 medium, 0x3000 high) of
+/// the process behind `process`, or `None` when its token cannot be read.
+///
+/// # Safety
+/// `process` is a live process handle (or the current-process pseudo
+/// handle) with query access.
+unsafe fn integrity_of(process: HANDLE) -> Option<u32> {
+    let mut token: HANDLE = null_mut();
+    // SAFETY: `token` is a valid out value and is closed on every path; the
+    // label buffer is 8-byte aligned and sized as the system asked, and the
+    // SID it points to lives inside it until it is dropped.
+    unsafe {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenIntegrityLevel, null_mut(), 0, &mut needed);
+        if needed == 0 || needed > 4096 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let sid = label.Label.Sid;
+        if sid.is_null() {
+            return None;
+        }
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(sid, u32::from(count) - 1))
+    }
+}
+
+/// Whether the process runs at a higher integrity level than BURO (opened
+/// "como administrador", or a protected system process). Windows drops the
+/// keys BURO sends to its windows without saying so (UIPI), so the tools
+/// refuse instead of reporting keys that never arrived. When the process
+/// cannot be read, it counts as higher.
+pub fn runs_above_buro(pid: u32) -> bool {
+    // SAFETY: the current-process pseudo handle needs no closing.
+    let Some(me) = (unsafe { integrity_of(GetCurrentProcess()) }) else {
+        return false;
+    };
+    // SAFETY: the handle is checked and closed.
+    unsafe {
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return true;
+        }
+        let them = integrity_of(p);
+        CloseHandle(p);
+        them.is_none_or(|t| t > me)
+    }
+}
+
 // ------------------------------------------------------------- keyboard
 
 fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
@@ -408,13 +480,15 @@ pub fn clipboard_text(max_units: usize) -> Result<String> {
     }
 }
 
+/// Replaces the clipboard's content with the text. The new text is ready
+/// in memory before the clipboard is opened and emptied, so a failure to
+/// allocate never leaves the person's clipboard wiped.
 pub fn set_clipboard_text(text: &str) -> Result<()> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let _open = Clipboard::open()?;
-    // SAFETY: the block is allocated for `wide` and written within it; once
-    // SetClipboardData succeeds the system owns it, otherwise it is freed.
+    // SAFETY: the block is allocated for `wide` and written within it; it is
+    // freed on every path below except a successful SetClipboardData, after
+    // which the system owns it.
     unsafe {
-        EmptyClipboard();
         let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
         if h.is_null() {
             return Err(ComputerError::Api("GlobalAlloc"));
@@ -426,6 +500,17 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
         GlobalUnlock(h);
+        let _open = match Clipboard::open() {
+            Ok(c) => c,
+            Err(e) => {
+                GlobalFree(h);
+                return Err(e);
+            }
+        };
+        if EmptyClipboard() == 0 {
+            GlobalFree(h);
+            return Err(ComputerError::Api("EmptyClipboard"));
+        }
         if SetClipboardData(CF_UNICODETEXT, h).is_null() {
             GlobalFree(h);
             return Err(ComputerError::Api("SetClipboardData"));

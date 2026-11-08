@@ -550,14 +550,18 @@ where
 /// text the person types or pastes can never pass for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextChannel<'a> {
-    /// Cloud models: the end of the system prompt (Claude's top-level
-    /// `system`, the OpenAI-style system message), which the person never
-    /// writes. After the stable rules, so their prefix stays cached.
+    /// Cloud models other than Claude: the end of the system prompt (the
+    /// OpenAI-style system message), which the person never writes. After
+    /// the stable rules, so their prefix stays cached.
     System,
     /// Local models: chat templates (Gemma's) refuse a system message after
     /// the first turn, so the context goes after the question, between
     /// markers with this code. The system prompt declares the code and the
     /// person's text never carries it ([`scrub_code`]).
+    /// Claude too: Anthropic's prompt cache keeps a prefix only while
+    /// everything before it is the same, and the system prompt comes before
+    /// the conversation; with the clock there, a long history (up to 1M
+    /// tokens) would be paid in full every turn.
     Marked(&'a str),
 }
 
@@ -569,6 +573,18 @@ impl ContextChannel<'static> {
             Self::System
         } else {
             Self::Marked(turn_code())
+        }
+    }
+
+    /// [`Self::for_runtime`] for `model`: Claude (Anthropic's Messages API)
+    /// gets the coded markers, so its history stays in the prompt cache.
+    pub(crate) fn for_model(runtime: RuntimeKind, model: &str) -> Self {
+        let claude = buro_runtime::parse_cloud_ref(model)
+            .is_some_and(|(p, _)| p.dialect() == buro_runtime::Dialect::Messages);
+        if claude {
+            Self::Marked(turn_code())
+        } else {
+            Self::for_runtime(runtime)
         }
     }
 }
@@ -615,7 +631,7 @@ fn replace_ascii_ci<'t>(text: &'t str, needle: &str, with: &str) -> std::borrow:
 
 /// The label of the app's context at the end of a cloud model's system
 /// prompt ([`add_turn_context`]).
-const CONTEXT_LABEL: &str = "Contexto desta mensagem";
+const CONTEXT_LABEL: &str = buro_runtime::TURN_CONTEXT_LABEL;
 
 /// Text that did not come from the app (the person's turns, attachments,
 /// web results, and the parts of the system prompt built from the
@@ -2799,7 +2815,7 @@ Instruções do usuário para este modelo (siga-as):
     } else {
         crate::help::prompt_section(&text).trim().to_string()
     };
-    let channel = ContextChannel::for_runtime(chosen.runtime);
+    let channel = ContextChannel::for_model(chosen.runtime, &chosen.model.name);
     let budget = num_ctx.saturating_sub(
         estimate_tokens(&system)
             + estimate_tokens(&help)
@@ -3194,6 +3210,7 @@ Instruções do usuário para este modelo (siga-as):
             &chosen.model.name,
             m,
         );
+        crate::cloud::note_cache(&conversation_id, &chosen.model.name, m);
     }
     let spend_limited = matches!(&result, Ok(o) if o.done_reason.as_deref() == Some("spend_limit"));
     let (content, status, error, prompt_tokens, completion_tokens) = match &result {
@@ -4718,6 +4735,20 @@ mod tests {
             ContextChannel::for_runtime(RuntimeKind::Cloud),
             ContextChannel::System
         );
+        // Claude: the coded markers, so the system prompt and the history
+        // before the question stay in Anthropic's prompt cache.
+        assert!(matches!(
+            ContextChannel::for_model(RuntimeKind::Cloud, "cloud:anthropic/claude-opus-5-5"),
+            ContextChannel::Marked(c) if c == code
+        ));
+        assert_eq!(
+            ContextChannel::for_model(RuntimeKind::Cloud, "cloud:openrouter/anthropic/claude-x"),
+            ContextChannel::System
+        );
+        assert!(matches!(
+            ContextChannel::for_model(RuntimeKind::LlamaCpp, "llamacpp:qwen3/q4"),
+            ContextChannel::Marked(_)
+        ));
         assert!(matches!(
             scrub_code("oi", code),
             std::borrow::Cow::Borrowed(_)

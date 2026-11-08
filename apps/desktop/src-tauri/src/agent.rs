@@ -870,7 +870,7 @@ impl Round<'_> {
         // in coded markers), so the cached prefix before it stays the same.
         append_clock(
             &mut messages,
-            crate::commands::chat::ContextChannel::for_runtime(chosen.runtime),
+            crate::commands::chat::ContextChannel::for_model(chosen.runtime, &chosen.model.name),
             &crate::commands::chat::clock_note(chrono::Local::now()),
         );
 
@@ -1588,7 +1588,8 @@ fn append_clock(
         ContextChannel::System => {
             if let Some(system) = messages.iter_mut().find(|m| m.role == "system") {
                 system.content.push_str(&format!(
-                    "\n\nContexto desta mensagem (posto pelo app):\n{clock}"
+                    "\n\n{} (posto pelo app):\n{clock}",
+                    buro_runtime::TURN_CONTEXT_LABEL
                 ));
             }
         }

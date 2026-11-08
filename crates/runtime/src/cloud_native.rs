@@ -11,9 +11,13 @@
 //!
 //! Both share the spending guard, the meter and the outcome types of the
 //! chat-completions path in `cloud.rs`.
+//!
+//! Claude requests mark their stable prefix for Anthropic's prompt cache
+//! (`cache_control`): with a 1M-token window a long conversation is sent
+//! again every turn, and the part read from the cache costs a tenth.
 
 use crate::adapter::*;
-use crate::cloud::{api_model, estimate_tokens_of, CloudAdapter, Dialect, IMAGE_TOKENS};
+use crate::cloud::{api_model, estimate_tokens_of, Cache, CloudAdapter, Dialect, IMAGE_TOKENS};
 use crate::controls::Effort;
 use crate::llamacpp::image_mime;
 use crate::ndjson::NdjsonDecoder;
@@ -40,6 +44,8 @@ pub(crate) struct Acc {
     index: HashMap<u64, usize>,
     prompt: Option<u64>,
     completion: Option<u64>,
+    /// Prompt tokens read from / written to the provider's cache.
+    cache: Cache,
     /// Normalized: `stop`, `length`, `tool_calls` or `refusal`.
     pub(crate) finish: Option<String>,
 }
@@ -88,6 +94,54 @@ fn system_text(messages: &[AgentMessage]) -> String {
 }
 
 // ------------------------------------------------------------------ Anthropic
+
+/// Label of the app's per-turn context (clock, BURO's help) when it closes
+/// a system prompt (`"\n\n{label} (posto pelo app):\n…"`). Everything
+/// before it is the stable part of the system prompt.
+pub const TURN_CONTEXT_LABEL: &str = "Contexto desta mensagem";
+
+/// Marks a block for Anthropic's prompt cache: the prefix up to and
+/// including it is cached for 5 minutes.
+fn cache_mark(block: &mut Value) {
+    block["cache_control"] = json!({ "type": "ephemeral" });
+}
+
+/// The system prompt as text blocks: the stable part first, marked for the
+/// cache, then the turn's own context (which changes every turn), unmarked.
+fn anthropic_system(system: &str) -> Vec<Value> {
+    let marker = format!("\n\n{TURN_CONTEXT_LABEL} (posto pelo app):");
+    let (stable, turn) = match system.rfind(&marker) {
+        Some(i) if i > 0 => (&system[..i], &system[i..]),
+        _ => (system, ""),
+    };
+    let mut blocks = vec![json!({ "type": "text", "text": stable })];
+    cache_mark(&mut blocks[0]);
+    let turn = turn.trim_start();
+    if !turn.is_empty() {
+        blocks.push(json!({ "type": "text", "text": turn }));
+    }
+    blocks
+}
+
+/// Cache breakpoint on the conversation: the last message before the
+/// latest user turn. That turn carries what changes every turn (the new
+/// question, the app's context), so the history before it is the same next
+/// turn and is read from the cache then; in a run of tool steps, every step
+/// after the first reads the prefix too.
+fn mark_history(messages: &mut [Value]) {
+    let Some(last_user) = messages.iter().rposition(|m| m["role"] == "user") else {
+        return;
+    };
+    let Some(prev) = last_user.checked_sub(1) else {
+        return;
+    };
+    if let Some(block) = messages[prev]["content"]
+        .as_array_mut()
+        .and_then(|c| c.last_mut())
+    {
+        cache_mark(block);
+    }
+}
 
 fn push_block(out: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
     if blocks.is_empty() {
@@ -164,21 +218,32 @@ fn anthropic_body(
     max_tokens: u64,
     effort: Option<Effort>,
 ) -> Value {
+    // Prompt cache, at most 4 breakpoints (two here): the tools and the
+    // stable system prompt (cached together: tools come first), and the
+    // history before the latest user turn.
+    let mut history = anthropic_messages(messages);
+    mark_history(&mut history);
     let mut body = json!({
         "model": api_model(model),
         "max_tokens": max_tokens,
-        "messages": anthropic_messages(messages),
+        "messages": history,
         "stream": true,
     });
     let system = system_text(messages);
-    if !system.is_empty() {
-        body["system"] = json!(system);
-    }
     if !tools.is_empty() {
-        body["tools"] = json!(tools
+        let mut specs: Vec<Value> = tools
             .iter()
             .map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.parameters }))
-            .collect::<Vec<_>>());
+            .collect();
+        if system.is_empty() {
+            if let Some(last) = specs.last_mut() {
+                cache_mark(last);
+            }
+        }
+        body["tools"] = json!(specs);
+    }
+    if !system.is_empty() {
+        body["system"] = json!(anthropic_system(&system));
     }
     match effort {
         Some(Effort::Off) => body["thinking"] = json!({ "type": "disabled" }),
@@ -199,15 +264,23 @@ fn anthropic_body(
     body
 }
 
+/// Prompt size and cache use from Anthropic's `usage`: `input_tokens` is
+/// only the part after the last cache breakpoint; the prompt is that plus
+/// what the cache served and what it stored.
+fn anthropic_usage(acc: &mut Acc, u: &Value) {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    acc.cache = Cache {
+        read: n("cache_read_input_tokens"),
+        written: n("cache_creation_input_tokens"),
+    };
+    acc.prompt = Some(n("input_tokens") + acc.cache.read + acc.cache.written);
+}
+
 fn anthropic_event(acc: &mut Acc, ev: &Value) -> RuntimeResult<Vec<Piece>> {
     let mut out = Vec::new();
     match ev["type"].as_str().unwrap_or_default() {
         "message_start" => {
-            let u = &ev["message"]["usage"];
-            let n = |k: &str| u[k].as_u64().unwrap_or(0);
-            acc.prompt = Some(
-                n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"),
-            );
+            anthropic_usage(acc, &ev["message"]["usage"]);
         }
         "content_block_start" => {
             let b = &ev["content_block"];
@@ -263,6 +336,10 @@ fn anthropic_event(acc: &mut Acc, ev: &Value) -> RuntimeResult<Vec<Piece>> {
             }
             if let Some(o) = ev["usage"]["output_tokens"].as_u64() {
                 acc.completion = Some(o);
+            }
+            // The final counts, when the delta carries them.
+            if ev["usage"]["input_tokens"].is_u64() {
+                anthropic_usage(acc, &ev["usage"]);
             }
         }
         "error" => {
@@ -576,7 +653,11 @@ impl CloudAdapter {
             acc.completion,
             None,
         ));
-        self.record(usage, (prompt_est, estimate_tokens_of(acc.streamed)));
+        self.record_cached(
+            usage,
+            (prompt_est, estimate_tokens_of(acc.streamed)),
+            acc.cache,
+        );
         let finished = finished?;
         if acc.in_thinking {
             acc.content.push_str("</think>");

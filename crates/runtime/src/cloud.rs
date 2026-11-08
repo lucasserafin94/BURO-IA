@@ -187,6 +187,33 @@ impl Pricing {
     pub fn is_free(&self) -> bool {
         self.input_per_million == 0.0 && self.output_per_million == 0.0
     }
+
+    /// Cost of a request whose `prompt_tokens` include `cache.read` tokens
+    /// read from the provider's prompt cache and `cache.written` tokens
+    /// written to it (Anthropic: a read costs [`CACHE_READ_FACTOR`] of the
+    /// input price, a 5-minute write [`CACHE_WRITE_FACTOR`]).
+    pub fn cost_cached(&self, prompt_tokens: u64, completion_tokens: u64, cache: Cache) -> f64 {
+        let plain = prompt_tokens.saturating_sub(cache.read + cache.written);
+        let input = plain as f64
+            + cache.read as f64 * CACHE_READ_FACTOR
+            + cache.written as f64 * CACHE_WRITE_FACTOR;
+        (input * self.input_per_million + completion_tokens as f64 * self.output_per_million)
+            / 1_000_000.0
+    }
+}
+
+/// Share of the input price a token read from the prompt cache costs.
+pub const CACHE_READ_FACTOR: f64 = 0.1;
+/// Share of the input price a token written to the 5-minute cache costs.
+pub const CACHE_WRITE_FACTOR: f64 = 1.25;
+
+/// Prompt tokens served from (`read`) or stored in (`written`) the
+/// provider's prompt cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cache {
+    pub read: u64,
+    pub written: u64,
 }
 
 /// What an adapter has used so far (all requests, e.g. every agent step).
@@ -203,6 +230,10 @@ pub struct Meter {
     pub cost_known: bool,
     /// A request was refused or cut by the spending limit.
     pub limited: bool,
+    /// Prompt tokens (part of `prompt_tokens`) the provider's cache served
+    /// or stored (Claude).
+    #[serde(default)]
+    pub cache: Cache,
 }
 
 /// Answer token cap for one request.
@@ -459,15 +490,31 @@ impl CloudAdapter {
         usage: Option<(Option<u64>, Option<u64>, Option<f64>)>,
         est: (u64, u64),
     ) {
+        self.record_cached(usage, est, Cache::default());
+    }
+
+    /// [`Self::record`] for a request part of whose prompt came from (or
+    /// went to) the provider's cache, priced accordingly.
+    pub(crate) fn record_cached(
+        &self,
+        usage: Option<(Option<u64>, Option<u64>, Option<f64>)>,
+        est: (u64, u64),
+        cache: Cache,
+    ) {
         let (prompt, completion, charge) = usage.unwrap_or((None, None, None));
         let estimated = prompt.is_none() || completion.is_none();
         let prompt = prompt.unwrap_or(est.0);
         let completion = completion.unwrap_or(est.1);
-        let cost = charge.or_else(|| self.price().map(|p| p.cost(prompt, completion)));
+        let cost = charge.or_else(|| {
+            self.price()
+                .map(|p| p.cost_cached(prompt, completion, cache))
+        });
         if let Ok(mut m) = self.meter.lock() {
             m.requests += 1;
             m.prompt_tokens += prompt;
             m.completion_tokens += completion;
+            m.cache.read += cache.read;
+            m.cache.written += cache.written;
             m.estimated |= estimated && cost.is_some() && charge.is_none();
             if let Some(c) = cost {
                 m.cost_usd += c;

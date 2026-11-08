@@ -9,6 +9,7 @@
 //! Phase 1 classification is rule-based (pt-BR + en). It is deliberately
 //! conservative: when unsure, it routes to CHAT, which always works.
 
+mod numbers;
 mod scoring;
 pub mod tools;
 
@@ -17,6 +18,7 @@ pub use scoring::{
 };
 
 use buro_core::Capability;
+pub use numbers::{evaluate_in, parse_number, Evaluation, NumberStyle};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -1215,64 +1217,14 @@ pub fn arithmetic(message: &str) -> Option<(String, f64)> {
 }
 
 /// Value of an arithmetic expression as written in an answer: "(3847 × 29)
-/// − 617", "111.463 − 617" (Brazilian thousands), "1.234,56 + 1". `None`
-/// when it is not plain arithmetic.
+/// − 617", "111.463 − 617" (Brazilian thousands), "1.234,56 + 1". Read in
+/// Brazilian notation first, then English. `None` when it is not plain
+/// arithmetic.
 pub fn evaluate(expr: &str) -> Option<f64> {
-    let mut s = String::new();
-    for ch in expr.chars() {
-        match ch {
-            '×' => s.push('*'),
-            '÷' => s.push('/'),
-            '−' | '–' => s.push('-'),
-            c if c.is_whitespace() => {}
-            c => s.push(c),
-        }
-    }
-    // "3 x 4" (x between numbers) is a multiplication.
-    let s = s.replace(['x', 'X'], "*");
-    // Each number in Brazilian or plain notation, to plain.
-    let mut plain = String::new();
-    let mut num = String::new();
-    let flush = |num: &mut String, out: &mut String| {
-        if num.is_empty() {
-            return;
-        }
-        let n = if num.contains(',') {
-            num.replace('.', "").replace(',', ".")
-        } else if num.matches('.').count() > 1
-            || (num.len() > 4
-                && num.rsplit('.').next().is_some_and(|d| d.len() == 3)
-                && num.contains('.'))
-        {
-            num.replace('.', "")
-        } else {
-            num.clone()
-        };
-        out.push_str(&n);
-        num.clear();
-    };
-    for c in s.chars() {
-        if c.is_ascii_digit() || c == '.' || c == ',' {
-            num.push(c);
-        } else {
-            flush(&mut num, &mut plain);
-            plain.push(c);
-        }
-    }
-    flush(&mut num, &mut plain);
-    if plain.is_empty()
-        || !plain.chars().all(|c| {
-            c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | '.')
-        })
-    {
-        return None;
-    }
-    let mut p = Calc {
-        s: plain.as_bytes(),
-        i: 0,
-    };
-    let v = p.expr()?;
-    (p.i == p.s.len() && v.is_finite()).then_some(v)
+    [NumberStyle::Brazilian, NumberStyle::English]
+        .into_iter()
+        .find_map(|s| evaluate_in(expr, s))
+        .map(|e| e.value)
 }
 
 /// Recursive-descent calculator: + - * / ^ and parentheses. Numbers use

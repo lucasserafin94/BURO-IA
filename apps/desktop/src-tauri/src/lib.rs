@@ -40,6 +40,7 @@ mod settings;
 mod skills;
 mod speech;
 mod state;
+mod sum_check;
 mod tasks;
 mod telegram;
 mod tts;

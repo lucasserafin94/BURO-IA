@@ -4,7 +4,7 @@
 
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
-use buro_conversations::Memory;
+use buro_conversations::{is_degenerate_memory, memory_problem, Memory};
 use tauri::State;
 
 /// Most characters of memory given to a model.
@@ -90,6 +90,11 @@ pub fn prompt_section(state: &AppState) -> String {
     let Ok(items) = state.store().and_then(|s| Ok(s.list_memories()?)) else {
         return String::new();
     };
+    section_for(&items)
+}
+
+/// The prompt block for these memories (oldest first).
+fn section_for(items: &[Memory]) -> String {
     if items.is_empty() {
         return String::new();
     }
@@ -97,6 +102,10 @@ pub fn prompt_section(state: &AppState) -> String {
     let mut used = 0;
     let mut picked: Vec<&str> = Vec::new();
     for m in items.iter().rev() {
+        // Junk saved before the checks ("xxxx…") never reaches the model.
+        if is_degenerate_memory(&m.content) {
+            continue;
+        }
         // One oversized memory (saved before the limit) must not hide the rest.
         if used + m.content.len() + 3 > PROMPT_BUDGET_CHARS {
             continue;
@@ -122,13 +131,8 @@ pub fn list_memories(state: State<'_, AppState>) -> CmdResult<Vec<Memory>> {
 
 #[tauri::command]
 pub fn add_memory(state: State<'_, AppState>, content: String) -> CmdResult<Memory> {
-    if content.trim().is_empty() {
-        return Err(CommandError::invalid("Escreva o que o BURO deve lembrar."));
-    }
-    if content.trim().chars().count() > MAX_MEMORY_CHARS {
-        return Err(CommandError::invalid(format!(
-            "Uma memória tem até {MAX_MEMORY_CHARS} caracteres: guarde um fato curto."
-        )));
+    if let Some(problem) = memory_problem(&content) {
+        return Err(CommandError::invalid(problem));
     }
     let store = state.store()?;
     let m = store.add_memory(content.trim(), None)?;
@@ -154,6 +158,37 @@ mod tests {
         assert_eq!(parse(&long), None);
         let fits = format!("lembre que {}", "a".repeat(MAX_MEMORY_CHARS));
         assert!(matches!(parse(&fits), Some(MemoryCommand::Remember(_))));
+    }
+
+    #[test]
+    fn junk_saved_earlier_never_reaches_the_prompt() {
+        let mem = |content: &str| Memory {
+            id: content.chars().take(8).collect(),
+            content: content.to_string(),
+            source_conversation_id: None,
+            created_at: chrono::Utc::now(),
+        };
+        let s = section_for(&[mem(&"x".repeat(600)), mem("Meu nome é Lucas")]);
+        assert!(s.contains("- Meu nome é Lucas"), "{s}");
+        assert!(!s.contains("xxxx"));
+        assert_eq!(section_for(&[mem(&"x".repeat(600))]), "");
+        assert_eq!(section_for(&[]), "");
+    }
+
+    #[test]
+    fn junk_is_refused_with_a_portuguese_reason() {
+        let why = memory_problem(&"x".repeat(400)).unwrap_or_default();
+        assert!(why.contains("não parece um fato"), "{why}");
+        assert!(memory_problem("").is_some_and(|w| w.contains("Escreva")));
+        assert!(memory_problem(&"Moro em Curitiba. ".repeat(40))
+            .is_some_and(|w| w.contains("caracteres")));
+        assert_eq!(memory_problem("Meu nome é Lucas"), None);
+        // Typed in the chat, it is still a request to remember (the turn
+        // then explains why it was not kept).
+        assert!(matches!(
+            parse("lembre que xxxxxxxxxxxxxxxxxxxxxxxx"),
+            Some(MemoryCommand::Remember(_))
+        ));
     }
 
     #[test]

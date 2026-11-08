@@ -1493,11 +1493,16 @@ async fn orchestrate_turn(
         let store = state.store()?;
         let content = match cmd {
             crate::user_memory::MemoryCommand::Remember(fact) => {
-                let m = store.add_memory(fact, Some(&conversation_id))?;
-                format!(
-                    "Guardei na memória: **{}**. Vale para todas as conversas; veja ou apague em **Configurações → Memória**.",
-                    m.content
-                )
+                match buro_conversations::memory_problem(fact) {
+                    Some(problem) => format!("Não guardei isso na memória. {problem}"),
+                    None => {
+                        let m = store.add_memory(fact, Some(&conversation_id))?;
+                        format!(
+                            "Guardei na memória: **{}**. Vale para todas as conversas; veja ou apague em **Configurações → Memória**.",
+                            m.content
+                        )
+                    }
+                }
             }
             crate::user_memory::MemoryCommand::Forget(what) => match store.forget_matching(what)? {
                 0 => "Não encontrei nada parecido na memória.".to_string(),
@@ -3046,12 +3051,7 @@ _({})_",
                 let m = state.store()?.add_message(
                     &conversation_id,
                     Role::Notice,
-                    &format!(
-                        "Conferi as contas desta resposta e {} errada:\n{}\nO que depende dela também pode \
-                         estar errado.",
-                        if wrong.len() == 1 { "uma está" } else { "algumas estão" },
-                        lines.join("\n")
-                    ),
+                    &crate::sum_check::notice(&lines),
                     MessageStatus::Complete,
                 )?;
                 send(ChatEvent::Notice { message: m });
@@ -3182,86 +3182,20 @@ pub struct WrongSum {
     pub right: String,
 }
 
-/// 111563 → "111.563", 3.5 → "3,50" (thousands grouped, for notices).
-fn format_grouped(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-9 {
-        let n = v.round() as i64;
-        let digits = n.unsigned_abs().to_string();
-        let mut out = String::new();
-        for (i, c) in digits.chars().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
-                out.push('.');
-            }
-            out.push(c);
-        }
-        if n < 0 {
-            format!("-{out}")
-        } else {
-            out
-        }
-    } else {
-        format!("{v:.2}").replace('.', ",")
-    }
-}
-
-/// Characters an arithmetic expression in an answer is made of.
-fn is_expr_char(c: char) -> bool {
-    c.is_ascii_digit()
-        || matches!(
-            c,
-            ' ' | '.' | ',' | '+' | '-' | '*' | '/' | '(' | ')' | '×' | '÷' | '−' | 'x'
-        )
-}
-
 /// Every step "left = right" of an answer where both sides are arithmetic
-/// and do not agree ("(3847 × 29) − 617 = 111.463 − 617").
+/// and do not agree ("(3847 × 29) − 617 = 111.463 − 617"). List bullets,
+/// markdown and both number notations ("1.200", "1,200") are understood;
+/// a step that can be read as right is never reported. The correct value
+/// is written like the claim ("1,500" next to "1,600", "36%" next to "40%").
 pub fn wrong_sums(text: &str) -> Vec<WrongSum> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split('=').collect();
-        for pair in parts.windows(2) {
-            // The expression right before "=" and right after it.
-            let left: String = pair[0]
-                .chars()
-                .rev()
-                .take_while(|c| is_expr_char(*c))
-                .collect();
-            let left: String = left.chars().rev().collect();
-            let right: String = pair[1].chars().take_while(|c| is_expr_char(*c)).collect();
-            let (left, right) = (left.trim().trim_start_matches(')'), right.trim());
-            if !left
-                .chars()
-                .any(|c| matches!(c, '+' | '-' | '*' | '/' | '×' | '÷' | '−' | 'x'))
-            {
-                continue;
-            }
-            // "x" inside words ("max 3") is not a multiplication.
-            if left.starts_with('x') || right.is_empty() {
-                continue;
-            }
-            let (Some(want), Some(got)) = (
-                buro_capability_router::evaluate(left),
-                buro_capability_router::evaluate(right),
-            ) else {
-                continue;
-            };
-            // A whole result must match exactly; a fraction may be rounded
-            // ("10 ÷ 3 = 3,33").
-            let tolerance = if want.fract().abs() < 1e-9 {
-                0.01
-            } else {
-                (want.abs() * 0.005).max(0.01)
-            };
-            if (want - got).abs() > tolerance {
-                out.push(WrongSum {
-                    expr: left.to_string(),
-                    claimed: right.to_string(),
-                    right: format_grouped(want),
-                });
-            }
-        }
-    }
-    out
+    crate::sum_check::wrong_steps(text)
+        .into_iter()
+        .map(|w| WrongSum {
+            expr: w.expr,
+            claimed: w.claimed,
+            right: w.shown,
+        })
+        .collect()
 }
 
 /// First-person claims of having acted on the computer ("instalei",
@@ -3854,6 +3788,9 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(w[0].right, "110.946");
         assert_eq!(wrong_sums("3847 × 29 = 111.463")[0].right, "111.563");
+        // The correction is written like the claim.
+        assert_eq!(wrong_sums("1,200 + 300 = 1,600")[0].right, "1,500");
+        assert_eq!(wrong_sums("9 / 25 = 40%")[0].right, "36%");
         // Right steps, rounding, prose and dates are left alone.
         assert!(wrong_sums("3847 × 29 = 111.563 e 111.563 − 617 = 110.946").is_empty());
         assert!(wrong_sums("10 ÷ 3 = 3,33").is_empty());

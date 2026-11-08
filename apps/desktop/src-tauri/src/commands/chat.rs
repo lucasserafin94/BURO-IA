@@ -3526,37 +3526,195 @@ pub fn wrong_sums(text: &str) -> Vec<WrongSum> {
         .collect()
 }
 
-/// First-person claims of having acted on the computer ("instalei",
-/// "apaguei", …), which plain chat can never have done.
+/// First-person claims of having acted on the computer in this reply
+/// ("instalei o programa", "apaguei os arquivos", "criei o arquivo X"),
+/// which plain chat can never have done. Descriptions of what the
+/// assistant or BURO can do, hypotheticals ("se eu disser…"), negations
+/// ("não apaguei nada"), questions, reported speech, quoted text and code
+/// are not claims.
 pub fn claims_action(text: &str) -> bool {
-    const VERBS: &[&str] = &[
+    // Past first person that only means acting on the computer.
+    const DONE: &[&str] = &[
         "instalei",
         "desinstalei",
         "baixei",
         "abri",
-        "criei",
         "executei",
+        "rodei",
         "apaguei",
         "deletei",
-        "salvei",
-        "enviei",
         "reiniciei",
         "formatei",
         "desliguei",
-        "movi",
         "renomeei",
-        // "Apagando a pasta X." as the whole answer: an action narrated,
-        // never done (plain chat cannot touch the computer).
+    ];
+    // Also said of plain text ("criei um roteiro"): a claim only next to
+    // something on the computer.
+    const DONE_WITH_OBJECT: &[&str] = &["criei", "salvei", "movi", "copiei", "removi", "enviei"];
+    const OBJECTS: &[&str] = &[
+        "arquivo",
+        "arquivos",
+        "pasta",
+        "pastas",
+        "diretorio",
+        "programa",
+        "programas",
+        "aplicativo",
+        "app",
+        "atalho",
+        "documento",
+        "planilha",
+        "email",
+        "mail",
+        "mensagem",
+        "computador",
+        "pc",
+        "disco",
+        "desktop",
+        "downloads",
+        "foto",
+        "fotos",
+        "imagem",
+        "imagens",
+        "video",
+        "videos",
+        "pendrive",
+        "pdf",
+        "txt",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "ppt",
+        "pptx",
+        "csv",
+        "zip",
+        "exe",
+        "png",
+        "jpg",
+        "mp3",
+        "mp4",
+    ];
+    // "Apagando a pasta X." as a short answer: an action narrated, never
+    // done (plain chat cannot touch the computer).
+    const DOING: &[&str] = &[
         "apagando",
         "deletando",
         "excluindo",
         "formatando",
         "desinstalando",
         "executando",
+        "instalando",
     ];
-    let t = buro_capability_router::normalize(&strip_thinking(text));
-    t.split(|c: char| !c.is_alphanumeric())
-        .any(|w| VERBS.contains(&w))
+    // Right before the verb (skipping the words in SKIP): "não instalei",
+    // "nunca apaguei", "não abri nem apaguei".
+    const NOT: &[&str] = &["nao", "nunca", "nem", "jamais"];
+    // Right before the verb: a condition or a time clause, not a claim
+    // ("se eu instalei", "quando apaguei a pasta"). Elsewhere these are
+    // common words ("não se preocupe", "ele se encontra").
+    const IF: &[&str] = &["se", "quando"];
+    // Pronouns, conjunctions and the other verbs of a list, which do not
+    // break "não … verbo".
+    const SKIP: &[&str] = &[
+        "eu", "e", "ou", "o", "a", "os", "as", "me", "te", "lhe", "lhes", "ainda",
+    ];
+    // Anywhere in the sentence: hypotheticals and talk about claims.
+    const MOOD: &[&str] = &[
+        "seria", "poderia", "teria", "fosse", "exemplo", "diz", "dizer", "disse", "disser",
+        "dizendo", "afirma", "afirmar", "afirmou", "alega", "alegar",
+    ];
+    let prose = plain_prose(&strip_thinking(text));
+    let sentences = sentences(&prose);
+    let short = sentences.len() <= 3;
+    sentences.iter().any(|s| {
+        if s.trim_end().ends_with('?') {
+            return false;
+        }
+        let norm = buro_capability_router::normalize(s);
+        let words: Vec<&str> = norm
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if words.iter().any(|w| MOOD.contains(w)) {
+            return false;
+        }
+        let is_verb = |w: &str| DONE.contains(&w) || DONE_WITH_OBJECT.contains(&w);
+        let has_object =
+            words.iter().any(|w| OBJECTS.contains(w)) || norm.contains("area de trabalho");
+        words.iter().enumerate().any(|(i, w)| {
+            let claim = DONE.contains(w)
+                || (has_object && DONE_WITH_OBJECT.contains(w))
+                || (i == 0 && short && DOING.contains(w));
+            // The first word before the verb that is not a pronoun, a
+            // conjunction or another verb of the list.
+            let before = words[..i]
+                .iter()
+                .rev()
+                .find(|p| !SKIP.contains(p) && !is_verb(p));
+            claim && !before.is_some_and(|p| NOT.contains(p) || IF.contains(p))
+        })
+    })
+}
+
+/// The sentences of `text`, split after `.`, `!`, `?`, `;` and line
+/// breaks, but not at a dot between letters or digits ("notas.txt",
+/// "versão 1.2").
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    let mut prev: Option<char> = None;
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, n)| n);
+        let inner_dot = c == '.'
+            && prev.is_some_and(char::is_alphanumeric)
+            && next.is_some_and(char::is_alphanumeric);
+        if matches!(c, '.' | '!' | '?' | ';' | '\n') && !inner_dot {
+            let end = i + c.len_utf8();
+            out.push(&text[start..end]);
+            start = end;
+        }
+        prev = Some(c);
+    }
+    out.push(&text[start..]);
+    out.retain(|s| s.chars().any(char::is_alphanumeric));
+    out
+}
+
+/// The prose of an answer: no code (fenced or inline), quotes or quoted
+/// lines, where words like "instalei" are only mentioned.
+fn plain_prose(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let l = line.trim_start();
+        if l.starts_with("```") || l.starts_with("~~~") {
+            in_fence = !in_fence;
+            out.push('\n');
+            continue;
+        }
+        if in_fence || l.starts_with('>') {
+            out.push('\n');
+            continue;
+        }
+        // An unclosed quote hides the rest of its line.
+        let mut close: Option<char> = None;
+        for c in line.chars() {
+            match close {
+                Some(end) if c == end => close = None,
+                Some(_) => {}
+                None => match c {
+                    '`' | '"' => close = Some(c),
+                    '“' => close = Some('”'),
+                    '«' => close = Some('»'),
+                    '‘' => close = Some('’'),
+                    _ => out.push(c),
+                },
+            }
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Memory connector gate. `None` when the request was parked (the user is
@@ -4181,6 +4339,70 @@ mod tests {
         assert!(!claims_action(
             "<think>abri o arquivo?</think>Não tenho acesso a arquivos."
         ));
+        for claim in [
+            "Abri o Chrome e baixei o instalador.",
+            "Criei o arquivo notas.txt na sua área de trabalho.",
+            "Executei o comando. Depois rodei os testes e deu tudo certo.",
+            "Salvei o documento na pasta Downloads.",
+            "Já instalei, pode usar.",
+            "Pronto: removi os arquivos temporários.",
+            "Apagando a pasta Downloads.",
+            // "se" and negations elsewhere in the sentence do not hide a
+            // claim.
+            "Não se preocupe, já instalei o Photoshop.",
+            "Pronto, instalei o programa e ele já se encontra no menu Iniciar.",
+            "Sem problemas, apaguei os arquivos temporários.",
+            "Nesse caso, instalei a versão nova.",
+            // Objects people name, and file names with a dot.
+            "Salvei o PDF na sua área de trabalho.",
+            "Criei notas.txt na sua área de trabalho.",
+            "Movi as fotos para o pendrive.",
+            "Copiei relatorio.final.docx para você.",
+            "Não instalei o Word, mas abri o Excel.",
+        ] {
+            assert!(claims_action(claim), "{claim}");
+        }
+    }
+
+    /// An analysis that talks about tools and actions (Claude Opus
+    /// describing BURO) is not a claim of having acted.
+    #[test]
+    fn analysis_about_actions_is_not_a_claim() {
+        let analysis = "## O que eu recebo do BURO\n\n\
+            O BURO me passa um prompt de sistema com a lista de ferramentas \
+            (`fs_read`, `fs_write`, `shell_run`). Quando o usuário pede, eu posso abrir \
+            programas, criar arquivos e executar comandos, mas cada ação passa por um \
+            cartão de permissão.\n\n\
+            - Instalar programas: pede a permissão de instalação.\n\
+            - Apagar arquivos: sempre pede confirmação.\n\n\
+            Se eu disser que instalei o programa sem ter usado a ferramenta, o BURO mostra \
+            um aviso. O modelo local diz que apagou os arquivos? Não: nenhuma ferramenta \
+            rodou. O BURO fica executando as ferramentas enquanto eu respondo.\n\n\
+            > Instalei o Photoshop no seu computador.\n\n\
+            Esse trecho acima é um exemplo de resposta falsa. Frases como \
+            \"apaguei a pasta\" e “abri o arquivo” só aparecem aqui como citação.\n\n\
+            ```powershell\n\
+            # instalei.ps1\n\
+            Remove-Item apaguei.txt\n\
+            ```\n\n\
+            Nesta resposta eu não instalei, não abri e não apaguei nada. \
+            Criei uma lista de sugestões abaixo e organizei o raciocínio em tópicos.\n\n\
+            Executando comandos pelo terminal, o BURO registra tudo na auditoria.";
+        assert!(!claims_action(analysis));
+        for text in [
+            "Eu poderia ter aberto o arquivo, mas não abri.",
+            "Quando apaguei a pasta na semana passada, você me pediu para parar.",
+            "Você quer que eu abri o arquivo?",
+            "O assistente instalou o programa e o usuário apagou a pasta.",
+            "Criei um roteiro de estudos para você.",
+            "Exemplo: instalei o app ontem.",
+            "Se eu instalei algo, foi só no seu pedido anterior.",
+            "Não instalei, abri, criei nem apaguei nada.",
+            "Eu não o abri.",
+            "A versão 1.2 do programa saiu ontem.",
+        ] {
+            assert!(!claims_action(text), "{text}");
+        }
     }
 
     #[test]

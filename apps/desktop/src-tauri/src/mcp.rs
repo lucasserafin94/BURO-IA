@@ -24,6 +24,12 @@ pub struct McpRuntime {
     store: McpStore,
     servers: Mutex<Vec<ServerConfig>>,
     catalog: Result<Catalog, String>,
+    /// When a request last tried again a server that had failed to start.
+    retried: Mutex<HashMap<String, std::time::Instant>>,
+    /// Servers to try again in the background, never on a request's path
+    /// (the worker that starts them is set up at launch by
+    /// [`start_enabled`]; without it there is no retry).
+    retry_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
 }
 
 impl McpRuntime {
@@ -43,6 +49,8 @@ impl McpRuntime {
             store,
             servers: Mutex::new(servers),
             catalog,
+            retried: Mutex::new(HashMap::new()),
+            retry_tx: Mutex::new(None),
         }
     }
 
@@ -336,6 +344,16 @@ pub fn start_enabled(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Ok(mut slot) = state.mcp.retry_tx.lock() {
+        *slot = Some(tx);
+    }
+    let worker = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(id) = rx.recv().await {
+            spawn_start(&worker, id);
+        }
+    });
     apply_to_engine(&state, &state.mcp.servers());
     let internet_on = state
         .settings()
@@ -348,21 +366,111 @@ pub fn start_enabled(app: &AppHandle) {
     }
 }
 
+/// Longest a request waits for servers that are still connecting.
+const STARTING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a request tries again a server that failed to start (a slow
+/// first download, a timeout, a network drop at launch).
+const RETRY_FAILED_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Whether a server that failed may be tried again now: never tried by a
+/// request, or the last try was [`RETRY_FAILED_EVERY`] ago.
+fn retry_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_FAILED_EVERY)
+}
+
+/// What a request does about one enabled server before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartNow {
+    /// Nothing: running, connecting, installing, or it cannot start now.
+    No,
+    /// Start it and wait: it is installed and only stopped (or its process
+    /// ended), so starting is quick and its tools serve this request.
+    Wait,
+    /// Try again in the background, without waiting: it failed before, and
+    /// another try (an install, a handshake that hangs, a host that is
+    /// down) can take minutes. This request goes on without it.
+    Background,
+}
+
+/// The decision for one server: its state, whether its process is still
+/// alive (for `Running`), whether it is installed, whether it can start
+/// now ([`can_start`]) and whether a retry is due ([`retry_due`]).
+fn start_now(
+    state: ServerState,
+    alive: bool,
+    installed: bool,
+    startable: bool,
+    retry_is_due: bool,
+) -> StartNow {
+    if !startable {
+        return StartNow::No;
+    }
+    match state {
+        ServerState::Failed if retry_is_due => StartNow::Background,
+        ServerState::Stopped if installed => StartNow::Wait,
+        ServerState::Running if installed && !alive => StartNow::Wait,
+        _ => StartNow::No,
+    }
+}
+
 /// Before an agent run: starts enabled servers that stopped or could not
-/// run before (the internet was turned on since). Failures are left in the
-/// server status; the request goes on without them.
+/// run before (the internet was turned on since), and tries again in the
+/// background, at most every few minutes, those that failed (installing
+/// first if the install failed). Failures are left in the server status;
+/// the request goes on without them.
 async fn ensure_running(state: &AppState) {
     let internet_on = state
         .settings()
         .map(|s| s.internet != InternetAccess::Off)
         .unwrap_or(false);
+    // A server started with the app moments ago may still be connecting:
+    // its tools are worth a short wait (an install is not: it can take
+    // minutes, and the request goes on without that server).
+    let starting = || {
+        state
+            .mcp
+            .servers()
+            .iter()
+            .any(|s| s.enabled && state.mcp.host.status(&s.id).state == ServerState::Starting)
+    };
+    let deadline = std::time::Instant::now() + STARTING_WAIT;
+    while starting() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
     for s in state.mcp.servers() {
         let st = state.mcp.host.status(&s.id).state;
-        let idle = matches!(st, ServerState::Stopped)
-            || (st == ServerState::Running && !state.mcp.host.is_running(&s.id).await);
-        if idle && state.mcp.host.is_installed(&s) && can_start(&s, internet_on) {
-            if let Err(e) = start_server(state, &s.id).await {
-                tracing::warn!(server = %s.id, error = %e.message, "MCP server did not start");
+        let alive = st == ServerState::Running && state.mcp.host.is_running(&s.id).await;
+        let now = std::time::Instant::now();
+        let due = st == ServerState::Failed && {
+            let retried = state.mcp.retried.lock().unwrap_or_else(|e| e.into_inner());
+            retry_due(retried.get(&s.id).copied(), now)
+        };
+        let installed = state.mcp.host.is_installed(&s);
+        match start_now(st, alive, installed, can_start(&s, internet_on), due) {
+            StartNow::No => {}
+            StartNow::Wait => {
+                if let Err(e) = start_server(state, &s.id).await {
+                    tracing::warn!(server = %s.id, error = %e.message, "MCP server did not start");
+                }
+            }
+            StartNow::Background => {
+                // Only stamped when a try is really queued.
+                let queued = state
+                    .mcp
+                    .retry_tx
+                    .lock()
+                    .ok()
+                    .and_then(|tx| tx.as_ref().map(|tx| tx.send(s.id.clone()).is_ok()))
+                    .unwrap_or(false);
+                if queued {
+                    state
+                        .mcp
+                        .retried
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(s.id.clone(), now);
+                }
             }
         }
     }
@@ -403,14 +511,43 @@ pub async fn agent_tools(
     (tools, words)
 }
 
-/// For the agent's prompt: the connected servers and the folder or file
-/// chosen for each, so small models use the right paths.
-pub fn prompt_section(state: &AppState) -> String {
-    let lines: Vec<String> = state
-        .mcp
-        .servers()
-        .into_iter()
-        .filter(|s| s.enabled)
+/// For the prompt: the MCP servers whose tools this turn really offers
+/// (`offered`), with the folder or file chosen for each, so small models
+/// use the right paths. A server that is enabled but not running, or whose
+/// tools were not picked for this request, is not announced: the model
+/// would try tools it does not have. One that failed to start is named
+/// as unavailable, without tools, so the model can say so instead of
+/// guessing.
+pub fn prompt_section(state: &AppState, offered: &[buro_agent::ToolInfo]) -> String {
+    let servers = state.mcp.servers();
+    let failed: Vec<String> = servers
+        .iter()
+        .filter(|s| s.enabled && state.mcp.host.status(&s.id).state == ServerState::Failed)
+        .map(|s| s.id.clone())
+        .collect();
+    section_for(&servers, offered, &failed)
+}
+
+/// Words in a tool's name that mean it runs SQL.
+const SQL_WORDS: &[&str] = &["sql", "postgres", "mysql", "mariadb", "duckdb"];
+
+fn section_for(
+    servers: &[ServerConfig],
+    offered: &[buro_agent::ToolInfo],
+    failed: &[String],
+) -> String {
+    let mcp: Vec<(&str, &str)> = offered
+        .iter()
+        .filter_map(|t| match &t.source {
+            buro_agent::ToolSource::Mcp { server_id, .. } => {
+                Some((server_id.as_str(), t.name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let lines: Vec<String> = servers
+        .iter()
+        .filter(|s| s.enabled && mcp.iter().any(|(id, _)| *id == s.id))
         .map(|s| {
             let chosen: Vec<String> = s
                 .params
@@ -435,15 +572,37 @@ pub fn prompt_section(state: &AppState) -> String {
             }
         })
         .collect();
+    let down: Vec<&str> = servers
+        .iter()
+        .filter(|s| s.enabled && failed.contains(&s.id) && !mcp.iter().any(|(id, _)| *id == s.id))
+        .map(|s| s.name.as_str())
+        .collect();
+    let down = if down.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nServidores MCP com erro agora, sem ferramentas nesta conversa (o usuário vê o \
+             motivo em Configurações → Ferramentas): {}.",
+            down.join(", ")
+        )
+    };
     if lines.is_empty() {
-        return String::new();
+        return down;
     }
+    let sql = mcp.iter().any(|(_, name)| {
+        let n = name.to_lowercase();
+        SQL_WORDS.iter().any(|w| n.contains(w))
+    });
     format!(
-        "\n\nServidores MCP conectados pelo usuário:\n{}\nPara pedidos sobre eles, use as \
-         ferramentas deles (não fs_* nem shell_run). Use os nomes reais (tabelas, arquivos) que \
-         as ferramentas mostrarem; se não souber, liste primeiro. Em SQL, escreva textos entre \
-         aspas simples ('São Paulo'), nunca aspas duplas.",
-        lines.join("\n")
+        "\n\nServidores MCP conectados pelo usuário (ferramentas mcp_*):\n{}\nPara pedidos sobre \
+         eles, use as ferramentas deles (não fs_* nem shell_run). Use os nomes reais (tabelas, \
+         arquivos) que as ferramentas mostrarem; se não souber, liste primeiro.{}{down}",
+        lines.join("\n"),
+        if sql {
+            " Em SQL, escreva textos entre aspas simples ('São Paulo'), nunca aspas duplas."
+        } else {
+            ""
+        }
     )
 }
 
@@ -928,5 +1087,151 @@ mod tests {
         assert!(buro_mcp::config::valid_id(&slug(
             "Banco de dados (empresa) 2"
         )));
+    }
+
+    fn server(id: &str, values: &[(&str, &str)]) -> ServerConfig {
+        let catalog = Catalog::bundled().expect("bundled catalog");
+        let entry = catalog.get(id).expect("catalog entry");
+        ServerConfig::from_catalog(
+            entry,
+            values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    fn tool(server_id: &str, name: &str) -> buro_agent::ToolInfo {
+        buro_agent::ToolInfo {
+            name: buro_mcp::tool::exposed_name(server_id, name),
+            description: String::new(),
+            group: format!("mcp:{server_id}"),
+            source: buro_agent::ToolSource::Mcp {
+                server_id: server_id.into(),
+                server_name: server_id.into(),
+            },
+        }
+    }
+
+    fn builtin(name: &str) -> buro_agent::ToolInfo {
+        buro_agent::ToolInfo {
+            name: name.into(),
+            description: String::new(),
+            group: "fs".into(),
+            source: buro_agent::ToolSource::BuiltIn,
+        }
+    }
+
+    #[test]
+    fn prompt_names_only_servers_whose_tools_are_offered() {
+        let servers = vec![
+            server("time", &[]),
+            server("github", &[]),
+            server("sqlite", &[("database", "C:\\dados\\loja.db")]),
+        ];
+        // Enabled servers but none running: nothing is announced.
+        let none = section_for(&servers, &[builtin("fs_read")], &[]);
+        assert_eq!(none, "");
+        // Only the time server's tools are offered.
+        let time = section_for(
+            &servers,
+            &[builtin("fs_read"), tool("time", "get_current_time")],
+            &[],
+        );
+        assert!(time.contains("mcp_time_"), "{time}");
+        assert!(!time.contains("mcp_github_") && !time.contains("mcp_sqlite_"));
+        // No database tool: no SQL rule.
+        assert!(!time.contains("SQL"));
+        // A database tool on offer: its file (forward slashes) and the SQL rule.
+        let db = section_for(&servers, &[tool("sqlite", "read_query")], &[]);
+        assert!(db.contains("mcp_sqlite_") && db.contains("C:/dados/loja.db"));
+        assert!(db.contains("SQL"));
+        assert!(!db.contains("mcp_time_"));
+    }
+
+    #[test]
+    fn disabled_servers_are_never_announced() {
+        let mut s = server("time", &[]);
+        s.enabled = false;
+        assert_eq!(
+            section_for(&[s], &[tool("time", "get_current_time")], &[]),
+            ""
+        );
+    }
+
+    #[test]
+    fn a_failed_server_is_named_as_unavailable_without_tools() {
+        let servers = vec![server("time", &[]), server("sqlite", &[])];
+        let failed = vec!["time".to_string()];
+        let only_down = section_for(&servers, &[builtin("fs_read")], &failed);
+        assert!(only_down.contains("com erro"), "{only_down}");
+        assert!(!only_down.contains("mcp_"), "{only_down}");
+        // Next to a server that runs: that one keeps its tools.
+        let both = section_for(&servers, &[tool("sqlite", "read_query")], &failed);
+        assert!(
+            both.contains("mcp_sqlite_") && both.contains("com erro"),
+            "{both}"
+        );
+        assert!(!both.contains("mcp_time_"), "{both}");
+        // Disabled: not named at all.
+        let mut off = server("time", &[]);
+        off.enabled = false;
+        assert_eq!(section_for(&[off], &[], &failed), "");
+    }
+
+    /// A server that failed is only ever retried in the background, so it
+    /// never delays a request; one that only stopped is started and waited
+    /// for; nothing starts without its token or the internet it needs.
+    #[test]
+    fn start_decision_never_waits_on_a_failed_server() {
+        use ServerState::*;
+        for installed in [true, false] {
+            for alive in [true, false] {
+                assert_eq!(
+                    start_now(Failed, alive, installed, true, true),
+                    StartNow::Background
+                );
+                assert_eq!(
+                    start_now(Failed, alive, installed, true, false),
+                    StartNow::No
+                );
+                for due in [true, false] {
+                    // Never waited for.
+                    assert_ne!(
+                        start_now(Failed, alive, installed, true, due),
+                        StartNow::Wait
+                    );
+                    for st in [Stopped, Installing, Starting, Running, Failed] {
+                        // No token, or no internet for a remote server.
+                        assert_eq!(start_now(st, alive, installed, false, due), StartNow::No);
+                        // Not installed: never an install on the request's path.
+                        if !installed {
+                            assert_ne!(start_now(st, alive, false, true, due), StartNow::Wait);
+                        }
+                    }
+                }
+            }
+        }
+        // Stopped and installed: started now (quick), not an install.
+        assert_eq!(start_now(Stopped, false, true, true, false), StartNow::Wait);
+        assert_eq!(start_now(Stopped, false, false, true, false), StartNow::No);
+        // A process that ended under a Running state is restarted.
+        assert_eq!(start_now(Running, false, true, true, false), StartNow::Wait);
+        assert_eq!(start_now(Running, true, true, true, false), StartNow::No);
+        // Installing or connecting: left alone.
+        assert_eq!(
+            start_now(Installing, false, false, true, true),
+            StartNow::No
+        );
+        assert_eq!(start_now(Starting, false, true, true, true), StartNow::No);
+    }
+
+    #[test]
+    fn a_failed_server_is_retried_only_every_few_minutes() {
+        let now = std::time::Instant::now();
+        assert!(retry_due(None, now));
+        assert!(!retry_due(Some(now), now));
+        let later = now + RETRY_FAILED_EVERY;
+        assert!(retry_due(Some(now), later));
     }
 }

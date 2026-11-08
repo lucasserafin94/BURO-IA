@@ -9,9 +9,11 @@
 
 use buro_core::RuntimeKind;
 
-use crate::commands::chat::{date_fact, today_text};
+use crate::commands::chat::{date_fact, date_line};
 use crate::settings::AppSettings;
 use crate::state::AppState;
+use buro_core::Capability;
+use std::collections::BTreeSet;
 
 /// Models below this many (active) parameters get the short prompt.
 const SMALL_PARAMS: u64 = 14_000_000_000;
@@ -60,7 +62,7 @@ pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String 
         out.push_str("6. Fale de qualquer assunto de forma direta, sem sermões.\n");
     }
     let now = chrono::Local::now();
-    out.push_str(&format!("Data de hoje: {}.", today_text(now)));
+    out.push_str(&date_line(now));
     if let Some(fact) = date_fact(message, now.date_naive()) {
         out.push_str(&format!(
             "\n{fact} (calculado pelo computador; use esta data)."
@@ -81,15 +83,16 @@ pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String 
         out.push_str(
             "\nO que você faz (cada item é um pedido no chat): cria e edita imagens, cria vídeos curtos, resume \
              vídeos do YouTube e páginas da web pelo link, abre e instala programas com autorização, cria \
-             lembretes e tarefas, guarda memórias (\"lembre que…\"; nunca diga que esquece tudo), lê anexos e \
-             transcreve voz. Arquivos de vídeo anexados ainda não são assistidos.",
+             lembretes e tarefas, guarda memórias (\"lembre que…\"; nunca diga que esquece tudo), lê anexos \
+             (texto, PDF, imagens) e, depois de uma instalação única do reconhecimento de voz, transcreve \
+             voz e áudio. Arquivos de vídeo anexados ainda não são assistidos.",
         );
     }
     out
 }
 
 /// The short version of `app_guide`.
-pub fn app_guide(settings: &AppSettings) -> String {
+pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> String {
     use crate::settings::{AgentPermissions, InternetAccess};
     let internet = match settings.internet {
         InternetAccess::Off => "desligada",
@@ -104,7 +107,7 @@ pub fn app_guide(settings: &AppSettings) -> String {
     format!(
         "\n\nSobre o app BURO:\n\
          - Configurações (rodapé da barra lateral): {}. {}\n\
-         - Chaves de API (Claude, ChatGPT, Gemini, OpenRouter): Configurações → Nuvem. Instalar ou trocar \
+         - Chaves de API ({}): Configurações → Nuvem. Instalar ou trocar \
          modelo local: Configurações → Modelos. Celular, Telegram, WhatsApp: Configurações → Conexões.\n\
          - Abaixo da caixa de mensagem: seletor de modelo, globo (internet), cadeado (permissões), clipe \
          (anexos), microfone.\n\
@@ -112,9 +115,13 @@ pub fn app_guide(settings: &AppSettings) -> String {
          nome antes.\n\
          - Para mudar uma configuração, peça que o usuário escreva o pedido (\"ative a internet\", \
          \"aumente o contexto\"); o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
-         - Estado agora: internet {internet}; ações no computador: {perms}.",
+         - {}\n\
+         - Estado agora: internet {internet}; ações no computador: {perms}.{}",
         crate::help::settings_labels(),
         crate::help::MENU_RULE,
+        crate::help::cloud_providers(),
+        crate::help::HELP_RULE,
+        crate::commands::chat::missing_media(available),
     )
 }
 
@@ -153,7 +160,7 @@ mod tests {
 
     #[test]
     fn lite_guide_names_the_real_menus() {
-        let g = app_guide(&AppSettings::default());
+        let g = app_guide(&AppSettings::default(), &BTreeSet::new());
         assert!(g.contains("Nuvem") && g.contains("Servidor local (API)"));
         assert!(g.contains("nunca invente"));
         let full = crate::commands::chat::app_guide(
@@ -188,5 +195,45 @@ mod tests {
             assert!(full.contains(f), "full: {f}");
             assert!(lite.contains(l), "lite: {l}");
         }
+    }
+
+    #[test]
+    fn both_prompts_share_date_providers_help_rule_and_install_state() {
+        let msg = "o que você consegue fazer?";
+        let none = BTreeSet::new();
+        let all: BTreeSet<Capability> = [
+            Capability::ImageGeneration,
+            Capability::VideoGeneration,
+            Capability::SpeechToText,
+            Capability::TextToSpeech,
+            Capability::Vision,
+        ]
+        .into_iter()
+        .collect();
+        let s = AppSettings::default();
+        let full = crate::commands::chat::system_prompt_for(false, false, msg)
+            + &crate::commands::chat::app_guide(&s, &none);
+        let lite = system_prompt(false, false, msg) + &app_guide(&s, &none);
+        for p in [&full, &lite] {
+            // Date and time zone, once.
+            assert_eq!(p.matches("Data de hoje").count(), 1);
+            assert!(p.contains("Fuso horário"));
+            // Every cloud provider of Configurações → Nuvem.
+            for c in buro_runtime::CloudProvider::ALL {
+                assert!(p.contains(c.label()), "{}", c.label());
+            }
+            // The help block's rule, and no voice promise without the
+            // one-time install.
+            assert!(p.contains(crate::help::HELP_RULE));
+            assert!(p.contains("instalação única"));
+            assert!(
+                p.contains("transcrição de voz"),
+                "state line says it is missing"
+            );
+        }
+        // Everything installed: the state line lists nothing missing.
+        let lite_all = app_guide(&s, &all);
+        assert!(!lite_all.contains("Ainda não instalado"));
+        assert!(app_guide(&s, &none).contains("Ainda não instalado"));
     }
 }

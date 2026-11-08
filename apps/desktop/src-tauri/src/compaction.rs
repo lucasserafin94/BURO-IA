@@ -301,15 +301,47 @@ pub fn base_for(
 /// Whether a summary was written by a model whose window is a quarter or
 /// less of `room` (the room of the model reading it now): Claude (1M)
 /// should not read the history through a 16k model's summary.
-pub fn undersized_for(state: &AppState, room: u32) -> impl Fn(&Compaction) -> bool + '_ {
-    let settings = state.settings().ok();
-    move |c: &Compaction| {
+pub fn undersized_for(state: &AppState, conversation_id: &str, room: u32) -> Undersized {
+    // Read before the caller locks the store: the settings, the model
+    // presets and the compactions all lock it too, and the lock is not
+    // reentrant (asking from inside `view` froze the whole app).
+    let models: Vec<String> = state
+        .store()
+        .ok()
+        .map(|s| {
+            stack(&s, conversation_id)
+                .into_iter()
+                .filter_map(|c| c.model)
+                .collect()
+        })
+        .unwrap_or_default();
+    let windows = match state.settings() {
+        Ok(s) => models
+            .into_iter()
+            .map(|m| {
+                let w = crate::model_presets::context_for(state, &s, &m);
+                (m, w)
+            })
+            .collect(),
+        Err(_) => std::collections::BTreeMap::new(),
+    };
+    Undersized { room, windows }
+}
+
+/// Which compactions were written for a much smaller window than `room`
+/// (see [`view`]), from windows read before the store is locked.
+pub struct Undersized {
+    room: u32,
+    windows: std::collections::BTreeMap<String, u32>,
+}
+
+impl Undersized {
+    /// Written for a window at most a quarter of `room`.
+    pub fn is(&self, c: &Compaction) -> bool {
         c.model
             .as_deref()
-            .zip(settings.as_ref())
-            .is_some_and(|(m, s)| {
-                crate::model_presets::context_for(state, s, m).saturating_mul(4) <= room
-            })
+            .and_then(|m| self.windows.get(m))
+            .is_some_and(|w| w.saturating_mul(4) <= self.room)
     }
 }
 
@@ -335,14 +367,11 @@ pub fn for_prompt(
     messages: Vec<Message>,
     room: u32,
 ) -> PromptView {
+    let undersized = undersized_for(state, conversation_id, room);
     match state.store() {
-        Ok(store) => view(
-            &store,
-            conversation_id,
-            messages,
-            room,
-            &undersized_for(state, room),
-        ),
+        Ok(store) => view(&store, conversation_id, messages, room, &|c| {
+            undersized.is(c)
+        }),
         Err(_) => view_none(messages),
     }
 }
@@ -1138,6 +1167,7 @@ pub async fn compact(
     };
     let window =
         crate::cloud::turn_context(state, settings, &chosen.model.name, Some(conversation_id));
+    let undersized = undersized_for(state, conversation_id, window * AUTO_AT_PERCENT / 100);
     let (messages, base, active_before) = {
         let store = state.store()?;
         let messages = store.list_messages(conversation_id)?;
@@ -1146,10 +1176,7 @@ pub async fn compact(
         // not where Claude's starts), from the person's own last one on (a
         // summary they asked for, or a cutoff: nothing before it counts).
         let compactions = stack(&store, conversation_id);
-        let base = base_for(
-            &compactions,
-            &undersized_for(state, window * AUTO_AT_PERCENT / 100),
-        );
+        let base = base_for(&compactions, &|c| undersized.is(c));
         (messages, base, compactions.last().cloned())
     };
     let recent = after(&messages, base.as_ref());

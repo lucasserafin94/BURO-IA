@@ -1177,18 +1177,12 @@ pub async fn get_context_usage(
         .sum();
     let (view, auto_paused) = match &conversation_id {
         Some(id) => {
+            let room = crate::compaction::history_room(window, system_tokens);
+            // Before the store is locked: it reads the settings too.
+            let undersized = crate::compaction::undersized_for(&state, id, room);
             let store = state.store()?;
             (
-                crate::compaction::view(
-                    &store,
-                    id,
-                    messages.clone(),
-                    crate::compaction::history_room(window, system_tokens),
-                    &crate::compaction::undersized_for(
-                        &state,
-                        crate::compaction::history_room(window, system_tokens),
-                    ),
-                ),
+                crate::compaction::view(&store, id, messages.clone(), room, &|c| undersized.is(c)),
                 crate::compaction::auto_paused(&store, id),
             )
         }

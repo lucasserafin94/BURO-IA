@@ -1455,7 +1455,7 @@ impl Tool for ShellRun {
         let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
         spec(
             "shell_run",
-            &format!("Executa um comando no terminal ({shell}) na pasta do usuário. Sempre pede autorização; limite de 2 minutos."),
+            &format!("Executa um comando no terminal ({shell}) na pasta do usuário. Comandos que só leem (listar pastas, ler um arquivo, Get-Process, git status/log, versões) rodam sem pedir; os outros pedem autorização. Limite de 2 minutos."),
             json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}),
         )
     }
@@ -1468,8 +1468,14 @@ impl Tool for ShellRun {
         let dir = writable(cwd, &ctx.home)
             .or_else(|_| readable(cwd, &ctx.home))
             .map_err(|e| e.to_string())?;
-        let permission = shell_permission(cmd);
+        let mut permission = shell_permission(cmd);
+        if permission == Permission::ShellExecute
+            && crate::shell_read::is_read_only(cmd, &dir, &ctx.home)
+        {
+            permission = Permission::ShellRead;
+        }
         let what = match permission {
+            Permission::ShellRead => "Consultar no terminal (só leitura)",
             Permission::InputSimulation => {
                 "Executar no terminal um comando que digita ou clica em outras janelas"
             }
@@ -1505,6 +1511,11 @@ impl Tool for ShellRun {
         c.current_dir(&dir)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
+        // A read-only command ran without a card: a repository's own config
+        // cannot make git start a program.
+        if crate::shell_read::is_read_only(&cmd, &dir, &ctx.home) {
+            c.envs(crate::shell_read::GIT_READ_ENV);
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;

@@ -588,14 +588,16 @@ impl<'a> ToolChat<'a> {
 
     /// Answers `request` with tools on offer. `on_delta` gets the answer
     /// text as plain chat streams it; `on_reset` drops the text of a step
-    /// that turned into tool calls. `outside_content`: the request carries
-    /// text from outside BURO (web research, an attached file, a
-    /// transcript), so no tool call is approved by the permission mode or
-    /// an earlier grant: it could be an order planted in that text.
+    /// that turned into tool calls. `outside`: the request carries text from
+    /// outside BURO (web research, an attached file, a transcript), so no
+    /// tool call is approved by the permission mode or an earlier grant: it
+    /// could be an order planted in that text. Reading pages with the
+    /// internet on "Total" stays automatic unless that text tries to give
+    /// orders (or is an image, which cannot be checked).
     pub async fn answer(
         &self,
         request: ChatRequest,
-        outside_content: bool,
+        outside: buro_agent::OutsideInput,
         on_delta: &(dyn for<'b> Fn(&'b str) + Send + Sync),
         on_reset: &(dyn Fn() + Send + Sync),
         token: CancellationToken,
@@ -693,7 +695,8 @@ impl<'a> ToolChat<'a> {
                 on_event: &on_event,
                 on_audit: &on_audit,
                 max_steps: DEFAULT_MAX_STEPS,
-                untrusted_input: outside_content,
+                untrusted_input: outside != buro_agent::OutsideInput::None,
+                outside_orders: outside == buro_agent::OutsideInput::Orders,
                 // Function calling: a JSON answer is what the model wrote.
                 native_calls: true,
             },
@@ -945,6 +948,7 @@ impl Round<'_> {
                 on_audit: &on_audit,
                 max_steps: DEFAULT_MAX_STEPS,
                 untrusted_input: false,
+                outside_orders: false,
                 native_calls: false,
             },
             messages,
@@ -1841,7 +1845,7 @@ mod tests {
         let out = tc
             .answer(
                 chat_request(),
-                false,
+                buro_agent::OutsideInput::None,
                 &on_delta,
                 &|| {},
                 CancellationToken::new(),
@@ -1904,7 +1908,7 @@ mod tests {
         let out = tc
             .answer(
                 chat_request(),
-                false,
+                buro_agent::OutsideInput::None,
                 &|_| {},
                 &on_reset,
                 CancellationToken::new(),
@@ -1982,7 +1986,7 @@ mod tests {
         let out = tc
             .answer(
                 chat_request(),
-                true,
+                buro_agent::OutsideInput::Data,
                 &|_| {},
                 &|| {},
                 CancellationToken::new(),
@@ -2031,7 +2035,7 @@ mod tests {
         let out = tc
             .answer(
                 chat_request(),
-                false,
+                buro_agent::OutsideInput::None,
                 &|_| {},
                 &|| {},
                 CancellationToken::new(),

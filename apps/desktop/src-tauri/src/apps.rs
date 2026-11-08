@@ -402,6 +402,7 @@ mod tests {
                     on_audit: &on_audit,
                     max_steps: 4,
                     untrusted_input: false,
+                    outside_orders: false,
                     native_calls: false,
                 },
                 vec![buro_runtime::AgentMessage::new("user", "abra o spotify")],

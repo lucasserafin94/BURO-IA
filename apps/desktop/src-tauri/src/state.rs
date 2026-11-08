@@ -90,18 +90,25 @@ pub const IMPLEMENTED: [Capability; 13] = [
     Capability::TextToSpeech,
 ];
 
-/// Reading files is allowed without asking (system and credential folders
-/// stay blocked by the agent's path policy); everything else asks.
+/// Reading files, and terminal commands that only read (a strict allowlist,
+/// `buro_agent::shell_read`), are allowed without asking in every mode
+/// (system and credential folders stay blocked by the agent's path policy);
+/// everything else asks.
 fn default_permissions() -> buro_permissions::PermissionsEngine {
     let mut p = buro_permissions::PermissionsEngine::new();
-    let _ = p.grant(
-        &buro_permissions::PermissionRequest {
-            permission: buro_permissions::Permission::FilesystemRead,
-            conversation_id: None,
-            target: String::new(),
-        },
-        buro_permissions::GrantScope::Always,
-    );
+    for permission in [
+        buro_permissions::Permission::FilesystemRead,
+        buro_permissions::Permission::ShellRead,
+    ] {
+        let _ = p.grant(
+            &buro_permissions::PermissionRequest {
+                permission,
+                conversation_id: None,
+                target: String::new(),
+            },
+            buro_permissions::GrantScope::Always,
+        );
+    }
     p
 }
 

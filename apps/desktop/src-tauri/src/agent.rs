@@ -461,6 +461,8 @@ fn prepare_tools(
     // The database, MCP servers and sessions are not the agent's to read or
     // change (servers.json would start any program on the next launch).
     buro_agent::paths::protect_app_data(&state.paths.data_dir);
+    // `fs_read` of PDF and Office files uses the attachments' extractors.
+    buro_agent::documents::set_reader(Arc::new(crate::office::DocumentFiles));
     {
         let mut p = state
             .permissions

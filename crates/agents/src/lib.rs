@@ -48,7 +48,17 @@ impl ToolGroup {
     /// Agent tool names in the group (see `crates/agent/src/tools.rs`).
     pub fn tools(self) -> &'static [&'static str] {
         match self {
-            ToolGroup::Files => &["fs_list", "fs_read", "fs_search", "fs_write", "fs_delete"],
+            ToolGroup::Files => &[
+                "fs_list",
+                "fs_read",
+                "fs_search",
+                "fs_grep",
+                "fs_write",
+                "fs_mkdir",
+                "fs_move",
+                "fs_copy",
+                "fs_delete",
+            ],
             ToolGroup::Terminal => &["shell_run"],
             ToolGroup::Web => &["web_search", "web_fetch"],
             ToolGroup::Browser => &[

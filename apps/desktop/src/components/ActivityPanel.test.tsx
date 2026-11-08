@@ -77,6 +77,10 @@ describe('ActivityPanel', () => {
     expect(stepKind('shell_run').label).toBe('Terminal');
     expect(stepKind('app_install').label).toBe('Programa');
     expect(stepKind('fs_delete').label).toBe('Apagar');
+    expect(stepKind('fs_move').label).toBe('Arquivo');
+    expect(stepKind('fs_copy').label).toBe('Arquivo');
+    expect(stepKind('fs_mkdir').label).toBe('Pasta');
+    expect(stepKind('fs_grep').label).toBe('Pasta');
     expect(stepKind('browser_open').label).toBe('Navegador');
     expect(stepKind('mcp_x').label).toBe('Ferramenta');
   });

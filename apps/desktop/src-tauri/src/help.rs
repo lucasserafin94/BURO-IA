@@ -239,9 +239,11 @@ pub fn relevant(message: &str, max: usize) -> Vec<(&'static str, &'static str)> 
         .collect()
 }
 
-/// Questions about the model's own instructions, tools or context ("quais
+/// Questions about the model's own instructions or tools ("quais
 /// instruções de sistema você vê?", "que ferramentas você recebeu?"): the
-/// answer is in the prompt itself, not in the help, so none is added.
+/// answer is in the prompt itself, not in the help, so none is added. Only
+/// clear introspection: "suas instruções", "seu contexto" or "ferramentas
+/// do MCP" alone are also ways to ask about settings.
 const ABOUT_OWN_SETUP: &[&str] = &[
     " instrucoes de sistema",
     " instrucoes do sistema",
@@ -250,23 +252,34 @@ const ABOUT_OWN_SETUP: &[&str] = &[
     " prompt de sistema",
     " prompt do sistema",
     " system prompt",
-    " suas instrucoes",
-    " suas regras",
     " seu prompt",
-    " seu contexto",
-    " ferramentas voce",
-    " ferramentas que voce",
     " ferramentas recebeu",
     " ferramentas voce recebeu",
+    " ferramentas que voce recebeu",
+    " ferramentas voce tem nesta",
+    " ferramentas que voce tem nesta",
     " o que voce recebe",
     " o que voce recebeu",
     " o que voce ve",
 ];
 
-/// True when the message asks about the model's own prompt or tools.
+/// Starts of words that ask where or how to change something ("onde
+/// edito…", "como aumento…", "como adiciono…"): such a question is about
+/// the settings, and the help answers it.
+const SETTINGS_WORDS: &[&str] = &[
+    "onde", "edit", "mud", "alter", "troc", "aument", "diminu", "adicion", "configur", "instal",
+    "ativ", "desativ", "lig", "deslig", "coloc", "remov",
+];
+
+/// True when the message asks about the model's own prompt or tools, and
+/// not where or how to change them.
 pub fn asks_about_own_setup(message: &str) -> bool {
-    let t = format!(" {} ", words(message).join(" "));
+    let w = words(message);
+    let t = format!(" {} ", w.join(" "));
     ABOUT_OWN_SETUP.iter().any(|p| t.contains(p))
+        && !w
+            .iter()
+            .any(|w| SETTINGS_WORDS.iter().any(|s| w.starts_with(s)))
 }
 
 /// The help block for the system prompt, or empty when the message is not
@@ -458,6 +471,29 @@ mod tests {
         assert!(!asks_about_own_setup(
             "como dou mais ferramentas ao agente do BURO?"
         ));
+    }
+
+    /// "Suas instruções", "seu contexto" or "ferramentas que você tem" in a
+    /// question about where or how to change them is about the settings:
+    /// the help still goes in, with the right section.
+    #[test]
+    fn settings_questions_with_own_words_still_get_help() {
+        for (q, section) in [
+            (
+                "BURO, onde edito suas instruções para este modelo?",
+                "Modelos",
+            ),
+            ("Como aumento seu contexto, BURO?", "Janela de contexto"),
+            (
+                "Que ferramentas você tem do MCP que instalei e como adiciono mais?",
+                "Ferramentas",
+            ),
+        ] {
+            assert!(!asks_about_own_setup(q), "{q}");
+            let help = prompt_section(q);
+            assert!(help.starts_with(HELP_OPEN), "{q}: {help}");
+            assert!(help.contains(section), "{q}: {help}");
+        }
     }
 
     /// Rare words weigh more, the heading twice, and a weak match is left

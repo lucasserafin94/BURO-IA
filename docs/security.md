@@ -424,4 +424,6 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
   resposta não consegue forjar as marcas. As marcas `<<<AJUDA DO BURO` digitadas ou coladas
   continuam virando texto comum. Resultados de ferramentas seguem entre os marcadores de dado
   não confiável.
+- Partes do prompt de sistema montadas a partir da conversa (resumo da compactação, memória, material de skill) são tratadas como texto do usuário: perdem marcas de ajuda, o código das marcas e o rótulo "Contexto desta mensagem" (`commands::chat::add_turn_context`) antes de o app pôr o seu contexto no fim.
+- Abrir um documento ou pasta pelo terminal (`Invoke-Item`, `start`, `explorer`) é classificado como abrir programa (`Permission::AppLaunch`, `buro_agent::tools::launches_program`); o prompt só sugere isso para documentos e pastas, nunca scripts.
 - Nada disso muda permissões: tudo continua passando pelo PermissionsEngine.

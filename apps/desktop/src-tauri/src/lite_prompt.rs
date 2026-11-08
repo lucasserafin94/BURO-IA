@@ -91,6 +91,14 @@ pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String 
     out
 }
 
+/// The short form of `crate::commands::chat::APP_HANDLED`: what BURO does
+/// by rules, how to ask, and that the model must not fake it.
+pub(crate) const APP_HANDLED: &str = "Lembretes, tarefas e configurações (só em mensagem sem \
+     anexo), memória (\"lembre que…\"), imagens, vídeos, edição de fotos e resumo de vídeo do \
+     YouTube o próprio BURO faz quando o usuário pede no chat (aparece um aviso ou cartão). Você \
+     não tem ferramenta para isso: não finja que fez; diga como pedir numa mensagem própria, por \
+     exemplo: Peça: \"me lembre amanhã às 9h de pagar a conta\".";
+
 /// The short version of `app_guide`.
 pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> String {
     use crate::settings::{AgentPermissions, InternetAccess};
@@ -113,10 +121,7 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          (anexos), microfone.\n\
          - Código em bloco (```) fica em Saídas (painel à direita) para baixar: um bloco por arquivo, com o \
          nome antes.\n\
-         - Lembretes e tarefas, memória (\"lembre que…\"), imagens, vídeos, edição de fotos, resumo de \
-         vídeo do YouTube e configurações o próprio BURO faz quando o usuário pede no chat (aparece um \
-         aviso ou cartão). Você não tem ferramenta para isso: não finja que fez; diga como pedir, por \
-         exemplo: Peça: \"me lembre amanhã às 9h de…\".\n\
+         - {APP_HANDLED}\n\
          - Para mudar uma configuração, peça que o usuário escreva o pedido (\"ative a internet\", \
          \"aumente o contexto\"); o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
          - Estado agora: internet {internet}; ações no computador: {perms}; {}.{}",

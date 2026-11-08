@@ -684,7 +684,12 @@ async fn run_call(
                 }
                 a => {
                     // After an injection attempt a "yes" covers this call only.
-                    let scope = if a == ApprovalAnswer::AllowConversation && !*tainted {
+                    // Some actions are asked once per conversation (the open
+                    // windows' list): the person's "yes" covers the rest of it.
+                    let for_conversation = a == ApprovalAnswer::AllowConversation
+                        || (a == ApprovalAnswer::AllowOnce
+                            && intent.permission.approval_covers_conversation());
+                    let scope = if for_conversation && !*tainted {
                         GrantScope::Conversation
                     } else {
                         GrantScope::Once

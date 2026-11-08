@@ -647,6 +647,37 @@ fn commands_that_hide_what_they_run_always_ask() {
     }
 }
 
+/// Reading the clipboard or capturing the screen from the terminal needs
+/// the same permission as the `clipboard_read` / `screenshot` tools (asked
+/// every time), so `shell_run` is not a way around their card.
+#[test]
+fn terminal_clipboard_and_screen_need_their_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let perm = |cmd: &str| {
+        tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap()
+            .permission
+    };
+    for cmd in [
+        "Get-Clipboard",
+        "gcb | Out-File x.txt",
+        "$t = Get-Clipboard -Raw",
+        "[System.Windows.Forms.Clipboard]::GetText()",
+        "$x='Get-'+'Clipboard'",
+    ] {
+        assert_eq!(perm(cmd), Permission::ClipboardRead, "{cmd}");
+    }
+    assert_eq!(
+        perm("$g=[Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0,0,0,0,$s)"),
+        Permission::ScreenCapture
+    );
+    for cmd in ["Set-Clipboard 'oi'", "Get-ChildItem gcbx", "echo gcb2"] {
+        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+    }
+}
+
 /// A program run directly (by its path, an .exe, a shortcut or a windowed
 /// program's name) is a launch too, audited as "Abrir programa".
 #[test]

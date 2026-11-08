@@ -1477,6 +1477,8 @@ impl Tool for ShellRun {
             Permission::HiddenCommand => {
                 "Executar no terminal um script ou comando cujo conteúdo não dá para ler"
             }
+            Permission::ClipboardRead => "Ler pelo terminal o texto da área de transferência",
+            Permission::ScreenCapture => "Capturar a tela pelo terminal",
             _ => "Executar no terminal",
         };
         Ok(Intent {
@@ -1675,10 +1677,35 @@ pub fn shell_permission(cmd: &str) -> Permission {
         Permission::InputSimulation
     } else if hides_payload(cmd) {
         Permission::HiddenCommand
+    } else if let Some(p) = reads_screen_or_clipboard(cmd) {
+        p
     } else if launches_program(cmd) {
         Permission::AppLaunch
     } else {
         Permission::ShellExecute
+    }
+}
+
+/// A terminal command that reads the clipboard (`Get-Clipboard`, `gcb`,
+/// `[Windows.Forms.Clipboard]::GetText()`) or takes a picture of the screen
+/// (`CopyFromScreen`): the same permission as the `clipboard_read` and
+/// `screenshot` tools, so the terminal is not a way around their card.
+pub fn reads_screen_or_clipboard(cmd: &str) -> Option<Permission> {
+    let c = cmd.to_lowercase();
+    let joined = joined_strings(&c);
+    let has = |k: &str| c.contains(k) || joined.contains(k);
+    if has("copyfromscreen") || has("printwindow") {
+        Some(Permission::ScreenCapture)
+    } else if has("get-clipboard")
+        || has("clipboard]::gettext")
+        || has("clipboard]::getdata")
+        || has("getclipboarddata")
+        || c.split(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
+            .any(|w| w == "gcb")
+    {
+        Some(Permission::ClipboardRead)
+    } else {
+        None
     }
 }
 

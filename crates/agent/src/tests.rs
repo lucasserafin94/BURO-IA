@@ -1280,3 +1280,161 @@ fn internet_tools_follow_the_internet_switch() {
     };
     assert!(usable_at(&mcp, InternetLevel::Off));
 }
+
+/// Runs `llm` with the user denying every card; `untrusted_input` as when
+/// the request carries a web search.
+async fn run_denied(
+    llm: &dyn Llm,
+    home: &std::path::Path,
+    untrusted_input: bool,
+) -> (AgentRun, u32) {
+    let tools = default_tools();
+    let perms = engine();
+    let tool_ctx = ctx(home);
+    let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
+    let r = run_agent(
+        llm,
+        AgentContext {
+            tools: &tools,
+            tool_ctx: &tool_ctx,
+            permissions: &perms,
+            conversation_id: "c1",
+            approver: &deny,
+            on_event: &|_| {},
+            on_audit: &|_, _, _| {},
+            max_steps: 6,
+            untrusted_input,
+            native_calls: true,
+        },
+        vec![
+            AgentMessage::new("system", "Você é o BURO."),
+            AgentMessage::new("user", "Qual é a última versão do llama.cpp?"),
+        ],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let asked = *deny.1.lock().unwrap();
+    (r, asked)
+}
+
+/// A research turn (web results already in the request) whose next action
+/// is denied: the model answers with what it has, in a last turn without
+/// tools, and the denied action is not tried again.
+#[tokio::test]
+async fn a_denial_after_research_answers_with_the_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("notas.txt");
+    std::fs::write(&f, b"x").unwrap();
+    let llm = Recording::new(vec![
+        call("fs_delete", json!({"path": f.display().to_string()})),
+        answer("Pela pesquisa, a última versão é a b1234. Não consegui apagar o arquivo porque você negou."),
+        call("fs_delete", json!({"path": f.display().to_string()})),
+    ]);
+    let (r, asked) = run_denied(&llm, dir.path(), true).await;
+    assert_eq!(asked, 1, "asked once, never again");
+    assert!(f.exists());
+    assert_eq!(r.stopped_reason.as_deref(), Some("denied_by_user"));
+    assert!(r.answer.starts_with("Pela pesquisa"), "{}", r.answer);
+    assert_eq!(r.steps.len(), 1);
+    // The last turn offered no tools and carried no tool structure.
+    let offered = llm.offered.lock().unwrap();
+    assert_eq!(offered.len(), 2);
+    assert!(offered[1].is_empty());
+    let seen = llm.seen.lock().unwrap();
+    let last = &seen[1];
+    assert!(last
+        .iter()
+        .all(|m| m.role != "tool" && m.tool_calls.is_empty()));
+    assert_eq!(last[0].role, "system");
+    let note = &last.last().unwrap().content;
+    assert!(note.contains("negou a ação"), "{note}");
+    assert!(note.contains("fs_delete"), "{note}");
+    assert!(last.iter().any(|m| m.content.contains("NEGOU")));
+}
+
+/// Steps that worked before the denial are material too: their results
+/// reach the last turn as data.
+#[tokio::test]
+async fn a_denial_after_a_read_answers_with_the_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("lista.txt");
+    std::fs::write(&f, b"leite, ovos").unwrap();
+    let llm = Recording::new(vec![
+        call("fs_read", json!({"path": f.display().to_string()})),
+        call("fs_delete", json!({"path": f.display().to_string()})),
+        answer("A lista tem leite e ovos. Não apaguei o arquivo: você negou."),
+    ]);
+    let (r, asked) = run_denied(&llm, dir.path(), false).await;
+    assert_eq!(asked, 1);
+    assert!(f.exists());
+    assert_eq!(
+        r.answer,
+        "A lista tem leite e ovos. Não apaguei o arquivo: você negou."
+    );
+    let seen = llm.seen.lock().unwrap();
+    assert!(seen[2]
+        .iter()
+        .any(|m| m.role == "user" && m.content.contains("leite, ovos")));
+}
+
+/// In the last turn, a call (native or written as text) or an empty answer
+/// is never run: the fixed text says what happened.
+#[tokio::test]
+async fn a_denial_never_retries_even_if_the_model_insists() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, b"x").unwrap();
+    let del = || call("fs_delete", json!({"path": f.display().to_string()}));
+    let as_text = answer(
+        &json!({"name": "fs_delete", "arguments": {"path": f.display().to_string()}}).to_string(),
+    );
+    for last in [del(), as_text, answer("  ")] {
+        let llm = Recording::new(vec![del(), last]);
+        let (r, asked) = run_denied(&llm, dir.path(), true).await;
+        assert_eq!(asked, 1);
+        assert!(f.exists());
+        assert_eq!(r.steps.len(), 1);
+        assert!(r.answer.starts_with("Não fiz nada"), "{}", r.answer);
+    }
+}
+
+/// With nothing done or found, the model is not asked again.
+#[tokio::test]
+async fn a_denial_with_nothing_found_keeps_the_fixed_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, b"x").unwrap();
+    let llm = Recording::new(vec![
+        call("fs_delete", json!({"path": f.display().to_string()})),
+        answer("Apaguei."),
+    ]);
+    let (r, _) = run_denied(&llm, dir.path(), false).await;
+    assert!(r.answer.starts_with("Não fiz nada"), "{}", r.answer);
+    assert_eq!(llm.seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn tool_history_is_flattened_for_the_last_turn() {
+    let mut calling = AgentMessage::new("assistant", "");
+    calling.tool_calls.push(ToolCall {
+        name: "web_fetch".into(),
+        arguments: json!({}),
+    });
+    let mut talking = calling.clone();
+    talking.content = "Vou abrir a página.".into();
+    let msgs = vec![
+        AgentMessage::new("user", "oi"),
+        calling,
+        AgentMessage::tool_result("web_fetch", "página"),
+        talking,
+    ];
+    let flat = without_tool_calls(&msgs);
+    assert_eq!(flat.len(), 3);
+    assert_eq!(flat[1].role, "user");
+    assert!(flat[1].content.contains("web_fetch") && flat[1].content.contains("página"));
+    assert_eq!(flat[2].content, "Vou abrir a página.");
+    assert!(flat
+        .iter()
+        .all(|m| m.tool_calls.is_empty() && m.tool_name.is_none()));
+}

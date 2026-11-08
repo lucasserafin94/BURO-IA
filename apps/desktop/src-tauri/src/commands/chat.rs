@@ -1362,13 +1362,14 @@ pub async fn answer_turn(
     // Typed in the desktop's box (also "Regenerar" / "Editar"): someone is
     // here to answer a card, in a team conversation too.
     if model.is_none() {
-        if let Some(done) = crate::delegate::desktop_turn(crate::guru::run_turn(
+        // Boxed for the same reason as `orchestrate_turn` (stack size).
+        if let Some(done) = crate::delegate::desktop_turn(Box::pin(crate::guru::run_turn(
             app,
             state,
             &conversation_id,
             user_message.clone(),
             send,
-        ))
+        )))
         .await
         {
             return done;
@@ -1449,14 +1450,17 @@ pub async fn orchestrate(
 ) -> CmdResult<()> {
     // A media request from where nobody can press its card is answered as
     // conversation; the card is posted after that answer.
-    let (res, deferred) = crate::media_confirm::with_deferred(orchestrate_turn(
+    // Boxed: the whole turn (routing, agent, tools, media, voice) is a large
+    // state machine; kept inline it overflowed the 1 MB stack of the
+    // Windows main thread on the first message ("has overflowed its stack").
+    let (res, deferred) = crate::media_confirm::with_deferred(Box::pin(orchestrate_turn(
         app,
         state,
         conversation_id.clone(),
         user_message,
         model,
         emit,
-    ))
+    )))
     .await;
     for (offer, user_message) in deferred {
         match crate::media_confirm::park(state, &conversation_id, &user_message, &offer) {

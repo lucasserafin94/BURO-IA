@@ -91,6 +91,14 @@ pub fn system_prompt(internet: bool, uncensored: bool, message: &str) -> String 
     out
 }
 
+/// The short form of `crate::commands::chat::APP_HANDLED`: what BURO does
+/// by rules, how to ask, and that the model must not fake it.
+pub(crate) const APP_HANDLED: &str = "Lembretes, tarefas e configurações (só em mensagem sem \
+     anexo), memória (\"lembre que…\"), imagens, vídeos, edição de fotos e resumo de vídeo do \
+     YouTube o próprio BURO faz quando o usuário pede no chat (aparece um aviso ou cartão). Você \
+     não tem ferramenta para isso: não finja que fez; diga como pedir numa mensagem própria, por \
+     exemplo: Peça: \"me lembre amanhã às 9h de pagar a conta\".";
+
 /// The short version of `app_guide`.
 pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> String {
     use crate::settings::{AgentPermissions, InternetAccess};
@@ -113,14 +121,14 @@ pub fn app_guide(settings: &AppSettings, available: &BTreeSet<Capability>) -> St
          (anexos), microfone.\n\
          - Código em bloco (```) fica em Saídas (painel à direita) para baixar: um bloco por arquivo, com o \
          nome antes.\n\
+         - {APP_HANDLED}\n\
          - Para mudar uma configuração, peça que o usuário escreva o pedido (\"ative a internet\", \
          \"aumente o contexto\"); o BURO mostra um botão para confirmar. Nunca diga que já mudou algo.\n\
-         - {}\n\
-         - Estado agora: internet {internet}; ações no computador: {perms}.{}",
+         - Estado agora: internet {internet}; ações no computador: {perms}; {}.{}",
         crate::help::settings_labels(),
         crate::help::MENU_RULE,
         crate::help::cloud_providers(),
-        crate::help::HELP_RULE,
+        crate::commands::chat::voice_state(available),
         crate::commands::chat::missing_media(available),
     )
 }
@@ -222,14 +230,15 @@ mod tests {
             for c in buro_runtime::CloudProvider::ALL {
                 assert!(p.contains(c.label()), "{}", c.label());
             }
-            // The help block's rule, and no voice promise without the
-            // one-time install.
-            assert!(p.contains(crate::help::HELP_RULE));
+            // No voice promise without the one-time install, and the
+            // state line says it is missing.
             assert!(p.contains("instalação única"));
             assert!(
-                p.contains("transcrição de voz"),
+                p.contains("reconhecimento de voz (microfone e áudios) não instalado"),
                 "state line says it is missing"
             );
+            // The help's rule comes with the turn's context, not here.
+            assert!(!p.contains(crate::help::HELP_OPEN));
         }
         // Everything installed: the state line lists nothing missing.
         let lite_all = app_guide(&s, &all);

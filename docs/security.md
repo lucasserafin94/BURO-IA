@@ -411,3 +411,19 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
   `cloud::record_usage`; no limite, o resultado local fica, marcado "não conferido".
 - **Logs.** Só o veredito e o número de rodadas; nunca o relatório, a resposta nem o conteúdo dos
   arquivos.
+
+## Hora e ajuda do BURO no prompt (2026-11-08)
+
+- A hora atual e os trechos da ajuda do BURO são a palavra do app; o texto do usuário não pode
+  se passar por eles. Modelos de nuvem os recebem no fim do prompt de sistema (campo `system` da
+  API do Claude, mensagem `system` das APIs no formato OpenAI), que o usuário não escreve.
+- Modelos locais (llama.cpp) os recebem junto da última pergunta, entre `[[BURO <código>]]` e
+  `[[/BURO <código>]]`. O código é aleatório (sorteado a cada execução do app) e declarado no
+  prompt de sistema; toda cópia dele nas mensagens do usuário, em anexos e na pesquisa web é
+  trocada por "[código removido]" (`commands::chat::scrub_code`), então quem viu o código numa
+  resposta não consegue forjar as marcas. As marcas `<<<AJUDA DO BURO` digitadas ou coladas
+  continuam virando texto comum. Resultados de ferramentas seguem entre os marcadores de dado
+  não confiável.
+- Partes do prompt de sistema montadas a partir da conversa (resumo da compactação, memória, material de skill) são tratadas como texto do usuário: perdem marcas de ajuda, o código das marcas e o rótulo "Contexto desta mensagem" (`commands::chat::add_turn_context`) antes de o app pôr o seu contexto no fim.
+- Abrir um documento ou pasta pelo terminal (`Invoke-Item`, `start`, `explorer`) é classificado como abrir programa (`Permission::AppLaunch`, `buro_agent::tools::launches_program`); o prompt só sugere isso para documentos e pastas, nunca scripts.
+- Nada disso muda permissões: tudo continua passando pelo PermissionsEngine.

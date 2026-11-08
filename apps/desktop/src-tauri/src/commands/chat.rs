@@ -3630,7 +3630,7 @@ pub fn claims_action(text: &str) -> bool {
         if s.trim_end().ends_with('?') {
             return false;
         }
-        let norm = buro_capability_router::normalize(s);
+        let norm = infinitives_with_pronoun(&buro_capability_router::normalize(s));
         let words: Vec<&str> = norm
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
@@ -3654,6 +3654,36 @@ pub fn claims_action(text: &str) -> bool {
             claim && !before.is_some_and(|p| NOT.contains(p) || IF.contains(p))
         })
     })
+}
+
+/// "abri-los", "apaga-la", "instala-lo": an infinitive with an object
+/// pronoun, never "I opened". The verb loses its "r" before the pronoun, so
+/// it would read as the past tense ("abri"); this puts the "r" back
+/// ("abrir los").
+fn infinitives_with_pronoun(norm: &str) -> String {
+    const PRONOUNS: &[&str] = &["los", "las", "lo", "la"];
+    let mut out = String::with_capacity(norm.len() + 4);
+    let mut rest = norm;
+    while let Some(i) = rest.find('-') {
+        let (head, tail) = rest.split_at(i);
+        let after = &tail[1..];
+        let pronoun = PRONOUNS.iter().find(|p| {
+            after.starts_with(*p)
+                && after[p.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric())
+        });
+        out.push_str(head);
+        if pronoun.is_some() && head.chars().last().is_some_and(char::is_alphabetic) {
+            out.push_str("r ");
+        } else {
+            out.push('-');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The sentences of `text`, split after `.`, `!`, `?`, `;` and line
@@ -4362,6 +4392,29 @@ mod tests {
         ] {
             assert!(claims_action(claim), "{claim}");
         }
+    }
+
+    /// "abri-los", "apagá-la": an infinitive with a pronoun, not "I opened".
+    /// Found in a real Opus analysis that got the "só escrevi texto" notice.
+    #[test]
+    fn infinitive_with_a_pronoun_is_not_a_claim() {
+        for text in [
+            "3. Não ver a tela nem controlar programas de desktop além de abri-los.",
+            "Posso apagá-la se você quiser.",
+            "O app não consegue instalá-lo sozinho.",
+            "Para abri-la, dê dois cliques no arquivo.",
+        ] {
+            assert!(!claims_action(text), "{text}");
+        }
+        // A real claim next to it still counts.
+        assert!(claims_action(
+            "Abri o Excel e salvei a planilha na pasta Documentos."
+        ));
+        assert_eq!(
+            infinitives_with_pronoun("alem de abri-los."),
+            "alem de abrir los."
+        );
+        assert_eq!(infinitives_with_pronoun("guarda-chuva"), "guarda-chuva");
     }
 
     /// An analysis that talks about tools and actions (Claude Opus

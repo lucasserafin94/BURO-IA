@@ -832,15 +832,14 @@ impl Round<'_> {
         if let Some(extra) = extra {
             messages.push(AgentMessage::new("user", extra));
         }
-        // The clock changes every minute: it goes with the latest request,
-        // so the cached prefix (system prompt, older turns) stays the same.
-        if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "user") {
-            last.content = format!(
-                "{}\n\n{}",
-                crate::commands::chat::clock_note(chrono::Local::now()),
-                last.content
-            );
-        }
+        // The clock changes every minute and is not stored: it goes at the
+        // end of the latest request, so on the next turn the prompt differs
+        // only from there and the cached prefix (system prompt, older turns,
+        // that request's own text) stays the same.
+        append_clock(
+            &mut messages,
+            &crate::commands::chat::clock_note(chrono::Local::now()),
+        );
 
         let vision = if self.cloud.is_some() {
             state
@@ -1522,10 +1521,57 @@ pub async fn run_delegated(
     Ok(())
 }
 
+/// The clock note at the end of the latest user message (after its text,
+/// never before: see `Round::execute`).
+fn append_clock(messages: &mut [AgentMessage], clock: &str) {
+    if clock.trim().is_empty() {
+        return;
+    }
+    if let Some(last) = messages.iter_mut().rev().find(|m| m.role == "user") {
+        last.content.push_str("\n\n");
+        last.content.push_str(clock.trim());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    /// Two turns in a row: the second prompt starts with the first one up
+    /// to the end of the first request's own text, so the engine's cache
+    /// keeps all of it; only the clock after it differs.
+    #[test]
+    fn the_clock_goes_after_the_request_so_the_next_turn_reuses_it() {
+        let mut first = vec![
+            AgentMessage::new("system", "regras"),
+            AgentMessage::new("user", "liste a pasta"),
+        ];
+        append_clock(
+            &mut first,
+            "(Relógio do computador: agora são 14:31, hora local.)",
+        );
+        assert!(first[1].content.starts_with("liste a pasta"));
+        assert!(first[1].content.ends_with("14:31, hora local.)"));
+        // The next turn rebuilds the old request from the store, without the clock.
+        let mut second = vec![
+            AgentMessage::new("system", "regras"),
+            AgentMessage::new("user", "liste a pasta"),
+            AgentMessage::new("assistant", "feito"),
+            AgentMessage::new("user", "e a outra?"),
+        ];
+        append_clock(
+            &mut second,
+            "(Relógio do computador: agora são 14:33, hora local.)",
+        );
+        let a = format!("{}\u{0}{}", first[0].content, first[1].content);
+        let b = format!("{}\u{0}{}", second[0].content, second[1].content);
+        let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+        assert!(common >= "regras\u{0}liste a pasta".len(), "{common}");
+        assert_eq!(second[1].content, "liste a pasta");
+        assert!(second[3].content.starts_with("e a outra?"));
+        assert!(second[3].content.contains("14:33"));
+    }
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 

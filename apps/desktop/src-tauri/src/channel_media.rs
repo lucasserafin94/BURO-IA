@@ -8,12 +8,14 @@
 //!   recognition, the natural voice) install by themselves for the *owner*
 //!   the first time a channel needs them, through the normal download
 //!   machinery (verified downloads, audit log), following the owner's
-//!   "Instalar automaticamente" switch. Guests never install anything.
+//!   "Instalar automaticamente" switch. Guests never install anything and
+//!   never get voice (a short text says so), whatever is installed.
 //! - **Voice out.** Voice in → voice reply; text in → text reply. See
 //!   [`reply_mode`] for when the text goes too.
 //! - **SIM/NÃO.** A media card parked by a channel turn is asked in the chat
-//!   ([`crate::media_confirm::remote_question`]); the owner's next "sim"
-//!   within [`CONFIRM_TTL`] answers that same card.
+//!   ([`crate::media_confirm::remote_question`]); the owner's *next* message,
+//!   when it is a whole "sim"/"não" within [`CONFIRM_TTL`] and the card
+//!   still waits, answers that same card. Any other message disarms it.
 //!
 //! Nothing here logs message text, audio or phone numbers.
 
@@ -41,6 +43,12 @@ pub const TOO_LONG: &str =
 pub const NOT_UNDERSTOOD: &str = "Não consegui entender o áudio. Pode repetir ou escrever?";
 pub const ONLY_TEXT_AND_VOICE: &str =
     "Por enquanto eu entendo mensagens de texto e áudios por aqui.";
+/// What a guest gets for a voice note.
+pub const GUEST_TEXT_ONLY: &str =
+    "Por aqui eu só consigo responder mensagens de texto. Pode escrever?";
+/// The reply when the wait for a download was stopped.
+pub const STOPPED_WAITING: &str = "Parei de esperar o download. Ele continua na tela Modelos; \
+     quando terminar, o pedido fica no cartão do BURO no computador.";
 
 // ------------------------------------------------------------ installs
 
@@ -72,7 +80,8 @@ pub enum InstallPlan {
     AutoInstallOff,
     /// No build for this computer.
     Unsupported,
-    /// A guest (a WhatsApp contact other than the owner): never installs.
+    /// A guest (a WhatsApp contact other than the owner): never installs
+    /// and never gets voice, even when it is installed.
     Guest,
 }
 
@@ -83,10 +92,10 @@ pub fn install_plan(
     supported: bool,
     auto_install: bool,
 ) -> InstallPlan {
-    if installed {
-        InstallPlan::Ready
-    } else if !owner {
+    if !owner {
         InstallPlan::Guest
+    } else if installed {
+        InstallPlan::Ready
     } else if !supported {
         InstallPlan::Unsupported
     } else if !auto_install {
@@ -102,7 +111,7 @@ pub fn refusal_text(c: Component, plan: InstallPlan) -> Option<String> {
     let what = c.label();
     match plan {
         InstallPlan::Ready | InstallPlan::Install => None,
-        InstallPlan::Guest => Some("Por aqui eu só consigo responder mensagens de texto. Pode escrever?".into()),
+        InstallPlan::Guest => Some(GUEST_TEXT_ONLY.into()),
         InstallPlan::Unsupported => Some(format!(
             "Ainda não há {what} pronto para este computador. Por enquanto, mande por texto."
         )),
@@ -200,7 +209,7 @@ pub async fn install(
                 e.message
             )
         })?;
-    wait_download(state, &d.id).await
+    wait_download(state, &d.id, None).await
 }
 
 /// Speech recognition ready for a voice note: installed now for the owner
@@ -230,8 +239,14 @@ pub async fn ready_to_listen(
     }
 }
 
-/// Waits for a download to finish.
-pub async fn wait_download(state: &AppState, id: &str) -> Result<(), String> {
+/// Waits for a download to finish. `cancel` ("Parar", `/parar`, a new
+/// message in the conversation) stops the wait, not the download: it goes
+/// on in the Modelos screen and the card stays on the computer.
+pub async fn wait_download(
+    state: &AppState,
+    id: &str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(), String> {
     let started = Instant::now();
     loop {
         match state.downloads.get(id) {
@@ -246,9 +261,20 @@ pub async fn wait_download(state: &AppState, id: &str) -> Result<(), String> {
             None => return Err("A instalação não foi encontrada.".into()),
         }
         if started.elapsed() > INSTALL_TIMEOUT {
-            return Err("A instalação está demorando demais; veja no BURO do computador.".into());
+            return Err(
+                "O download está demorando demais. Ele continua na tela Modelos; quando terminar, \
+                 o pedido fica no cartão do BURO no computador."
+                    .into(),
+            );
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let tick = tokio::time::sleep(Duration::from_secs(1));
+        match cancel {
+            Some(c) => tokio::select! {
+                _ = c.cancelled() => return Err(STOPPED_WAITING.into()),
+                _ = tick => {}
+            },
+            None => tick.await,
+        }
     }
 }
 
@@ -258,6 +284,53 @@ pub async fn wait_download(state: &AppState, id: &str) -> Result<(), String> {
 /// length before downloading)?
 pub fn within_limits(seconds: Option<u32>, bytes: Option<u64>) -> bool {
     seconds.is_none_or(|s| s <= MAX_VOICE_SECONDS) && bytes.is_none_or(|b| b <= MAX_VOICE_BYTES)
+}
+
+/// An in-memory download sink that refuses to grow past `max` bytes: the
+/// declared size only refuses early, this is the real bound (a missing or
+/// false `fileLength` never fills memory).
+pub struct CappedBuffer {
+    buf: std::io::Cursor<Vec<u8>>,
+    max: u64,
+}
+
+impl CappedBuffer {
+    pub fn new(max: u64) -> Self {
+        Self {
+            buf: std::io::Cursor::new(Vec::new()),
+            max,
+        }
+    }
+
+    pub fn into_inner(self) -> Vec<u8> {
+        self.buf.into_inner()
+    }
+
+    /// Shortens the buffer (the download sink contract).
+    pub fn truncate(&mut self, len: u64) {
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        self.buf.get_mut().truncate(len);
+    }
+}
+
+impl std::io::Write for CappedBuffer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let end = self.buf.position().saturating_add(data.len() as u64);
+        if end > self.max {
+            return Err(std::io::Error::other("voice note over the size limit"));
+        }
+        self.buf.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for CappedBuffer {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.buf.seek(pos)
+    }
 }
 
 /// Transcribes a voice note (Ogg/Opus; other formats through the phone
@@ -392,13 +465,9 @@ pub async fn speak(
     Ok(PathBuf::from(asset.path))
 }
 
-/// The WAV of an audio message (`meta.type == "audio"`), e.g. the answer to
-/// "me mande um áudio".
-pub fn audio_asset_path(state: &AppState, meta: &serde_json::Value) -> Option<PathBuf> {
-    if meta.get("type").and_then(|t| t.as_str()) != Some("audio") {
-        return None;
-    }
-    let id = meta.get("assetId")?.as_str()?;
+/// The WAV of an audio message ([`NoticeAction::Audio`]), e.g. the answer
+/// to "me mande um áudio".
+pub fn audio_asset_path(state: &AppState, id: &str) -> Option<PathBuf> {
     state
         .store()
         .ok()?
@@ -510,6 +579,9 @@ pub enum Reply {
 /// "sim", "s", "pode", "confirmo"… → Yes; "não", "n", "cancela"… → No.
 /// Only a whole short reply counts: "não, quero um gato azul" is a new
 /// message, not an answer.
+///
+/// Everyday acknowledgements ("ok", "claro") are not a "sim": the question
+/// asks for SIM, and "ok" answers many other things.
 pub fn parse_reply(text: &str) -> Option<Reply> {
     let t: String = text
         .trim()
@@ -529,8 +601,6 @@ pub fn parse_reply(text: &str) -> Option<Reply> {
         "sim pode",
         "pode gerar",
         "sim por favor",
-        "claro",
-        "ok",
         "yes",
     ];
     const NO: &[&str] = &[
@@ -558,6 +628,8 @@ pub fn parse_reply(text: &str) -> Option<Reply> {
 pub struct Parked {
     pub pending_id: String,
     pub conversation_id: String,
+    /// The card's message, to check it still waits.
+    pub notice_id: String,
     at: Instant,
 }
 
@@ -570,32 +642,114 @@ impl ParkedConfirms {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub fn park(&self, chat: &str, pending_id: &str, conversation_id: &str, now: Instant) {
+    pub fn park(
+        &self,
+        chat: &str,
+        pending_id: &str,
+        conversation_id: &str,
+        notice_id: &str,
+        now: Instant,
+    ) {
         self.map().insert(
             chat.to_string(),
             Parked {
                 pending_id: pending_id.to_string(),
                 conversation_id: conversation_id.to_string(),
+                notice_id: notice_id.to_string(),
                 at: now,
             },
         );
     }
 
-    /// The parked question this message answers, if it is a "SIM/NÃO"
-    /// within [`CONFIRM_TTL`]. An expired question is forgotten; another
-    /// message leaves the question waiting.
-    pub fn answer(&self, chat: &str, text: &str, now: Instant) -> Option<(Parked, Reply)> {
-        let mut map = self.map();
-        let fresh = map
-            .get(chat)
-            .is_some_and(|p| now.saturating_duration_since(p.at) <= CONFIRM_TTL);
-        if !fresh {
-            map.remove(chat);
+    /// The parked question this message answers. Only the *next* message of
+    /// that chat can answer it, and only when it is a whole "SIM/NÃO",
+    /// within [`CONFIRM_TTL`], while `still_waiting` says the card was not
+    /// answered elsewhere (the computer). Whatever the message, the question
+    /// is taken out: an unrelated message ("e o tempo hoje?") disarms it, so
+    /// a later "sim" meant for something else never starts a download.
+    pub fn answer(
+        &self,
+        chat: &str,
+        text: &str,
+        now: Instant,
+        still_waiting: impl FnOnce(&Parked) -> bool,
+    ) -> Option<(Parked, Reply)> {
+        let p = self.map().remove(chat)?;
+        if now.saturating_duration_since(p.at) > CONFIRM_TTL {
             return None;
         }
         let reply = parse_reply(text)?;
-        map.remove(chat).map(|p| (p, reply))
+        still_waiting(&p).then_some((p, reply))
     }
+
+    /// Puts a question back (its card was busy: the owner can say "sim"
+    /// again once the current answer ends). A newer question wins.
+    pub fn restore(&self, chat: &str, p: Parked) {
+        self.map().entry(chat.to_string()).or_insert(p);
+    }
+}
+
+/// What a channel does with a notice of the turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeAction {
+    /// A media card for the owner: asked in the chat as SIM/NÃO and parked.
+    Ask {
+        question: String,
+        pending_id: String,
+    },
+    /// An audio answer ("me mande um áudio"), for the owner: sent as a
+    /// voice note.
+    Audio { asset_id: String },
+    /// Anything else: the usual notice filter decides.
+    Other,
+}
+
+/// Pure, so the owner/guest rules are tested below: guests never get the
+/// SIM/NÃO question (no costly actions) nor voice notes.
+pub fn notice_action(owner: bool, meta: &serde_json::Value) -> NoticeAction {
+    if !owner {
+        return NoticeAction::Other;
+    }
+    if meta["status"] == "waiting" {
+        if let (Some(question), Some(pid)) = (
+            crate::media_confirm::remote_question(meta),
+            meta["pendingId"].as_str(),
+        ) {
+            return NoticeAction::Ask {
+                question,
+                pending_id: pid.to_string(),
+            };
+        }
+    }
+    if meta["type"] == "audio" {
+        if let Some(id) = meta["assetId"].as_str() {
+            return NoticeAction::Audio {
+                asset_id: id.to_string(),
+            };
+        }
+    }
+    NoticeAction::Other
+}
+
+/// Is this answer held to be sent as a voice note at the end of the turn?
+/// Only a complete answer of a voice-in turn: text in → text out, and a
+/// cut answer goes as text right away.
+pub fn hold_for_voice(voice_in: bool, status: buro_conversations::MessageStatus) -> bool {
+    voice_in && status == buro_conversations::MessageStatus::Complete
+}
+
+/// A chat's message, checked against a question parked in that chat: the
+/// owner's "sim"/"não" (see [`ParkedConfirms::answer`]) while the card
+/// still waits in the store.
+pub fn take_answer(
+    state: &AppState,
+    confirms: &ParkedConfirms,
+    chat: &str,
+    text: &str,
+) -> Option<(Parked, Reply)> {
+    confirms.answer(chat, text, Instant::now(), |p| {
+        crate::media_confirm::card_waiting(state, &p.conversation_id, &p.notice_id, &p.pending_id)
+    })
 }
 
 #[cfg(test)]
@@ -604,9 +758,9 @@ mod tests {
 
     #[test]
     fn auto_install_decision() {
-        // Already installed: everyone uses it, nothing installs.
+        // Already installed: the owner uses it, nothing installs.
         assert_eq!(install_plan(true, true, true, true), InstallPlan::Ready);
-        assert_eq!(install_plan(false, true, true, false), InstallPlan::Ready);
+        assert_eq!(install_plan(true, true, true, false), InstallPlan::Ready);
         // The owner, automatic installs on: install.
         assert_eq!(install_plan(true, false, true, true), InstallPlan::Install);
         // The owner's switch off: explain how to allow it, do not install.
@@ -614,8 +768,10 @@ mod tests {
             install_plan(true, false, true, false),
             InstallPlan::AutoInstallOff
         );
-        // Guests never install, whatever the settings.
+        // Guests never install, whatever the settings, and get no voice
+        // even when it is installed (the same text either way).
         assert_eq!(install_plan(false, false, true, true), InstallPlan::Guest);
+        assert_eq!(install_plan(false, true, true, true), InstallPlan::Guest);
         assert_eq!(
             install_plan(true, false, false, true),
             InstallPlan::Unsupported
@@ -693,6 +849,8 @@ mod tests {
             assert_eq!(parse_reply(n), Some(Reply::No), "{n}");
         }
         for other in [
+            "ok",
+            "claro",
             "não, quero um gato azul",
             "sim e faz um vídeo também",
             "",
@@ -705,24 +863,120 @@ mod tests {
     #[test]
     fn a_question_waits_ten_minutes_in_its_chat() {
         let parked = ParkedConfirms::default();
+        let waiting = |_: &Parked| true;
         let t0 = Instant::now();
-        parked.park("self", "p1", "c1", t0);
-        // Another message leaves the question waiting.
-        assert_eq!(parked.answer("self", "e o tempo hoje?", t0), None);
+        parked.park("self", "p1", "c1", "n1", t0);
         // Another chat does not answer it.
-        assert_eq!(parked.answer("5511", "sim", t0), None);
+        assert_eq!(parked.answer("5511", "sim", t0, waiting), None);
         let (p, r) = parked
-            .answer("self", "sim", t0 + Duration::from_secs(60))
+            .answer("self", "sim", t0 + Duration::from_secs(60), waiting)
             .unwrap();
         assert_eq!((p.pending_id.as_str(), r), ("p1", Reply::Yes));
+        assert_eq!(p.notice_id, "n1");
         // Answered once.
-        assert_eq!(parked.answer("self", "sim", t0), None);
+        assert_eq!(parked.answer("self", "sim", t0, waiting), None);
         // Expired: forgotten.
-        parked.park("self", "p2", "c1", t0);
+        parked.park("self", "p2", "c1", "n2", t0);
         assert_eq!(
-            parked.answer("self", "sim", t0 + CONFIRM_TTL + Duration::from_secs(1)),
+            parked.answer(
+                "self",
+                "sim",
+                t0 + CONFIRM_TTL + Duration::from_secs(1),
+                waiting
+            ),
             None
         );
-        assert_eq!(parked.answer("self", "sim", t0), None);
+        assert_eq!(parked.answer("self", "sim", t0, waiting), None);
+    }
+
+    #[test]
+    fn another_message_disarms_the_question() {
+        let parked = ParkedConfirms::default();
+        let waiting = |_: &Parked| true;
+        let t0 = Instant::now();
+        parked.park("self", "p1", "c1", "n1", t0);
+        // The owner moves on…
+        assert_eq!(parked.answer("self", "e o tempo hoje?", t0, waiting), None);
+        // …so a later "sim" (to another question) starts nothing.
+        assert_eq!(
+            parked.answer("self", "sim", t0 + Duration::from_secs(180), waiting),
+            None
+        );
+    }
+
+    #[test]
+    fn a_card_answered_on_the_computer_is_not_confirmed_by_chat() {
+        let parked = ParkedConfirms::default();
+        let t0 = Instant::now();
+        parked.park("self", "p1", "c1", "n1", t0);
+        // "Só responder" was pressed on the desktop: "sim" is a new message.
+        assert_eq!(parked.answer("self", "sim", t0, |_| false), None);
+        // And it is forgotten.
+        assert_eq!(parked.answer("self", "sim", t0, |_| true), None);
+        // A busy card goes back and can be answered again.
+        parked.park("self", "p2", "c1", "n2", t0);
+        let (p, _) = parked.answer("self", "sim", t0, |_| true).unwrap();
+        parked.restore("self", p);
+        assert!(parked.answer("self", "sim", t0, |_| true).is_some());
+    }
+
+    #[test]
+    fn notices_for_owner_and_guest() {
+        let card = serde_json::json!({
+            "type": "confirmMedia",
+            "status": "waiting",
+            "pendingId": "p1",
+            "kind": "image",
+            "prompt": "um gato",
+        });
+        let audio = serde_json::json!({ "type": "audio", "assetId": "a1" });
+        // Guests never get the SIM/NÃO question nor voice notes.
+        assert_eq!(notice_action(false, &card), NoticeAction::Other);
+        assert_eq!(notice_action(false, &audio), NoticeAction::Other);
+        // The owner gets the audio as a voice note…
+        assert_eq!(
+            notice_action(true, &audio),
+            NoticeAction::Audio {
+                asset_id: "a1".into()
+            }
+        );
+        // …and a waiting card as a question, only while it waits.
+        assert_eq!(
+            notice_action(true, &card),
+            NoticeAction::Ask {
+                question: crate::media_confirm::remote_question(&card).unwrap(),
+                pending_id: "p1".into()
+            }
+        );
+        let mut done = card.clone();
+        done["status"] = "accepted".into();
+        assert_eq!(notice_action(true, &done), NoticeAction::Other);
+        assert_eq!(
+            notice_action(true, &serde_json::json!({})),
+            NoticeAction::Other
+        );
+    }
+
+    #[test]
+    fn only_complete_voice_answers_are_held() {
+        use buro_conversations::MessageStatus as S;
+        // Text in → text out, sent at once.
+        assert!(!hold_for_voice(false, S::Complete));
+        // Voice in → held for the voice note.
+        assert!(hold_for_voice(true, S::Complete));
+        // A cut answer goes as text right away.
+        assert!(!hold_for_voice(true, S::Cancelled));
+    }
+
+    #[test]
+    fn capped_buffer_refuses_to_grow() {
+        use std::io::{Seek, Write};
+        let mut b = CappedBuffer::new(4);
+        b.write_all(b"abcd").unwrap();
+        assert!(b.write_all(b"e").is_err());
+        b.truncate(0);
+        b.rewind().unwrap();
+        b.write_all(b"xy").unwrap();
+        assert_eq!(b.into_inner(), b"xy");
     }
 }

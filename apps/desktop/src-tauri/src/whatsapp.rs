@@ -683,11 +683,12 @@ async fn handle_message(app: &AppHandle, client: &Arc<Client>, m: &InboundMessag
         if guest { "contato" } else { "self" },
         "allowed",
     );
-    // The owner's "SIM/NÃO" to a question that replaced a media card.
-    let confirm = if guest {
+    // The owner's "SIM/NÃO" to a question that replaced a media card (a
+    // voice note is checked once transcribed). Any other text disarms it.
+    let confirm = if guest || audio.is_some() {
         None
     } else {
-        state.whatsapp.confirms.answer(&key, &text, Instant::now())
+        crate::channel_media::take_answer(&state, &state.whatsapp.confirms, &key, &text)
     };
     let app = app.clone();
     let client = client.clone();
@@ -696,18 +697,8 @@ async fn handle_message(app: &AppHandle, client: &Arc<Client>, m: &InboundMessag
         if let Some((parked, reply)) = confirm {
             let yes = reply == crate::channel_media::Reply::Yes;
             let mut link = link;
-            link.conversation_id = parked.conversation_id;
-            answer(
-                app,
-                client,
-                jid,
-                link,
-                Turn::Confirm {
-                    pending_id: parked.pending_id,
-                    yes,
-                },
-            )
-            .await;
+            link.conversation_id = parked.conversation_id.clone();
+            answer(app, client, jid, link, Turn::Confirm { parked, yes }).await;
         } else if let Some(a) = audio {
             voice_message(app, client, jid, link, a).await;
         } else {
@@ -750,8 +741,13 @@ async fn voice_message(
         send_text(&state, &client, &jid, &reply).await;
         return;
     }
-    let bytes = match client.download(&a).await {
-        Ok(b) => b,
+    // Streamed into a capped buffer: the declared size (or its absence)
+    // is the sender's word, this is the bound.
+    let bytes = match client
+        .download_to_writer(&a, cm::CappedBuffer::new(cm::MAX_VOICE_BYTES))
+        .await
+    {
+        Ok(b) => b.into_inner(),
         Err(e) => {
             tracing::warn!(error = %e, "whatsapp voice note download failed");
             send_text(&state, &client, &jid, cm::NOT_UNDERSTOOD).await;
@@ -773,16 +769,13 @@ async fn voice_message(
     let confirm = if link.guest {
         None
     } else {
-        state
-            .whatsapp
-            .confirms
-            .answer(&link.key, &text, Instant::now())
+        cm::take_answer(&state, &state.whatsapp.confirms, &link.key, &text)
     };
     if let Some((parked, reply)) = confirm {
         let mut link = link;
-        link.conversation_id = parked.conversation_id;
+        link.conversation_id = parked.conversation_id.clone();
         let turn = Turn::Confirm {
-            pending_id: parked.pending_id,
+            parked,
             yes: reply == cm::Reply::Yes,
         };
         answer(app, client, jid, link, turn).await;
@@ -799,7 +792,17 @@ enum Turn {
     /// A transcribed voice note: voice reply (see `channel_media::reply_mode`).
     Voice(String),
     /// The owner's "SIM" or "NÃO" to a parked media card.
-    Confirm { pending_id: String, yes: bool },
+    Confirm {
+        parked: crate::channel_media::Parked,
+        yes: bool,
+    },
+}
+
+impl whatsapp_rust::download::DownloadWriter for crate::channel_media::CappedBuffer {
+    fn truncate(&mut self, len: u64) -> std::io::Result<()> {
+        crate::channel_media::CappedBuffer::truncate(self, len);
+        Ok(())
+    }
 }
 
 /// Sends text with the `[BURO]` prefix, split into readable chunks.
@@ -1040,6 +1043,7 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
     let held: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let spoken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tx_after = tx.clone();
+    let tx_ack = tx.clone();
     let (held_in, spoken_in) = (held.clone(), spoken.clone());
     let chat_key = link.key.clone();
     let owner = !link.guest;
@@ -1049,27 +1053,43 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
         let state = app_for_emit.state::<AppState>();
         match ev {
             ChatEvent::Notice { message } => {
+                use crate::channel_media::{audio_asset_path, notice_action, NoticeAction};
                 let meta = message.meta.clone().unwrap_or(Value::Null);
-                // A media card: the owner answers it here with SIM/NÃO.
-                if let Some(q) = crate::media_confirm::remote_question(&meta)
-                    .filter(|_| owner && meta["status"] == "waiting")
-                {
-                    if let Some(pid) = meta["pendingId"].as_str() {
-                        state
-                            .whatsapp
-                            .confirms
-                            .park(&chat_key, pid, &cid, Instant::now());
+                match notice_action(owner, &meta) {
+                    // A media card: the owner answers it here with SIM/NÃO.
+                    NoticeAction::Ask {
+                        question,
+                        pending_id,
+                    } => {
+                        state.whatsapp.confirms.park(
+                            &chat_key,
+                            &pending_id,
+                            &cid,
+                            &message.id,
+                            Instant::now(),
+                        );
+                        let _ = tx.send(Outgoing::Text(question));
                     }
-                    let _ = tx.send(Outgoing::Text(q));
-                } else if let Some(wav) = crate::channel_media::audio_asset_path(&state, &meta) {
                     // "Me mande um áudio": the answer's audio as a voice note.
-                    spoken_in.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let _ = tx.send(Outgoing::Voice {
-                        wav,
-                        fallback: None,
-                    });
-                } else if notices.should_send(&message) {
-                    let _ = tx.send(Outgoing::Text(message.content));
+                    NoticeAction::Audio { asset_id } => match audio_asset_path(&state, &asset_id) {
+                        Some(wav) => {
+                            spoken_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let _ = tx.send(Outgoing::Voice {
+                                wav,
+                                fallback: None,
+                            });
+                        }
+                        None => {
+                            if notices.should_send(&message) {
+                                let _ = tx.send(Outgoing::Text(message.content));
+                            }
+                        }
+                    },
+                    NoticeAction::Other => {
+                        if notices.should_send(&message) {
+                            let _ = tx.send(Outgoing::Text(message.content));
+                        }
+                    }
                 }
             }
             // Approvals are answered on the PC or the BURO phone app, never
@@ -1106,7 +1126,7 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
                     _ => {
                         let body = strip_thinking(&message.content);
                         if !body.is_empty() {
-                            if voice_in && message.status == MessageStatus::Complete {
+                            if crate::channel_media::hold_for_voice(voice_in, message.status) {
                                 if let Ok(mut h) = held_in.lock() {
                                     h.push(body);
                                 }
@@ -1130,27 +1150,25 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
         }
     };
     let res = match (turn, user_message) {
-        (Turn::Confirm { pending_id, yes }, _) => {
-            send_text(
-                &state,
-                &client,
-                &jid,
-                if yes {
-                    "Certo, vou fazer."
-                } else {
-                    "Tudo bem, não vou gerar."
-                },
-            )
-            .await;
-            crate::media_confirm::confirm_from_channel(
+        (Turn::Confirm { parked, yes }, _) => {
+            let ack = move |t: &'static str| {
+                let _ = tx_ack.send(Outgoing::Text(t.into()));
+            };
+            let r = crate::media_confirm::confirm_from_channel(
                 &app,
                 &state,
                 "whatsapp",
-                &pending_id,
+                &parked.pending_id,
                 yes,
+                &ack,
                 &send,
             )
-            .await
+            .await;
+            // Busy (an answer is being written): "sim" works again later.
+            if matches!(&r, Err(e) if e.code == "busy") {
+                state.whatsapp.confirms.restore(&link.key, parked);
+            }
+            r
         }
         (turn, Some(user_message)) => {
             let options = crate::commands::chat::TurnOptions {

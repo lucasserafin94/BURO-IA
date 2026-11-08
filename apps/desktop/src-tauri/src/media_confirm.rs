@@ -628,12 +628,16 @@ pub fn remote_question(meta: &Value) -> Option<String> {
 /// result reaches the chat), then the image or video is made and sent
 /// through `send`. "NÃO" closes the card (the message was already answered
 /// as conversation). Both are in the audit log.
+///
+/// `ack` gets "Certo, vou fazer." / "Tudo bem, não vou gerar." only once the
+/// card was taken, so an error is never preceded by a promise.
 pub async fn confirm_from_channel(
     app: &AppHandle,
     state: &AppState,
     channel: &str,
     pending_id: &str,
     yes: bool,
+    ack: &(dyn Fn(&'static str) + Send + Sync),
     send: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
     if !yes {
@@ -654,10 +658,12 @@ pub async fn confirm_from_channel(
             set_card_status(app, state, &p.conversation_id, n, Choice::Chat.status());
         }
         remote_audit(state, channel, "media", "denied");
+        ack("Tudo bem, não vou gerar.");
         return Ok(());
     }
     let c = claim(app, state, pending_id, Choice::Generate)?;
     remote_audit(state, channel, kind_name(c.confirmed.media), "allowed");
+    ack("Certo, vou fazer.");
     let res = async {
         download_first(app, state, &c.cid, &c.confirmed, send).await?;
         run_confirmed(app, state, &c.cid, c.user_message, &c.confirmed, send).await
@@ -738,9 +744,23 @@ async fn download_first(
         MessageStatus::Complete,
     )?;
     send(ChatEvent::Notice { message: notice });
-    crate::channel_media::wait_download(state, &d.id)
+    // The wait is this conversation's work: "Parar", `/parar` and a new
+    // message stop it (the download goes on), and the card reads busy.
+    let generation = GenerationGuard::start(&state.generations, cid);
+    crate::channel_media::wait_download(state, &d.id, Some(generation.token()))
         .await
         .map_err(|m| CommandError::new("download_failed", m))
+}
+
+/// Does this card still wait for an answer (not answered on the computer,
+/// not running)? The SIM/NÃO of a chat only answers a waiting card.
+pub fn card_waiting(state: &AppState, cid: &str, notice_id: &str, pending_id: &str) -> bool {
+    state
+        .store()
+        .ok()
+        .and_then(|s| s.get_message(cid, notice_id).ok())
+        .and_then(|m| m.meta)
+        .is_some_and(|meta| meta["status"] == "waiting" && meta["pendingId"] == pending_id)
 }
 
 /// "Responder à mensagem" under a cancelled image or video: the message is

@@ -1079,7 +1079,8 @@ pub fn install_meta(
         meta,
         TurnOptions {
             chat_only,
-            ..Default::default()
+            // A voice-in turn stays spoken when it resumes.
+            spoken_reply: turn_options().spoken_reply,
         },
     )
 }
@@ -1091,6 +1092,9 @@ pub fn with_turn_options(mut meta: serde_json::Value, options: TurnOptions) -> s
     if options.chat_only {
         meta["chatOnly"] = serde_json::json!(true);
     }
+    if options.spoken_reply {
+        meta["spokenReply"] = serde_json::json!(true);
+    }
     meta
 }
 
@@ -1099,7 +1103,7 @@ pub fn with_turn_options(mut meta: serde_json::Value, options: TurnOptions) -> s
 pub fn resume_options(meta: &serde_json::Value) -> TurnOptions {
     TurnOptions {
         chat_only: meta.get("chatOnly").and_then(serde_json::Value::as_bool) == Some(true),
-        ..Default::default()
+        spoken_reply: meta.get("spokenReply").and_then(serde_json::Value::as_bool) == Some(true),
     }
 }
 
@@ -3672,6 +3676,17 @@ mod tests {
         }
         for meta in parked(TurnOptions::default()).await {
             assert!(!resume_options(&meta).chat_only, "{meta}");
+            assert!(!resume_options(&meta).spoken_reply, "{meta}");
+        }
+        // A voice note's turn (WhatsApp/Telegram) resumes spoken.
+        for meta in parked(TurnOptions {
+            spoken_reply: true,
+            ..Default::default()
+        })
+        .await
+        {
+            let o = resume_options(&meta);
+            assert!(o.spoken_reply && !o.chat_only, "{meta}");
         }
         // Outside any turn (a resume worker, a spawned task) nothing is
         // claimed: the flag only comes from the card.

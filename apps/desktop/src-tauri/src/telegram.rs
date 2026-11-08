@@ -249,14 +249,21 @@ impl Bot {
         if resp.content_length().is_some_and(|n| n > max) {
             return Err("arquivo grande demais".into());
         }
-        let bytes = resp
-            .bytes()
+        // Read in chunks and stop at `max`: a missing or false length never
+        // fills memory.
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| e.without_url().to_string())?;
-        if bytes.len() as u64 > max {
-            return Err("arquivo grande demais".into());
+            .map_err(|e| e.without_url().to_string())?
+        {
+            if (bytes.len() + chunk.len()) as u64 > max {
+                return Err("arquivo grande demais".into());
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
     /// Sends text as Telegram HTML, falling back to plain text if the
@@ -647,7 +654,7 @@ async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage, told_stale: &m
     let turn = state.telegram.turn_lock(chat_id);
     let is_voice = voice.is_some();
     tauri::async_runtime::spawn(async move {
-        let _turn = turn.lock().await;
+        let turn_guard = turn.lock().await;
         let state = app.state::<AppState>();
         let text = match voice {
             Some(v) => match listen(&app, &bot, chat_id, &v).await {
@@ -656,16 +663,25 @@ async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage, told_stale: &m
             },
             None => text,
         };
-        // A paired chat is the owner: "SIM/NÃO" answers a parked media card.
-        let confirm = state
-            .telegram
-            .confirms
-            .answer(&chat_id.to_string(), &text, Instant::now());
+        // A paired chat is the owner: "SIM/NÃO" answers a parked media card
+        // that still waits. Any other message disarms the question.
+        let confirm = crate::channel_media::take_answer(
+            &state,
+            &state.telegram.confirms,
+            &chat_id.to_string(),
+            &text,
+        );
         let turn = match confirm {
-            Some((parked, reply)) => Turn::Confirm {
-                pending_id: parked.pending_id,
-                yes: reply == crate::channel_media::Reply::Yes,
-            },
+            Some((parked, reply)) => {
+                // The confirmed job may wait for a multi-GB download: the
+                // chat's next messages must not queue behind it (they stop
+                // the wait instead, like "/parar"; the download goes on).
+                drop(turn_guard);
+                Turn::Confirm {
+                    parked,
+                    yes: reply == crate::channel_media::Reply::Yes,
+                }
+            }
             None if is_voice => Turn::Voice(truncate_chars(&text, MAX_INPUT_CHARS)),
             None => Turn::Text(truncate_chars(&text, MAX_INPUT_CHARS)),
         };
@@ -680,7 +696,7 @@ enum Turn {
     Voice(String),
     /// "SIM" or "NÃO" to a parked media card.
     Confirm {
-        pending_id: String,
+        parked: crate::channel_media::Parked,
         yes: bool,
     },
 }
@@ -928,6 +944,7 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
     let held: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let spoken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tx_after = tx.clone();
+    let tx_ack = tx.clone();
     let (held_in, spoken_in) = (held.clone(), spoken.clone());
     let chat_key = paired.chat_id.to_string();
     let send = move |ev: ChatEvent| {
@@ -936,27 +953,44 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
         let state = app_for_emit.state::<AppState>();
         match ev {
             ChatEvent::Notice { message } => {
+                use crate::channel_media::{audio_asset_path, notice_action, NoticeAction};
                 let meta = message.meta.clone().unwrap_or(Value::Null);
-                // A media card: answered here with SIM/NÃO (paired = owner).
-                if let Some(q) = crate::media_confirm::remote_question(&meta)
-                    .filter(|_| meta["status"] == "waiting")
-                {
-                    if let Some(pid) = meta["pendingId"].as_str() {
-                        state
-                            .telegram
-                            .confirms
-                            .park(&chat_key, pid, &cid, Instant::now());
+                // A paired chat is the owner.
+                match notice_action(true, &meta) {
+                    // A media card: answered here with SIM/NÃO.
+                    NoticeAction::Ask {
+                        question,
+                        pending_id,
+                    } => {
+                        state.telegram.confirms.park(
+                            &chat_key,
+                            &pending_id,
+                            &cid,
+                            &message.id,
+                            Instant::now(),
+                        );
+                        let _ = tx.send(Outgoing::Text(question));
                     }
-                    let _ = tx.send(Outgoing::Text(q));
-                } else if let Some(wav) = crate::channel_media::audio_asset_path(&state, &meta) {
                     // "Me mande um áudio": the answer's audio as a voice note.
-                    spoken_in.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let _ = tx.send(Outgoing::Voice {
-                        wav,
-                        fallback: None,
-                    });
-                } else if notices.should_send(&message) {
-                    let _ = tx.send(Outgoing::Text(message.content));
+                    NoticeAction::Audio { asset_id } => match audio_asset_path(&state, &asset_id) {
+                        Some(wav) => {
+                            spoken_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let _ = tx.send(Outgoing::Voice {
+                                wav,
+                                fallback: None,
+                            });
+                        }
+                        None => {
+                            if notices.should_send(&message) {
+                                let _ = tx.send(Outgoing::Text(message.content));
+                            }
+                        }
+                    },
+                    NoticeAction::Other => {
+                        if notices.should_send(&message) {
+                            let _ = tx.send(Outgoing::Text(message.content));
+                        }
+                    }
                 }
             }
             ChatEvent::Agent {
@@ -992,7 +1026,7 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
                     _ => {
                         let body = strip_thinking(&message.content);
                         if !body.is_empty() {
-                            if voice_in && message.status == MessageStatus::Complete {
+                            if crate::channel_media::hold_for_voice(voice_in, message.status) {
                                 if let Ok(mut h) = held_in.lock() {
                                     h.push(body);
                                 }
@@ -1016,27 +1050,28 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
         }
     };
     let res = match (turn, user_message) {
-        (Turn::Confirm { pending_id, yes }, _) => {
-            let _ = bot
-                .send_text(
-                    paired.chat_id,
-                    if yes {
-                        "Certo, vou fazer."
-                    } else {
-                        "Tudo bem, não vou gerar."
-                    },
-                    None,
-                )
-                .await;
-            crate::media_confirm::confirm_from_channel(
+        (Turn::Confirm { parked, yes }, _) => {
+            let ack = move |t: &'static str| {
+                let _ = tx_ack.send(Outgoing::Text(t.into()));
+            };
+            let r = crate::media_confirm::confirm_from_channel(
                 &app,
                 &state,
                 "telegram",
-                &pending_id,
+                &parked.pending_id,
                 yes,
+                &ack,
                 &send,
             )
-            .await
+            .await;
+            // Busy (an answer is being written): "sim" works again later.
+            if matches!(&r, Err(e) if e.code == "busy") {
+                state
+                    .telegram
+                    .confirms
+                    .restore(&paired.chat_id.to_string(), parked);
+            }
+            r
         }
         (turn, Some(user_message)) => {
             let options = crate::commands::chat::TurnOptions {

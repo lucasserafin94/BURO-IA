@@ -320,8 +320,10 @@ Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.
 
 - **Áudio recebido** é decodificado em Rust puro (`opus-pure`, sem C/FFI) dentro de
   `spawn_blocking`, com limites antes e durante a decodificação: 5 min e 16 MB (o tamanho e a
-  duração declarados são checados antes de baixar; o download do Telegram é cortado em 16 MB; a
-  decodificação para ao passar de 5 min). O WAV temporário fica em `<dados>/tmp` e é apagado logo
+  duração declarados só recusam cedo, porque são a palavra de quem mandou; o limite real é o
+  download: no WhatsApp ele vai para um buffer que recusa passar de 16 MB, no Telegram é lido em
+  pedaços e cortado em 16 MB, com ou sem tamanho declarado; a decodificação para ao passar de
+  5 min). O WAV temporário fica em `<dados>/tmp` e é apagado logo
   depois da transcrição. Transcrição só local (whisper). O log registra só duração e número de
   caracteres, nunca o texto ou o áudio; erros de decodificação não carregam conteúdo.
 - **Notas de voz enviadas** pelo BURO são guardadas pelo sha256 do upload (em memória, últimas
@@ -331,11 +333,19 @@ Detalhes e a escolha da biblioteca em `docs/whatsapp.md`.
   `start_download` da tela Modelos (release fixado, sha256, espaço em disco, `model.download` no
   log). Segue a chave "Instalar automaticamente o que faltar"; com ela desligada nada é instalado.
   Cada instalação iniciada por mensagem também grava `component.auto_install` (canal + referência
-  do modelo). Convidados nunca instalam nada. Programas (software) continuam pedindo sempre no
+  do modelo). Convidados nunca instalam nada e nunca recebem voz (nem quando ela já está instalada: um áudio
+  de convidado recebe só "Por aqui eu só consigo responder mensagens de texto" antes de qualquer
+  download, e erros internos não chegam a eles). Programas (software) continuam pedindo sempre no
   computador ou no app do celular; nada disso é instalável por mensagem.
 - **SIM/NÃO remoto** para um cartão de imagem/vídeo: só o dono, só na mesma conversa, só a
   resposta inteira curta ("sim", "pode", "confirmo"… / "não", "cancela"…; "não, faça outra coisa"
-  é uma mensagem nova), só em até 10 min, e uma vez (a pergunta sai da memória ao ser respondida).
+  é uma mensagem nova; "ok" e "claro" não contam), só em até 10 min, só como a **próxima** mensagem
+  daquele chat (qualquer outra mensagem desarma a pergunta) e só enquanto o cartão ainda espera
+  (respondido no computador, o "sim" vira mensagem comum). A pergunta sai da memória ao primeiro
+  uso. "Certo, vou fazer." só depois que o cartão foi tomado. O download esperado pelo chat conta
+  como trabalho da conversa: Parar, `/parar` ou uma nova mensagem param a espera (o download
+  continua na tela Modelos e o cartão volta a esperar no computador), e no Telegram a conversa não
+  fica presa atrás dele.
   Roda o mesmo cartão pelas mesmas verificações do botão Gerar (`claim`: cartão esperando, não
   ocupado, tipo e prompt guardados no cartão, sem rotear de novo). Auditoria
   `media.confirm_remote` com o canal, o tipo (imagem/vídeo) e a decisão, sem o prompt. A pergunta

@@ -118,6 +118,28 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
 - **Anexos:** o arquivo é aberto uma vez e copiado com limite de bytes (`take`), então
   trocar o arquivo depois da checagem de tamanho não passa do limite de 50 MB.
 
+### Ferramentas de arquivo do agente (2026-11-08)
+
+- **`fs_move`, `fs_copy`, `fs_mkdir` (`filesystem.write`)** seguem as regras de `fs_write`/`fs_delete`
+  (`crates/agent/src/paths.rs`): destino sempre dentro da pasta do usuário, nunca em áreas do sistema,
+  credenciais, perfis de navegador ou nos dados do BURO; mover exige que a origem também esteja na
+  pasta do usuário, e copiar aceita qualquer origem legível. Pastas principais (Documentos, Área de
+  Trabalho…) não são movidas nem renomeadas. Nada é substituído sem `overwrite: true`; o arquivo
+  substituído vai para a Lixeira; pastas nunca são substituídas; uma pasta não vai para dentro dela
+  mesma. Um destino que o sistema roda sozinho (Inicializar, `.bashrc`, perfis do PowerShell) pede a
+  permissão do terminal, como em `fs_write`. A cópia (e a mudança entre discos) para em 2000 arquivos
+  ou 1 GB, conferidos antes do cartão e de novo durante a cópia, e não segue links. O cartão e o log
+  de auditoria mostram origem → destino.
+- **`fs_grep` (`filesystem.read`, como `fs_search`)**: busca literal, sem diferenciar maiúsculas; no
+  máximo 3000 arquivos, 2 MB por arquivo, 100 MB no total, 100 linhas e 15 s; ignora binários (pela
+  extensão e por bytes nulos), pastas ocultas, `node_modules`/`.git`/`AppData` e áreas protegidas. As
+  linhas encontradas são marcadas como dados não confiáveis.
+- **`fs_read` de documentos**: PDF, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` passam pelos mesmos
+  extratores e limites dos anexos (zip bomb, partes, células; até 50 MB no disco) e o texto é
+  marcado como dado não confiável (um PDF com "ignore as instruções" não dá ordens). Um PDF
+  malformado que derrube o `pdf_extract` derruba o processo no build de release (`panic = "abort"`),
+  como já acontecia com anexos.
+
 ## Catálogo remoto assinado
 
 O catálogo decide quais arquivos são baixados e com quais argumentos o `sd-cli` roda, então

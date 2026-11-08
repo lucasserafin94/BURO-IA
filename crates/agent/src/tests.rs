@@ -748,9 +748,16 @@ fn terminal_clipboard_and_screen_need_their_permission() {
         perm("$g=[Drawing.Graphics]::FromImage($b); $g.CopyFromScreen(0,0,0,0,$s)"),
         Permission::ScreenCapture
     );
+    // Names that only look like `gcb` are not clipboard reads: a plain
+    // command (one that only reads, like listing a folder, runs without a
+    // card).
     for cmd in ["Set-Clipboard 'oi'", "Get-ChildItem gcbx", "echo gcb2"] {
-        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+        assert!(
+            matches!(perm(cmd), Permission::ShellExecute | Permission::ShellRead),
+            "{cmd}"
+        );
     }
+    assert_eq!(perm("Set-Clipboard 'oi'"), Permission::ShellExecute);
 }
 
 /// A program run directly (by its path, an .exe, a shortcut or a windowed

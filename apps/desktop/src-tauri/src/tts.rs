@@ -172,36 +172,60 @@ pub struct TtsStatus {
     pub recommended_size: Option<u64>,
 }
 
-#[tauri::command]
-pub async fn tts_status(state: State<'_, AppState>) -> CmdResult<TtsStatus> {
-    let ready = state.voice().is_some();
-    let rec = {
-        let hw = state.hardware(false).await.ok();
-        let reg = state
-            .registry
-            .read()
-            .map_err(|_| CommandError::internal("registry lock"))?;
-        hw.and_then(|hw| {
-            let recs = recommend(&RecommendationInput {
-                hardware: &hw,
-                capability: Capability::TextToSpeech,
-                models: reg.models(),
-                installed: &[],
-                free_disk: None,
-                available_runtimes: None,
-                text_runtime: None,
-                preferences: Preferences::default(),
-            });
-            top_pick(&recs).map(|r| (r.install_ref.clone(), r.model_name.clone(), r.download_size))
-        })
-    };
-    let runtime_size = if state.tts.runtime_installed() {
+/// The recommended voice: install reference, name and voice size.
+async fn recommended(state: &AppState) -> CmdResult<Option<(Option<String>, String, u64)>> {
+    let hw = state.hardware(false).await.ok();
+    let reg = state
+        .registry
+        .read()
+        .map_err(|_| CommandError::internal("registry lock"))?;
+    Ok(hw.and_then(|hw| {
+        let recs = recommend(&RecommendationInput {
+            hardware: &hw,
+            capability: Capability::TextToSpeech,
+            models: reg.models(),
+            installed: &[],
+            free_disk: None,
+            available_runtimes: None,
+            text_runtime: None,
+            preferences: Preferences::default(),
+        });
+        top_pick(&recs).map(|r| (r.install_ref.clone(), r.model_name.clone(), r.download_size))
+    }))
+}
+
+fn runtime_size(state: &AppState) -> u64 {
+    if state.tts.runtime_installed() {
         0
     } else {
         runtime_asset().map(|a| a.size).unwrap_or(0)
-    };
+    }
+}
+
+/// The natural voice is installed.
+pub fn is_ready(state: &AppState) -> bool {
+    state.voice().is_some()
+}
+
+/// A Piper build exists for this platform or one is installed.
+pub fn is_supported(state: &AppState) -> bool {
+    runtime_asset().is_some() || state.tts.runtime_installed()
+}
+
+/// What installing the natural voice takes: reference, name and size
+/// (with the engine, when missing).
+pub async fn install_offer(state: &AppState) -> Option<(String, String, u64)> {
+    let (reference, name, size) = recommended(state).await.ok().flatten()?;
+    Some((reference?, name, size + runtime_size(state)))
+}
+
+#[tauri::command]
+pub async fn tts_status(state: State<'_, AppState>) -> CmdResult<TtsStatus> {
+    let ready = state.voice().is_some();
+    let rec = recommended(&state).await?;
+    let runtime_size = runtime_size(&state);
     Ok(TtsStatus {
-        supported: runtime_asset().is_some() || state.tts.runtime_installed(),
+        supported: is_supported(&state),
         ready,
         recommended_ref: rec.as_ref().and_then(|r| r.0.clone()),
         recommended_name: rec.as_ref().map(|r| r.1.clone()),

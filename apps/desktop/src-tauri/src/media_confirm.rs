@@ -11,7 +11,11 @@
 //! Where nobody can press the card (Telegram, WhatsApp, the phone, a
 //! scheduled task) nothing is generated: the message is answered as
 //! conversation, and the card, posted after that answer, says to confirm on
-//! the computer (its "Gerar" works there).
+//! the computer (its "Gerar" works there). On WhatsApp (the owner's
+//! self-chat) and Telegram the card is also asked in the chat ("Responda
+//! SIM ou NÃO"): the owner's "sim" within 10 minutes runs the same card
+//! through the same checks ([`confirm_from_channel`]), audited. Guests never
+//! get cards.
 //!
 //! Incident that led here: a long voice message *describing* the app ("o
 //! BURO pode criar imagens, vídeos…") started a video by itself.
@@ -510,9 +514,41 @@ pub async fn resolve_media_confirm(
     choice: String,
 ) -> CmdResult<()> {
     let choice = Choice::parse(&choice)?;
+    let c = claim(&app, &state, &pending_id, choice)?;
+    let action = match choice {
+        Choice::Generate => Action::Generate(c.confirmed),
+        Choice::Chat => Action::Chat,
+    };
+    spawn_job(
+        &app,
+        Some((c.pending_id, c.notice_id)),
+        c.cid,
+        c.user_message,
+        action,
+    );
+    Ok(())
+}
+
+/// A card taken for its job (marked running, its status shown).
+struct Claimed {
+    pending_id: String,
+    notice_id: String,
+    cid: String,
+    user_message: Message,
+    confirmed: Confirmed,
+}
+
+/// The checks every answer to a card goes through, on the computer or by a
+/// "SIM" on WhatsApp/Telegram.
+fn claim(
+    app: &AppHandle,
+    state: &AppState,
+    pending_id: &str,
+    choice: Choice,
+) -> CmdResult<Claimed> {
     let p = state
         .store()?
-        .take_pending_by_id(&pending_id)?
+        .take_pending_by_id(pending_id)?
         .ok_or(ConfirmError::Answered)?;
     let back = |state: &AppState| -> CmdResult<()> {
         state
@@ -521,12 +557,12 @@ pub async fn resolve_media_confirm(
         Ok(())
     };
     if p.capability != PENDING_KEY {
-        back(&state)?;
+        back(state)?;
         return Err(ConfirmError::NotACard.into());
     }
     let cid = p.conversation_id.clone();
-    if busy(&state, &cid) {
-        back(&state)?;
+    if busy(state, &cid) {
+        back(state)?;
         return Err(ConfirmError::Busy.into());
     }
     let notice_id = p.notice_message_id.clone().unwrap_or_default();
@@ -537,7 +573,7 @@ pub async fn resolve_media_confirm(
         .and_then(|n| n.meta)
         .unwrap_or_default();
     let Some(confirmed) = confirmed_of(&meta) else {
-        back(&state)?;
+        back(state)?;
         return Err(ConfirmError::NotACard.into());
     };
     let Ok(user_message) = state.store()?.get_message(&cid, &p.user_message_id) else {
@@ -546,13 +582,185 @@ pub async fn resolve_media_confirm(
             .set_pending_status(&p.id, PendingStatus::Failed)?;
         return Err(ConfirmError::NotFound.into());
     };
-    set_card_status(&app, &state, &cid, &notice_id, choice.status());
-    let action = match choice {
-        Choice::Generate => Action::Generate(confirmed),
-        Choice::Chat => Action::Chat,
+    set_card_status(app, state, &cid, &notice_id, choice.status());
+    Ok(Claimed {
+        pending_id: p.id,
+        notice_id,
+        cid,
+        user_message,
+        confirmed,
+    })
+}
+
+/// The question that replaces the card on WhatsApp and Telegram, for the
+/// owner: the reply "SIM" or "NÃO" answers the card (see
+/// [`confirm_from_channel`]). `None` for another kind of message.
+pub fn remote_question(meta: &Value) -> Option<String> {
+    let c = confirmed_of(meta)?;
+    let what = match c.media {
+        Media::Image => "a imagem",
+        Media::ImageEdit => "a edição da foto",
+        Media::Video => "o vídeo",
     };
-    spawn_job(&app, Some((p.id, notice_id)), cid, user_message, action);
-    Ok(())
+    let p = clean(&c.prompt);
+    let d = &meta["needsDownload"];
+    let name = d["modelName"].as_str().filter(|n| !n.trim().is_empty());
+    let size = d["size"].as_u64().filter(|s| *s > 0);
+    let lead = match (name, size) {
+        (Some(n), Some(s)) => format!(
+            "Quer que eu baixe o **{n}** ({}) e gere {what}: **{p}**?",
+            size_text(s)
+        ),
+        (Some(n), None) => format!("Quer que eu baixe o **{n}** e gere {what}: **{p}**?"),
+        (None, _) if !d.is_null() => {
+            format!("Quer que eu baixe o modelo necessário e gere {what}: **{p}**?")
+        }
+        _ => format!("Quer que eu gere {what}: **{p}**?"),
+    };
+    Some(format!(
+        "{lead} Responda **SIM** para confirmar ou **NÃO**. (Vale por 10 minutos.)"
+    ))
+}
+
+/// The owner's "SIM" (`yes`) or "NÃO" on WhatsApp/Telegram to a parked
+/// card. "SIM" runs exactly what the card shows, as its "Gerar" does on the
+/// computer: the missing model downloads first (waited for here, so the
+/// result reaches the chat), then the image or video is made and sent
+/// through `send`. "NÃO" closes the card (the message was already answered
+/// as conversation). Both are in the audit log.
+///
+/// `ack` gets "Certo, vou fazer." / "Tudo bem, não vou gerar." only once the
+/// card was taken, so an error is never preceded by a promise.
+pub async fn confirm_from_channel(
+    app: &AppHandle,
+    state: &AppState,
+    channel: &str,
+    pending_id: &str,
+    yes: bool,
+    ack: &(dyn Fn(&'static str) + Send + Sync),
+    send: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<()> {
+    if !yes {
+        let p = state
+            .store()?
+            .take_pending_by_id(pending_id)?
+            .ok_or(ConfirmError::Answered)?;
+        if p.capability != PENDING_KEY {
+            state
+                .store()?
+                .set_pending_status(&p.id, PendingStatus::Waiting)?;
+            return Err(ConfirmError::NotACard.into());
+        }
+        state
+            .store()?
+            .set_pending_status(&p.id, PendingStatus::Done)?;
+        if let Some(n) = &p.notice_message_id {
+            set_card_status(app, state, &p.conversation_id, n, Choice::Chat.status());
+        }
+        remote_audit(state, channel, "media", "denied");
+        ack("Tudo bem, não vou gerar.");
+        return Ok(());
+    }
+    let c = claim(app, state, pending_id, Choice::Generate)?;
+    remote_audit(state, channel, kind_name(c.confirmed.media), "allowed");
+    ack("Certo, vou fazer.");
+    let res = async {
+        download_first(app, state, &c.cid, &c.confirmed, send).await?;
+        run_confirmed(app, state, &c.cid, c.user_message, &c.confirmed, send).await
+    }
+    .await;
+    let (status, card_status) = after_job(res.is_ok());
+    let _ = state
+        .store()
+        .map(|s| s.set_pending_status(&c.pending_id, status));
+    if let Some(card_status) = card_status {
+        set_card_status(app, state, &c.cid, &c.notice_id, card_status);
+    }
+    res
+}
+
+/// A remote confirmation, without its content.
+fn remote_audit(state: &AppState, channel: &str, kind: &str, decision: &str) {
+    if let Ok(store) = state.store() {
+        let _ = store.audit(
+            channel,
+            "media.confirm_remote",
+            Some(kind),
+            decision,
+            Some("resposta SIM/NÃO do dono"),
+        );
+    }
+}
+
+/// The model a confirmed request still lacks, downloaded and waited for
+/// (on the computer the install card resumes the request instead, which
+/// would not reach the chat).
+async fn download_first(
+    app: &AppHandle,
+    state: &AppState,
+    cid: &str,
+    c: &Confirmed,
+    send: &(dyn Fn(ChatEvent) + Send + Sync),
+) -> CmdResult<()> {
+    if c.team.is_some() {
+        return Ok(());
+    }
+    let settings = state.settings()?;
+    let local_only = state.store()?.local_only(cid)?;
+    if cloud_route(&settings, local_only, c.media) {
+        return Ok(());
+    }
+    let available = state.available_capabilities(&state.installed_models().await);
+    let plan = buro_capability_router::plan_intent(intent_of(c.media), &available);
+    if !media_missing(&plan) {
+        return Ok(());
+    }
+    // Without a recommendation, `run_confirmed` posts the list of choices.
+    let Some(top) = crate::commands::models::recommendations_for(state, c.media.capability())
+        .await
+        .ok()
+        .and_then(|v| v.top)
+    else {
+        return Ok(());
+    };
+    let Some(reference) = top.recommendation.install_ref.clone() else {
+        return Ok(());
+    };
+    let d = crate::commands::models::start_download(
+        app,
+        state,
+        reference,
+        Some(top.descriptor.id.clone()),
+    )
+    .await?;
+    let notice = state.store()?.add_message(
+        cid,
+        Role::Notice,
+        &format!(
+            "Baixando o **{}** ({}). Quando terminar, eu gero e te mando por aqui.",
+            top.descriptor.name,
+            size_text(top.recommendation.download_size)
+        ),
+        MessageStatus::Complete,
+    )?;
+    send(ChatEvent::Notice { message: notice });
+    // The wait is this conversation's work: "Parar", `/parar` and a new
+    // message stop it (the download goes on), and the card reads busy.
+    let generation = GenerationGuard::start(&state.generations, cid);
+    crate::channel_media::wait_download(state, &d.id, Some(generation.token()))
+        .await
+        .map_err(|m| CommandError::new("download_failed", m))
+}
+
+/// Does this card still wait for an answer (not answered on the computer,
+/// not running)? The SIM/NÃO of a chat only answers a waiting card.
+pub fn card_waiting(state: &AppState, cid: &str, notice_id: &str, pending_id: &str) -> bool {
+    state
+        .store()
+        .ok()
+        .and_then(|s| s.get_message(cid, notice_id).ok())
+        .and_then(|m| m.meta)
+        .is_some_and(|meta| meta["status"] == "waiting" && meta["pendingId"] == pending_id)
 }
 
 /// "Responder à mensagem" under a cancelled image or video: the message is
@@ -646,7 +854,10 @@ async fn answer_plain(
     let emit_cid = cid.to_string();
     let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
     crate::delegate::desktop_turn(crate::commands::chat::orchestrate_with(
-        TurnOptions { chat_only: true },
+        TurnOptions {
+            chat_only: true,
+            ..Default::default()
+        },
         app,
         state,
         cid.to_string(),
@@ -842,6 +1053,25 @@ mod tests {
         let c = confirmed_of(&card_meta("p3", &team)).expect("a card");
         assert_eq!(c.prompt, "um farol");
         assert_eq!(c.team.map(|t| t.alias).as_deref(), Some("sd"));
+    }
+
+    #[test]
+    fn chats_ask_sim_or_nao_with_the_download() {
+        let mut o = offer(Media::Video, true);
+        o.remote = true;
+        o.download = Some(Download {
+            model_name: "Wan 2.2".into(),
+            size: 5_200_000_000,
+        });
+        let q = remote_question(&card_meta("p1", &o)).expect("a card");
+        assert_eq!(
+            q,
+            "Quer que eu baixe o **Wan 2.2** (5,2 GB) e gere o vídeo: **um gato pulando**? \
+             Responda **SIM** para confirmar ou **NÃO**. (Vale por 10 minutos.)"
+        );
+        let q = remote_question(&card_meta("p2", &offer(Media::Image, false))).expect("a card");
+        assert!(q.starts_with("Quer que eu gere a imagem: **um gato pulando**?"));
+        assert_eq!(remote_question(&json!({ "type": "audio" })), None);
     }
 
     #[test]

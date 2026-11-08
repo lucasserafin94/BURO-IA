@@ -627,8 +627,17 @@ async fn team_turn(
         crate::remote::publish(app, cid, &ev);
         emit(ev);
     };
-    let plain = TurnOptions::default();
-    let chat_only = TurnOptions { chat_only: true };
+    // A voice note's turn (WhatsApp/Telegram) asks every member for a
+    // short, spoken answer too.
+    let spoken_reply = crate::commands::chat::turn_options().spoken_reply;
+    let plain = TurnOptions {
+        spoken_reply,
+        ..Default::default()
+    };
+    let chat_only = TurnOptions {
+        chat_only: true,
+        spoken_reply,
+    };
 
     // "@alias": the person chose who answers.
     let named = mentions(&user_message.content, team);

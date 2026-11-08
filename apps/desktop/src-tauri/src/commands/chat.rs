@@ -1159,7 +1159,14 @@ pub fn install_meta(
     if desktop {
         meta["desktop"] = serde_json::json!(true);
     }
-    with_turn_options(meta, TurnOptions { chat_only })
+    with_turn_options(
+        meta,
+        TurnOptions {
+            chat_only,
+            // A voice-in turn stays spoken when it resumes.
+            spoken_reply: turn_options().spoken_reply,
+        },
+    )
 }
 
 /// Records on a parked request's card how its turn ran, so the resumed turn
@@ -1169,6 +1176,9 @@ pub fn with_turn_options(mut meta: serde_json::Value, options: TurnOptions) -> s
     if options.chat_only {
         meta["chatOnly"] = serde_json::json!(true);
     }
+    if options.spoken_reply {
+        meta["spokenReply"] = serde_json::json!(true);
+    }
     meta
 }
 
@@ -1177,6 +1187,7 @@ pub fn with_turn_options(mut meta: serde_json::Value, options: TurnOptions) -> s
 pub fn resume_options(meta: &serde_json::Value) -> TurnOptions {
     TurnOptions {
         chat_only: meta.get("chatOnly").and_then(serde_json::Value::as_bool) == Some(true),
+        spoken_reply: meta.get("spokenReply").and_then(serde_json::Value::as_bool) == Some(true),
     }
 }
 
@@ -1391,6 +1402,9 @@ const INSTALLABLE: [Capability; 6] = [
 pub struct TurnOptions {
     /// A plain answer: no skills, images, actions, tasks or memory commands.
     pub chat_only: bool,
+    /// The person sent a voice note (WhatsApp/Telegram) and hears the answer:
+    /// the model is asked for a short, spoken-friendly reply.
+    pub spoken_reply: bool,
 }
 
 tokio::task_local! {
@@ -2294,6 +2308,13 @@ async fn orchestrate_turn(
              usuário, falando direto com ele, em frases curtas: sem listas, títulos, código, links ou \
              emojis, e sem comentar o áudio. Exemplo: pedido \"me mande um áudio dizendo bom dia\" → \
              resposta \"Bom dia! Que seu dia seja ótimo.\"",
+        );
+    } else if turn_options().spoken_reply {
+        // A voice note on WhatsApp/Telegram: the answer goes back as audio.
+        system.push_str(
+            "\n\nA pessoa falou com você por áudio e vai ouvir a sua resposta em áudio. Responda curto \
+             e do jeito que se fala, em frases simples, sem tabelas, títulos nem listas longas. Se \
+             precisar de código ou link, escreva normalmente: eles também vão por escrito.",
         );
     }
     if !guest {
@@ -3654,12 +3675,28 @@ mod tests {
                 .0
             }))
         };
-        for meta in parked(TurnOptions { chat_only: true }).await {
+        for meta in parked(TurnOptions {
+            chat_only: true,
+            ..Default::default()
+        })
+        .await
+        {
             assert!(resume_options(&meta).chat_only, "{meta}");
             assert_eq!(meta["status"], "waiting");
         }
         for meta in parked(TurnOptions::default()).await {
             assert!(!resume_options(&meta).chat_only, "{meta}");
+            assert!(!resume_options(&meta).spoken_reply, "{meta}");
+        }
+        // A voice note's turn (WhatsApp/Telegram) resumes spoken.
+        for meta in parked(TurnOptions {
+            spoken_reply: true,
+            ..Default::default()
+        })
+        .await
+        {
+            let o = resume_options(&meta);
+            assert!(o.spoken_reply && !o.chat_only, "{meta}");
         }
         // Outside any turn (a resume worker, a spawned task) nothing is
         // claimed: the flag only comes from the card.

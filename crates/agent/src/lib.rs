@@ -274,7 +274,8 @@ pub async fn run_agent(
                 break;
             }
             let key = (call.name.clone(), call.arguments.clone());
-            if done_calls.contains(&key) {
+            let repeatable = ctx.tools.get(&call.name).is_some_and(|t| t.repeatable());
+            if !repeatable && done_calls.contains(&key) {
                 repeats += 1;
                 messages.push(AgentMessage::tool_result(&call.name, REPEAT_NOTE));
                 continue;
@@ -454,10 +455,16 @@ fn denial_answer(steps: &[StepRecord], batch_start: usize) -> String {
 
 /// What a call was going to do, in the words of its permission card.
 fn describe_call(ctx: &AgentContext<'_>, call: &ToolCall) -> String {
-    ctx.tools
-        .get(&call.name)
-        .and_then(|t| t.intent(&call.arguments, ctx.tool_ctx).ok())
-        .map(|i| format!("{} ({})", i.summary.trim(), call.name))
+    let Some(tool) = ctx.tools.get(&call.name) else {
+        return call.name.clone();
+    };
+    tool.denial_label(&call.arguments)
+        .or_else(|| {
+            tool.intent(&call.arguments, ctx.tool_ctx)
+                .ok()
+                .map(|i| i.summary)
+        })
+        .map(|s| format!("{} ({})", s.trim(), call.name))
         .unwrap_or_else(|| call.name.clone())
 }
 
@@ -621,8 +628,7 @@ async fn run_call(
     // After a result that tried to give orders, an earlier grant (a "yes for
     // this conversation", the internet switch) no longer covers anything
     // that acts or reaches the internet: the person sees this call's card.
-    if *tainted && decision == Decision::Allow && intent.permission.risk() >= RiskLevel::SafeAction
-    {
+    if *tainted && decision == Decision::Allow && intent.permission.asks_again_after_injection() {
         decision = Decision::Ask;
     }
     let decision_label = match decision {

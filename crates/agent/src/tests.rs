@@ -1517,3 +1517,237 @@ fn tool_history_is_flattened_for_the_last_turn() {
         .iter()
         .all(|m| m.tool_calls.is_empty() && m.tool_name.is_none()));
 }
+
+/// A tool that counts its runs, with the permission, the repeat rule and
+/// the denial label under test. Its card shows a "secret" the model must
+/// not get back when the label is set.
+struct Probe {
+    name: &'static str,
+    permission: Permission,
+    repeatable: bool,
+    label: Option<&'static str>,
+    runs: StdMutex<u32>,
+}
+
+impl Probe {
+    fn new(name: &'static str, permission: Permission) -> Self {
+        Self {
+            name,
+            permission,
+            repeatable: false,
+            label: None,
+            runs: StdMutex::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for Probe {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.into(),
+            description: String::new(),
+            parameters: json!({"type":"object","properties":{}}),
+        }
+    }
+    fn repeatable(&self) -> bool {
+        self.repeatable
+    }
+    fn denial_label(&self, _a: &serde_json::Value) -> Option<String> {
+        self.label.map(str::to_string)
+    }
+    fn intent(&self, _a: &serde_json::Value, _c: &ToolContext) -> Result<Intent, String> {
+        Ok(Intent {
+            permission: self.permission,
+            target: self.name.into(),
+            summary: format!("{}: SEGREDO-NO-CARTAO", self.name),
+        })
+    }
+    async fn run(
+        &self,
+        _a: &serde_json::Value,
+        _c: &ToolContext,
+        _k: &CancellationToken,
+    ) -> ToolOutput {
+        *self.runs.lock().unwrap() += 1;
+        ToolOutput {
+            ok: true,
+            summary: "feito".into(),
+            content: "ok".into(),
+            images: Vec::new(),
+        }
+    }
+}
+
+/// Pressing Enter twice, or a second screenshot, is a new action: a tool
+/// that says it is repeatable runs again with the same arguments.
+#[tokio::test]
+async fn repeatable_tools_run_again_with_the_same_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe {
+        repeatable: true,
+        ..Probe::new("apertar_probe", Permission::FilesystemRead)
+    });
+    let mut tools = ToolRegistry::default();
+    tools.register(probe.clone()).unwrap();
+    let press = || call("apertar_probe", json!({"keys": "enter"}));
+    let llm = Recording::new(vec![press(), press(), press(), answer("pronto")]);
+    let approver = ModeAllowAll(StdMutex::new(Vec::new()));
+    let r = run_with(&llm, &tools, &approver, dir.path()).await;
+    assert_eq!(*probe.runs.lock().unwrap(), 3);
+    assert_eq!(r.steps.len(), 3);
+    assert_eq!(r.answer, "pronto");
+}
+
+/// After a result that tried to give orders, the open windows' list is
+/// asked again even though the conversation had granted it.
+#[tokio::test]
+async fn window_titles_are_asked_again_after_an_injection() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = Arc::new(Probe::new("janelas_probe", Permission::WindowList));
+    let mut tools = default_tools();
+    tools.register(Arc::new(HostileTool)).unwrap();
+    tools.register(list.clone()).unwrap();
+    let perms = engine();
+    perms
+        .lock()
+        .unwrap()
+        .grant(
+            &PermissionRequest {
+                permission: Permission::WindowList,
+                conversation_id: Some("c1".into()),
+                target: "janelas_probe".into(),
+            },
+            GrantScope::Conversation,
+        )
+        .unwrap();
+    let llm = Recording::new(vec![
+        call("janelas_probe", json!({})),
+        call("mcp_notas_ler", json!({})),
+        call("janelas_probe", json!({"de novo": true})),
+        answer("feito"),
+    ]);
+    let approver = ModeAllowAll(StdMutex::new(Vec::new()));
+    let tool_ctx = ctx(dir.path());
+    let r = run_agent(
+        &llm,
+        AgentContext {
+            tools: &tools,
+            tool_ctx: &tool_ctx,
+            permissions: &perms,
+            conversation_id: "c1",
+            approver: &approver,
+            on_event: &|_| {},
+            on_audit: &|_, _, _| {},
+            max_steps: 6,
+            untrusted_input: false,
+            native_calls: false,
+        },
+        vec![AgentMessage::new("user", "quais janelas estão abertas?")],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    // The first list ran on the grant, without a card.
+    assert_eq!(r.steps[0].decision, "allowed");
+    let asked = approver.0.lock().unwrap();
+    let last = asked.last().unwrap();
+    assert_eq!(last.permission, "WindowList");
+    assert!(last.after_injection);
+    assert_eq!(
+        *list.runs.lock().unwrap(),
+        1,
+        "the second list waits for the person"
+    );
+}
+
+/// A denied call whose card showed something private (the clipboard's
+/// text) is named to the model by its denial label, not by the card.
+#[tokio::test]
+async fn a_denied_call_is_named_by_its_label_not_its_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Probe {
+        label: Some("Colar na janela do Bloco de Notas"),
+        ..Probe::new("colar_probe", Permission::InputSimulation)
+    });
+    let mut tools = ToolRegistry::default();
+    tools.register(probe.clone()).unwrap();
+    // A step that worked first, so the model gets the denial note.
+    tools
+        .register(Arc::new(Probe::new(
+            "ler_probe",
+            Permission::FilesystemRead,
+        )))
+        .unwrap();
+    let llm = Recording::new(vec![
+        call("ler_probe", json!({})),
+        call("colar_probe", json!({})),
+        answer("não colei"),
+    ]);
+    let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
+    let r = run_with(&llm, &tools, &deny, dir.path()).await;
+    assert_eq!(*probe.runs.lock().unwrap(), 0);
+    assert_eq!(r.steps[1].decision, "denied_by_user");
+    let seen = llm.seen.lock().unwrap();
+    let last: String = seen
+        .last()
+        .unwrap()
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert!(last.contains("Colar na janela do Bloco de Notas"), "{last}");
+    assert!(!last.contains("SEGREDO"), "{last}");
+}
+
+/// Python, WinRT and other systems' ways to read the clipboard or capture
+/// the screen need the same permission as the tools; code that finds its
+/// command at run time is a hidden command. Both ask in every mode.
+#[test]
+fn other_ways_to_read_the_clipboard_or_the_screen_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = ctx(dir.path());
+    let perm = |cmd: &str| {
+        tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap()
+            .permission
+    };
+    for cmd in [
+        "python -c \"from PIL import ImageGrab; ImageGrab.grab().save('s.png')\"",
+        "python -c \"import pyautogui; pyautogui.screenshot('s.png')\"",
+        "python -c \"import mss; mss.mss().shot()\"",
+        "py -c \"from mss import mss; mss().shot()\"",
+        "scrot s.png",
+    ] {
+        assert_eq!(perm(cmd), Permission::ScreenCapture, "{cmd}");
+    }
+    for cmd in [
+        "python -c \"import tkinter as t; print(t.Tk().clipboard_get())\"",
+        "python -c \"import pyperclip; print(pyperclip.paste())\"",
+        "python -c \"import win32clipboard as w; w.OpenClipboard()\"",
+        "[Windows.ApplicationModel.DataTransfer.Clipboard]::GetContent()",
+        "pbpaste > x.txt",
+        "xclip -o -selection clipboard",
+    ] {
+        assert_eq!(perm(cmd), Permission::ClipboardRead, "{cmd}");
+    }
+    for cmd in [
+        "& (gcm Get-Clipb*)",
+        "& (Get-Command *board -CommandType Cmdlet)",
+        "python -c \"__import__('pyper'+'clip').paste()\"",
+        "python -c \"exec(open('x.py').read())\"",
+    ] {
+        assert_eq!(perm(cmd), Permission::HiddenCommand, "{cmd}");
+    }
+    for cmd in [
+        "python -c \"print(1+1)\"",
+        "Get-Command git",
+        "sqlcmd -S mssql01 -Q \"select 1\"",
+    ] {
+        assert_ne!(perm(cmd), Permission::HiddenCommand, "{cmd}");
+        assert!(tools::reads_screen_or_clipboard(cmd).is_none(), "{cmd}");
+    }
+}

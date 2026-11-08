@@ -148,6 +148,18 @@ pub trait Tool: Send + Sync {
     fn group(&self) -> String {
         builtin_group(self.name()).to_string()
     }
+    /// Whether calling it again with the same arguments is a new action, not
+    /// a repeat to skip: what it reads changes over time (the screen, the
+    /// clipboard) or each call acts again (pressing Enter twice).
+    fn repeatable(&self) -> bool {
+        false
+    }
+    /// How the call is named to the model when the person denies it. `None`:
+    /// the card's summary. A tool whose card shows something the model must
+    /// not see (the clipboard's text) names the call here instead.
+    fn denial_label(&self, _args: &Value) -> Option<String> {
+        None
+    }
     /// Validates arguments and states what the call needs. Errors are
     /// returned to the model without running anything.
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String>;
@@ -1686,23 +1698,75 @@ pub fn shell_permission(cmd: &str) -> Permission {
     }
 }
 
+/// Ways to take a picture of the screen from a command or a one-line
+/// script: .NET and Win32, Python's PIL/pyautogui/mss/pyscreenshot, the
+/// screenshot tools of other systems.
+const SCREEN_MARKERS: &[&str] = &[
+    "copyfromscreen",
+    "printwindow",
+    "imagegrab",
+    "pyautogui.screenshot",
+    "pyscreenshot",
+    "mss.mss",
+    "mss",
+    "d3dshot",
+    "dxcam",
+    "screencapture",
+    "gnome-screenshot",
+    "spectacle",
+    "scrot",
+    "grim",
+    "xwd -root",
+    "import -window root",
+    "snippingtool",
+    "screenclip",
+];
+
+/// Ways to read the clipboard: PowerShell, .NET, WinRT, Win32, Python
+/// (tkinter, pyperclip, win32clipboard, pandas) and other systems' tools.
+const CLIPBOARD_MARKERS: &[&str] = &[
+    "get-clipboard",
+    "clipboard]::gettext",
+    "clipboard]::getdata",
+    "clipboard]::getimage",
+    "clipboard]::getfiledroplist",
+    "datatransfer.clipboard",
+    "getclipboarddata",
+    "clipboard_get",
+    "pyperclip.paste",
+    "win32clipboard",
+    "read_clipboard",
+    "pbpaste",
+    "xclip",
+    "xsel",
+    "wl-paste",
+    "termux-clipboard-get",
+];
+
 /// A terminal command that reads the clipboard (`Get-Clipboard`, `gcb`,
-/// `[Windows.Forms.Clipboard]::GetText()`) or takes a picture of the screen
-/// (`CopyFromScreen`): the same permission as the `clipboard_read` and
-/// `screenshot` tools, so the terminal is not a way around their card.
+/// `[Windows.Forms.Clipboard]::GetText()`, `pyperclip.paste()`) or takes a
+/// picture of the screen (`CopyFromScreen`, `ImageGrab.grab()`): the same
+/// permission as the `clipboard_read` and `screenshot` tools, so the
+/// terminal is not a way around their card. Code that names its commands
+/// at run time (`& (gcm Get-Clipb*)`, `__import__`) is a hidden command
+/// ([`hides_payload`]), asked every time too.
 pub fn reads_screen_or_clipboard(cmd: &str) -> Option<Permission> {
     let c = cmd.to_lowercase();
     let joined = joined_strings(&c);
     let has = |k: &str| c.contains(k) || joined.contains(k);
-    if has("copyfromscreen") || has("printwindow") {
+    let word = |k: &str| {
+        c.split(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
+            .any(|w| w == k)
+    };
+    let screen_word = ["scrot", "grim", "spectacle", "screencapture", "mss"];
+    let clip_word = ["xclip", "xsel", "pbpaste"];
+    let marker = |list: &[&str], words: &[&str]| {
+        list.iter()
+            .any(|k| if words.contains(k) { word(k) } else { has(k) })
+    };
+    if marker(SCREEN_MARKERS, &screen_word) {
         Some(Permission::ScreenCapture)
-    } else if has("get-clipboard")
-        || has("clipboard]::gettext")
-        || has("clipboard]::getdata")
-        || has("getclipboarddata")
-        || c.split(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
-            .any(|w| w == "gcb")
-    {
+    } else if marker(CLIPBOARD_MARKERS, &clip_word) || word("gcb") {
         Some(Permission::ClipboardRead)
     } else {
         None
@@ -1842,6 +1906,11 @@ pub fn hides_payload(cmd: &str) -> bool {
         "javascript:",
         "scriptblock]::create",
         "createobject(",
+        // Python and other one-liners that pick what to run at run time.
+        "__import__(",
+        "importlib",
+        "exec(",
+        "eval(",
     ];
     if markers.iter().any(|m| c.contains(m) || joined.contains(m)) {
         return true;
@@ -1851,6 +1920,20 @@ pub fn hides_payload(cmd: &str) -> bool {
         let program = program_name(&first);
         if is_script(&first) || program == "iex" || SCRIPT_HOSTS.contains(&program) {
             return true;
+        }
+        // `& (gcm Get-Clip*)`, `Get-Command *board`: the command is found
+        // by a pattern, so its name is not in the text.
+        let tokens: Vec<&str> = seg
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, '(' | ')' | '&' | '$' | '.'))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if let Some(i) = tokens
+            .iter()
+            .position(|t| matches!(*t, "gcm" | "get-command" | "get-alias" | "gal"))
+        {
+            if tokens[i + 1..].iter().any(|t| t.contains(['*', '?'])) {
+                return true;
+            }
         }
         let runs_args = matches!(
             program,

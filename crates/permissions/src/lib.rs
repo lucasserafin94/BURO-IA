@@ -129,6 +129,13 @@ impl Permission {
         matches!(self, Permission::WindowList)
     }
 
+    /// Whether an earlier grant stops covering it once a tool result tried
+    /// to give orders: anything that acts or reaches the internet, and the
+    /// open windows' titles (they name documents, chats and sites).
+    pub fn asks_again_after_injection(self) -> bool {
+        self.risk() >= RiskLevel::SafeAction || self == Permission::WindowList
+    }
+
     /// Whether a persistent "always allow" grant is acceptable.
     pub fn allows_always(self) -> bool {
         self.risk() <= RiskLevel::Write && !self.blocked_by_default()
@@ -482,6 +489,13 @@ mod tests {
         e.grant(&r, GrantScope::Conversation).unwrap();
         e.consume(&r);
         assert_eq!(e.evaluate(&r), Decision::Allow);
+        // After an injection attempt that grant no longer covers the list;
+        // plain reads (files) keep theirs.
+        assert!(WindowList.asks_again_after_injection());
+        assert!(ClipboardWrite.asks_again_after_injection());
+        assert!(BrowserNavigate.asks_again_after_injection());
+        assert!(!FilesystemRead.asks_again_after_injection());
+        assert!(!McpRead.asks_again_after_injection());
         for (p, s) in [
             (ClipboardRead, "\"clipboard.read\""),
             (ClipboardWrite, "\"clipboard.write\""),

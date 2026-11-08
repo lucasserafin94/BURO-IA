@@ -1452,10 +1452,14 @@ impl Tool for ShellRun {
         "shell_run"
     }
     fn spec(&self) -> ToolSpec {
-        let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
+        let (shell, asks) = if cfg!(windows) {
+            ("PowerShell", "Comandos que só leem (listar pastas, ler um arquivo, Get-Process, git status/log, versões) rodam sem pedir; os outros pedem autorização.")
+        } else {
+            ("sh", "Pede autorização.")
+        };
         spec(
             "shell_run",
-            &format!("Executa um comando no terminal ({shell}) na pasta do usuário. Comandos que só leem (listar pastas, ler um arquivo, Get-Process, git status/log, versões) rodam sem pedir; os outros pedem autorização. Limite de 2 minutos."),
+            &format!("Executa um comando no terminal ({shell}) na pasta do usuário. {asks} Limite de 2 minutos."),
             json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}),
         )
     }

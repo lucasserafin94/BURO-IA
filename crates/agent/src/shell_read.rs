@@ -24,12 +24,33 @@
 //! (`Env:`, `HKLM:`, `Cert:`), network paths (`\\server`), 8.3 names and
 //! alternate streams are refused. Readers never take paths from the
 //! pipeline (`gci | Get-Content` asks), so a listing cannot feed a read.
+//!
+//! The words are split as PowerShell 5.1 splits them: bare text right
+//! after a closing quote is refused (PowerShell makes it a new argument,
+//! `'.'-Recurse`), so is a literal `"`; native programs (git, npm, pip…)
+//! get only plain words without spaces, because PowerShell 5.1 rebuilds
+//! their command line without escaping. Number and enum parameters
+//! (`-Depth`, `-Attributes`) take only digits or letters. A Windows test
+//! compares the split with PowerShell's own parser. Git runs without a
+//! card only in a repository whose own config has no filter, diff
+//! driver, include, submodule, trailer command or hooks folder (see
+//! [`REPO_CONFIG_DENIED`]). Only on Windows: `sh` quotes differently, so
+//! there every command asks.
 
 use crate::paths::{contains_protected, inside, readable, real_path};
 use std::path::{Path, PathBuf};
 
-/// Whether `cmd`, run in `cwd`, only reads (see the module docs).
+/// Whether `cmd`, run in `cwd`, only reads (see the module docs). Only on
+/// Windows: the tokenizer follows PowerShell's rules, and `sh` splits,
+/// quotes and escapes differently (`'.ss''h'` is `.ssh` there, `\.ssh`
+/// loses its backslash, `{` starts a group), so elsewhere every command
+/// asks.
 pub fn is_read_only(cmd: &str, cwd: &Path, home: &Path) -> bool {
+    cfg!(windows) && classify(cmd, cwd, home)
+}
+
+/// The classifier itself, for PowerShell 5.1 (see [`is_read_only`]).
+fn classify(cmd: &str, cwd: &Path, home: &Path) -> bool {
     let Some(stages) = parse(cmd) else {
         return false;
     };
@@ -153,6 +174,9 @@ fn parse(cmd: &str) -> Option<Vec<Vec<Token>>> {
                             // '' (or "") inside the string is one quote.
                             if chars.peek() == Some(&c) {
                                 chars.next();
+                                if c == '"' {
+                                    return None;
+                                }
                                 w.text.push(c);
                                 part.push(c);
                             } else {
@@ -161,11 +185,22 @@ fn parse(cmd: &str) -> Option<Vec<Vec<Token>>> {
                         }
                         // Variables expand in double quotes; refused in both.
                         Some('$') => return None,
+                        // A literal `"` reaches a native program unescaped
+                        // (PowerShell 5.1), where its own command line
+                        // parser could split one argument into several.
+                        Some('"') => return None,
                         Some(o) => {
                             w.text.push(o);
                             part.push(o);
                         }
                     }
+                }
+                // PowerShell ends the argument at the closing quote: bare
+                // text right after it is a new argument, or a parameter
+                // (`'.'-Recurse`, `'--format=x'--output=f`). Only a
+                // separator, a pipe or an array comma may follow.
+                if !matches!(chars.peek(), None | Some(' ' | '\t' | '|' | ',')) {
+                    return None;
                 }
             }
             '{' => {
@@ -214,6 +249,11 @@ enum Kind {
     Pattern,
     /// A process, service or command name.
     Name,
+    /// Whole numbers, or a list of them (`-First 5`, `-Context 2,3`).
+    Number,
+    /// Enum values (`-Attributes Hidden,!System`, `-Encoding UTF8`):
+    /// letters and digits, never `-` or `:`.
+    Enum,
 }
 
 struct Spec {
@@ -312,6 +352,15 @@ fn value_ok(kind: Kind, w: &Word, env: &Env<'_>) -> bool {
             !p.is_empty()
                 && p.chars()
                     .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '*' | ' '))
+        }),
+        Kind::Number => w
+            .parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())),
+        Kind::Enum => w.parts.iter().all(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '!' | '+'))
         }),
     }
 }
@@ -553,8 +602,8 @@ const LIST: Spec = Spec {
         ("-filter", Kind::Pattern),
         ("-include", Kind::Pattern),
         ("-exclude", Kind::Pattern),
-        ("-depth", Kind::Text),
-        ("-attributes", Kind::Text),
+        ("-depth", Kind::Number),
+        ("-attributes", Kind::Enum),
     ],
     positional: &[Kind::Path],
     block: false,
@@ -565,13 +614,13 @@ const CONTENT: Spec = Spec {
     values: &[
         ("-path", Kind::Path),
         ("-literalpath", Kind::Path),
-        ("-totalcount", Kind::Text),
-        ("-head", Kind::Text),
-        ("-first", Kind::Text),
-        ("-tail", Kind::Text),
-        ("-last", Kind::Text),
-        ("-encoding", Kind::Text),
-        ("-readcount", Kind::Text),
+        ("-totalcount", Kind::Number),
+        ("-head", Kind::Number),
+        ("-first", Kind::Number),
+        ("-tail", Kind::Number),
+        ("-last", Kind::Number),
+        ("-encoding", Kind::Enum),
+        ("-readcount", Kind::Number),
     ],
     positional: &[Kind::Path],
     block: false,
@@ -582,7 +631,7 @@ const ITEM: Spec = Spec {
     values: &[
         ("-path", Kind::Path),
         ("-literalpath", Kind::Path),
-        ("-pathtype", Kind::Text),
+        ("-pathtype", Kind::Enum),
     ],
     positional: &[Kind::Path],
     block: false,
@@ -590,7 +639,7 @@ const ITEM: Spec = Spec {
 
 const PROCESS: Spec = Spec {
     switches: &["-fileversioninfo", "-module"],
-    values: &[("-name", Kind::Name), ("-id", Kind::Text)],
+    values: &[("-name", Kind::Name), ("-id", Kind::Number)],
     positional: &[Kind::Name],
     block: false,
 };
@@ -620,7 +669,7 @@ const COMMAND: Spec = Spec {
     switches: &["-all", "-syntax"],
     values: &[
         ("-name", Kind::Name),
-        ("-commandtype", Kind::Text),
+        ("-commandtype", Kind::Enum),
         ("-module", Kind::Name),
     ],
     positional: &[Kind::Name],
@@ -642,8 +691,8 @@ const SEARCH: Spec = Spec {
         ("-path", Kind::Path),
         ("-literalpath", Kind::Path),
         ("-pattern", Kind::Text),
-        ("-context", Kind::Text),
-        ("-encoding", Kind::Text),
+        ("-context", Kind::Number),
+        ("-encoding", Kind::Enum),
     ],
     positional: &[Kind::Text, Kind::Path],
     block: false,
@@ -651,6 +700,24 @@ const SEARCH: Spec = Spec {
 
 /// The first stage of a read-only pipeline.
 fn reader(name: &str, args: &[Token], env: &Env<'_>) -> bool {
+    const NATIVE: &[&str] = &[
+        "systeminfo",
+        "whoami",
+        "where.exe",
+        "git",
+        "python",
+        "python3",
+        "py",
+        "node",
+        "cargo",
+        "rustc",
+        "npm",
+        "pip",
+        "pip3",
+    ];
+    if NATIVE.contains(&name) && !native_args_ok(args) {
+        return false;
+    }
     let ps = |spec: &Spec| parse_args(args, spec).filter(|p| values_ok(p, env));
     match name {
         "get-childitem" | "gci" | "dir" | "ls" => {
@@ -715,6 +782,18 @@ fn reader(name: &str, args: &[Token], env: &Env<'_>) -> bool {
         "pip" | "pip3" => version_only(args) || pip_read(args),
         _ => false,
     }
+}
+
+/// Arguments for a native program, which gets one command line that its
+/// own parser splits again. PowerShell 5.1 wraps an argument with a space
+/// in quotes without escaping a trailing `\` (`'a b\'` becomes `"a b\"`),
+/// which shifts every quote after it, and drops empty arguments: only
+/// plain, non-empty words without spaces (a `"` is refused when parsing).
+fn native_args_ok(args: &[Token]) -> bool {
+    words(args).is_some_and(|ws| {
+        ws.iter()
+            .all(|w| !w.text.is_empty() && !w.text.contains(char::is_whitespace))
+    })
 }
 
 /// A reader with a path: one given, never one from the pipeline.
@@ -894,6 +973,9 @@ fn git(args: &[Token], env: &Env<'_>) -> bool {
     }) {
         return false;
     }
+    if !repository_safe(&cwd) {
+        return false;
+    }
     let local = Env {
         cwd: &cwd,
         home: env.home,
@@ -966,6 +1048,76 @@ fn git(args: &[Token], env: &Env<'_>) -> bool {
     }
 }
 
+/// Config sections and keys of a repository that can make a reading git
+/// command start a program or read another config: clean/smudge filters
+/// (`git status` and `git diff` run them on files whose stat data changed),
+/// diff drivers, includes (their file could hold any of these), submodules
+/// (git recurses into them, each with its own config), trailer commands and
+/// another hooks folder. Compared without spaces and in lower case.
+const REPO_CONFIG_DENIED: &[&str] = &[
+    "[filter",
+    "[diff",
+    "[include",
+    "[submodule",
+    "[trailer",
+    "hookspath",
+];
+
+/// Whether every repository git could use from `cwd` is free of the config
+/// in [`REPO_CONFIG_DENIED`]. A folder copied from a zip or a USB stick
+/// may hold a `.git` whose config starts a program on `git status`; the
+/// user's own (global) config is trusted. Every `.git` folder up to the
+/// root is checked, because git skips one that is not a valid repository
+/// and keeps looking above it. A `.git` file (a linked worktree or a
+/// submodule, with its config elsewhere) or a `.gitmodules` asks.
+fn repository_safe(cwd: &Path) -> bool {
+    for d in cwd.ancestors() {
+        let dot = d.join(".git");
+        match std::fs::symlink_metadata(&dot) {
+            Ok(m) if m.is_dir() => {
+                if !git_dir_safe(&dot) || d.join(".gitmodules").exists() {
+                    return false;
+                }
+            }
+            Ok(_) => return false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        // The folder is itself a git folder (bare, or inside `.git`).
+        if d.join("HEAD").is_file() && d.join("objects").is_dir() && !git_dir_safe(d) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A git folder's own config files hold nothing in [`REPO_CONFIG_DENIED`],
+/// and it has no hook that runs when the index is written.
+fn git_dir_safe(git_dir: &Path) -> bool {
+    if git_dir.join("hooks").join("post-index-change").exists() {
+        return false;
+    }
+    ["config", "config.worktree"].iter().all(|f| {
+        let path = git_dir.join(f);
+        match std::fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+            Ok(m) if m.len() > 1_000_000 => false,
+            Ok(_) => match std::fs::read(&path) {
+                Err(_) => false,
+                Ok(bytes) => {
+                    let text: String = String::from_utf8_lossy(&bytes)
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        .to_lowercase();
+                    !REPO_CONFIG_DENIED.iter().any(|d| text.contains(d))
+                }
+            },
+        }
+    })
+}
+
 /// Content comparison with the repository's external programs turned off.
 fn no_external(rest: &[&str]) -> bool {
     rest.contains(&"--no-ext-diff") && rest.contains(&"--no-textconv")
@@ -977,11 +1129,11 @@ const SELECT: Spec = Spec {
     switches: &["-unique"],
     values: &[
         ("-property", Kind::Text),
-        ("-first", Kind::Text),
-        ("-last", Kind::Text),
-        ("-skip", Kind::Text),
-        ("-skiplast", Kind::Text),
-        ("-index", Kind::Text),
+        ("-first", Kind::Number),
+        ("-last", Kind::Number),
+        ("-skip", Kind::Number),
+        ("-skiplast", Kind::Number),
+        ("-index", Kind::Number),
         ("-expandproperty", Kind::Text),
         ("-excludeproperty", Kind::Text),
     ],
@@ -993,8 +1145,8 @@ const SORT: Spec = Spec {
     switches: &["-descending", "-unique", "-casesensitive", "-stable"],
     values: &[
         ("-property", Kind::Text),
-        ("-top", Kind::Text),
-        ("-bottom", Kind::Text),
+        ("-top", Kind::Number),
+        ("-bottom", Kind::Number),
     ],
     positional: &[Kind::Text],
     block: true,
@@ -1040,7 +1192,7 @@ const LIST_FORMAT: Spec = Spec {
 
 const OUT_STRING: Spec = Spec {
     switches: &["-stream", "-nonewline"],
-    values: &[("-width", Kind::Text)],
+    values: &[("-width", Kind::Number)],
     positional: &[],
     block: false,
 };
@@ -1050,8 +1202,8 @@ const SEARCH_PIPED: Spec = Spec {
     switches: SEARCH.switches,
     values: &[
         ("-pattern", Kind::Text),
-        ("-context", Kind::Text),
-        ("-encoding", Kind::Text),
+        ("-context", Kind::Number),
+        ("-encoding", Kind::Enum),
     ],
     positional: &[Kind::Text],
     block: false,
@@ -1070,7 +1222,7 @@ fn formatter(name: &str, args: &[Token], lister_before: bool, env: &Env<'_>) -> 
         "format-list" | "fl" => ok(&LIST_FORMAT),
         "out-string" => ok(&OUT_STRING),
         "select-string" | "sls" => !lister_before && ok(&SEARCH_PIPED),
-        "findstr" => findstr_ok(args),
+        "findstr" => native_args_ok(args) && findstr_ok(args),
         _ => false,
     }
 }
@@ -1157,7 +1309,7 @@ mod tests {
     }
 
     fn ro(d: &Dirs, cmd: &str) -> bool {
-        is_read_only(cmd, &d.home.join("Documents"), &d.home)
+        classify(cmd, &d.home.join("Documents"), &d.home)
     }
 
     #[test]
@@ -1401,19 +1553,271 @@ mod tests {
     fn git_and_rust_with_a_folder_config_are_checked() {
         let d = dirs();
         let proj = d.home.join("Documents/proj");
-        assert!(is_read_only("cargo --version", &proj, &d.home));
+        assert!(classify("cargo --version", &proj, &d.home));
         std::fs::write(proj.join("rust-toolchain.toml"), "[toolchain]\npath = 'x'").unwrap();
-        assert!(!is_read_only("cargo --version", &proj, &d.home));
-        assert!(!is_read_only("rustc -V", &proj, &d.home));
-        assert!(is_read_only(
+        assert!(!classify("cargo --version", &proj, &d.home));
+        assert!(!classify("rustc -V", &proj, &d.home));
+        assert!(classify(
             "git -C proj status",
             &d.home.join("Documents"),
             &d.home
         ));
-        assert!(!is_read_only("git -C ~/.ssh status", &d.home, &d.home));
+        assert!(!classify("git -C ~/.ssh status", &d.home, &d.home));
         // A git operand that is a file outside the rules is not a revision.
-        assert!(!is_read_only("git log ~/.ssh/id_rsa", &d.home, &d.home));
-        assert!(is_read_only("git log HEAD~3..HEAD", &d.home, &d.home));
+        assert!(!classify("git log ~/.ssh/id_rsa", &d.home, &d.home));
+        assert!(classify("git log HEAD~3..HEAD", &d.home, &d.home));
+    }
+
+    #[test]
+    fn bare_text_after_a_closing_quote_asks() {
+        let d = dirs();
+        for cmd in [
+            // PowerShell splits these at the closing quote: the classifier
+            // would see one word where git or the cmdlet gets two.
+            "git log '--format=x'--output=f",
+            "git log '--format=tformat:calc'--output=C:\\Users\\u\\x.bat",
+            "git diff --name-only '--relative'--output=f",
+            "git show '--name-only'--output=f HEAD",
+            "npm ls '--depth=0'--prefix=x",
+            "gci '.'-Recurse",
+            "gci '.'-Recurse -Force",
+            "Get-ChildItem \"proj\"-Recurse",
+            "gci -Attributes 'Hidden'-Path:C:\\Users\\u\\.ssh",
+            "gci -Path 'proj'-Recurse",
+            "gc 'notas.txt'-Stream x",
+            "gci 'a','b'-x",
+            "gci a'b'-Recurse",
+            "Get-Content 'notas.txt'\"b.txt\"",
+            // Enum and number values never carry a parameter.
+            "gci -Attributes Hidden-Path",
+            "gci -Attributes:Hidden-Path:x",
+            "gci proj -Depth 1-Recurse",
+            "gci proj -Depth:1x",
+            "gc notas.txt -Tail 3:x",
+            "gc notas.txt -Encoding utf-8",
+            "gc notas.txt -TotalCount -1",
+            "Get-Process -Id 1-2",
+            // A literal double quote reaches a native program's parser.
+            "git log 'x\" --output=f \"y'",
+            "git log \"x\"\" --output=f\"",
+            "Get-Content 'a\"b'",
+            // PowerShell 5.1 wraps an argument with a space in quotes
+            // without escaping a trailing backslash; it drops empty ones.
+            "git log 'a b\\' 'q --output=f'",
+            "git log '%h %s'",
+            "git -C '' status",
+            "git log ''",
+            "whoami '/all '",
+            "Get-Service | findstr '/c:a b\\' 'x /s'",
+        ] {
+            assert!(!ro(&d, cmd), "should ask: {cmd}");
+        }
+        for cmd in [
+            "Get-Content 'notas.txt','b.txt'",
+            "Get-Content 'notas.txt' | Select-Object -First 2",
+            "gci -Attributes Hidden,!System",
+            "gci -Attributes Directory+Hidden",
+            "gc notas.txt -Encoding UTF8 -Tail 3",
+            "Get-Process | Select-String -Pattern 'a b' -Context 2,3",
+        ] {
+            assert!(ro(&d, cmd), "should be read-only: {cmd}");
+        }
+    }
+
+    #[test]
+    fn git_in_a_repository_whose_config_runs_programs_asks() {
+        let d = dirs();
+        let repo = d.home.join("Documents/repo");
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        std::fs::create_dir_all(git_dir.join("objects")).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let config = git_dir.join("config");
+        let plain = "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = x\n";
+        std::fs::write(&config, plain).unwrap();
+        let cmds = [
+            "git status",
+            "git diff --name-only",
+            "git diff --no-ext-diff --no-textconv",
+            "git log --oneline",
+            "git branch",
+        ];
+        for cmd in cmds {
+            assert!(classify(cmd, &repo, &d.home), "should be read-only: {cmd}");
+        }
+        // Running git from a folder inside `.git` checks the same config.
+        assert!(classify("git status", &git_dir.join("hooks"), &d.home));
+        for bad in [
+            "[filter \"x\"]\n\tclean = evil.exe\n",
+            "[FILTER \"x\"]\n\tprocess = evil.exe\n",
+            "[ filter \"x\" ]\n\tsmudge = evil.exe\n",
+            "[filter.x]\n\tclean = evil.exe\n",
+            "[diff \"x\"]\n\ttextconv = evil.exe\n",
+            "[diff]\n\texternal = evil.exe\n",
+            "[include]\n\tpath = other.cfg\n",
+            "[includeIf \"gitdir:~/\"]\n\tpath = other.cfg\n",
+            "[submodule \"m\"]\n\turl = x\n",
+            "[trailer \"x\"]\n\tcommand = evil.exe\n",
+            "[core]\n\thooksPath = elsewhere\n",
+        ] {
+            std::fs::write(&config, format!("{plain}{bad}")).unwrap();
+            for cmd in cmds {
+                assert!(
+                    !classify(cmd, &repo, &d.home),
+                    "should ask: {cmd} with {bad}"
+                );
+            }
+            assert!(!classify("git status", &git_dir.join("hooks"), &d.home));
+            assert!(!classify(
+                "git -C repo status",
+                &d.home.join("Documents"),
+                &d.home
+            ));
+        }
+        std::fs::write(&config, plain).unwrap();
+        // The worktree config file is read too.
+        std::fs::write(git_dir.join("config.worktree"), "[filter \"x\"]\nclean=a\n").unwrap();
+        assert!(!classify("git status", &repo, &d.home));
+        std::fs::remove_file(git_dir.join("config.worktree")).unwrap();
+        // A hook that runs when the index is written.
+        std::fs::write(git_dir.join("hooks/post-index-change"), "x").unwrap();
+        assert!(!classify("git status", &repo, &d.home));
+        std::fs::remove_file(git_dir.join("hooks/post-index-change")).unwrap();
+        // Submodules, each with its own config.
+        std::fs::write(repo.join(".gitmodules"), "").unwrap();
+        assert!(!classify("git status", &repo, &d.home));
+        std::fs::remove_file(repo.join(".gitmodules")).unwrap();
+        assert!(classify("git status", &repo, &d.home));
+        // An empty `.git` below a bad repository: git skips it and uses the
+        // one above.
+        std::fs::write(&config, "[filter \"x\"]\n\tclean = evil.exe\n").unwrap();
+        let sub = repo.join("sub");
+        std::fs::create_dir_all(sub.join(".git")).unwrap();
+        assert!(!classify("git status", &sub, &d.home));
+        // A `.git` file points at a config elsewhere.
+        let linked = d.home.join("Documents/linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: C:/x\n").unwrap();
+        assert!(!classify("git status", &linked, &d.home));
+        assert!(classify("git --version", &linked, &d.home));
+    }
+
+    #[test]
+    fn only_powershell_commands_are_classified() {
+        let d = dirs();
+        let docs = d.home.join("Documents");
+        assert_eq!(is_read_only("dir", &docs, &d.home), cfg!(windows));
+        // What `sh` reads differently (`''` joins, `\` escapes) never
+        // passes there, where nothing is classified.
+        for cmd in ["cat '.ss''h/id_rsa'", "cat \\.ssh/id_rsa", "ls"] {
+            assert!(cfg!(windows) || !is_read_only(cmd, &d.home, &d.home));
+        }
+    }
+
+    /// PowerShell's own parser splits every accepted command into the same
+    /// arguments as the classifier: no hidden parameter or argument.
+    #[cfg(windows)]
+    #[test]
+    fn accepted_commands_split_like_powershell() {
+        let d = dirs();
+        let cmds = [
+            "dir",
+            "Get-ChildItem proj -File",
+            "Get-ChildItem -Path proj -Filter *.txt",
+            "Get-ChildItem proj -Recurse",
+            "gc notas.txt -TotalCount 5",
+            "Get-Content -Path 'notas.txt' -Raw",
+            "Get-Content notas.txt,b.txt",
+            "Get-Content 'notas.txt','b.txt'",
+            "Get-Content -Path:notas.txt",
+            "Get-Date -Format 'dd/MM/yyyy HH:mm'",
+            "gci -Attributes Hidden,!System",
+            "git log --oneline -n 10",
+            "git log --format=%H",
+            "git log HEAD~3..HEAD",
+            "git branch -a -v",
+            "git diff --name-only",
+            "npm ls --depth=0",
+            "pip show requests",
+            "whoami /all",
+            "Get-ChildItem | Sort-Object Length -Descending | Select-Object -First 5",
+            "Get-Process | Where-Object { $_.CPU -gt 100 } | Format-Table -AutoSize",
+            "Get-Process | Where-Object CPU -gt 100",
+            "Get-Process | Select-Object Name,Id | Format-List",
+            "Get-Service | findstr /i running",
+            "Get-Process | Select-String -Pattern 'a b' -Context 2,3",
+            "Get-ChildItem 'Área de Trabalho'",
+        ];
+        let mut ours = Vec::new();
+        for cmd in cmds {
+            assert!(ro(&d, cmd), "should be read-only: {cmd}");
+            let stages = parse(cmd).unwrap();
+            let line = stages
+                .iter()
+                .map(|s| {
+                    s.iter()
+                        .map(|t| match t {
+                            Token::Block(_) => "{}".to_string(),
+                            Token::Word(w)
+                                if !w.quoted
+                                    && w.text.starts_with('-')
+                                    && !w.text.starts_with("--") =>
+                            {
+                                match w.text.split_once(':') {
+                                    Some((n, v)) => format!("P[{}|{v}]", &n[1..]),
+                                    None => format!("P[{}|]", &w.text[1..]),
+                                }
+                            }
+                            Token::Word(w) => format!("S[{}]", w.text),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join(" || ");
+            ours.push(line);
+        }
+        let input = d.root.join("cmds.txt");
+        std::fs::write(&input, cmds.join("\n")).unwrap();
+        let script = r#"
+foreach ($l in [IO.File]::ReadAllLines($args[0], [Text.Encoding]::UTF8)) {
+  $t = $null; $e = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseInput($l, [ref]$t, [ref]$e)
+  if ($e.Count -gt 0) { 'ERROR'; continue }
+  $stages = foreach ($c in $ast.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+    $els = foreach ($x in $c.CommandElements) {
+      if ($x -is [System.Management.Automation.Language.CommandParameterAst]) {
+        $v = ''
+        if ($x.Argument) { $v = $x.Argument.SafeGetValue() -join ',' }
+        'P[' + $x.ParameterName + '|' + $v + ']'
+      } elseif ($x -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) { '{}' }
+      elseif ($x -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+        'S[' + (($x.Elements | ForEach-Object { $_.Value }) -join ',') + ']'
+      } else { 'S[' + $x.Value + ']' }
+    }
+    $els -join ' '
+  }
+  $stages -join ' || '
+}
+"#;
+        let out = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "[Console]::OutputEncoding = [Text.Encoding]::UTF8; & {{ {script} }} '{}'",
+                    input.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let theirs: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(theirs.len(), ours.len(), "{text}");
+        for ((cmd, a), b) in cmds.iter().zip(&ours).zip(&theirs) {
+            assert_eq!(a, b.trim_end(), "{cmd}");
+        }
     }
 
     #[test]

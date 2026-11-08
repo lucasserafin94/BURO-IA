@@ -525,13 +525,20 @@ fn installing_software_always_needs_the_install_permission() {
         let i = tools::ShellRun
             .intent(&json!({ "command": cmd }), &c)
             .unwrap();
-        assert_eq!(i.permission, Permission::ShellRead, "{cmd}");
-        assert!(i.summary.contains("só leitura"), "{}", i.summary);
+        // Only PowerShell commands are classified (`sh` quotes differently).
+        if cfg!(windows) {
+            assert_eq!(i.permission, Permission::ShellRead, "{cmd}");
+            assert!(i.summary.contains("só leitura"), "{}", i.summary);
+        } else {
+            assert_eq!(i.permission, Permission::ShellExecute, "{cmd}");
+        }
     }
 }
 
 /// A read-only command runs without a card where reading files does, even
-/// in "Perguntar"; one that writes still asks.
+/// in "Perguntar"; one that writes still asks. Windows only: elsewhere
+/// every terminal command asks.
+#[cfg(windows)]
 #[tokio::test]
 async fn a_read_only_command_runs_without_a_card() {
     let dir = tempfile::tempdir().unwrap();
@@ -551,11 +558,7 @@ async fn a_read_only_command_runs_without_a_card() {
         )
         .unwrap();
     let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
-    let read = if cfg!(windows) {
-        "Get-Content notas.txt"
-    } else {
-        "cat notas.txt"
-    };
+    let read = "Get-Content notas.txt";
     let (r, events) = run(
         vec![
             call("shell_run", json!({ "command": read })),

@@ -116,7 +116,7 @@ globo da internet (Desligada, Limitada ou Total), o cadeado de permissões do ag
 sempre, Autorizar edições ou Autorizar tudo), o clipe para anexar arquivos (código, texto, PDF,
 Word, Excel, PowerPoint, imagens e áudio) e o microfone para falar. Enquanto responde, o botão Parar
 interrompe a resposta. Mesmo em Perguntar sempre, ler arquivos e comandos do terminal que só leem
-(listar pastas, ler um arquivo, Get-Process, git status) rodam sem cartão; com a internet Total,
+(listar pastas, ler um arquivo, Get-Process, git status; no Windows) rodam sem cartão; com a internet Total,
 abrir e ler páginas também. Clicar e digitar em sites, escrever, apagar e os outros comandos pedem.
 
 ## Como conectar o Claude ou o ChatGPT

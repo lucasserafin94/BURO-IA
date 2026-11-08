@@ -115,7 +115,24 @@ rodam sem pedir, em todos os modos (também "Perguntar sempre"), e continuam no 
     `GIT_CONFIG_COUNT` (`core.fsmonitor=false`, `log.showSignature=false`) e `GIT_OPTIONAL_LOCKS=0`;
     `-c`, `--git-dir`, `--work-tree`, `--exec-path`, `--no-index`, `--ext-diff`, `--textconv`,
     `--show-signature`, `%G` em formatos pedem; comparar conteúdo (`-p`, `--stat`, `-S`…) exige
-    `--no-ext-diff --no-textconv`. Um argumento que é arquivo segue as regras de caminho.
+    `--no-ext-diff --no-textconv`. Um argumento que é arquivo segue as regras de caminho. E git só
+    roda sem cartão num repositório cuja configuração própria (`.git/config` e `config.worktree`,
+    de cada `.git` até a raiz, porque o git pula um `.git` inválido e usa o de cima) não tem
+    `[filter`, `[diff`, `[include`/`[includeIf`, `[submodule`, `[trailer` nem `hooksPath`, sem
+    `.gitmodules` nem hook `post-index-change`; um `.git` arquivo (worktree, submódulo) pede. Uma
+    pasta vinda de um zip ou pendrive com `filter.x.clean = programa` faria o `git status` rodar o
+    programa. Filtros da configuração global do usuário (git-lfs) são dele e valem.
+  - **As palavras são separadas como o PowerShell 5.1 separa** (2026-11-08, revisão): texto colado
+    depois de uma aspa que fecha pede, porque o PowerShell faz dele outro argumento ou parâmetro
+    (`git log '--format=x'--output=arquivo` escreveria um arquivo; `gci '.'-Recurse` recursaria a
+    pasta do usuário). Um `"` literal pede. Programas nativos (git, npm, pip, whoami…) só recebem
+    palavras simples, não vazias e sem espaço: o PowerShell 5.1 remonta a linha de comando deles sem
+    escapar (`'a b\'` vira `"a b\"` e desloca as aspas seguintes) e descarta argumentos vazios.
+    Parâmetros de número (`-Depth`, `-Tail`, `-First`…) só aceitam dígitos, e os de enum
+    (`-Attributes`, `-Encoding`) só letras e dígitos. Um teste no Windows compara a separação com o
+    parser do próprio PowerShell (`Parser::ParseInput`) em cada comando aceito.
+  - **Só no Windows (PowerShell)**: no macOS/Linux o comando roda por `sh -c`, que separa, junta
+    aspas (`'.ss''h'` é `.ssh`) e escapa (`\.ssh`) de outro jeito; lá todo comando do terminal pede.
   - **`cargo`/`rustc --version`** pedem numa pasta com `rust-toolchain(.toml)` (o rustup leria um
     toolchain de qualquer caminho).
   - Risco que fica: ler é ler — o conteúdo vai ao modelo (e, com modelo de nuvem, ao provedor), como

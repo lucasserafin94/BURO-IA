@@ -247,9 +247,9 @@ impl Runtimes {
             .await
             .map_err(|e| McpError::Install(e.to_string()))?
             .map_err(|e| McpError::Install(e.to_string()))?;
-        let _ = buro_model_manager::cleanup::remove_dir_all_auto(&dir, "old MCP runtime");
-        std::fs::rename(&tmp, &dir)?;
-        let _ = std::fs::remove_file(&file);
+        buro_model_manager::cleanup::replace_dir_auto(&tmp, &dir, "old MCP runtime")
+            .map_err(|e| McpError::Install(e.to_string()))?;
+        buro_model_manager::cleanup::remove_file_auto(&file, "MCP runtime archive");
         let bin = self.binary(kind).ok_or_else(|| {
             McpError::Install(format!("{} não encontrado no pacote", kind.binary()))
         })?;
@@ -307,25 +307,18 @@ impl Runtimes {
         if let Ok(p) = std::env::join_paths(path) {
             env.push(("PATH".into(), p.to_string_lossy().into_owned()));
         }
-        // The folder as the disk has it, one separator style throughout:
+        // Each folder as the disk has it, one separator style throughout:
         // `uv` links `cpython-3.12-…` to the Python it installs, and that
         // link must point at a folder that really exists (see
         // [`physical_dir`]).
-        let base = physical_dir(&self.root);
-        let at = |p: &str| join_parts(&base, p).display().to_string();
+        env.extend(
+            leaf_dirs(&self.root, physical_dir)
+                .into_iter()
+                .map(|(k, p)| (k.to_string(), p.display().to_string())),
+        );
         env.extend(
             [
-                ("BUN_INSTALL", at("runtimes/bun-home")),
-                ("BUN_INSTALL_CACHE_DIR", at("cache/bun")),
-                (
-                    "BUN_RUNTIME_TRANSPILER_CACHE_PATH",
-                    at("cache/bun-transpiler"),
-                ),
                 ("DO_NOT_TRACK", "1".into()),
-                ("UV_CACHE_DIR", at("cache/uv")),
-                ("UV_PYTHON_INSTALL_DIR", at("runtimes/python")),
-                ("UV_PYTHON_BIN_DIR", at("runtimes/python-bin")),
-                ("UV_TOOL_DIR", at("runtimes/uv-tools")),
                 ("UV_PYTHON_PREFERENCE", "only-managed".into()),
                 ("UV_PYTHON_INSTALL_REGISTRY", "0".into()),
                 ("UV_NO_CONFIG", "1".into()),
@@ -340,10 +333,49 @@ impl Runtimes {
     }
 }
 
+/// The folders `bun` and `uv` write to, by variable, relative to the MCP
+/// root.
+const TOOL_DIRS: &[(&str, &str)] = &[
+    ("BUN_INSTALL", "runtimes/bun-home"),
+    ("BUN_INSTALL_CACHE_DIR", "cache/bun"),
+    ("BUN_RUNTIME_TRANSPILER_CACHE_PATH", "cache/bun-transpiler"),
+    ("UV_CACHE_DIR", "cache/uv"),
+    ("UV_PYTHON_INSTALL_DIR", "runtimes/python"),
+    ("UV_PYTHON_BIN_DIR", "runtimes/python-bin"),
+    ("UV_TOOL_DIR", "runtimes/uv-tools"),
+];
+
+/// Each of [`TOOL_DIRS`] under `root`, resolved one by one: a folder made by
+/// a packaged process can sit in the package's copy even when its parent
+/// is on the real disk, so resolving only the root is not enough.
+fn leaf_dirs(root: &Path, resolve: impl Fn(&Path) -> PathBuf) -> Vec<(&'static str, PathBuf)> {
+    TOOL_DIRS
+        .iter()
+        .map(|(k, rel)| (*k, resolve(&join_parts(root, rel))))
+        .collect()
+}
+
 impl Runtimes {
+    /// Creates the folders `bun` and `uv` write to, so [`Self::env`] can
+    /// give each one as the disk has it ([`physical_dir`] needs it to exist).
+    pub fn prepare_dirs(&self) -> McpResult<()> {
+        for (_, rel) in TOOL_DIRS {
+            std::fs::create_dir_all(join_parts(&self.root, rel))?;
+        }
+        Ok(())
+    }
+
     /// Folder where `uv` keeps the Pythons it downloads.
     pub fn python_dir(&self) -> PathBuf {
-        join_parts(&physical_dir(&self.root), "runtimes/python")
+        physical_dir(&join_parts(&self.root, "runtimes/python"))
+    }
+
+    /// The exact version (`3.12.15`) of a Python `uv` already installed for
+    /// `requested` (`3.12`), newest patch first. Asking `uv` for it skips the
+    /// `cpython-3.12-…` version link entirely (it is only made for, and only
+    /// needed by, a minor-version request).
+    pub fn installed_python(&self, requested: &str) -> Option<String> {
+        installed_patch(&self.python_dir(), requested)
     }
 
     /// Removes the version links (`cpython-3.12-…`, junctions or symlinks)
@@ -382,6 +414,38 @@ fn stale_links(dir: &Path) -> Vec<PathBuf> {
         .collect();
     out.sort();
     out
+}
+
+/// The newest `cpython-<requested>.<patch>-…` real folder (not a link) in
+/// `dir` holding a Python, as `<requested>.<patch>`. `requested` must be a
+/// minor version (`3.12`); anything else gives `None`.
+fn installed_patch(dir: &Path, requested: &str) -> Option<String> {
+    let parts: Vec<&str> = requested.split('.').collect();
+    if parts.len() != 2 || !parts.iter().all(|p| is_number(p)) {
+        return None;
+    }
+    let prefix = format!("cpython-{requested}.");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .filter(|e| {
+            let p = e.path();
+            p.join("python.exe").is_file() || p.join("bin").is_dir()
+        })
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let patch = name.strip_prefix(&prefix)?.split('-').next()?.to_string();
+            is_number(&patch)
+                .then(|| patch.parse::<u32>().ok())
+                .flatten()
+        })
+        .max()
+        .map(|patch| format!("{requested}.{patch}"))
+}
+
+fn is_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether a `uv` failure is the Python version link it could not make.
@@ -538,9 +602,10 @@ mod tests {
         let broken = py.join("cpython-3.12-broken");
         let gone = dir.path().join("gone");
         std::fs::create_dir_all(&gone).unwrap();
-        if !make_dir_link(&real, &good) || !make_dir_link(&gone, &broken) {
-            return; // links cannot be made here
-        }
+        // Junctions (Windows) and symlinks (Unix) need no privilege: a
+        // failure here is a broken test setup, not a reason to pass.
+        assert!(make_dir_link(&real, &good), "could not make a junction");
+        assert!(make_dir_link(&gone, &broken), "could not make a junction");
         std::fs::remove_dir(&gone).unwrap();
         assert_eq!(stale_links(&py), vec![broken.clone()]);
         // A real folder named like a link never counts.
@@ -567,6 +632,73 @@ mod tests {
     #[cfg(unix)]
     fn make_dir_link(target: &Path, link: &Path) -> bool {
         std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn every_tool_folder_is_resolved_on_its_own() {
+        let root = PathBuf::from("mcp-root");
+        let seen = std::cell::RefCell::new(Vec::new());
+        let dirs = leaf_dirs(&root, |p| {
+            seen.borrow_mut().push(p.to_path_buf());
+            PathBuf::from("fisico").join(p)
+        });
+        let seen = seen.into_inner();
+        // One call per folder, with the folder itself (never the root alone).
+        assert_eq!(seen.len(), TOOL_DIRS.len());
+        assert!(!seen.contains(&root));
+        let py = root.join("runtimes").join("python");
+        assert!(seen.contains(&py));
+        let (_, got) = dirs
+            .iter()
+            .find(|(k, _)| *k == "UV_PYTHON_INSTALL_DIR")
+            .unwrap();
+        assert_eq!(got, &PathBuf::from("fisico").join(&py));
+        assert!(dirs.iter().any(|(k, _)| *k == "UV_CACHE_DIR"));
+        assert!(dirs.iter().any(|(k, _)| *k == "UV_TOOL_DIR"));
+    }
+
+    #[test]
+    fn prepared_folders_exist_and_env_points_at_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Runtimes::new(dir.path().join("mcp"));
+        r.prepare_dirs().unwrap();
+        let env = r.env();
+        for (k, _) in TOOL_DIRS {
+            let v = &env.iter().find(|(a, _)| a == k).unwrap().1;
+            assert!(Path::new(v).is_dir(), "{k}={v}");
+            assert!(!v.starts_with(r"\\?\"), "{k}={v}");
+        }
+        assert_eq!(
+            r.python_dir(),
+            physical_dir(&r.root().join("runtimes").join("python"))
+        );
+    }
+
+    #[test]
+    fn the_installed_patch_version_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let py = dir.path();
+        assert_eq!(installed_patch(py, "3.12"), None);
+        let mk = |name: &str| {
+            let d = py.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("python.exe"), b"x").unwrap();
+        };
+        mk("cpython-3.12.9-windows-x86_64-none");
+        mk("cpython-3.12.15-windows-x86_64-none");
+        mk("cpython-3.13.1-windows-x86_64-none");
+        // A partial folder (no Python inside) does not count.
+        std::fs::create_dir_all(py.join("cpython-3.12.99-windows-x86_64-none")).unwrap();
+        // Neither does the version link's own name.
+        std::fs::create_dir_all(py.join("cpython-3.12-windows-x86_64-none")).unwrap();
+        assert_eq!(installed_patch(py, "3.12").as_deref(), Some("3.12.15"));
+        assert_eq!(installed_patch(py, "3.13").as_deref(), Some("3.13.1"));
+        assert_eq!(installed_patch(py, "3.11"), None);
+        // Only a minor version is completed.
+        assert_eq!(installed_patch(py, "3.12.15"), None);
+        assert_eq!(installed_patch(py, "3"), None);
+        assert_eq!(installed_patch(py, "3.x"), None);
+        assert_eq!(installed_patch(&py.join("nada"), "3.12"), None);
     }
 
     #[test]

@@ -235,7 +235,10 @@ impl McpHost {
                     Some(format!("Preparando Python {python} e {package}=={version}")),
                     0,
                 );
-                let env = self.runtimes.env();
+                // The folders exist first, so each goes to `uv` as the
+                // disk has it.
+                self.runtimes.prepare_dirs()?;
+                let mut env = self.runtimes.env();
                 // A fresh venv: an old one could keep newer dependencies.
                 let venv = dir.join("venv");
                 let _ = std::fs::remove_file(dir.join("installed.txt"));
@@ -244,15 +247,25 @@ impl McpHost {
                 }
                 let args = venv_args(python, &venv);
                 let mut made = run_to_end(&uv, &args, &dir, &env, cancel).await;
-                // A Python version link left broken by an earlier try:
-                // removed (the link only) and one more try.
+                // The version link could not be made (the Python itself is
+                // in place by then): broken links removed (the link only),
+                // the folders resolved again now that everything exists, and
+                // one more try asking for the exact version installed, which
+                // needs no version link at all.
                 if let Err(McpError::Install(msg)) = &made {
                     if python_link_failed(msg) {
                         self.runtimes.remove_stale_python_links();
                         if venv.exists() {
                             std::fs::remove_dir_all(&venv)?;
                         }
-                        made = run_to_end(&uv, &args, &dir, &env, cancel).await;
+                        env = self.runtimes.env();
+                        let exact = self.runtimes.installed_python(python);
+                        let retry = venv_args(exact.as_deref().unwrap_or(python), &venv);
+                        tracing::info!(
+                            exact = exact.is_some(),
+                            "Python version link failed; trying the venv again"
+                        );
+                        made = run_to_end(&uv, &retry, &dir, &env, cancel).await;
                     }
                 }
                 made.map_err(|e| python_error(e, python))?;

@@ -19,6 +19,12 @@ pub enum Permission {
     FilesystemDelete,
     #[serde(rename = "shell.execute")]
     ShellExecute,
+    /// A terminal command that only reads (listing a folder, reading a
+    /// file the agent may read, `git status`, versions…), recognised by a
+    /// strict allowlist (`buro_agent::shell_read`). Same risk as reading
+    /// files; still audited.
+    #[serde(rename = "shell.read")]
+    ShellRead,
     #[serde(rename = "browser.navigate")]
     BrowserNavigate,
     #[serde(rename = "browser.download")]
@@ -82,7 +88,7 @@ impl Permission {
     pub fn risk(self) -> RiskLevel {
         use Permission::*;
         match self {
-            FilesystemRead | NetworkLocal | McpRead => RiskLevel::ReadOnly,
+            FilesystemRead | ShellRead | NetworkLocal | McpRead => RiskLevel::ReadOnly,
             BrowserNavigate | NetworkInternet => RiskLevel::SafeAction,
             FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera | McpWrite => {
                 RiskLevel::Write
@@ -399,6 +405,9 @@ mod tests {
         assert_eq!(Permission::FilesystemDelete.risk(), RiskLevel::Destructive);
         assert_eq!(Permission::SoftwareInstall.risk(), RiskLevel::Privileged);
         assert!(!Permission::ShellExecute.allows_always());
+        // A read-only terminal command reads like `fs_read`.
+        assert_eq!(Permission::ShellRead.risk(), RiskLevel::ReadOnly);
+        assert!(Permission::ShellRead.allows_always());
         assert_eq!(Permission::McpRead.risk(), RiskLevel::ReadOnly);
         assert_eq!(Permission::McpWrite.risk(), RiskLevel::Write);
         assert_eq!(Permission::McpDestructive.risk(), RiskLevel::Destructive);

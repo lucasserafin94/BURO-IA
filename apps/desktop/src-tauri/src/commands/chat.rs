@@ -2761,7 +2761,10 @@ async fn orchestrate_turn(
         .unwrap_or_default();
     // Pages, files and pictures may carry orders written for the model:
     // with tools on offer, none of its calls is then approved on its own.
-    let outside_content = !web_context.is_empty() || !file_context.is_empty() || !images.is_empty();
+    // Reading pages with the internet on "Total" stays automatic, unless
+    // that text tries to give orders (or is a picture, which cannot be read).
+    let outside_content =
+        buro_agent::OutsideInput::of(&[&web_context, &file_context], !images.is_empty());
     // The person's "Ajustes" for this model (Configurações → Modelos).
     let preset = crate::model_presets::preset_for(state, &chosen.model.name);
     let system = match preset.instructions.as_deref() {

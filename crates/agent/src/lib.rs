@@ -8,6 +8,7 @@
 
 pub mod documents;
 pub mod paths;
+pub mod shell_read;
 pub mod tools;
 pub mod untrusted;
 
@@ -143,6 +144,9 @@ pub struct AgentContext<'a> {
     /// an attached file, a transcript): from the first call, nothing that
     /// acts is approved by an earlier grant or by the permission mode.
     pub untrusted_input: bool,
+    /// That outside content itself tried to give orders, or cannot be
+    /// checked (an image): with internet "Total", reading pages asks too.
+    pub outside_orders: bool,
     /// The engine parses tool calls itself (a cloud provider's function
     /// calling): an answer that looks like a call, before any tool ran, is
     /// what the model meant to write, not a call that slipped past it.
@@ -172,6 +176,8 @@ pub async fn run_agent(
     let specs: Vec<ToolSpec> = ctx.tools.specs();
     let mut steps = Vec::new();
     let mut tainted = ctx.untrusted_input;
+    // Text that tried to give orders was seen (in the request or a result).
+    let mut orders = ctx.outside_orders;
     // Small models call the same tool with the same arguments again and
     // again: those calls are answered from what is already above.
     let mut done_calls: Vec<(String, serde_json::Value)> = Vec::new();
@@ -279,7 +285,7 @@ pub async fn run_agent(
                 messages.push(AgentMessage::tool_result(&call.name, REPEAT_NOTE));
                 continue;
             }
-            let record = run_call(&ctx, &call, &cancel, &mut tainted).await;
+            let record = run_call(&ctx, &call, &cancel, &mut tainted, &mut orders).await;
             if record.0.ok {
                 done_calls.push(key);
             }
@@ -549,6 +555,7 @@ async fn run_call(
     call: &ToolCall,
     cancel: &CancellationToken,
     tainted: &mut bool,
+    orders: &mut bool,
 ) -> (StepRecord, String) {
     let step_id = uuid::Uuid::new_v4().to_string();
     let emit = ctx.on_event;
@@ -621,7 +628,13 @@ async fn run_call(
     // After a result that tried to give orders, an earlier grant (a "yes for
     // this conversation", the internet switch) no longer covers anything
     // that acts or reaches the internet: the person sees this call's card.
-    if *tainted && decision == Decision::Allow && intent.permission.risk() >= RiskLevel::SafeAction
+    // Reading pages with the internet on "Total" stays automatic after a
+    // search or a file in the request (it is how a search is followed up),
+    // until some text actually tries to give orders.
+    if *tainted
+        && decision == Decision::Allow
+        && intent.permission.risk() >= RiskLevel::SafeAction
+        && (*orders || !reads_pages(ctx.tool_ctx, &intent))
     {
         decision = Decision::Ask;
     }
@@ -726,6 +739,7 @@ async fn run_call(
     let wrapped = untrusted::wrap(&origin, &out.content);
     let summary = if wrapped.suspicious {
         *tainted = true;
+        *orders = true;
         format!(
             "{} · ⚠ o resultado tentava dar ordens ao assistente (ignorado)",
             out.summary
@@ -734,6 +748,39 @@ async fn run_call(
         out.summary
     };
     finish_with(out.ok, summary, wrapped.content, decision_label, images)
+}
+
+/// Content from outside BURO already in a request: web results, an
+/// attached file's text, a transcript, images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutsideInput {
+    None,
+    /// Data only: nothing is approved by the mode or an earlier grant,
+    /// except reading pages with the internet on "Total".
+    Data,
+    /// The text tries to give orders, or cannot be checked (images): no
+    /// call at all is approved on its own.
+    Orders,
+}
+
+impl OutsideInput {
+    pub fn of(texts: &[&str], images: bool) -> Self {
+        if images || texts.iter().any(|t| untrusted::looks_like_injection(t)) {
+            OutsideInput::Orders
+        } else if texts.iter().any(|t| !t.trim().is_empty()) {
+            OutsideInput::Data
+        } else {
+            OutsideInput::None
+        }
+    }
+}
+
+/// Opening or reading a page (web_fetch, browser_open/read/scroll) with
+/// the internet on "Total": allowed without a card, like the switch says.
+/// Clicking, typing and downloads are other permissions and still ask.
+pub fn reads_pages(tool_ctx: &ToolContext, intent: &Intent) -> bool {
+    tool_ctx.internet == InternetLevel::Full
+        && intent.permission == buro_permissions::Permission::BrowserNavigate
 }
 
 /// Base64 of the step's images, for models that can see.
@@ -750,3 +797,5 @@ fn images_for_model(paths: &[String]) -> Vec<String> {
 mod tests;
 #[cfg(test)]
 mod tests_files;
+#[cfg(test)]
+mod tests_pages;

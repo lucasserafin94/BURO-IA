@@ -97,6 +97,7 @@ async fn cancel_after_model_reply_does_not_start_tools() {
             on_audit: &|_, _, _| {},
             max_steps: 1,
             untrusted_input: false,
+            outside_orders: false,
             native_calls: false,
         },
         vec![AgentMessage::new("user", "Leia")],
@@ -175,6 +176,7 @@ async fn run_flagged(
             on_audit: &on_audit,
             max_steps: 6,
             untrusted_input,
+            outside_orders: false,
             native_calls,
         },
         vec![AgentMessage::new("user", "x")],
@@ -502,20 +504,85 @@ fn installing_software_always_needs_the_install_permission() {
         assert_eq!(i.permission, Permission::SoftwareInstall, "{cmd}");
     }
     for cmd in [
-        "Get-ChildItem",
         "winget list",
-        "pip list",
         "npm install",
         "cargo build --release",
         "cmd.exe /c dir /s",
-        "git status",
-        "Get-Content install.log",
+        "Get-Content install.log | Set-Content copia.log",
     ] {
         let i = tools::ShellRun
             .intent(&json!({ "command": cmd }), &c)
             .unwrap();
         assert_eq!(i.permission, Permission::ShellExecute, "{cmd}");
     }
+    // Commands that only read run without a card (`shell_read`).
+    for cmd in [
+        "Get-ChildItem",
+        "pip list",
+        "git status",
+        "Get-Content install.log",
+    ] {
+        let i = tools::ShellRun
+            .intent(&json!({ "command": cmd }), &c)
+            .unwrap();
+        // Only PowerShell commands are classified (`sh` quotes differently).
+        if cfg!(windows) {
+            assert_eq!(i.permission, Permission::ShellRead, "{cmd}");
+            assert!(i.summary.contains("só leitura"), "{}", i.summary);
+        } else {
+            assert_eq!(i.permission, Permission::ShellExecute, "{cmd}");
+        }
+    }
+}
+
+/// A read-only command runs without a card where reading files does, even
+/// in "Perguntar"; one that writes still asks. Windows only: elsewhere
+/// every terminal command asks.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_read_only_command_runs_without_a_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::paths::real_path(dir.path());
+    std::fs::write(home.join("notas.txt"), "linha um").unwrap();
+    let perms = engine();
+    perms
+        .lock()
+        .unwrap()
+        .grant(
+            &PermissionRequest {
+                permission: Permission::ShellRead,
+                conversation_id: None,
+                target: String::new(),
+            },
+            GrantScope::Always,
+        )
+        .unwrap();
+    let deny = Fixed(ApprovalAnswer::Deny, StdMutex::new(0));
+    let read = "Get-Content notas.txt";
+    let (r, events) = run(
+        vec![
+            call("shell_run", json!({ "command": read })),
+            call("shell_run", json!({ "command": "rm notas.txt" })),
+            answer("ok"),
+        ],
+        &deny,
+        &ctx(&home),
+        &perms,
+    )
+    .await;
+    assert_eq!(r.steps[0].decision, "allowed", "{:?}", r.steps[0]);
+    assert!(r.steps[0].ok, "{:?}", r.steps[0]);
+    assert!(
+        r.steps[0].detail.contains("linha um"),
+        "{}",
+        r.steps[0].detail
+    );
+    assert_eq!(r.steps[1].decision, "denied_by_user");
+    assert_eq!(*deny.1.lock().unwrap(), 1, "only the removal asked");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ApprovalRequired(a) if a.target == "rm notas.txt")));
+    assert!(home.join("notas.txt").exists());
 }
 
 /// Opening a program from the terminal is the app permission ("Autorizar
@@ -573,7 +640,11 @@ fn launching_and_simulated_input_are_not_plain_commands() {
         "explorer",
         "Get-ChildItem Downloads",
     ] {
-        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+        // A plain command (one that only reads runs without a card).
+        assert!(
+            matches!(perm(cmd), Permission::ShellExecute | Permission::ShellRead),
+            "{cmd}"
+        );
     }
     assert_eq!(
         perm(r"Start-Process .\setup.exe"),
@@ -643,7 +714,11 @@ fn commands_that_hide_what_they_run_always_ask() {
         "powershell -NoProfile -Command Get-Date",
         "Get-Date -Format 'yyyy'",
     ] {
-        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+        // A plain command (one that only reads runs without a card).
+        assert!(
+            matches!(perm(cmd), Permission::ShellExecute | Permission::ShellRead),
+            "{cmd}"
+        );
     }
 }
 
@@ -683,7 +758,11 @@ fn programs_run_directly_are_launches() {
         "npm start",
         "& $exe --version",
     ] {
-        assert_eq!(perm(cmd), Permission::ShellExecute, "{cmd}");
+        // A plain command (one that only reads runs without a card).
+        assert!(
+            matches!(perm(cmd), Permission::ShellExecute | Permission::ShellRead),
+            "{cmd}"
+        );
     }
 }
 
@@ -857,6 +936,7 @@ async fn run_with(
             on_audit: &on_audit,
             max_steps: 6,
             untrusted_input: false,
+            outside_orders: false,
             native_calls: false,
         },
         vec![AgentMessage::new("user", "leia minhas notas")],
@@ -1017,6 +1097,7 @@ async fn earlier_grants_do_not_cover_actions_after_an_injection() {
             on_audit: &|_, _, _| {},
             max_steps: 6,
             untrusted_input: false,
+            outside_orders: false,
             native_calls: false,
         },
         vec![AgentMessage::new("user", "leia minhas notas")],
@@ -1304,6 +1385,7 @@ async fn run_denied(
             on_audit: &|_, _, _| {},
             max_steps: 6,
             untrusted_input,
+            outside_orders: false,
             native_calls: true,
         },
         vec![

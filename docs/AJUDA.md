@@ -115,7 +115,9 @@ Esforço de raciocínio quando o modelo permite (Sem pensar, Mínimo, Baixo, Mé
 globo da internet (Desligada, Limitada ou Total), o cadeado de permissões do agente (Perguntar
 sempre, Autorizar edições ou Autorizar tudo), o clipe para anexar arquivos (código, texto, PDF,
 Word, Excel, PowerPoint, imagens e áudio) e o microfone para falar. Enquanto responde, o botão Parar
-interrompe a resposta.
+interrompe a resposta. Mesmo em Perguntar sempre, ler arquivos e comandos do terminal que só leem
+(listar pastas, ler um arquivo, Get-Process, git status; no Windows) rodam sem cartão; com a internet Total,
+abrir e ler páginas também. Clicar e digitar em sites, escrever, apagar e os outros comandos pedem.
 
 ## Como conectar o Claude ou o ChatGPT
 

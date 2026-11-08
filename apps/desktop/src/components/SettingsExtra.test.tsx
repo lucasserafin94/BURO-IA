@@ -63,6 +63,7 @@ describe('AgentSettings', () => {
             entry(1, 'AppLaunch', 'Spotify'),
             entry(2, 'InputSimulation', 'SendKeys'),
             entry(3, 'HiddenCommand', 'cscript x.vbs'),
+            entry(4, 'ShellRead', 'git status'),
           ]
         : null,
     );
@@ -74,6 +75,7 @@ describe('AgentSettings', () => {
     expect(await screen.findByText('Abrir programa')).toBeInTheDocument();
     expect(screen.getByText('Simular teclado/mouse')).toBeInTheDocument();
     expect(screen.getByText('Script ou comando oculto')).toBeInTheDocument();
+    expect(screen.getByText('Consulta no terminal (só leitura)')).toBeInTheDocument();
   });
 });
 

@@ -106,6 +106,7 @@ const ACTION_LABEL: Record<string, string> = {
   FilesystemWrite: 'Criar/alterar arquivo',
   FilesystemDelete: 'Apagar (Lixeira)',
   ShellExecute: 'Comando no terminal',
+  ShellRead: 'Consulta no terminal (só leitura)',
   SoftwareInstall: 'Instalar programa',
   AppLaunch: 'Abrir programa',
   InputSimulation: 'Simular teclado/mouse',

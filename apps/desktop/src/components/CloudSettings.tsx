@@ -182,7 +182,8 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
             Economize tokens: o modelo da nuvem planeja e confere, um modelo deste computador executa. Quando um pedido
             age no computador (arquivos, terminal, sites) com um modelo ☁, um modelo local com ferramentas faz o
             trabalho, com as mesmas autorizações de sempre, e o modelo da nuvem só lê um resumo no fim e diz se ficou
-            certo.
+            certo. Vale para a escolha automática de modelo: quando você escolhe um modelo ☁ no seletor da mensagem, ele
+            mesmo faz o trabalho, sem o cartão &quot;Rodar no modelo local?&quot;.
           </div>
         </div>
         <select

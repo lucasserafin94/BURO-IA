@@ -77,7 +77,9 @@ pub enum Decision {
 
 /// The policy, for one turn. Only a desktop turn is ever asked: elsewhere a
 /// card nobody can answer would leave the request hanging, so the turn runs
-/// as before (`Cloud`), or locally when the policy says so.
+/// as before (`Cloud`), or locally when the policy says so. A cloud model
+/// the person picked under the message box does the work itself: the
+/// policy (and its card) only applies to the automatic choice.
 pub fn decision(
     policy: DelegateAgents,
     desktop: bool,
@@ -86,7 +88,8 @@ pub fn decision(
 ) -> Decision {
     match policy {
         DelegateAgents::Off => Decision::Cloud,
-        DelegateAgents::Local if executor_installed && !explicit_cloud => Decision::Local,
+        _ if explicit_cloud => Decision::Cloud,
+        DelegateAgents::Local if executor_installed => Decision::Local,
         _ if desktop => Decision::Ask,
         _ => Decision::Cloud,
     }
@@ -1992,12 +1995,31 @@ mod tests {
         // Local: an installed model runs it anywhere, without a card.
         assert_eq!(decision(Local, true, true, false), Decision::Local);
         assert_eq!(decision(Local, false, true, false), Decision::Local);
-        // A model to download, or a cloud model picked by hand, is asked
-        // only on the desktop.
+        // A model to download is asked only on the desktop.
         assert_eq!(decision(Local, true, false, false), Decision::Ask);
         assert_eq!(decision(Local, false, false, false), Decision::Cloud);
-        assert_eq!(decision(Local, true, true, true), Decision::Ask);
-        assert_eq!(decision(Local, false, true, true), Decision::Cloud);
+    }
+
+    /// A cloud model picked by hand under the message box does the work
+    /// itself, with no "Rodar no modelo local?" card, whatever the policy
+    /// and wherever the turn came from; the automatic choice still follows
+    /// the policy.
+    #[test]
+    fn a_cloud_model_picked_by_hand_does_the_work() {
+        use DelegateAgents::{Ask, Local, Off};
+        for policy in [Ask, Local, Off] {
+            for desktop in [true, false] {
+                for installed in [true, false] {
+                    assert_eq!(
+                        decision(policy, desktop, installed, true),
+                        Decision::Cloud,
+                        "{policy:?} desktop={desktop} installed={installed}"
+                    );
+                }
+            }
+        }
+        assert_eq!(decision(Ask, true, true, false), Decision::Ask);
+        assert_eq!(decision(Local, true, true, false), Decision::Local);
     }
 
     #[tokio::test]

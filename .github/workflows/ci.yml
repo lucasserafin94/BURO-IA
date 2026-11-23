@@ -103,9 +103,13 @@ jobs:
       - name: Build (unsigned, no publish)
         working-directory: apps/desktop
         run: npx tauri build --config src-tauri/tauri.ci.conf.json ${{ matrix.args }}
+      # The installers are a convenience: the check is that the app builds.
+      # A full artifact quota must not fail the build.
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: buro-${{ matrix.platform }}
+          retention-days: 3
           path: |
             target/**/release/bundle/**/*.msi
             target/**/release/bundle/**/*.exe

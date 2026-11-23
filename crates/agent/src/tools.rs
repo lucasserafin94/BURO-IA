@@ -3123,6 +3123,146 @@ impl Tool for BrowserScroll {
     }
 }
 
+// ---------------------------------------------------------- documents
+
+/// Makes a Word, Excel, PowerPoint or PDF file from Markdown (see
+/// `buro-documents`): nothing has to be installed and nothing in the file
+/// runs.
+pub struct FsDocument;
+
+/// Where a document named without a folder goes: the Documents folder
+/// (inside a project, the project folder).
+fn document_target(ctx: &ToolContext, input: &str) -> Result<PathBuf, String> {
+    let bare = !input.contains(['/', '\\']) && !input.starts_with('~');
+    let input = if bare && ctx.project.is_none() {
+        ctx.home.join("Documents").join(input).display().to_string()
+    } else {
+        input.to_string()
+    };
+    let p = ctx.writable(&input).map_err(|e| e.to_string())?;
+    if p.is_dir() {
+        return Err("o destino é uma pasta".into());
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    buro_documents::Kind::from_extension(ext).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+/// `sheets: [{name, rows: [[…]]}]` given directly for a workbook.
+fn sheets_arg(args: &Value) -> Vec<buro_documents::Sheet> {
+    let cell = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    args.get("sheets")
+        .and_then(Value::as_array)
+        .map(|sheets| {
+            sheets
+                .iter()
+                .map(|s| buro_documents::Sheet {
+                    name: s
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    rows: s
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|r| {
+                                    r.as_array()
+                                        .map(|c| c.iter().map(cell).collect())
+                                        .unwrap_or_default()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[async_trait]
+impl Tool for FsDocument {
+    fn name(&self) -> &str {
+        "fs_document"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "fs_document",
+            "Cria um documento de verdade: Word (.docx), Excel (.xlsx), PowerPoint (.pptx) ou              PDF (.pdf), escolhido pela extensão do path. Escreva o conteúdo em Markdown:              # títulos, parágrafos, listas (- ou 1.), tabelas (| a | b |), **negrito**.              Planilha: cada tabela vira uma aba (nomeada pelo título acima dela); números como              1.234,56, R$ 10,00 e 12% viram números, e fórmulas como =SOMA(B2:B5) funcionam.              Apresentação: um # título vira a capa e cada ## vira um slide com seus tópicos.              Só o nome do arquivo (sem pasta) salva em Documentos. Pede autorização.",
+            json!({"type":"object","properties":{
+                "path":{"type":"string","description":"ex.: relatorio.docx, Documentos/vendas.xlsx"},
+                "content":{"type":"string","description":"o documento em Markdown"},
+                "title":{"type":"string"},
+                "sheets":{"type":"array","description":"opcional, só planilhas: [{name, rows:[[...]]}] em vez de tabelas no content","items":{"type":"object"}}
+            },"required":["path"]}),
+        )
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        let p = document_target(ctx, arg(args, "path")?)?;
+        let kind = buro_documents::Kind::from_extension(
+            p.extension().and_then(|e| e.to_str()).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        let verb = if p.exists() { "Substituir" } else { "Criar" };
+        Ok(Intent {
+            permission: Permission::FilesystemWrite,
+            target: p.display().to_string(),
+            summary: format!("{verb} {} {}", kind.label(), p.display()),
+        })
+    }
+    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
+        let p = match document_target(ctx, arg(args, "path").unwrap_or("")) {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let Ok(kind) = buro_documents::Kind::from_extension(
+            p.extension().and_then(|e| e.to_str()).unwrap_or_default(),
+        ) else {
+            return ToolOutput::err("formato não suportado");
+        };
+        let src = buro_documents::Source {
+            title: args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            markdown: args
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            sheets: sheets_arg(args),
+        };
+        let bytes =
+            match tokio::task::spawn_blocking(move || buro_documents::render(kind, &src)).await {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => return ToolOutput::err(e.to_string()),
+                Err(_) => return ToolOutput::err("não foi possível montar o documento"),
+            };
+        if let Some(parent) = p.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return ToolOutput::err(format!("não foi possível criar a pasta: {e}"));
+            }
+        }
+        if let Err(e) = ctx.checkpoint(&p) {
+            return ToolOutput::err(e);
+        }
+        match std::fs::write(&p, &bytes) {
+            Ok(()) => ToolOutput::ok(
+                format!("Criou {} {}", kind.label(), shown(ctx, &p)),
+                format!("ok: {} bytes em {}", bytes.len(), p.display()),
+            ),
+            Err(e) => ToolOutput::err(format!(
+                "não foi possível salvar (o arquivo está aberto em outro programa?): {e}"
+            )),
+        }
+    }
+}
+
 fn builtin_group(name: &str) -> &'static str {
     match name.split('_').next().unwrap_or_default() {
         "fs" => "files",
@@ -3153,13 +3293,14 @@ pub fn usable_at(tool: &ToolInfo, internet: InternetLevel) -> bool {
 /// The built-in tool set.
 pub fn default_tools() -> ToolRegistry {
     let mut r = ToolRegistry::default();
-    let builtins: [Arc<dyn Tool>; 20] = [
+    let builtins: [Arc<dyn Tool>; 21] = [
         Arc::new(FsList),
         Arc::new(FsRead),
         Arc::new(FsSearch),
         Arc::new(FsGrep),
         Arc::new(FsWrite),
         Arc::new(FsEdit),
+        Arc::new(FsDocument),
         Arc::new(FsMkdir),
         Arc::new(FsMove),
         Arc::new(FsCopy),

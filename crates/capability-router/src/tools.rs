@@ -71,6 +71,15 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "busque a palavra",
             // Documents on disk (fs_read).
             "pdf",
+            // Documents BURO makes (fs_document).
+            "planilhas",
+            "apresentacao",
+            "slides",
+            "em word",
+            "em excel",
+            "em powerpoint",
+            "documento do word",
+            "arquivo do word",
             ".xlsx",
             ".pptx",
             ".odt",

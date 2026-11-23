@@ -54,6 +54,8 @@ impl ToolGroup {
                 "fs_search",
                 "fs_grep",
                 "fs_write",
+                "fs_edit",
+                "fs_document",
                 "fs_mkdir",
                 "fs_move",
                 "fs_copy",

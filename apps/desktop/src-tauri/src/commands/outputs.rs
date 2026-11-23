@@ -175,6 +175,94 @@ pub fn get_asset_data(state: State<'_, AppState>, id: String) -> CmdResult<Strin
     ))
 }
 
+/// How a file is shown in BURO's preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PreviewKind {
+    /// Paragraphs (Word, PDF, OpenDocument text, plain text and code).
+    Text,
+    /// "Planilha: nome" sections with rows of cells joined by " | ".
+    Sheets,
+    /// "Slide N:" sections.
+    Slides,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputPreview {
+    pub file_name: String,
+    pub kind: PreviewKind,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Most characters shown in a preview.
+const PREVIEW_CHARS: usize = 200_000;
+/// Largest plain-text file shown.
+const PREVIEW_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn preview_kind(ext: &str) -> PreviewKind {
+    match ext {
+        "xlsx" | "xlsm" | "xltx" | "ods" | "ots" => PreviewKind::Sheets,
+        "pptx" | "pptm" | "potx" | "ppsx" | "odp" | "otp" => PreviewKind::Slides,
+        _ => PreviewKind::Text,
+    }
+}
+
+/// Reads a preview of `path`: documents through the same extractors as
+/// attachments, other files only when they are text.
+fn read_preview(path: &Path) -> CmdResult<OutputPreview> {
+    let file_name = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let kind = preview_kind(&ext);
+    if buro_agent::documents::is_document(path) {
+        use buro_agent::documents::DocumentReader;
+        let d = crate::office::DocumentFiles
+            .read(path, PREVIEW_CHARS)
+            .map_err(CommandError::invalid)?;
+        return Ok(OutputPreview {
+            file_name,
+            kind,
+            text: d.text,
+            truncated: d.truncated,
+        });
+    }
+    let size = std::fs::metadata(path)?.len();
+    if size > PREVIEW_TEXT_BYTES || is_media(&path.display().to_string()) {
+        return Err(CommandError::invalid(
+            "Esse arquivo não tem prévia no BURO. Use \"Abrir\".",
+        ));
+    }
+    let bytes = std::fs::read(path)?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        CommandError::invalid("Esse arquivo não é texto. Use \"Abrir\" para vê-lo.")
+    })?;
+    let truncated = text.chars().count() > PREVIEW_CHARS;
+    Ok(OutputPreview {
+        file_name,
+        kind: PreviewKind::Text,
+        text: text.chars().take(PREVIEW_CHARS).collect(),
+        truncated,
+    })
+}
+
+/// The preview of an output (by asset id: the path comes from the
+/// database). Read on a blocking thread: a big PDF takes a moment.
+#[tauri::command]
+pub async fn preview_output(state: State<'_, AppState>, id: String) -> CmdResult<OutputPreview> {
+    let path = existing_path(&state, &id)?;
+    tauri::async_runtime::spawn_blocking(move || read_preview(Path::new(&path)))
+        .await
+        .map_err(|e| CommandError::internal(format!("prévia: {e}")))?
+}
+
 /// Copies an asset to a location the user picks in the native save dialog
 /// (opened here, so the UI never supplies a path). The copy keeps the
 /// original extension. Returns `false` when the user cancels.
@@ -296,5 +384,54 @@ mod tests {
         assert!(check_copy_destination(Path::new(&format!("{base}a.png")), "png").is_ok());
         assert!(check_copy_destination(Path::new(&format!("{base}a.bat")), "png").is_err());
         assert!(check_copy_destination(Path::new("a.png"), "png").is_err());
+    }
+
+    #[test]
+    fn documents_made_by_buro_have_a_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = buro_documents::Source {
+            markdown: "## Vendas
+
+| Mês | Total |
+|---|---|
+| Jan | 10 |
+| Fev | 20 |
+| Soma | =SOMA(B2:B3) |
+"
+            .into(),
+            ..Default::default()
+        };
+        let x = dir.path().join("v.xlsx");
+        std::fs::write(
+            &x,
+            buro_documents::render(buro_documents::Kind::Excel, &src).unwrap(),
+        )
+        .unwrap();
+        let p = read_preview(&x).unwrap();
+        assert_eq!(p.kind, PreviewKind::Sheets);
+        assert!(p.text.contains("Planilha: Vendas"), "{}", p.text);
+        // The formula's value is in the file, so the preview shows it.
+        assert!(p.text.contains("Soma | 30"), "{}", p.text);
+
+        let d = dir.path().join("r.docx");
+        let src = buro_documents::Source {
+            markdown: "# Relatório
+
+Texto com acentuação."
+                .into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            &d,
+            buro_documents::render(buro_documents::Kind::Word, &src).unwrap(),
+        )
+        .unwrap();
+        let p = read_preview(&d).unwrap();
+        assert_eq!(p.kind, PreviewKind::Text);
+        assert!(p.text.contains("Texto com acentuação."), "{}", p.text);
+
+        let t = dir.path().join("a.png");
+        std::fs::write(&t, [0x89, b'P', b'N', b'G']).unwrap();
+        assert!(read_preview(&t).is_err());
     }
 }

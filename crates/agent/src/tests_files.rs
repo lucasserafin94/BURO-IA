@@ -944,3 +944,63 @@ fn edit_text_matches_windows_line_endings_and_needs_a_unique_match() {
         .contains("2 vezes"));
     assert_eq!(tools::edit_text("a a", "a", "b", true).unwrap(), "b b");
 }
+
+#[tokio::test]
+async fn documents_are_made_in_documents_and_undone_in_a_project() {
+    let (_h, h) = home();
+    let c = ctx(&h);
+    let tools = default_tools();
+    let doc = tools.get("fs_document").unwrap();
+
+    // A bare name goes to Documents.
+    let args =
+        json!({"path": "vendas.xlsx", "content": "| Mês | Total |\n|---|---|\n| Jan | 10 |\n"});
+    let intent = doc.intent(&args, &c).unwrap();
+    assert_eq!(intent.permission, Permission::FilesystemWrite);
+    assert!(
+        intent.summary.starts_with("Criar planilha do Excel"),
+        "{}",
+        intent.summary
+    );
+    let out = run(doc.as_ref(), args, &c).await;
+    assert!(out.ok, "{}", out.content);
+    let bytes = std::fs::read(h.join("Documents").join("vendas.xlsx")).unwrap();
+    assert!(bytes.starts_with(b"PK"));
+
+    // Sheets given directly.
+    let out = run(
+        doc.as_ref(),
+        json!({"path": "Documents/notas.xlsx", "sheets": [{"name": "Turma", "rows": [["Nome", "Nota"], ["Ana", 9.5]]}]}),
+        &c,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+
+    // Unknown formats and empty documents are explained to the model.
+    assert!(doc
+        .intent(&json!({"path": "a.doc", "content": "x"}), &c)
+        .unwrap_err()
+        .contains(".docx"));
+    let out = run(
+        doc.as_ref(),
+        json!({"path": "vazio.pptx", "content": ""}),
+        &c,
+    )
+    .await;
+    assert!(!out.ok, "{}", out.content);
+
+    // Inside a project, the document is part of the answer's undo.
+    let (_p, root) = home();
+    let (_c, cp) = home();
+    let pc = project_ctx(&h, &root, &cp);
+    let out = run(
+        doc.as_ref(),
+        json!({"path": "docs/relatorio.pdf", "content": "# Relatório\n\nTexto."}),
+        &pc,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+    assert!(root.join("docs").join("relatorio.pdf").is_file());
+    crate::project::restore(&cp).unwrap();
+    assert!(!root.join("docs").join("relatorio.pdf").exists());
+}

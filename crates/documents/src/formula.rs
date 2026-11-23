@@ -270,10 +270,10 @@ fn show(v: Value) -> String {
     }
 }
 
-/// The format a formula's result shows with in a sheet (the format of the
-/// numbers it uses), or 0.
-pub(crate) fn style(cells: &[Vec<String>], formula: &str) -> u8 {
-    Table { cells }.eval(formula, 0).map_or(0, |v| v.style)
+/// A formula's result in a sheet and the format it shows with (the format
+/// of the numbers it uses), when BURO can calculate it.
+pub(crate) fn evaluate(cells: &[Vec<String>], formula: &str) -> Option<(f64, u8)> {
+    Table { cells }.eval(formula, 0).map(|v| (v.n, v.style))
 }
 
 /// Replaces the formulas in every table by their results.

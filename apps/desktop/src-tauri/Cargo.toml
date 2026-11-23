@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 buro-agent.workspace = true
+buro-documents.workspace = true
 buro-browser.workspace = true
 buro-computer.workspace = true
 # Screenshots of the agent's `screenshot` tool (already in the tree via tauri).

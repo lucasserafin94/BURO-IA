@@ -425,10 +425,145 @@ const TRANSFER_PLACES: &[&str] = &[
     "no pendrive",
 ];
 
-/// A file task: one of the [`COMPUTER`] phrases, or an order to move or
-/// copy something to a folder or a pendrive.
+/// Verbs that ask for a document to be made.
+const MAKE_VERBS: &[&str] = &[
+    "crie",
+    "cria",
+    "criar",
+    "faca",
+    "faz",
+    "fazer",
+    "gere",
+    "gera",
+    "gerar",
+    "monte",
+    "monta",
+    "montar",
+    "prepare",
+    "prepara",
+    "preparar",
+    "elabore",
+    "elabora",
+    "elaborar",
+    "exporte",
+    "exporta",
+    "exportar",
+    "salve",
+    "salva",
+    "salvar",
+    "transforme",
+    "transforma",
+    "converta",
+    "converte",
+    "escreva",
+    "escreve",
+    "redija",
+    "make",
+    "create",
+    "generate",
+    "build",
+    "export",
+];
+/// The document itself, right after the verb ("crie uma planilha").
+const DOC_NOUNS: &[&str] = &[
+    "planilha",
+    "planilhas",
+    "apresentacao",
+    "apresentacoes",
+    "slides",
+    "slide",
+    "powerpoint",
+    "excel",
+    "docx",
+    "xlsx",
+    "pptx",
+    "spreadsheet",
+    "presentation",
+    "deck",
+];
+/// The format named anywhere ("um relatório em PDF", "no Word").
+const DOC_FORMATS: &[&str] = &[
+    "em pdf",
+    "para pdf",
+    "pra pdf",
+    "num pdf",
+    "um pdf",
+    "arquivo pdf",
+    "formato pdf",
+    "em word",
+    "para word",
+    "pra word",
+    "no word",
+    "arquivo word",
+    "documento word",
+    "documento do word",
+    "arquivo do word",
+    "em excel",
+    "para excel",
+    "pra excel",
+    "no excel",
+    "em powerpoint",
+    "no powerpoint",
+    "para powerpoint",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".pdf",
+    "as pdf",
+    "to pdf",
+    "in word",
+    "in excel",
+];
+/// Words that may sit between the verb and the document ("crie para mim
+/// uma planilha").
+const FILLER: &[&str] = &[
+    "um",
+    "uma",
+    "o",
+    "a",
+    "me",
+    "pra",
+    "para",
+    "mim",
+    "nova",
+    "novo",
+    "rapidamente",
+    "agora",
+    "an",
+    "a",
+    "new",
+    "me",
+    "the",
+];
+
+/// An order to make a Word, Excel, PowerPoint or PDF file. "Faça um resumo
+/// deste PDF" is not one (the PDF is what is read, not what is made).
+fn document_request(t: &str) -> bool {
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut verb_seen = false;
+    for (i, w) in words.iter().enumerate() {
+        if !MAKE_VERBS.contains(w) {
+            continue;
+        }
+        verb_seen = true;
+        let mut j = i + 1;
+        while j < words.len() && j <= i + 4 && FILLER.contains(&words[j]) {
+            j += 1;
+        }
+        if words.get(j).is_some_and(|n| DOC_NOUNS.contains(n)) {
+            return true;
+        }
+    }
+    verb_seen && (any(t, DOC_FORMATS) && !t.contains("deste pdf") && !t.contains("desse pdf"))
+}
+
+/// A file task: one of the [`COMPUTER`] phrases, an order to move or copy
+/// something to a folder or a pendrive, or to make a document.
 fn computer_task(t: &str) -> bool {
-    any(t, COMPUTER) || (any(t, TRANSFER_VERBS) && any(t, TRANSFER_PLACES))
+    any(t, COMPUTER) || (any(t, TRANSFER_VERBS) && any(t, TRANSFER_PLACES)) || document_request(t)
 }
 
 const CODING: &[&str] = &[
@@ -1492,6 +1627,30 @@ pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> Executio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn making_a_document_is_a_computer_task() {
+        for m in [
+            "Crie uma planilha de gastos do mês",
+            "monte uma apresentação sobre o projeto",
+            "gere um relatório de vendas em PDF",
+            "faça para mim uma planilha com as notas",
+            "escreva uma carta de apresentação no Word",
+            "salve isso como relatorio.docx",
+            "converta essa tabela para Excel",
+            "create a spreadsheet with my expenses",
+        ] {
+            assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
+        }
+        for m in [
+            "faça um resumo deste pdf",
+            "como faço uma planilha no excel?",
+            "o que é uma apresentação de slides?",
+            "explique o que é powerpoint",
+        ] {
+            assert_ne!(classify(m, &[]), Intent::ComputerTask, "{m}");
+        }
+    }
 
     fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
         caps.iter().copied().collect()

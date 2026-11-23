@@ -339,9 +339,14 @@ fn worksheet(sheet: &Sheet) -> String {
                 }
                 Cell::Formula(f) => {
                     // A total of money shows as money, of rates as a rate.
-                    let st = crate::formula::style(&sheet.rows, v);
+                    // The value goes along, so viewers that do not calculate
+                    // (and BURO's preview) show it; Excel calculates again.
+                    let (cached, st) = match crate::formula::evaluate(&sheet.rows, v) {
+                        Some((n, st)) => (format!("<v>{n}</v>"), st),
+                        None => (String::new(), 0),
+                    };
                     s.push_str(&format!(
-                        r#"<c r="{at}"{}><f>{}</f></c>"#,
+                        r#"<c r="{at}"{}><f>{}</f>{cached}</c>"#,
                         style(st),
                         xml(&f)
                     ))

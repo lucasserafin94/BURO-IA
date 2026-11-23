@@ -114,10 +114,11 @@ pub fn voice_keyboard_type(
     vk: State<'_, VoiceKeyboard>,
     text: String,
 ) -> CmdResult<()> {
-    close_pill(&app);
+    // On a refusal the pill stays open to show why, then cancels itself.
     let target = vk.target.lock().ok().and_then(|mut t| t.take());
     let text = text.trim();
     if text.is_empty() {
+        close_pill(&app);
         return Ok(());
     }
     if text.chars().count() > MAX_CHARS {
@@ -137,6 +138,7 @@ pub fn voice_keyboard_type(
     }
     buro_computer::send_text(text)
         .map_err(|e| CommandError::internal(format!("não foi possível digitar: {e}")))?;
+    close_pill(&app);
     // The text itself is never logged.
     let _ = state.store()?.audit(
         "user",

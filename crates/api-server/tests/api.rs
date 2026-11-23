@@ -713,12 +713,13 @@ async fn anthropic_clients_get_messages_whole_and_streamed() {
     let e: Value = r.json().await.unwrap();
     assert_eq!(e["type"], "error");
     assert_eq!(e["error"]["type"], "authentication_error");
-    let mut with_tools = ask.clone();
-    with_tools["tools"] = json!([{ "name": "hora", "input_schema": { "type": "object" } }]);
+    let mut bad_choice = ask.clone();
+    bad_choice["tools"] = json!([{ "name": "hora", "input_schema": { "type": "object" } }]);
+    bad_choice["tool_choice"] = json!({ "type": "talvez" });
     let r = http
         .post(format!("{base}/v1/messages"))
         .bearer_auth("segredo")
-        .json(&with_tools)
+        .json(&bad_choice)
         .send()
         .await
         .unwrap();
@@ -728,7 +729,7 @@ async fn anthropic_clients_get_messages_whole_and_streamed() {
     assert!(e["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("tools não suportados"));
+        .contains("tool_choice"));
     let mut unknown = ask.clone();
     unknown["model"] = json!("claude-sonnet-4-5");
     let r = http
@@ -1056,4 +1057,77 @@ async fn a_client_that_leaves_while_the_model_reasons_stops_the_generation() {
         "llama-server kept generating for a client that left"
     );
     stop.cancel();
+}
+
+/// What Claude Code does: tools in the request, a `tool_use` back, then the
+/// `tool_result` in the next turn.
+#[tokio::test]
+async fn anthropic_tools_round_trip_like_claude_code() {
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    // First turn: the engine asks for a tool.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({
+            "tools": [{ "type": "function", "function": { "name": "Read" } }],
+            "messages": [{ "role": "user", "content": "leia a.txt" }]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "finish_reason": "tool_calls", "message": { "role": "assistant", "content": null,
+                "tool_calls": [{ "id": "call_1", "type": "function",
+                    "function": { "name": "Read", "arguments": "{\"file_path\":\"a.txt\"}" } }] } }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 9 }
+        })))
+        .mount(&mock)
+        .await;
+    // Second turn: the result goes back as a tool message.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({
+            "messages": [
+                { "role": "user", "content": "leia a.txt" },
+                { "role": "assistant", "tool_calls": [{ "id": "call_1" }] },
+                { "role": "tool", "tool_call_id": "call_1", "content": "olá mundo" }
+            ]
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "Diz: olá mundo" } }]
+        })))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    let tools = json!([{ "name": "Read", "description": "Lê um arquivo",
+        "input_schema": { "type": "object", "properties": { "file_path": { "type": "string" } }, "required": ["file_path"] } }]);
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .json(
+            &json!({ "model": "gemma3-12b", "max_tokens": 200, "tools": tools,
+            "messages": [{ "role": "user", "content": "leia a.txt" }] }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let m: Value = r.json().await.unwrap();
+    assert_eq!(m["stop_reason"], "tool_use");
+    assert_eq!(
+        m["content"],
+        json!([{ "type": "tool_use", "id": "call_1", "name": "Read", "input": { "file_path": "a.txt" } }])
+    );
+
+    let r = http
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({ "model": "gemma3-12b", "max_tokens": 200, "tools": tools,
+            "messages": [
+                { "role": "user", "content": "leia a.txt" },
+                { "role": "assistant", "content": m["content"] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "call_1", "content": "olá mundo" }] }
+            ] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let m: Value = r.json().await.unwrap();
+    assert_eq!(m["stop_reason"], "end_turn");
+    assert_eq!(m["content"][0]["text"], "Diz: olá mundo");
 }

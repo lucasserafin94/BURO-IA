@@ -315,6 +315,79 @@ fn suggested_copy_name(suggested: Option<&str>, src: &Path, ext: &str) -> String
     }
 }
 
+/// A file name from the canvas title: letters, digits, spaces and dashes.
+fn canvas_file_name(title: &str, ext: &str) -> String {
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base: String = clean.chars().take(80).collect();
+    let base = if base.is_empty() {
+        "Canvas".to_string()
+    } else {
+        base
+    };
+    format!("{base}.{ext}")
+}
+
+/// The canvas text as a file the person picks: Word, PDF or Markdown. The
+/// file becomes an output of the conversation. `None` when the person
+/// cancels the dialog.
+#[tauri::command]
+pub async fn save_canvas(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    title: String,
+    text: String,
+    format: String,
+) -> CmdResult<Option<String>> {
+    if text.trim().is_empty() {
+        return Err(CommandError::invalid("O Canvas está vazio."));
+    }
+    let (ext, label, kind) = match format.as_str() {
+        "docx" => ("docx", "Word", Some(buro_documents::Kind::Word)),
+        "pdf" => ("pdf", "PDF", Some(buro_documents::Kind::Pdf)),
+        "md" => ("md", "Markdown", None),
+        _ => return Err(CommandError::invalid("Formato desconhecido.")),
+    };
+    // The conversation must exist before the dialog opens.
+    state.store()?.get_conversation(&conversation_id)?;
+    let bytes = match kind {
+        Some(kind) => {
+            let src = buro_documents::Source {
+                title: Some(title.clone()).filter(|t| !t.trim().is_empty()),
+                markdown: text,
+                sheets: Vec::new(),
+            };
+            tauri::async_runtime::spawn_blocking(move || buro_documents::render(kind, &src))
+                .await
+                .map_err(|e| CommandError::internal(format!("canvas: {e}")))?
+                .map_err(|e| CommandError::invalid(e.to_string()))?
+        }
+        None => text.into_bytes(),
+    };
+    let name = canvas_file_name(&title, ext);
+    let Some(dest) = crate::dialogs::save_path(&app, &name, label, &[ext]).await? else {
+        return Ok(None);
+    };
+    check_copy_destination(&dest, ext)?;
+    tokio::fs::write(&dest, &bytes).await?;
+    let path = dest.display().to_string();
+    state
+        .store()?
+        .add_asset(&conversation_id, None, "file", &path)?;
+    tracing::info!(format = ext, "canvas saved by user");
+    Ok(Some(path))
+}
+
 fn check_copy_destination(dest: &Path, ext: &str) -> CmdResult<()> {
     if !dest.is_absolute()
         || dest
@@ -433,5 +506,15 @@ Texto com acentuação."
         let t = dir.path().join("a.png");
         std::fs::write(&t, [0x89, b'P', b'N', b'G']).unwrap();
         assert!(read_preview(&t).is_err());
+    }
+
+    #[test]
+    fn canvas_file_names_are_safe() {
+        assert_eq!(
+            canvas_file_name("Plano: 2027/Q1?", "docx"),
+            "Plano 2027 Q1.docx"
+        );
+        assert_eq!(canvas_file_name("  ", "pdf"), "Canvas.pdf");
+        assert_eq!(canvas_file_name(&"a".repeat(200), "md").len(), 83);
     }
 }

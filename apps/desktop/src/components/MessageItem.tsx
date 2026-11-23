@@ -18,6 +18,7 @@ import { qk, sendChat } from '../lib/chat';
 import { modelBadge } from '../lib/modelBadge';
 import { routeOf } from '../lib/route';
 import { useUi } from '../store/ui';
+import { useCanvas } from '../lib/canvas';
 import { DiffView } from './DiffView';
 import { ProjectChanges } from './ProjectMenu';
 import { AnswerDocuments } from './DocumentPreview';
@@ -443,6 +444,17 @@ function AnswerActions({
           <div className="muted small">Você pode trocar depois em Configurações → Áudio.</div>
         </div>
       )}
+      <button
+        type="button"
+        className="ghost-btn small"
+        title="Abrir esta resposta no Canvas para editar e pedir mudanças"
+        onClick={() => {
+          useUi.getState().setBrowserOpen(false);
+          useCanvas.getState().openWith(conversationId, text);
+        }}
+      >
+        <Icon name="edit" size={13} /> Canvas
+      </button>
       {children}
       {voice.error && <span className="error-text">{voice.error}</span>}
     </div>

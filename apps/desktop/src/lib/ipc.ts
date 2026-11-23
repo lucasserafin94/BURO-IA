@@ -300,6 +300,9 @@ export const api = {
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
   previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
+  /** Saves the Canvas text (native dialog in the backend). `null` = cancelled. */
+  saveCanvas: (conversationId: string, title: string, text: string, format: 'docx' | 'pdf' | 'md') =>
+    invoke<string | null>('save_canvas', { conversationId, title, text, format }),
   getAssetData: (id: string) => invoke<string>('get_asset_data', { id }),
   /** Opens the native save dialog in the backend. `false` = cancelled. */
   saveAssetCopy: (id: string, suggestedName: string | null) =>

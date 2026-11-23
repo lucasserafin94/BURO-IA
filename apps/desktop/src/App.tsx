@@ -12,6 +12,8 @@ import { SettingsDialog } from './components/Settings';
 import { Logo } from './components/Icon';
 import { InfoPanel } from './components/InfoPanel';
 import { BrowserPanel } from './components/BrowserPanel';
+import { CanvasPanel } from './components/Canvas';
+import { useCanvas } from './lib/canvas';
 import { ActivityPanel } from './components/ActivityPanel';
 import { UpdateBanner } from './components/Updates';
 import { ApprovalNotice } from './components/ApprovalNotice';
@@ -95,7 +97,11 @@ export function App() {
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const browserOpen = useUi((s) => s.browserOpen);
   const activityOpen = useUi((s) => s.activityOpen);
-  const side = browserOpen || activityOpen;
+  const activeId = useUi((s) => s.activeConversationId);
+  const canvasFor = useCanvas((s) => s.openFor);
+  // The canvas belongs to one conversation: it shows only while that one is open.
+  const canvasOpen = !!canvasFor && canvasFor === activeId;
+  const side = browserOpen || activityOpen || canvasOpen;
   useTheme(settings.data?.theme);
   useDownloadEvents();
   useBackgroundChatEvents();
@@ -124,7 +130,15 @@ export function App() {
     >
       {sidebarOpen && <Sidebar />}
       <ChatView />
-      {browserOpen ? <BrowserPanel /> : activityOpen ? <ActivityPanel /> : panelOpen && <InfoPanel />}
+      {browserOpen ? (
+        <BrowserPanel />
+      ) : canvasOpen && canvasFor ? (
+        <CanvasPanel conversationId={canvasFor} />
+      ) : activityOpen ? (
+        <ActivityPanel />
+      ) : (
+        panelOpen && <InfoPanel />
+      )}
       {settingsOpen && <SettingsDialog settings={settings.data} />}
       <UpdateBanner />
       <ApprovalNotice />

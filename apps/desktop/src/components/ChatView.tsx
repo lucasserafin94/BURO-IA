@@ -15,6 +15,7 @@ import { MessageItem } from './MessageItem';
 import { TeamMenu, useTeam } from './TeamMenu';
 import { ProjectMenu, useProject, useTerminal } from './ProjectMenu';
 import { ProjectTerminal } from './ProjectTerminal';
+import { useCanvas } from '../lib/canvas';
 import { Icon, Logo } from './Icon';
 
 const SUGGESTIONS = [
@@ -58,6 +59,39 @@ function ExportMenu({ conversationId }: { conversationId: string }) {
         </div>
       )}
     </div>
+  );
+}
+
+/** Brings back the conversation's Canvas draft (shown only when there is one). */
+function CanvasButton({ conversationId }: { conversationId: string }) {
+  const hasDraft = useCanvas((s) => !!s.docs[conversationId]);
+  const open = useCanvas((s) => s.openFor === conversationId);
+  const [stored, setStored] = useState(false);
+  useEffect(() => {
+    try {
+      setStored(localStorage.getItem(`buro.canvas.${conversationId}`) !== null);
+    } catch {
+      setStored(false);
+    }
+  }, [conversationId, hasDraft]);
+  if (!hasDraft && !stored) return null;
+  return (
+    <button
+      type="button"
+      className={`icon-btn${open ? ' active' : ''}`}
+      aria-pressed={open}
+      aria-label={open ? 'Fechar o Canvas' : 'Abrir o Canvas'}
+      title="Canvas"
+      onClick={() => {
+        if (open) useCanvas.getState().close();
+        else {
+          useUi.getState().setBrowserOpen(false);
+          useCanvas.getState().reopen(conversationId);
+        }
+      }}
+    >
+      <Icon name="edit" />
+    </button>
   );
 }
 
@@ -199,6 +233,7 @@ export function ChatView() {
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
           {activeId && conversation && <ProjectMenu conversationId={activeId} />}
           {activeId && conversation && <TeamMenu conversationId={activeId} />}
+          {activeId && conversation && <CanvasButton conversationId={activeId} />}
           <DownloadsMenu />
           <button
             type="button"

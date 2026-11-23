@@ -208,6 +208,7 @@ pub fn run() {
             commands::outputs::get_asset_data,
             commands::outputs::save_asset_copy,
             commands::outputs::preview_output,
+            commands::outputs::save_canvas,
             attachments::pick_attachments,
             attachments::attach_dropped_files,
             attachments::remove_attachment,

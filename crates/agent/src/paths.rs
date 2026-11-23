@@ -217,10 +217,42 @@ fn protected_with(p: &Path, app_data: Option<&Path>) -> bool {
         return true;
     }
     let s = lower(p);
-    DENY_PREFIX
+    let system = DENY_PREFIX
         .iter()
-        .any(|d| s == *d || s.starts_with(&format!("{d}/")))
-        || DENY_PART.iter().any(|d| s.contains(d))
+        .any(|d| s == *d || s.starts_with(&format!("{d}/")));
+    (system && !in_user_temp(&s, user_temp())) || DENY_PART.iter().any(|d| s.contains(d))
+}
+
+/// The person's own temporary folder on macOS (`/var/folders/…/T`, really
+/// `/private/var/folders/…/T`), both spellings, lowercase. It sits under
+/// `/private` yet belongs to the person, like `AppData/Local/Temp` on
+/// Windows and `/tmp` on Linux, which are not system areas either.
+fn user_temp() -> &'static [String] {
+    static TEMP: OnceLock<Vec<String>> = OnceLock::new();
+    TEMP.get_or_init(|| {
+        let t = std::env::temp_dir();
+        [lower(&t), lower(&real_path(&t))]
+            .into_iter()
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| is_macos_user_temp(s))
+            .collect()
+    })
+}
+
+/// `/var/folders/<a>/<b>/T` or `/private/var/folders/<a>/<b>/T`.
+fn is_macos_user_temp(s: &str) -> bool {
+    let rest = s
+        .strip_prefix("/private/var/folders/")
+        .or_else(|| s.strip_prefix("/var/folders/"));
+    rest.is_some_and(|r| {
+        let parts: Vec<&str> = r.split('/').collect();
+        parts.len() == 3 && parts[2] == "t" && parts[..2].iter().all(|x| !x.is_empty())
+    })
+}
+
+/// Whether `s` (lowercase) is inside one of the `temps`.
+fn in_user_temp(s: &str, temps: &[String]) -> bool {
+    temps.iter().any(|t| s.starts_with(&format!("{t}/")))
 }
 
 /// Whether a protected area lies inside `p` and would stop being protected
@@ -376,13 +408,17 @@ pub fn is_autostart(p: &Path, home: &Path) -> bool {
     if s.contains("/start menu/programs/startup") || s.contains("/library/launchagents") {
         return true;
     }
-    let home = real_path(home);
-    let docs = [Some(home.join("Documents")), dirs::document_dir()];
+    // The home as given and as it really is (links resolved: on macOS
+    // `/home` is a link), as `p` may be in either form.
+    let homes = [home.to_path_buf(), real_path(home)];
+    let docs = homes
+        .iter()
+        .map(|h| h.join("Documents"))
+        .chain(dirs::document_dir());
     let profiles = docs
-        .into_iter()
-        .flatten()
-        .map(|d| real_path(&d))
-        .flat_map(|d| [d.join("WindowsPowerShell"), d.join("PowerShell")]);
+        .flat_map(|d| [real_path(&d), d])
+        .flat_map(|d| [d.join("WindowsPowerShell"), d.join("PowerShell")])
+        .collect::<Vec<_>>();
     let shell_files = [
         ".bashrc",
         ".bash_profile",
@@ -393,17 +429,42 @@ pub fn is_autostart(p: &Path, home: &Path) -> bool {
         ".zshenv",
     ];
     profiles
-        .chain([
-            home.join(".config").join("autostart"),
-            home.join(".config").join("systemd").join("user"),
-        ])
+        .into_iter()
+        .chain(homes.iter().flat_map(|h| {
+            [
+                h.join(".config").join("autostart"),
+                h.join(".config").join("systemd").join("user"),
+            ]
+        }))
         .any(|d| inside(p, &d))
-        || shell_files.iter().any(|f| lower(p) == lower(&home.join(f)))
+        || homes
+            .iter()
+            .any(|h| shell_files.iter().any(|f| lower(p) == lower(&h.join(f))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_macos_user_temp_folder_is_not_a_system_area() {
+        let temps = vec!["/private/var/folders/q2/p1t6/t".to_string()];
+        assert!(in_user_temp(
+            "/private/var/folders/q2/p1t6/t/.tmpab/a.txt",
+            &temps
+        ));
+        // The rest of /private stays protected.
+        assert!(!in_user_temp("/private/etc/hosts", &temps));
+        assert!(!in_user_temp("/private/var/folders/q2/p1t6/c/x", &temps));
+        assert!(is_macos_user_temp("/var/folders/q2/p1t6/t"));
+        assert!(is_macos_user_temp("/private/var/folders/q2/p1t6/t"));
+        assert!(!is_macos_user_temp("/private/var/folders/q2/t"));
+        assert!(!is_macos_user_temp("/private/var/db/t"));
+        // Credentials inside it are still refused (an .ssh folder is one).
+        assert!(DENY_PART
+            .iter()
+            .any(|d| "/private/var/folders/q2/p1t6/t/x/.ssh/id".contains(d)));
+    }
 
     fn home() -> PathBuf {
         if cfg!(windows) {
@@ -626,11 +687,14 @@ mod known_folder_tests {
             docs
         );
         assert_eq!(resolve("~/Documentos", &home).unwrap(), docs);
-        let upper = home.display().to_string().to_uppercase();
-        assert_eq!(
-            resolve(&format!(r"{upper}\Documentos"), &home).unwrap(),
-            docs
-        );
+        // Any case and `\` separators: Windows paths.
+        if cfg!(windows) {
+            let upper = home.display().to_string().to_uppercase();
+            assert_eq!(
+                resolve(&format!(r"{upper}\Documentos"), &home).unwrap(),
+                docs
+            );
+        }
         assert_eq!(known_folder("Área de Trabalho"), dirs::desktop_dir());
         assert_eq!(known_folder("planilhas"), None);
     }

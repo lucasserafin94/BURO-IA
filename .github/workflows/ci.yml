@@ -56,7 +56,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit + integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   build:
     name: App build (${{ matrix.platform }})

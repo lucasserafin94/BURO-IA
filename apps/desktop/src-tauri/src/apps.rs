@@ -12,7 +12,9 @@ use serde::Deserialize;
 pub struct StartApp {
     #[serde(rename = "Name")]
     pub name: String,
+    /// Read only where programs are opened (Windows).
     #[serde(rename = "AppID")]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub id: String,
 }
 

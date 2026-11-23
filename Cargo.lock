@@ -769,6 +769,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "buro-documents"
+version = "0.4.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
 name = "buro-hardware"
 version = "0.4.0"
 dependencies = [

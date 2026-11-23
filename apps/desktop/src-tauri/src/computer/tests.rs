@@ -131,6 +131,7 @@ fn ctx(dir: &Path, vision: bool) -> ToolContext {
         artifacts_dir: dir.join("assets").join("conversa"),
         vision,
         browser: None,
+        project: None,
     }
 }
 

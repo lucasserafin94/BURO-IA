@@ -8,6 +8,7 @@
 
 pub mod documents;
 pub mod paths;
+pub mod project;
 pub mod shell_read;
 pub mod tools;
 pub mod untrusted;
@@ -96,6 +97,8 @@ pub enum AgentEvent {
         detail: String,
         /// Files the step produced (screenshots).
         images: Vec<String>,
+        /// Line-by-line changes to a project file.
+        diff: Option<String>,
     },
     ApprovalRequired(ApprovalRequest),
     ApprovalResolved {
@@ -120,6 +123,9 @@ pub struct StepRecord {
     pub decision: String,
     #[serde(default)]
     pub images: Vec<String>,
+    /// Line-by-line changes to a project file (unified diff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -566,30 +572,36 @@ async fn run_call(
 ) -> (StepRecord, String) {
     let step_id = uuid::Uuid::new_v4().to_string();
     let emit = ctx.on_event;
-    let finish_with =
-        |ok: bool, summary: String, content: String, decision: &str, images: Vec<String>| {
-            emit(AgentEvent::StepCompleted {
+    let finish_with = |ok: bool,
+                       summary: String,
+                       content: String,
+                       decision: &str,
+                       images: Vec<String>,
+                       diff: Option<String>| {
+        emit(AgentEvent::StepCompleted {
+            step_id: step_id.clone(),
+            ok,
+            summary: summary.clone(),
+            detail: detail_excerpt(&content),
+            images: images.clone(),
+            diff: diff.clone(),
+        });
+        (
+            StepRecord {
                 step_id: step_id.clone(),
+                tool: call.name.clone(),
+                summary,
                 ok,
-                summary: summary.clone(),
                 detail: detail_excerpt(&content),
-                images: images.clone(),
-            });
-            (
-                StepRecord {
-                    step_id: step_id.clone(),
-                    tool: call.name.clone(),
-                    summary,
-                    ok,
-                    detail: detail_excerpt(&content),
-                    decision: decision.into(),
-                    images,
-                },
-                content,
-            )
-        };
+                decision: decision.into(),
+                images,
+                diff,
+            },
+            content,
+        )
+    };
     let finish = |ok: bool, summary: String, content: String, decision: &str| {
-        finish_with(ok, summary, content, decision, Vec::new())
+        finish_with(ok, summary, content, decision, Vec::new(), None)
     };
 
     let Some(tool) = ctx.tools.get(&call.name) else {
@@ -752,7 +764,14 @@ async fn run_call(
         *orders = true;
     }
     let Some(origin) = tool.untrusted_origin(&call.arguments) else {
-        return finish_with(out.ok, out.summary, out.content, decision_label, images);
+        return finish_with(
+            out.ok,
+            out.summary,
+            out.content,
+            decision_label,
+            images,
+            out.diff,
+        );
     };
     // Output from outside BURO (a server, a web page): data, never
     // instructions.
@@ -767,7 +786,14 @@ async fn run_call(
     } else {
         out.summary
     };
-    finish_with(out.ok, summary, wrapped.content, decision_label, images)
+    finish_with(
+        out.ok,
+        summary,
+        wrapped.content,
+        decision_label,
+        images,
+        out.diff,
+    )
 }
 
 /// Content from outside BURO already in a request: web results, an

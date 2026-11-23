@@ -506,6 +506,7 @@ fn prepare_tools(
     state: &AppState,
     settings: &crate::settings::AppSettings,
     conversation_id: &str,
+    message_id: &str,
     home: PathBuf,
     vision: bool,
 ) -> CmdResult<ToolContext> {
@@ -544,6 +545,7 @@ fn prepare_tools(
         artifacts_dir: state.paths.data_dir.join("assets").join(conversation_id),
         vision,
         browser: Some(state.browser.clone()),
+        project: crate::projects::for_turn(state, conversation_id, message_id),
     })
 }
 
@@ -635,8 +637,15 @@ impl<'a> ToolChat<'a> {
             .cloud
             .card(&request.model)
             .is_some_and(|c| c.input.image);
-        let tool_ctx = prepare_tools(state, self.settings, conversation_id, home_dir(), vision)
-            .map_err(|e| buro_runtime::RuntimeError::Remote(e.message))?;
+        let tool_ctx = prepare_tools(
+            state,
+            self.settings,
+            conversation_id,
+            self.message_id,
+            home_dir(),
+            vision,
+        )
+        .map_err(|e| buro_runtime::RuntimeError::Remote(e.message))?;
         // The same tools the prompt describes (`tools_prompt`).
         let tools = self.offered();
         tracing::info!(total = tools.len(), "chat answer with tools on offer");
@@ -672,6 +681,7 @@ impl<'a> ToolChat<'a> {
                 summary,
                 detail,
                 images,
+                diff,
             } => send(ChatEvent::Agent {
                 message_id: message_id.clone(),
                 event: AgentEvent::StepCompleted {
@@ -686,6 +696,7 @@ impl<'a> ToolChat<'a> {
                         &self.assets,
                         &images,
                     ),
+                    diff,
                 },
             }),
             other => {
@@ -868,7 +879,8 @@ impl Round<'_> {
         let tools = registry.only(&offered);
         let system = system_prompt(&home, settings.internet, registry.get(APP_OPEN).is_some())
             + &crate::user_memory::prompt_section(state)
-            + &crate::mcp::prompt_section(state, &tools.infos());
+            + &crate::mcp::prompt_section(state, &tools.infos())
+            + &crate::projects::prompt_section(state, self.conversation_id);
         // As much of the conversation as this model's window holds.
         let compacted = crate::compaction::for_prompt(
             state,
@@ -923,7 +935,14 @@ impl Round<'_> {
                 .map(|c| c.iter().any(|x| x == "vision"))
                 .unwrap_or(false)
         };
-        let tool_ctx = prepare_tools(state, settings, conversation_id, home, vision)?;
+        let tool_ctx = prepare_tools(
+            state,
+            settings,
+            conversation_id,
+            self.message_id,
+            home,
+            vision,
+        )?;
         let register = |paths: &[String]| {
             register_images(state, conversation_id, self.message_id, self.assets, paths)
         };
@@ -940,6 +959,7 @@ impl Round<'_> {
                 summary,
                 detail,
                 images,
+                diff,
             } => send(ChatEvent::Agent {
                 message_id: message_id.clone(),
                 event: AgentEvent::StepCompleted {
@@ -948,6 +968,7 @@ impl Round<'_> {
                     summary,
                     detail,
                     images: register(&images),
+                    diff,
                 },
             }),
             other => send(ChatEvent::Agent {
@@ -1251,6 +1272,7 @@ impl Delegation<'_> {
             detail: String::new(),
             decision: String::new(),
             images: Vec::new(),
+            diff: None,
         });
         t.len() - 1
     }
@@ -1272,6 +1294,7 @@ impl Delegation<'_> {
             summary,
             detail: String::new(),
             images: Vec::new(),
+            diff: None,
         });
     }
 

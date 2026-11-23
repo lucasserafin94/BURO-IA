@@ -236,6 +236,7 @@ impl Tool for McpTool {
                 summary: format!("{}: {e}", self.server_name),
                 content: format!("ERRO: {e}"),
                 images: Vec::new(),
+                diff: None,
             },
         }
     }
@@ -324,6 +325,7 @@ fn to_output(server: &str, tool: &str, res: &CallToolResult, ctx: &ToolContext) 
             content
         },
         images,
+        diff: None,
     }
 }
 

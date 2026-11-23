@@ -531,6 +531,33 @@ impl Store {
         Ok(())
     }
 
+    /// The folder of a code project this conversation works in.
+    pub fn project_folder(&self, conversation_id: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT project_folder FROM conversation_flags WHERE conversation_id = ?1",
+                [conversation_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Ties the conversation to a folder (`None` unties it).
+    pub fn set_project_folder(
+        &self,
+        conversation_id: &str,
+        folder: Option<&str>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO conversation_flags (conversation_id, project_folder) VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET project_folder = excluded.project_folder",
+            params![conversation_id, folder],
+        )?;
+        Ok(())
+    }
+
     pub fn rename_conversation(&self, id: &str, title: &str) -> StoreResult<()> {
         let n = self.conn.execute(
             "UPDATE conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
@@ -1649,6 +1676,20 @@ mod tests {
             Some("qwen3:8b")
         );
         assert_eq!(s.last_model_for_runtime("llamacpp").unwrap(), None);
+    }
+
+    #[test]
+    fn a_conversation_can_be_tied_to_a_project_folder() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        assert_eq!(s.project_folder(&c.id).unwrap(), None);
+        s.set_local_only(&c.id, true).unwrap();
+        s.set_project_folder(&c.id, Some("G:/site")).unwrap();
+        assert_eq!(s.project_folder(&c.id).unwrap().as_deref(), Some("G:/site"));
+        // The other flag of the conversation is kept.
+        assert!(s.local_only(&c.id).unwrap());
+        s.set_project_folder(&c.id, None).unwrap();
+        assert_eq!(s.project_folder(&c.id).unwrap(), None);
     }
 
     #[test]

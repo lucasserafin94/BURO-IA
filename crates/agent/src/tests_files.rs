@@ -20,6 +20,7 @@ fn ctx(home: &Path) -> ToolContext {
         artifacts_dir: home.join(".buro-artifacts"),
         vision: false,
         browser: None,
+        project: None,
     }
 }
 
@@ -853,4 +854,93 @@ async fn a_slow_document_does_not_hold_the_turn() {
     );
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(tools::DOCUMENT_TIMEOUT, Duration::from_secs(30));
+}
+
+// ------------------------------------------------------------ projects
+
+/// A code project outside the home folder (another drive, in real use).
+fn project_ctx(home: &Path, root: &Path, checkpoint: &Path) -> ToolContext {
+    let mut c = ctx(home);
+    c.project = Some(Arc::new(crate::project::Project::new(
+        root.to_path_buf(),
+        checkpoint.to_path_buf(),
+    )));
+    c
+}
+
+#[tokio::test]
+async fn a_project_edits_by_relative_path_shows_the_diff_and_undoes() {
+    let (_h, h) = home();
+    let (_p, root) = home();
+    let (_c, cp) = home();
+    let c = project_ctx(&h, &root, &cp);
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src").join("main.rs"),
+        "fn main() {\n    println!(\"oi\");\n}\n",
+    )
+    .unwrap();
+    let tools = default_tools();
+
+    let edit = tools.get("fs_edit").unwrap();
+    let out = run(
+        edit.as_ref(),
+        json!({"path": "src/main.rs", "old_text": "\"oi\"", "new_text": "\"olá\""}),
+        &c,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+    let diff = out.diff.unwrap();
+    assert!(diff.contains("--- a/src/main.rs"), "{diff}");
+    assert!(diff.contains("-    println!(\"oi\");") && diff.contains("+    println!(\"olá\");"));
+
+    let write = tools.get("fs_write").unwrap();
+    let out = run(
+        write.as_ref(),
+        json!({"path": "src/novo.rs", "content": "// novo\n"}),
+        &c,
+    )
+    .await;
+    assert!(out.ok && out.diff.unwrap().contains("+// novo"));
+
+    // Not found and ambiguous edits are explained to the model, nothing runs.
+    let out = run(
+        edit.as_ref(),
+        json!({"path": "src/main.rs", "old_text": "nada disso", "new_text": "x"}),
+        &c,
+    )
+    .await;
+    assert!(!out.ok && out.content.contains("não foi encontrado"));
+
+    // "Desfazer": the folder is back as it was before the answer.
+    let restored = crate::project::restore(&cp).unwrap();
+    assert_eq!(restored.len(), 2);
+    assert!(std::fs::read_to_string(root.join("src").join("main.rs"))
+        .unwrap()
+        .contains("\"oi\""));
+    assert!(!root.join("src").join("novo.rs").exists());
+}
+
+#[test]
+fn a_project_never_reaches_outside_its_folder() {
+    let (_h, h) = home();
+    let (_p, root) = home();
+    let (_c, cp) = home();
+    let c = project_ctx(&h, &root, &cp);
+    assert!(
+        c.writable("../fora.txt").is_err() || !c.in_project(&c.writable("../fora.txt").unwrap())
+    );
+    assert!(c.in_project(&c.writable("a.txt").unwrap()));
+}
+
+#[test]
+fn edit_text_matches_windows_line_endings_and_needs_a_unique_match() {
+    assert_eq!(
+        tools::edit_text("a\r\nb\r\n", "a\nb", "x\ny", false).unwrap(),
+        "x\r\ny\r\n"
+    );
+    assert!(tools::edit_text("a a", "a", "b", false)
+        .unwrap_err()
+        .contains("2 vezes"));
+    assert_eq!(tools::edit_text("a a", "a", "b", true).unwrap(), "b b");
 }

@@ -1692,6 +1692,7 @@ mod tests {
             detail: detail.into(),
             decision: "allowed".into(),
             images: Vec::new(),
+            diff: None,
         }
     }
 

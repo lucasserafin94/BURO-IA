@@ -89,6 +89,7 @@ impl Tool for Page {
             summary: "Leu a página".into(),
             content: self.1.into(),
             images: Vec::new(),
+            diff: None,
         }
     }
 }
@@ -129,6 +130,7 @@ async fn read_two_pages(
         artifacts_dir: dir.path().join(".buro-artifacts"),
         vision: false,
         browser: None,
+        project: None,
     };
     let deny = Deny(StdMutex::new(0));
     let llm = Script(StdMutex::new(vec![
@@ -222,6 +224,7 @@ impl Tool for Shot {
             summary: "Capturou a tela".into(),
             content: String::new(),
             images: vec![self.0.clone()],
+            diff: None,
         }
     }
 }
@@ -260,6 +263,7 @@ async fn an_image_shown_to_the_model_counts_as_orders() {
             artifacts_dir: dir.path().join(".buro-artifacts"),
             vision,
             browser: None,
+            project: None,
         };
         let deny = Deny(StdMutex::new(0));
         let llm = Script(StdMutex::new(vec![
@@ -324,6 +328,7 @@ fn only_page_reads_on_full_internet_count() {
         artifacts_dir: std::env::temp_dir(),
         vision: false,
         browser: None,
+        project: None,
     };
     let intent = |permission| Intent {
         permission,

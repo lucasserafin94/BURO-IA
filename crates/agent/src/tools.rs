@@ -2,7 +2,7 @@
 //! given call *before* it runs; the runner asks the PermissionsEngine (and,
 //! when needed, the user) and only then calls `run`.
 
-use crate::paths::{readable, writable};
+use crate::paths::{readable, writable, PathError};
 use async_trait::async_trait;
 use buro_permissions::Permission;
 use buro_runtime::ToolSpec;
@@ -36,6 +36,51 @@ pub struct ToolContext {
     pub vision: bool,
     /// The BURO browser window (None in tests).
     pub browser: Option<Browser>,
+    /// The folder of a code project: relative paths start there, files in
+    /// it may be changed and each change is saved in the answer's checkpoint.
+    pub project: Option<Arc<crate::project::Project>>,
+}
+
+impl ToolContext {
+    /// A path to read: inside the project when there is one (relative paths
+    /// start at its folder), otherwise the usual rules from the home folder.
+    pub fn readable(&self, input: &str) -> Result<PathBuf, PathError> {
+        if let Some(p) = self.project.as_ref().and_then(|p| p.resolve(input)) {
+            return Ok(p);
+        }
+        readable(input, &self.home)
+    }
+
+    /// A path to create, change or delete: anywhere inside the project, or
+    /// inside the home folder as usual.
+    pub fn writable(&self, input: &str) -> Result<PathBuf, PathError> {
+        if let Some(p) = self.project.as_ref().and_then(|p| p.resolve(input)) {
+            if crate::paths::is_protected(&p) {
+                return Err(PathError::Protected(p.display().to_string()));
+            }
+            return Ok(p);
+        }
+        writable(input, &self.home)
+    }
+
+    /// Whether `path` is a file of the project (changes there are saved in
+    /// the checkpoint and shown line by line).
+    pub fn in_project(&self, path: &Path) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|p| p.resolve(&path.display().to_string()).is_some())
+    }
+
+    /// Saves `path` in the answer's checkpoint before it changes.
+    pub fn checkpoint(&self, path: &Path) -> Result<(), String> {
+        match &self.project {
+            Some(p) if self.in_project(path) => p
+                .checkpoint
+                .save_before(path)
+                .map_err(|e| format!("não foi possível guardar a versão anterior: {e}")),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// What a tool call will do, for the permission check and the approval UI.
@@ -56,6 +101,8 @@ pub struct ToolOutput {
     pub content: String,
     /// Images the tool produced (shown to the user; sent to vision models).
     pub images: Vec<PathBuf>,
+    /// Line-by-line changes to a project file (unified diff), for the card.
+    pub diff: Option<String>,
 }
 
 impl ToolOutput {
@@ -65,6 +112,7 @@ impl ToolOutput {
             summary: summary.into(),
             content: truncate(content.into(), MAX_TOOL_OUTPUT),
             images: Vec::new(),
+            diff: None,
         }
     }
     fn err(summary: impl Into<String>) -> Self {
@@ -74,6 +122,7 @@ impl ToolOutput {
             content: format!("ERRO: {s}"),
             summary: s,
             images: Vec::new(),
+            diff: None,
         }
     }
 }
@@ -190,7 +239,9 @@ impl Tool for FsList {
         )
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = readable(arg(args, "path")?, &ctx.home).map_err(|e| e.to_string())?;
+        let p = ctx
+            .readable(arg(args, "path")?)
+            .map_err(|e| e.to_string())?;
         Ok(Intent {
             permission: Permission::FilesystemRead,
             target: p.display().to_string(),
@@ -198,7 +249,7 @@ impl Tool for FsList {
         })
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
-        let Ok(p) = readable(arg(args, "path").unwrap_or("~"), &ctx.home) else {
+        let Ok(p) = ctx.readable(arg(args, "path").unwrap_or("~")) else {
             return ToolOutput::err("caminho inválido");
         };
         let rd = match std::fs::read_dir(&p) {
@@ -262,7 +313,9 @@ impl Tool for FsRead {
         })
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = readable(arg(args, "path")?, &ctx.home).map_err(|e| e.to_string())?;
+        let p = ctx
+            .readable(arg(args, "path")?)
+            .map_err(|e| e.to_string())?;
         Ok(Intent {
             permission: Permission::FilesystemRead,
             target: p.display().to_string(),
@@ -271,7 +324,7 @@ impl Tool for FsRead {
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
         let raw = arg(args, "path").unwrap_or("");
-        let Ok(p) = readable(raw, &ctx.home) else {
+        let Ok(p) = ctx.readable(raw) else {
             return ToolOutput::err("caminho inválido");
         };
         // Whether the text is wrapped as untrusted is decided from the path
@@ -422,11 +475,13 @@ impl Tool for FsSearch {
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         let q = arg(args, "query")?;
-        let root = readable(
-            args.get("root").and_then(|v| v.as_str()).unwrap_or("~"),
-            &ctx.home,
-        )
-        .map_err(|e| e.to_string())?;
+        let root = ctx
+            .readable(
+                args.get("root")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default_root(ctx)),
+            )
+            .map_err(|e| e.to_string())?;
         Ok(Intent {
             permission: Permission::FilesystemRead,
             target: root.display().to_string(),
@@ -435,9 +490,10 @@ impl Tool for FsSearch {
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
         let q = arg(args, "query").unwrap_or("").to_string();
-        let Ok(root) = readable(
-            args.get("root").and_then(|v| v.as_str()).unwrap_or("~"),
-            &ctx.home,
+        let Ok(root) = ctx.readable(
+            args.get("root")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_root(ctx)),
         ) else {
             return ToolOutput::err("pasta inválida");
         };
@@ -471,7 +527,9 @@ impl Tool for FsWrite {
         )
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = writable(arg(args, "path")?, &ctx.home).map_err(|e| e.to_string())?;
+        let p = ctx
+            .writable(arg(args, "path")?)
+            .map_err(|e| e.to_string())?;
         if p.is_dir() {
             return Err("o destino é uma pasta".into());
         }
@@ -503,7 +561,7 @@ impl Tool for FsWrite {
         })
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
-        let Ok(p) = writable(arg(args, "path").unwrap_or(""), &ctx.home) else {
+        let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
             return ToolOutput::err("destino inválido");
         };
         let content = args
@@ -519,6 +577,14 @@ impl Tool for FsWrite {
             }
         }
         let append = args.get("append").and_then(|v| v.as_bool()) == Some(true);
+        // A project file: kept in the answer's checkpoint first, and the
+        // change shown line by line.
+        let before = ctx
+            .in_project(&p)
+            .then(|| std::fs::read_to_string(&p).unwrap_or_default());
+        if let Err(e) = ctx.checkpoint(&p) {
+            return ToolOutput::err(e);
+        }
         let res = if append {
             use std::io::Write;
             std::fs::OpenOptions::new()
@@ -530,12 +596,145 @@ impl Tool for FsWrite {
             std::fs::write(&p, content)
         };
         match res {
-            Ok(()) => ToolOutput::ok(
-                format!("Salvou {}", p.display()),
-                format!("ok: {} bytes em {}", content.len(), p.display()),
-            ),
+            Ok(()) => {
+                let mut out = ToolOutput::ok(
+                    format!("Salvou {}", shown(ctx, &p)),
+                    format!("ok: {} bytes em {}", content.len(), p.display()),
+                );
+                out.diff = before.and_then(|b| project_diff(ctx, &p, &b));
+                out
+            }
             Err(e) => ToolOutput::err(format!("não foi possível salvar: {e}")),
         }
+    }
+}
+
+/// A path as the person sees it: relative inside a project.
+fn shown(ctx: &ToolContext, p: &Path) -> String {
+    match &ctx.project {
+        Some(proj) if ctx.in_project(p) => proj.relative(p),
+        _ => p.display().to_string(),
+    }
+}
+
+/// The change to a project file, from its text `before` to what is on disk.
+fn project_diff(ctx: &ToolContext, p: &Path, before: &str) -> Option<String> {
+    let after = std::fs::read_to_string(p).unwrap_or_default();
+    let d = crate::project::unified_diff(&shown(ctx, p), before, &after);
+    (!d.is_empty()).then(|| truncate(d, MAX_TOOL_OUTPUT))
+}
+
+/// Changes part of a text file: `old_text` (which must appear exactly once,
+/// unless `replace_all`) becomes `new_text`. Small models change files far
+/// more reliably this way than by rewriting them, and the card shows only
+/// the lines that changed.
+pub struct FsEdit;
+#[async_trait]
+impl Tool for FsEdit {
+    fn name(&self) -> &str {
+        "fs_edit"
+    }
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "fs_edit",
+            "Altera um trecho de um arquivo de texto: troca old_text (copiado exatamente do \
+             arquivo, incluindo espaços) por new_text. old_text precisa aparecer uma vez só; use \
+             replace_all para trocar todas. Prefira esta ferramenta a reescrever o arquivo inteiro.",
+            json!({"type":"object","properties":{
+                "path":{"type":"string"},
+                "old_text":{"type":"string"},
+                "new_text":{"type":"string"},
+                "replace_all":{"type":"boolean"}
+            },"required":["path","old_text","new_text"]}),
+        )
+    }
+    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
+        let p = ctx
+            .writable(arg(args, "path")?)
+            .map_err(|e| e.to_string())?;
+        if !p.is_file() {
+            return Err(format!("o arquivo não existe: {}", p.display()));
+        }
+        if args
+            .get("old_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+        {
+            return Err("parâmetro obrigatório ausente: old_text".into());
+        }
+        if crate::paths::is_autostart(&p, &ctx.home) {
+            return Ok(Intent {
+                permission: Permission::ShellExecute,
+                target: p.display().to_string(),
+                summary: format!(
+                    "Alterar um arquivo que roda sozinho (ao entrar no sistema ou abrir o \
+                     terminal): {}",
+                    p.display()
+                ),
+            });
+        }
+        Ok(Intent {
+            permission: Permission::FilesystemWrite,
+            target: p.display().to_string(),
+            summary: format!("Editar {}", shown(ctx, &p)),
+        })
+    }
+    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
+        let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
+            return ToolOutput::err("destino inválido");
+        };
+        let old = args.get("old_text").and_then(Value::as_str).unwrap_or("");
+        let new = args.get("new_text").and_then(Value::as_str).unwrap_or("");
+        let all = args.get("replace_all").and_then(Value::as_bool) == Some(true);
+        let before = match std::fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) => return ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
+        };
+        let after = match edit_text(&before, old, new, all) {
+            Ok(t) => t,
+            Err(e) => return ToolOutput::err(e),
+        };
+        if let Err(e) = ctx.checkpoint(&p) {
+            return ToolOutput::err(e);
+        }
+        if let Err(e) = std::fs::write(&p, &after) {
+            return ToolOutput::err(format!("não foi possível salvar: {e}"));
+        }
+        let d = crate::project::unified_diff(&shown(ctx, &p), &before, &after);
+        let mut out = ToolOutput::ok(
+            format!("Editou {}", shown(ctx, &p)),
+            if d.is_empty() {
+                "ok: nada mudou".to_string()
+            } else {
+                format!("ok: {}\n{d}", p.display())
+            },
+        );
+        out.diff = (!d.is_empty()).then(|| truncate(d, MAX_TOOL_OUTPUT));
+        out
+    }
+}
+
+/// `text` with `old` replaced by `new`: once (it must be there exactly once)
+/// or everywhere. Windows line endings in the file are matched too.
+pub fn edit_text(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
+    let (old, new) = if text.contains("\r\n") && !old.contains("\r\n") {
+        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
+    } else {
+        (old.to_string(), new.to_string())
+    };
+    let count = text.matches(&old).count();
+    match (count, all) {
+        (0, _) => Err(
+            "old_text não foi encontrado no arquivo: leia o arquivo de novo e copie o trecho \
+             exatamente como está"
+                .into(),
+        ),
+        (1, _) | (_, true) => Ok(text.replace(&old, &new)),
+        (n, false) => Err(format!(
+            "old_text aparece {n} vezes: inclua mais linhas ao redor para ficar único, ou use \
+             replace_all"
+        )),
     }
 }
 
@@ -553,7 +752,9 @@ impl Tool for FsDelete {
         )
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = writable(arg(args, "path")?, &ctx.home).map_err(|e| e.to_string())?;
+        let p = ctx
+            .writable(arg(args, "path")?)
+            .map_err(|e| e.to_string())?;
         if !p.exists() {
             return Err(format!("{} não existe", p.display()));
         }
@@ -572,11 +773,17 @@ impl Tool for FsDelete {
         })
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
-        let Ok(p) = writable(arg(args, "path").unwrap_or(""), &ctx.home) else {
+        let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
             return ToolOutput::err("destino inválido");
         };
         if let Err(e) = protected_inside(&p, "excluída") {
             return ToolOutput::err(e);
+        }
+        // A project file can be brought back with "Desfazer".
+        if p.is_file() {
+            if let Err(e) = ctx.checkpoint(&p) {
+                return ToolOutput::err(e);
+            }
         }
         let res = if ctx.use_trash {
             trash::delete(&p).map_err(|e| e.to_string())
@@ -847,9 +1054,9 @@ fn transfer(args: &Value, ctx: &ToolContext, copy: bool) -> Result<Transfer, Str
     let raw_from = arg(args, "from")?;
     // A copy only reads the source; a move removes it from where it was.
     let from = if copy {
-        readable(raw_from, &ctx.home)
+        ctx.readable(raw_from)
     } else {
-        writable(raw_from, &ctx.home)
+        ctx.writable(raw_from)
     }
     .map_err(|e| e.to_string())?;
     if !from.exists() {
@@ -866,7 +1073,7 @@ fn transfer(args: &Value, ctx: &ToolContext, copy: bool) -> Result<Transfer, Str
         protected_inside(&from, "movida nem renomeada")?;
     }
     let raw_to = arg(args, "to")?;
-    let mut to = writable(raw_to, &ctx.home).map_err(|e| e.to_string())?;
+    let mut to = ctx.writable(raw_to).map_err(|e| e.to_string())?;
     let mut case_only = false;
     if same_path(&from, &to) {
         // Renaming only the case: the real path hides the new spelling.
@@ -891,7 +1098,9 @@ fn transfer(args: &Value, ctx: &ToolContext, copy: bool) -> Result<Transfer, Str
             return Err("origem inválida".into());
         };
         let inner = to.join(name);
-        to = writable(&inner.display().to_string(), &ctx.home).map_err(|e| e.to_string())?;
+        to = ctx
+            .writable(&inner.display().to_string())
+            .map_err(|e| e.to_string())?;
         if same_path(&from, &to) {
             return Err(format!("{} já está nessa pasta", from.display()));
         }
@@ -990,6 +1199,14 @@ impl Tool for FsMove {
             Ok(t) => t,
             Err(e) => return ToolOutput::err(e),
         };
+        // Both ends of a move inside a project come back with "Desfazer".
+        for f in [&t.from, &t.to] {
+            if f.is_file() || !f.exists() {
+                if let Err(e) = ctx.checkpoint(f) {
+                    return ToolOutput::err(e);
+                }
+            }
+        }
         if let Err(e) = clear_target(&t, ctx).and_then(|()| make_parent(&t.to)) {
             return ToolOutput::err(format!("não foi possível mover: {e}"));
         }
@@ -1055,6 +1272,11 @@ impl Tool for FsCopy {
             Ok(t) => t,
             Err(e) => return ToolOutput::err(e),
         };
+        if t.to.is_file() || !t.to.exists() {
+            if let Err(e) = ctx.checkpoint(&t.to) {
+                return ToolOutput::err(e);
+            }
+        }
         let (from, to) = (t.from.clone(), t.to.clone());
         if let Err(e) = measure(&from, COPY_LIMITS) {
             return ToolOutput::err(format!("não foi possível copiar: {e}"));
@@ -1105,7 +1327,9 @@ impl Tool for FsMkdir {
         )
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = writable(arg(args, "path")?, &ctx.home).map_err(|e| e.to_string())?;
+        let p = ctx
+            .writable(arg(args, "path")?)
+            .map_err(|e| e.to_string())?;
         if p.is_dir() {
             return Err(format!("a pasta {} já existe", p.display()));
         }
@@ -1120,7 +1344,7 @@ impl Tool for FsMkdir {
         ))
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
-        let Ok(p) = writable(arg(args, "path").unwrap_or(""), &ctx.home) else {
+        let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
             return ToolOutput::err("destino inválido");
         };
         match std::fs::create_dir_all(&p) {
@@ -1373,10 +1597,21 @@ pub fn grep_tree(
     r
 }
 
+/// Where a search starts when the model gives no folder: the project, or
+/// the home folder.
+fn default_root(ctx: &ToolContext) -> &'static str {
+    if ctx.project.is_some() {
+        "."
+    } else {
+        "~"
+    }
+}
+
 fn grep_root(args: &Value, ctx: &ToolContext) -> Result<PathBuf, String> {
-    readable(
-        args.get("root").and_then(Value::as_str).unwrap_or("~"),
-        &ctx.home,
+    ctx.readable(
+        args.get("root")
+            .and_then(Value::as_str)
+            .unwrap_or(default_root(ctx)),
     )
     .map_err(|e| e.to_string())
 }
@@ -1480,9 +1715,13 @@ impl Tool for ShellRun {
         if cmd.len() > 4000 {
             return Err("comando longo demais".into());
         }
-        let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("~");
-        let dir = writable(cwd, &ctx.home)
-            .or_else(|_| readable(cwd, &ctx.home))
+        let cwd = args
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_root(ctx));
+        let dir = ctx
+            .writable(cwd)
+            .or_else(|_| ctx.readable(cwd))
             .map_err(|e| e.to_string())?;
         let mut permission = shell_permission(cmd);
         if permission == Permission::ShellExecute
@@ -1511,8 +1750,15 @@ impl Tool for ShellRun {
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
         let cmd = arg(args, "command").unwrap_or("").to_string();
-        let cwd = args.get("cwd").and_then(|v| v.as_str()).unwrap_or("~");
-        let dir = readable(cwd, &ctx.home).unwrap_or_else(|_| ctx.home.clone());
+        let cwd = args
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_root(ctx));
+        let dir = ctx.readable(cwd).unwrap_or_else(|_| {
+            ctx.project
+                .as_ref()
+                .map_or_else(|| ctx.home.clone(), |p| p.root.clone())
+        });
         let mut c = if cfg!(windows) {
             let mut c = tokio::process::Command::new("powershell.exe");
             // UTF-8 for PowerShell and for the programs it starts; older
@@ -1564,6 +1810,7 @@ impl Tool for ShellRun {
                     summary,
                     content: truncate(format!("código de saída: {code}\n{text}"), MAX_TOOL_OUTPUT),
                     images: Vec::new(),
+                    diff: None,
                 }
             }
         }
@@ -2906,12 +3153,13 @@ pub fn usable_at(tool: &ToolInfo, internet: InternetLevel) -> bool {
 /// The built-in tool set.
 pub fn default_tools() -> ToolRegistry {
     let mut r = ToolRegistry::default();
-    let builtins: [Arc<dyn Tool>; 19] = [
+    let builtins: [Arc<dyn Tool>; 20] = [
         Arc::new(FsList),
         Arc::new(FsRead),
         Arc::new(FsSearch),
         Arc::new(FsGrep),
         Arc::new(FsWrite),
+        Arc::new(FsEdit),
         Arc::new(FsMkdir),
         Arc::new(FsMove),
         Arc::new(FsCopy),

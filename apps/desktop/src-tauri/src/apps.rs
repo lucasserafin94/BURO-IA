@@ -225,6 +225,7 @@ impl buro_agent::Tool for AppOpen {
             summary,
             content,
             images: Vec::new(),
+            diff: None,
         };
         let app = match self.resolve(args) {
             Ok(a) => a,
@@ -293,6 +294,7 @@ mod tests {
             artifacts_dir: std::env::temp_dir(),
             vision: false,
             browser: None,
+            project: None,
         }
     }
 

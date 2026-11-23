@@ -200,6 +200,7 @@ async fn injected_mcp_result_cannot_trigger_a_destructive_tool() {
         artifacts_dir: dir.path().join("art"),
         vision: false,
         browser: None,
+        project: None,
     };
     let events = Mutex::new(Vec::new());
     let on_event = |e: AgentEvent| events.lock().unwrap().push(e);

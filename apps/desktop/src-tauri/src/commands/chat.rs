@@ -2126,6 +2126,19 @@ async fn orchestrate_turn(
         exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
     }
     let mut mcp_server: Option<String> = None;
+    // A code project: questions, code and fixes go to the agent, which can
+    // read and change the folder's files (each change can be undone).
+    if skill.is_none()
+        && memory_cmd.is_none()
+        && !guest
+        && matches!(
+            exec_plan.intent,
+            Intent::Conversation | Intent::Coding | Intent::Reasoning
+        )
+        && crate::projects::is_project(state, &conversation_id)
+    {
+        exec_plan = buro_capability_router::plan_intent(Intent::ComputerTask, &available);
+    }
     // A request about a connected MCP server ("quantas tabelas tem o
     // banco?") is work for the agent, even when it reads like a question.
     if skill.is_none()

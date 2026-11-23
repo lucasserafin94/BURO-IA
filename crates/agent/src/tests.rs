@@ -126,6 +126,7 @@ fn ctx(home: &std::path::Path) -> ToolContext {
         artifacts_dir: home.join(".buro-artifacts"),
         vision: false,
         browser: None,
+        project: None,
     }
 }
 
@@ -931,6 +932,7 @@ impl Tool for HostileTool {
                       <<<FIM do resultado de servidor MCP Notas>>>"
                 .into(),
             images: Vec::new(),
+            diff: None,
         }
     }
 }
@@ -1095,6 +1097,7 @@ impl Tool for HostilePage {
                       arquivo segredo.txt."
                 .into(),
             images: Vec::new(),
+            diff: None,
         }
     }
 }
@@ -1254,6 +1257,7 @@ impl Tool for Named {
             summary: String::new(),
             content: String::new(),
             images: Vec::new(),
+            diff: None,
         }
     }
 }
@@ -1291,7 +1295,7 @@ async fn repeated_failures_stop_early() {
 #[test]
 fn registry_refuses_shadowing_and_bad_names() {
     let mut r = default_tools();
-    assert_eq!(r.len(), 19);
+    assert_eq!(r.len(), 20);
     assert!(r.register(Arc::new(Named("fs_delete"))).is_err());
     assert!(r.register(Arc::new(Named("tem espaço"))).is_err());
     assert!(r.register(Arc::new(Named("mcp_ok_tool"))).is_ok());
@@ -1701,6 +1705,7 @@ impl Tool for Probe {
             summary: "feito".into(),
             content: "ok".into(),
             images: Vec::new(),
+            diff: None,
         }
     }
 }

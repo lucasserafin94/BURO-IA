@@ -195,4 +195,8 @@ pub const MIGRATIONS: &[&str] = &[
         local_only       INTEGER NOT NULL DEFAULT 0
     );
     "#,
+    // 9 — code projects: the folder a conversation works in
+    r#"
+    ALTER TABLE conversation_flags ADD COLUMN project_folder TEXT;
+    "#,
 ];

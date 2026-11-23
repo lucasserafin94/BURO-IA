@@ -34,6 +34,7 @@ mod model_presets;
 mod oauth_openrouter;
 mod office;
 mod preload;
+mod projects;
 mod remote;
 mod resume;
 mod route;
@@ -145,6 +146,11 @@ pub fn run() {
             commands::system::get_runtime_status,
             commands::system::get_app_info,
             updates::check_update,
+            projects::get_project,
+            projects::choose_project,
+            projects::close_project,
+            projects::list_project_changes,
+            projects::undo_project_changes,
             guru::get_team,
             guru::set_team,
             updates::install_update,

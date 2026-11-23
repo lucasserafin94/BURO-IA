@@ -98,10 +98,15 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<AppSettings> {
 
 #[tauri::command]
 pub fn update_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> CmdResult<AppSettings> {
     settings.validate().map_err(CommandError::invalid)?;
+    let before = state.settings()?.voice_keyboard;
     state.save_settings(&settings)?;
+    if before != settings.voice_keyboard {
+        crate::voice_keyboard::apply(&app, settings.voice_keyboard);
+    }
     Ok(settings)
 }

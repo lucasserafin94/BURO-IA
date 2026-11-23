@@ -317,7 +317,7 @@ pub async fn call(
             if widens(&old, &new) && !user_verified {
                 return Err(needs_verification());
             }
-            to_value(system::update_settings(s(), new))
+            to_value(system::update_settings(app.clone(), s(), new))
         }
         M::ListAuditLog => to_value(crate::agent::list_audit_log(s(), arg(args, "limit")?)),
         M::ListInstalledModels => to_value(models::list_installed_models(s()).await),

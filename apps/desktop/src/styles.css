@@ -3935,3 +3935,52 @@ svg.flip {
   font: inherit;
   outline: none;
 }
+
+/* ------------------------------------------------------------ voice keyboard pill */
+.voice-pill {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text);
+  font-size: 13px;
+  user-select: none;
+}
+.voice-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--danger);
+  flex: none;
+  animation: voice-pulse 1.2s ease-in-out infinite;
+}
+.voice-transcribing .voice-dot {
+  background: var(--accent);
+}
+.voice-error .voice-dot {
+  animation: none;
+}
+.voice-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.voice-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  border-radius: 8px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+@keyframes voice-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}

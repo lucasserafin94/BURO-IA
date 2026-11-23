@@ -51,6 +51,7 @@ mod terminal;
 mod tts;
 mod updates;
 mod user_memory;
+mod voice_keyboard;
 mod web;
 mod whatsapp;
 
@@ -82,6 +83,15 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        voice_keyboard::toggle(app);
+                    }
+                })
+                .build(),
+        )
         .on_webview_event(|webview, event| {
             // Dropped paths are taken from the native event, never from the
             // webview, so the UI cannot name arbitrary files to attach.
@@ -138,6 +148,14 @@ pub fn run() {
             mcp::start_enabled(app.handle());
             app.manage(updates::PendingUpdate::default());
             updates::check_at_launch(app.handle());
+            app.manage(voice_keyboard::VoiceKeyboard::default());
+            if app
+                .try_state::<AppState>()
+                .and_then(|s| s.settings().ok())
+                .is_some_and(|s| s.voice_keyboard)
+            {
+                voice_keyboard::apply(app.handle(), true);
+            }
             preload::at_launch(app.handle());
             preload::free_gpu_when_idle(app.handle());
             Ok(())
@@ -154,6 +172,8 @@ pub fn run() {
             projects::undo_project_changes,
             terminal::run_project_command,
             terminal::stop_project_command,
+            voice_keyboard::voice_keyboard_type,
+            voice_keyboard::voice_keyboard_cancel,
             guru::get_team,
             guru::set_team,
             updates::install_update,

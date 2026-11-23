@@ -162,6 +162,9 @@ pub struct AppSettings {
     /// imagem/vídeo mantêm a intenção do pedido, e uma capacidade que falta não
     /// bloqueia a resposta. As regras de não inventar continuam valendo.
     pub uncensored_mode: bool,
+    /// Teclado de voz: Ctrl+Alt+Espaço dictates into any program (off by
+    /// default; it registers a global shortcut).
+    pub voice_keyboard: bool,
     /// Looks for a new BURO version on GitHub at launch (nothing is installed
     /// without a click). The only automatic network call; off in Privacidade.
     pub check_updates: bool,
@@ -229,6 +232,7 @@ impl Default for AppSettings {
             // Off for a fresh install of the public app; the person turns it
             // on in Configurações → Geral (a saved choice is kept).
             uncensored_mode: false,
+            voice_keyboard: false,
             check_updates: true,
             preload_model: true,
             free_gpu_after_minutes: 15,

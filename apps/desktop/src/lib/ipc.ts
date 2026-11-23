@@ -111,6 +111,10 @@ export const api = {
   },
   stopProjectCommand: (conversationId: string) => invoke<boolean>('stop_project_command', { conversationId }),
 
+  // voice keyboard (the dictation pill window)
+  voiceKeyboardType: (text: string) => invoke<null>('voice_keyboard_type', { text }),
+  voiceKeyboardCancel: () => invoke<null>('voice_keyboard_cancel'),
+
   // team (Guru)
   getTeam: (conversationId: string) => invoke<TeamView>('get_team', { conversationId }),
   setTeam: (conversationId: string, members: TeamMember[], localOnly: boolean) =>
@@ -369,4 +373,5 @@ export const DOWNLOAD_EVENT = 'buro://download';
 export const UPDATE_EVENT = 'buro://update';
 export const UPDATE_AVAILABLE_EVENT = 'buro://update-available';
 export const JOB_EVENT = 'buro://job-event';
+export const VOICE_EVENT = 'buro://voice-keyboard';
 export const CHAT_EVENT = 'buro://chat-event';

@@ -222,7 +222,7 @@ export function AudioSettings() {
     onSuccess: (s) => qc.setQueryData(['settings'], s),
   });
   const setListening = useMutation({
-    mutationFn: async (patch: Partial<Pick<AppSettings, 'speechLanguage' | 'speechFixNames'>>) =>
+    mutationFn: async (patch: Partial<Pick<AppSettings, 'speechLanguage' | 'speechFixNames' | 'voiceKeyboard'>>) =>
       api.updateSettings({ ...(await api.getSettings()), ...patch }),
     onSuccess: (s) => qc.setQueryData(['settings'], s),
   });
@@ -251,6 +251,23 @@ export function AudioSettings() {
       </p>
       {settings.data && (
         <>
+          <div className="field">
+            <div>
+              <div className="field-label">Teclado de voz em qualquer programa</div>
+              <div className="field-help">
+                Aperte <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Espaço</kbd> em qualquer janela, fale e aperte de novo: o
+                BURO transcreve neste computador e digita o texto onde está o cursor. Nunca digita em campos de senha.
+                {!speech.data?.ready && ' Instale antes o modelo de voz (clique uma vez no microfone do chat).'}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="switch"
+              checked={settings.data.voiceKeyboard}
+              onChange={(e) => setListening.mutate({ voiceKeyboard: e.target.checked })}
+              aria-label="Teclado de voz em qualquer programa"
+            />
+          </div>
           <div className="field">
             <label className="field-label" htmlFor="speech-language">
               Idioma da fala

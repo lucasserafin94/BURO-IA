@@ -222,6 +222,8 @@ export interface AppSettings {
   autoInstall: boolean;
   /** "Modo sem censura": regras de prompt relaxadas e respostas mesmo com capacidade pendente. */
   uncensoredMode: boolean;
+  /** Teclado de voz: Ctrl+Alt+Espaço dictates into any program (off by default). */
+  voiceKeyboard: boolean;
   /** Looks for a new BURO version on GitHub at launch (nothing installs without a click). */
   checkUpdates: boolean;
   /** Loads the chat model in the background when the app opens (only when it fits without asking). */

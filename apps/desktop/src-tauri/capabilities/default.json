@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions for the main window. The frontend never gets shell or filesystem access; everything goes through BURO commands. File dialogs are opened by the backend, so the webview never picks paths.",
-  "windows": ["main"],
+  "windows": ["main", "voice"],
   "permissions": ["core:default"]
 }

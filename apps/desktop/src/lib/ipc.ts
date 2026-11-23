@@ -42,6 +42,8 @@ import type {
   SpeechStatus,
   StagedAttachment,
   AuditEntry,
+  AnswerChanges,
+  ProjectView,
   UpdateInfo,
   TeamMember,
   TeamView,
@@ -93,6 +95,14 @@ export const api = {
   getRuntimeStatus: () => invoke<RuntimeStatus[]>('get_runtime_status'),
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
   checkUpdate: () => invoke<UpdateInfo>('check_update'),
+
+  // code projects
+  getProject: (conversationId: string) => invoke<ProjectView | null>('get_project', { conversationId }),
+  chooseProject: (conversationId: string) => invoke<ProjectView | null>('choose_project', { conversationId }),
+  closeProject: (conversationId: string) => invoke<null>('close_project', { conversationId }),
+  listProjectChanges: (conversationId: string) => invoke<AnswerChanges[]>('list_project_changes', { conversationId }),
+  undoProjectChanges: (conversationId: string, messageId: string) =>
+    invoke<string[]>('undo_project_changes', { conversationId, messageId }),
 
   // team (Guru)
   getTeam: (conversationId: string) => invoke<TeamView>('get_team', { conversationId }),

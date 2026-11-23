@@ -108,6 +108,7 @@ async function afterTurn(qc: QueryClient, conversationId: string) {
   await qc.invalidateQueries({ queryKey: ['context'] });
   await qc.invalidateQueries({ queryKey: ['loaded-models'] });
   await qc.invalidateQueries({ queryKey: ['memory'] });
+  await qc.invalidateQueries({ queryKey: ['project-changes', conversationId] });
 }
 
 export async function sendChat(

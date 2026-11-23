@@ -1002,7 +1002,16 @@ export interface ApprovalRequest {
 
 export type AgentEvent =
   | { kind: 'stepStarted'; stepId: string; tool: string; summary: string }
-  | { kind: 'stepCompleted'; stepId: string; ok: boolean; summary: string; detail: string; images: string[] }
+  | {
+      kind: 'stepCompleted';
+      stepId: string;
+      ok: boolean;
+      summary: string;
+      detail: string;
+      images: string[];
+      /** Line-by-line changes to a project file (unified diff). */
+      diff?: string | null;
+    }
   | ({ kind: 'approvalRequired' } & ApprovalRequest)
   | { kind: 'approvalResolved'; approvalId: string; allowed: boolean }
   | { kind: 'textReset' };
@@ -1016,6 +1025,8 @@ export interface AgentStep {
   decision?: string;
   /** Asset ids of images the step produced (screenshots). */
   images?: string[];
+  /** Line-by-line changes to a project file (unified diff). */
+  diff?: string | null;
   /** When it started on this screen (live view only). */
   startedAt?: number;
   /** How long it took (live view only). */
@@ -1276,4 +1287,19 @@ export interface TaskView {
   runCount: number;
   /** e.g. "todo dia às 08:00" */
   when: string;
+}
+
+// ---------------------------------------------------------------- code projects
+
+/** The folder a conversation works in. */
+export interface ProjectView {
+  folder: string;
+  name: string;
+}
+
+/** Files one answer changed in the project, and whether they were put back. */
+export interface AnswerChanges {
+  messageId: string;
+  files: string[];
+  undone: boolean;
 }

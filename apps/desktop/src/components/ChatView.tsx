@@ -13,6 +13,7 @@ import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
 import { MessageItem } from './MessageItem';
 import { TeamMenu, useTeam } from './TeamMenu';
+import { ProjectMenu } from './ProjectMenu';
 import { Icon, Logo } from './Icon';
 
 const SUGGESTIONS = [
@@ -192,6 +193,7 @@ export function ChatView() {
             </span>
           )}
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
+          {activeId && conversation && <ProjectMenu conversationId={activeId} />}
           {activeId && conversation && <TeamMenu conversationId={activeId} />}
           <DownloadsMenu />
           <button

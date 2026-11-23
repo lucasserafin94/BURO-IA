@@ -3792,3 +3792,84 @@ svg.flip {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ------------------------------------------------------------ code project diffs */
+.diff-view {
+  margin: 4px 0 2px 20px;
+}
+.diff-toggle {
+  border: 0;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
+}
+.diff-add {
+  color: #2f855a;
+  font-weight: 600;
+}
+.diff-del {
+  color: var(--danger);
+  font-weight: 600;
+}
+.diff-lines {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: auto;
+  max-height: 360px;
+}
+.diff-line {
+  display: block;
+  white-space: pre;
+}
+.diff-line.diff-add {
+  background: rgba(47, 133, 90, 0.14);
+  font-weight: normal;
+}
+.diff-line.diff-del {
+  background: rgba(179, 55, 43, 0.14);
+  font-weight: normal;
+}
+.diff-line.diff-hunk {
+  color: var(--text-faint);
+}
+
+/* ------------------------------------------------------------ code projects */
+.project-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  padding: 0 8px;
+}
+.project-name {
+  font-size: 12.5px;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-menu {
+  width: min(380px, calc(100vw - 32px));
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+}
+.project-menu .ghost-btn {
+  display: inline-flex;
+  width: auto;
+  border: 1px solid var(--border);
+}
+.project-changes {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}

@@ -850,6 +850,15 @@ export interface OutputView {
   exists: boolean;
 }
 
+/** A file shown inside BURO ("Ver"). */
+export interface OutputPreview {
+  fileName: string;
+  /** text: paragraphs; sheets: "Planilha: nome" sections with "a | b" rows; slides: "Slide N:" sections. */
+  kind: 'text' | 'sheets' | 'slides';
+  text: string;
+  truncated: boolean;
+}
+
 export interface ExecutionPlan {
   intent: string;
   requiredCapabilities: Capability[];

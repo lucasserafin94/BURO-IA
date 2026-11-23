@@ -1,8 +1,17 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { CompactResult, ContextUsage, LoadedSplit, MemoryMode, MemoryStatus, Message } from '@buro/shared-types';
+import type {
+  CompactResult,
+  ContextUsage,
+  LoadedSplit,
+  MemoryMode,
+  MemoryStatus,
+  Message,
+  OutputView,
+} from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { canPreview, DocumentPreview } from './DocumentPreview';
 import { formatBytes, formatMemory } from '../lib/format';
 import { useChat, useUi } from '../store/ui';
 import { Icon } from './Icon';
@@ -607,6 +616,7 @@ function Outputs() {
   const activeId = useUi((s) => s.activeConversationId);
   const [showAll, setShowAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<OutputView | null>(null);
   const { data = [] } = useQuery({
     queryKey: qk.outputs(activeId ?? ''),
     queryFn: () => api.listOutputs(activeId),
@@ -638,6 +648,17 @@ function Outputs() {
               >
                 {o.fileName}
               </button>
+              {o.exists && canPreview(o.fileName) && (
+                <button
+                  type="button"
+                  className="icon-btn tiny"
+                  aria-label={`Ver ${o.fileName}`}
+                  title="Ver aqui"
+                  onClick={() => setPreview(o)}
+                >
+                  <Icon name="eye" size={14} />
+                </button>
+              )}
               {o.exists && (
                 <button
                   type="button"
@@ -672,6 +693,7 @@ function Outputs() {
         </>
       )}
       {error && <div className="error-text">{error}</div>}
+      {preview && <DocumentPreview output={preview} onClose={() => setPreview(null)} />}
     </Section>
   );
 }

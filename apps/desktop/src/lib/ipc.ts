@@ -36,6 +36,7 @@ import type {
   MemoryStatus,
   Message,
   OutputView,
+  OutputPreview,
   RecommendationsView,
   RuntimeKind,
   RuntimeStatus,
@@ -298,6 +299,7 @@ export const api = {
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
+  previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
   getAssetData: (id: string) => invoke<string>('get_asset_data', { id }),
   /** Opens the native save dialog in the backend. `false` = cancelled. */
   saveAssetCopy: (id: string, suggestedName: string | null) =>

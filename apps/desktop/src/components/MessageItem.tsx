@@ -20,6 +20,7 @@ import { routeOf } from '../lib/route';
 import { useUi } from '../store/ui';
 import { DiffView } from './DiffView';
 import { ProjectChanges } from './ProjectMenu';
+import { AnswerDocuments } from './DocumentPreview';
 import { RouteRows } from './RouteInfo';
 
 /** A settings change asked in the chat: nothing changes until the person confirms. */
@@ -825,7 +826,10 @@ export function MessageItem({
         meta?.type === 'agent' && <AgentSteps steps={meta.steps} conversationId={message.conversationId} />
       )}
       {!streaming && meta?.type === 'agent' && (
-        <ProjectChanges conversationId={message.conversationId} messageId={message.id} />
+        <>
+          <AnswerDocuments conversationId={message.conversationId} messageId={message.id} />
+          <ProjectChanges conversationId={message.conversationId} messageId={message.id} />
+        </>
       )}
       {streaming && stream?.approval && <ApprovalCard req={stream.approval} />}
       {(!streaming || answer) && <Thinking text={thinking} open={false} />}

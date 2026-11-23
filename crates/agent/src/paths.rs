@@ -469,6 +469,9 @@ mod tests {
     fn home() -> PathBuf {
         if cfg!(windows) {
             PathBuf::from(r"C:\Users\lucas")
+        } else if cfg!(target_os = "macos") {
+            // On macOS `/home` is a link into `/System`; homes are in /Users.
+            PathBuf::from("/Users/lucas")
         } else {
             PathBuf::from("/home/lucas")
         }

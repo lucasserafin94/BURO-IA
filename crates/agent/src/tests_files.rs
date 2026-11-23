@@ -737,7 +737,9 @@ async fn case_only_rename_never_replaces_another_file() {
     let c = ctx(&h);
     std::fs::write(h.join("a.txt"), "minúsculo").unwrap();
     let args = json!({"from": "a.txt", "to": "A.txt"});
-    if cfg!(windows) {
+    // Windows and macOS (APFS) ignore case in names: "A.txt" is "a.txt".
+    let ignores_case = h.join("A.txt").exists();
+    if ignores_case {
         let out = run(&tools::FsMove, args, &c).await;
         assert!(out.ok, "{}", out.content);
         let names: Vec<String> = std::fs::read_dir(&h)

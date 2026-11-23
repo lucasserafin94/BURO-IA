@@ -208,6 +208,23 @@ fn config(state: &AppState) -> ApiServerConfig {
         .unwrap_or_default()
 }
 
+/// The running server's address on this computer and its key (when one
+/// is required), or `None` when it is off.
+pub fn connection(state: &AppState) -> CmdResult<Option<(String, Option<String>)>> {
+    let port = state
+        .api_server
+        .running
+        .lock()
+        .ok()
+        .and_then(|r| r.as_ref().map(|(p, _)| *p));
+    let Some(port) = port else {
+        return Ok(None);
+    };
+    let cfg = config(state);
+    let key = if cfg.needs_key() { key(false)? } else { None };
+    Ok(Some((format!("http://127.0.0.1:{port}"), key)))
+}
+
 fn key(create: bool) -> CmdResult<Option<String>> {
     if let Some(k) = crate::secrets::get(KEY_SECRET)? {
         return Ok(Some(k));

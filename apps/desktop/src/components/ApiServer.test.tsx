@@ -40,7 +40,7 @@ describe('ApiServerSettings', () => {
       </QueryClientProvider>,
     );
     expect(await screen.findByText('Desligado')).toBeInTheDocument();
-    expect(await screen.findByText('gemma3-12b/q4_k_m')).toBeInTheDocument();
+    expect((await screen.findAllByText('gemma3-12b/q4_k_m')).length).toBeGreaterThan(0);
     await userEvent.click(screen.getByLabelText('Ligar o servidor local'));
     expect(invoke).toHaveBeenCalledWith('set_api_server', { enabled: true, port: 11434, requireKey: false });
     expect(await screen.findByText('Ligado em http://127.0.0.1:11434')).toBeInTheDocument();
@@ -48,17 +48,39 @@ describe('ApiServerSettings', () => {
     vi.mocked(invoke).mockReset();
   });
 
-  it('does not offer Claude Code as a working client', async () => {
+  it('opens Claude Code, Codex and OpenCode on a local model', async () => {
     const { invoke } = await import('@tauri-apps/api/core');
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => (cmd === 'api_server_status' ? off : []));
+    const on = { ...off, enabled: true, running: true, url: 'http://127.0.0.1:11434' };
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === 'api_server_status') return on;
+      if (cmd === 'list_installed_models')
+        return [{ name: 'llamacpp:qwen3-coder/q4_k_m', runtime: 'llamaCpp', capabilities: ['CHAT'] }];
+      if (cmd === 'list_coding_tools')
+        return [
+          {
+            tool: 'claudeCode',
+            label: 'Claude Code',
+            installed: false,
+            installCommand: 'npm install -g @anthropic-ai/claude-code',
+          },
+          { tool: 'codex', label: 'Codex', installed: true, installCommand: 'npm install -g @openai/codex' },
+        ];
+      if (cmd === 'launch_coding_tool') return true;
+      return null;
+    });
     render(
       <QueryClientProvider client={new QueryClient()}>
         <ApiServerSettings />
       </QueryClientProvider>,
     );
-    expect(await screen.findByText('Desligado')).toBeInTheDocument();
-    expect(screen.queryByText(/ANTHROPIC_BASE_URL/)).not.toBeInTheDocument();
-    expect(screen.getByText(/o Claude Code, que sempre envia ferramentas, ainda não funciona/)).toBeInTheDocument();
+    // What is not installed shows how to install it, not a button.
+    expect(await screen.findByText('npm install -g @anthropic-ai/claude-code')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Abrir numa pasta…' })).toHaveLength(1);
+    expect(screen.queryByText(/ainda não funciona/)).not.toBeInTheDocument();
+    await screen.findByRole('option', { name: 'qwen3-coder/q4_k_m' });
+    await userEvent.click(screen.getByRole('button', { name: 'Abrir numa pasta…' }));
+    expect(invoke).toHaveBeenCalledWith('launch_coding_tool', { tool: 'codex', model: 'qwen3-coder/q4_k_m' });
+    expect(await screen.findByText(/Codex aberto num terminal/)).toBeInTheDocument();
     vi.mocked(invoke).mockReset();
   });
 

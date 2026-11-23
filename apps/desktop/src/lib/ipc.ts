@@ -37,6 +37,8 @@ import type {
   Message,
   OutputView,
   OutputPreview,
+  CodingTool,
+  CodingToolView,
   RecommendationsView,
   RuntimeKind,
   RuntimeStatus,
@@ -300,6 +302,9 @@ export const api = {
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
   previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
+  listCodingTools: () => invoke<CodingToolView[]>('list_coding_tools'),
+  /** Asks for the folder (native dialog), then opens the tool in a terminal. `false` = cancelled. */
+  launchCodingTool: (tool: CodingTool, model: string) => invoke<boolean>('launch_coding_tool', { tool, model }),
   /** Saves the Canvas text (native dialog in the backend). `null` = cancelled. */
   saveCanvas: (conversationId: string, title: string, text: string, format: 'docx' | 'pdf' | 'md') =>
     invoke<string | null>('save_canvas', { conversationId, title, text, format }),

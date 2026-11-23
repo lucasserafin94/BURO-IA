@@ -1134,7 +1134,8 @@ async fn anthropic_tools_round_trip_like_claude_code() {
 
 /// The real Codex CLI against BURO's `/v1/responses`, with a fake engine: a
 /// command call first, then the answer after the command's output. Needs
-/// `codex` installed: `cargo test -p buro-api-server --test api -- --ignored codex`.
+/// `codex` installed. The values go without quotes, as BURO's launcher
+/// passes them (Codex takes what is not TOML as plain text): `cargo test -p buro-api-server --test api -- --ignored codex`.
 #[tokio::test]
 #[ignore = "needs the Codex CLI installed"]
 async fn real_codex_runs_a_command_through_buro() {
@@ -1171,13 +1172,13 @@ data: [DONE]\n\n";
             "-s",
             "read-only",
             "-c",
-            "model_provider=\"buro\"",
+            "model_provider=buro",
             "-c",
-            "model_providers.buro.name=\"BURO\"",
+            "model_providers.buro.name=BURO",
             "-c",
-            &format!("model_providers.buro.base_url=\"{base}/v1\""),
+            &format!("model_providers.buro.base_url={base}/v1"),
             "-c",
-            "model_providers.buro.wire_api=\"responses\"",
+            "model_providers.buro.wire_api=responses",
             "-c",
             "model_providers.buro.request_max_retries=0",
             "-c",

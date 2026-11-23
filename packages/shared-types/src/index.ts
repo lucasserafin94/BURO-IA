@@ -850,6 +850,17 @@ export interface OutputView {
   exists: boolean;
 }
 
+/** A coding agent BURO can open on a local model ("Usar com Claude Code, Codex e OpenCode"). */
+export type CodingTool = 'claudeCode' | 'codex' | 'openCode';
+
+export interface CodingToolView {
+  tool: CodingTool;
+  label: string;
+  installed: boolean;
+  /** How to install it when it is missing. */
+  installCommand: string;
+}
+
 /** A file shown inside BURO ("Ver"). */
 export interface OutputPreview {
   fileName: string;

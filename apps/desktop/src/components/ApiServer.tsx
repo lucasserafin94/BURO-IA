@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { ApiServerStatus } from '@buro/shared-types';
+import type { ApiServerStatus, CodingToolView } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 
 const key = ['api-server-status'] as const;
@@ -31,6 +31,81 @@ function Line({ label, value }: { label: string; value: string }) {
       <code>{value}</code>
       <Copy text={value} label={label} />
     </div>
+  );
+}
+
+/** "Usar com Claude Code, Codex e OpenCode": opens the tool in a terminal, on a local model. */
+function CodingTools({ running, models }: { running: boolean; models: string[] }) {
+  const tools = useQuery({ queryKey: ['coding-tools'], queryFn: api.listCodingTools });
+  const [model, setModel] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [opened, setOpened] = useState<string | null>(null);
+  const chosen = model || models[0] || '';
+  const launch = useMutation({
+    mutationFn: (t: CodingToolView) => api.launchCodingTool(t.tool, chosen),
+    onMutate: () => {
+      setError(null);
+      setOpened(null);
+    },
+    onSuccess: (done, t) => done && setOpened(`${t.label} aberto num terminal, com ${chosen}.`),
+    onError: (e: unknown) => setError(errorMessage(e)),
+  });
+  return (
+    <>
+      <h3 className="sub">Usar com Claude Code, Codex e OpenCode</h3>
+      <p className="field-help">
+        Abre o agente de código num terminal, na pasta que você escolher, já usando um modelo deste computador pelo
+        servidor local. Nada sai para a internet e nenhuma configuração sua desses programas é alterada. Modelos maiores
+        e feitos para código (Qwen3 Coder, Devstral, GPT-OSS) usam as ferramentas bem melhor.
+      </p>
+      {!running && <div className="muted small">Ligue o servidor local acima para usar.</div>}
+      <div className="field-row">
+        <label className="field-label" htmlFor="coding-model">
+          Modelo
+        </label>
+        <select
+          id="coding-model"
+          className="text-input small"
+          value={chosen}
+          onChange={(e) => setModel(e.target.value)}
+          disabled={models.length === 0}
+        >
+          {models.length === 0 && <option value="">Nenhum modelo de conversa instalado</option>}
+          {models.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="coding-tools">
+        {(tools.data ?? []).map((t) => (
+          <div key={t.tool} className="api-line">
+            <span>
+              <b>{t.label}</b>
+            </span>
+            {t.installed ? (
+              <button
+                type="button"
+                className="primary-btn small"
+                disabled={!running || !chosen || launch.isPending}
+                onClick={() => launch.mutate(t)}
+              >
+                Abrir numa pasta…
+              </button>
+            ) : (
+              <>
+                <span className="muted small">Não instalado. Instale com</span>
+                <code>{t.installCommand}</code>
+                <Copy text={t.installCommand} label={`comando para instalar o ${t.label}`} />
+              </>
+            )}
+          </div>
+        ))}
+      </div>
+      {opened && <div className="muted small">{opened}</div>}
+      {error && <div className="error-text">{error}</div>}
+    </>
   );
 }
 
@@ -192,9 +267,17 @@ export function ApiServerSettings() {
           <b>Open WebUI</b>: conexão Ollama em {base}.
         </li>
         <li>
-          <b>SDKs da Anthropic</b>: base URL {base}, modelo {sample}
-          {s?.requireKey ? ', com a chave acima' : ''}. Só texto e imagens: pedidos com ferramentas (tools) ainda são
-          recusados nessa API, por isso o Claude Code, que sempre envia ferramentas, ainda não funciona.
+          <b>SDKs da Anthropic e Claude Code</b>: base URL {base}, modelo {sample}
+          {s?.requireKey ? ', com a chave acima' : ''}. Texto, imagens, ferramentas (tools) e saídas em JSON com
+          esquema.
+        </li>
+        <li>
+          <b>Codex e a API Responses da OpenAI</b>: base URL {base}/v1 (<code>/v1/responses</code>), modelo {sample}.
+        </li>
+        <li>
+          <b>Saídas em JSON com esquema</b>: <code>response_format</code> (OpenAI), <code>format</code> (Ollama),{' '}
+          <code>output_format</code> (Anthropic) ou <code>text.format</code> (Responses). O motor só gera JSON que segue
+          o esquema.
         </li>
         <li>
           Pedidos podem escolher o tamanho do contexto (<code>options.num_ctx</code>, limitado ao máximo do modelo e à
@@ -206,6 +289,7 @@ export function ApiServerSettings() {
         label="Teste no terminal"
         value={`curl ${base}/v1/chat/completions -H "Content-Type: application/json"${s?.requireKey && s.key ? ` -H "Authorization: Bearer ${s.key}"` : ''} -d "{\\"model\\":\\"${sample}\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"oi\\"}]}"`}
       />
+      <CodingTools running={!!s?.running} models={ids} />
       <h3 className="sub">Modelos disponíveis na API</h3>
       {ids.length === 0 ? (
         <div className="muted small">Nenhum modelo de conversa instalado.</div>

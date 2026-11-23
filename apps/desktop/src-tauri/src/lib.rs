@@ -47,6 +47,7 @@ mod state;
 mod sum_check;
 mod tasks;
 mod telegram;
+mod terminal;
 mod tts;
 mod updates;
 mod user_memory;
@@ -151,6 +152,8 @@ pub fn run() {
             projects::close_project,
             projects::list_project_changes,
             projects::undo_project_changes,
+            terminal::run_project_command,
+            terminal::stop_project_command,
             guru::get_team,
             guru::set_team,
             updates::install_update,

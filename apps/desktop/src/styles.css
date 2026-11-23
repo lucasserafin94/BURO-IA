@@ -3873,3 +3873,65 @@ svg.flip {
   flex-wrap: wrap;
   margin: 6px 0;
 }
+
+/* ------------------------------------------------------------ project terminal */
+.project-terminal {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin: 0 0 8px;
+  background: var(--bg-sunken);
+  display: grid;
+}
+.pt-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.pt-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.pt-output {
+  margin: 0;
+  padding: 8px 10px;
+  height: 220px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.pt-line {
+  display: block;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.pt-cmd {
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+.pt-err {
+  color: var(--danger);
+}
+.pt-info {
+  color: var(--text-faint);
+}
+.pt-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  font-family: ui-monospace, monospace;
+}
+.pt-input input {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}

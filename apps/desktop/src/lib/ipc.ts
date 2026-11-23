@@ -44,6 +44,7 @@ import type {
   AuditEntry,
   AnswerChanges,
   ProjectView,
+  TerminalEvent,
   UpdateInfo,
   TeamMember,
   TeamView,
@@ -103,6 +104,12 @@ export const api = {
   listProjectChanges: (conversationId: string) => invoke<AnswerChanges[]>('list_project_changes', { conversationId }),
   undoProjectChanges: (conversationId: string, messageId: string) =>
     invoke<string[]>('undo_project_changes', { conversationId, messageId }),
+  runProjectCommand: (conversationId: string, commandText: string, onEvent: (e: TerminalEvent) => void) => {
+    const channel = new Channel<TerminalEvent>();
+    channel.onmessage = onEvent;
+    return invoke<null>('run_project_command', { conversationId, commandText, onEvent: channel });
+  },
+  stopProjectCommand: (conversationId: string) => invoke<boolean>('stop_project_command', { conversationId }),
 
   // team (Guru)
   getTeam: (conversationId: string) => invoke<TeamView>('get_team', { conversationId }),

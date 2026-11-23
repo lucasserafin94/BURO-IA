@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
+import { create } from 'zustand';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AnswerChanges } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { Icon } from './Icon';
+
+/** Whether the project terminal is shown under the chat. */
+export const useTerminal = create<{ open: boolean; setOpen: (open: boolean) => void }>((set) => ({
+  open: false,
+  setOpen: (open) => set({ open }),
+}));
 
 export const projectKey = (conversationId: string | null) => ['project', conversationId] as const;
 export const changesKey = (conversationId: string | null) => ['project-changes', conversationId] as const;
@@ -67,6 +74,16 @@ export function ProjectMenu({ conversationId }: { conversationId: string }) {
             </span>
           </div>
           <div className="team-actions">
+            <button
+              type="button"
+              className="ghost-btn small"
+              onClick={() => {
+                useTerminal.getState().setOpen(!useTerminal.getState().open);
+                setOpen(false);
+              }}
+            >
+              Terminal
+            </button>
             <button type="button" className="ghost-btn small" onClick={() => choose.mutate()}>
               Trocar pasta
             </button>

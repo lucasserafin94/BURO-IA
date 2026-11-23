@@ -13,7 +13,8 @@ import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
 import { MessageItem } from './MessageItem';
 import { TeamMenu, useTeam } from './TeamMenu';
-import { ProjectMenu } from './ProjectMenu';
+import { ProjectMenu, useProject, useTerminal } from './ProjectMenu';
+import { ProjectTerminal } from './ProjectTerminal';
 import { Icon, Logo } from './Icon';
 
 const SUGGESTIONS = [
@@ -93,6 +94,9 @@ export function ChatView() {
   // Guru: the team of this conversation, its @aliases and who wrote what.
   const team = useTeam(conversation ? (activeId ?? null) : null);
   const hasTeam = !!team && team.members.length > 0;
+  const hasProject = !!useProject(conversation ? (activeId ?? null) : null).data;
+  const terminalOpen = useTerminal((s) => s.open);
+  const setTerminalOpen = useTerminal((s) => s.setOpen);
   const authorOf = (model: string | null | undefined) => {
     const m = model ? team?.members.find((x) => x.model === model) : undefined;
     return m ? `@${m.alias} · ${m.displayName} · ${m.cloud ? '☁ nuvem' : 'local'}` : undefined;
@@ -315,6 +319,9 @@ export function ChatView() {
 
       {dragging && <div className="drop-hint">Solte para anexar</div>}
       <div className="composer-wrap">
+        {activeId && conversation && terminalOpen && hasProject && (
+          <ProjectTerminal conversationId={activeId} onClose={() => setTerminalOpen(false)} />
+        )}
         {activeId && conversation && (
           <ModelSwitchBar conversationId={activeId} messages={rendered} picked={modelOverride} busy={busy} />
         )}

@@ -1303,3 +1303,8 @@ export interface AnswerChanges {
   files: string[];
   undone: boolean;
 }
+
+/** Output of a command typed in the project terminal. */
+export type TerminalEvent =
+  | { event: 'line'; data: { text: string; stderr: boolean } }
+  | { event: 'exit'; data: { code: number | null; stopped: boolean } };

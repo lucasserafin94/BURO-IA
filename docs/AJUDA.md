@@ -10,8 +10,8 @@ Abra pelo botão Configurações, no rodapé da barra lateral. Em Geral ficam: M
 escolhe sozinho o modelo e o motor para cada pedido), Modelo principal (usado quando o modo
 automático está desligado), Instalar automaticamente o que faltar, Deixar o modelo pronto ao abrir,
 Liberar a placa de vídeo quando parado (5, 15 ou 30 minutos, 1 hora ou nunca), Modo sem censura,
-Aparência (tema Automático, Claro ou Escuro), Mostrar detalhes das respostas (modelo, tokens e tempo
-de cada resposta) e Procurar atualizações.
+Aparência (tema Automático, Claro ou Escuro) e Mostrar detalhes das respostas (modelo, tokens e
+tempo de cada resposta). As atualizações do BURO ficam em Configurações → Atualizações.
 
 ## Configurações → Modelos
 
@@ -81,7 +81,9 @@ Deixa outros programas deste computador (VS Code com Continue ou Cline, Cursor, 
 usarem os modelos locais do BURO. Ligue em Ligar o servidor local; a porta padrão é 11434 (a mesma
 do Ollama) e pode ser trocada em Salvar porta. A API é compatível com OpenAI, Ollama e a API de
 mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. É só
-conversa: a API não usa o agente, os arquivos nem o terminal.
+conversa: a API não usa o agente, os arquivos nem o terminal. Em Usar com Claude Code, Codex e
+OpenCode, escolha o modelo e clique em Abrir numa pasta: o BURO abre o agente de código num
+terminal, já usando o modelo deste computador.
 
 ## Configurações → Áudio
 
@@ -94,6 +96,13 @@ escolha da voz e da velocidade.
 Acesso à internet (Desligada, Limitada ou Total), SearXNG opcional, Buscador da web (Brave Search,
 com chave grátis de api.search.brave.com, para notícias e preços do dia) e onde ficam o banco de
 dados, os modelos e os registros (logs).
+
+## Configurações → Atualizações
+
+Mostra a versão instalada do BURO. Atualizar agora procura a versão mais nova no GitHub do BURO e,
+se houver, baixa, confere a assinatura, instala e reinicia o BURO; conversas e modelos ficam como
+estão. Procurar ao abrir avisa no topo quando sai uma versão nova, e Instalar sozinho instala essa
+versão sem perguntar. Uma versão com assinatura que não confere é recusada.
 
 ## Configurações → Avançado
 

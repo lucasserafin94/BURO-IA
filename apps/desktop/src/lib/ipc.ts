@@ -123,6 +123,8 @@ export const api = {
   setTeam: (conversationId: string, members: TeamMember[], localOnly: boolean) =>
     invoke<TeamView>('set_team', { conversationId, members, localOnly }),
   installUpdate: () => invoke<null>('install_update'),
+  /** Looks for the latest version and installs it (BURO restarts); returns the check when already up to date. */
+  updateNow: () => invoke<UpdateInfo>('update_now'),
   updateRegistry: () => invoke<boolean>('update_registry'),
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),

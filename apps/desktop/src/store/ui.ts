@@ -29,6 +29,7 @@ export type SettingsSection =
   | 'api'
   | 'audio'
   | 'privacy'
+  | 'updates'
   | 'advanced';
 
 const PANEL_KEY = 'buro.panelOpen';

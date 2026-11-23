@@ -45,6 +45,10 @@ pub const SETTINGS_SECTIONS: &[(&str, &str)] = &[
         "acesso à internet, buscador da web e onde ficam os dados",
     ),
     (
+        "Atualizações",
+        "versão do BURO, atualizar agora e instalar sozinho",
+    ),
+    (
         "Avançado",
         "motor de IA, uso da RAM, janela de contexto e hardware",
     ),

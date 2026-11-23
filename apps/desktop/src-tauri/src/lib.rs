@@ -178,6 +178,7 @@ pub fn run() {
             guru::get_team,
             guru::set_team,
             updates::install_update,
+            updates::update_now,
             commands::system::update_registry,
             commands::system::get_settings,
             commands::system::update_settings,

@@ -33,11 +33,16 @@ Sem esse segredo, a geração da Release falha (o build pede a chave para assina
 
 ## Como o app atualiza
 
-- Ao abrir (depois de 20 s), se "Procurar atualizações" estiver ligado em
-  Configurações → Geral, o BURO pergunta ao GitHub se há versão nova. É a única
+- Configurações → Atualizações → **Atualizar agora**: procura, baixa, confere a
+  assinatura, instala e reinicia, num clique.
+- Ao abrir (depois de 20 s), se "Procurar ao abrir" estiver ligado em
+  Configurações → Atualizações, o BURO pergunta ao GitHub se há versão nova. É a única
   chamada de rede automática do app; desligada, nada sai.
-- Achou: aparece um aviso no topo e o botão em Configurações → Geral. Nada é baixado
-  nem instalado sem o clique.
+- Achou: aparece um aviso no topo com o botão de atualizar. Com "Instalar sozinho"
+  ligado (desligado por padrão), o BURO já instala e reinicia, a não ser que uma
+  resposta esteja sendo escrita (aí só avisa).
+- Sem nenhuma versão publicada (só rascunhos), o app diz "Ainda não há uma versão do
+  BURO publicada para baixar".
 - O pacote baixado é conferido pela assinatura antes de instalar; assinatura errada =
   nada instalado. Com uma resposta em andamento, o BURO pede para esperar.
 - No Windows o instalador roda em modo `passive` (barra de progresso, sem perguntas)

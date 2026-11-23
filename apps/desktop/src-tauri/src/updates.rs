@@ -1,7 +1,8 @@
 //! App updates: new versions published on GitHub Releases, signed with
 //! BURO's updater key (minisign) and verified before anything is installed.
-//! The only network call is the version check (and the download the person
-//! starts); nothing is installed without a click.
+//! The only automatic network call is the version check at launch. Nothing
+//! is installed without a click, unless the person turned on "Instalar
+//! sozinho" (Configurações → Atualizações).
 
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
@@ -42,9 +43,16 @@ pub struct UpdateProgress {
 }
 
 fn friendly(e: tauri_plugin_updater::Error) -> CommandError {
+    // No `latest.json` on GitHub (no release published yet).
+    let unpublished = matches!(e, tauri_plugin_updater::Error::ReleaseNotFound);
     let text = e.to_string();
     let lower = text.to_ascii_lowercase();
-    if lower.contains("signature") {
+    if unpublished {
+        CommandError::new(
+            "update_unpublished",
+            "Ainda não há uma versão do BURO publicada para baixar. Quando sair uma, ela aparece aqui.",
+        )
+    } else if lower.contains("signature") {
         CommandError::new(
             "update_signature",
             "A atualização foi recusada: a assinatura não confere. Nada foi instalado.",
@@ -107,13 +115,39 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         .try_state::<PendingUpdate>()
         .and_then(|p| p.0.lock().ok().and_then(|mut s| s.take()))
         .ok_or_else(|| CommandError::invalid("Procure a atualização de novo antes de instalar."))?;
-    // Nothing may be writing a reply when the app closes for the installer.
-    if state
+    install(&app, &state, update).await
+}
+
+/// "Atualizar agora" (Configurações → Atualizações): looks for the latest
+/// version and, when there is one, downloads, verifies and installs it and
+/// restarts BURO. Returns the check when this is already the latest.
+#[tauri::command]
+pub async fn update_now(app: AppHandle, state: State<'_, AppState>) -> CmdResult<UpdateInfo> {
+    let view = check(&app).await?;
+    if view.version.is_none() {
+        return Ok(view);
+    }
+    let update = app
+        .try_state::<PendingUpdate>()
+        .and_then(|p| p.0.lock().ok().and_then(|mut s| s.take()))
+        .ok_or_else(|| CommandError::internal("atualização encontrada sumiu"))?;
+    install(&app, &state, update).await?;
+    Ok(view)
+}
+
+/// Whether a reply is being written (the app must not close for the
+/// installer then).
+fn busy(state: &AppState) -> bool {
+    state
         .generations
         .lock()
         .map(|g| !g.is_empty())
         .unwrap_or(false)
-    {
+}
+
+async fn install(app: &AppHandle, state: &AppState, update: Update) -> CmdResult<()> {
+    // Nothing may be writing a reply when the app closes for the installer.
+    if busy(state) {
         if let Some(pending) = app.try_state::<PendingUpdate>() {
             if let Ok(mut slot) = pending.0.lock() {
                 *slot = Some(update);
@@ -168,25 +202,47 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdRe
 }
 
 /// The check at launch, when the person keeps "Procurar atualizações" on.
+/// With "Instalar sozinho" on, a version found is installed right away
+/// (unless a reply is being written: then the banner asks, as without it).
 /// Quiet on any failure: being offline is normal for a local-first app.
 pub fn check_at_launch(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(LAUNCH_DELAY).await;
-        let enabled = app
-            .try_state::<AppState>()
-            .and_then(|s| s.settings().ok())
-            .is_some_and(|s| s.check_updates);
-        if !enabled {
+        let settings = app.try_state::<AppState>().and_then(|s| s.settings().ok());
+        let Some(settings) = settings.filter(|s| s.check_updates) else {
             return;
-        }
+        };
         match check(&app).await {
             Ok(view) if view.version.is_some() => {
                 tracing::info!(version = ?view.version, "update available");
                 let _ = app.emit(UPDATE_AVAILABLE_EVENT, view);
+                if settings.install_updates {
+                    let state = app.state::<AppState>();
+                    let update = app
+                        .try_state::<PendingUpdate>()
+                        .and_then(|p| p.0.lock().ok().and_then(|mut s| s.take()));
+                    if let Some(update) = update {
+                        if let Err(e) = install(&app, &state, update).await {
+                            tracing::info!(code = e.code, "automatic update not installed");
+                        }
+                    }
+                }
             }
             Ok(_) => {}
             Err(e) => tracing::info!(code = e.code, "update check skipped"),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_published_release_is_explained_not_called_a_network_error() {
+        let e = friendly(tauri_plugin_updater::Error::ReleaseNotFound);
+        assert_eq!(e.code, "update_unpublished");
+        assert!(e.message.contains("Ainda não há uma versão"));
+    }
 }

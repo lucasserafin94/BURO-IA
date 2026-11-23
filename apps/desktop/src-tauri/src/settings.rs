@@ -168,6 +168,10 @@ pub struct AppSettings {
     /// Looks for a new BURO version on GitHub at launch (nothing is installed
     /// without a click). The only automatic network call; off in Privacidade.
     pub check_updates: bool,
+    /// "Instalar sozinho": a version found at launch is downloaded, its
+    /// signature checked and installed without a click (BURO restarts). Off
+    /// by default; only with "Procurar atualizações" on.
+    pub install_updates: bool,
     /// Loads the chat model in the background when the app opens (only when
     /// it fits without asking), so the first message does not wait.
     pub preload_model: bool,
@@ -234,6 +238,7 @@ impl Default for AppSettings {
             uncensored_mode: false,
             voice_keyboard: false,
             check_updates: true,
+            install_updates: false,
             preload_model: true,
             free_gpu_after_minutes: 15,
             image_model: None,

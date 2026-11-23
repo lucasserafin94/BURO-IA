@@ -226,6 +226,8 @@ export interface AppSettings {
   voiceKeyboard: boolean;
   /** Looks for a new BURO version on GitHub at launch (nothing installs without a click). */
   checkUpdates: boolean;
+  /** Installs a version found at launch without a click (BURO restarts). Off by default. */
+  installUpdates: boolean;
   /** Loads the chat model in the background when the app opens (only when it fits without asking). */
   preloadModel: boolean;
   /** Frees the GPU after this many idle minutes (0 = never). */

@@ -32,6 +32,7 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'api', label: 'Servidor local (API)' },
   { id: 'audio', label: 'Áudio' },
   { id: 'privacy', label: 'Privacidade' },
+  { id: 'updates', label: 'Atualizações' },
   { id: 'advanced', label: 'Avançado' },
 ];
 
@@ -168,7 +169,6 @@ function General({ settings }: { settings: AppSettings }) {
           aria-label="Modo sem censura"
         />
       </div>
-      <UpdateSettings enabled={settings.checkUpdates} onToggle={(on) => set({ checkUpdates: on })} />
       <div className="field">
         <div>
           <div className="field-label">Aparência</div>
@@ -730,6 +730,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           {section === 'api' && <ApiServerSettings />}
           {section === 'audio' && <AudioSettings />}
           {section === 'privacy' && <Privacy settings={settings} />}
+          {section === 'updates' && <UpdateSettings settings={settings} />}
           {section === 'advanced' && <Advanced settings={settings} />}
         </div>
       </div>

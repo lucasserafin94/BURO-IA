@@ -98,9 +98,11 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Checks the app builds. The signed update package needs the updater
+      # key, which only the Release workflow has: not made here.
       - name: Build (unsigned, no publish)
         working-directory: apps/desktop
-        run: npx tauri build ${{ matrix.args }}
+        run: npx tauri build --config src-tauri/tauri.ci.conf.json ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         with:
           name: buro-${{ matrix.platform }}

@@ -16,6 +16,7 @@
 pub mod anthropic;
 pub mod names;
 pub mod ollama;
+pub mod responses;
 
 use async_trait::async_trait;
 use axum::body::{Body, Bytes};
@@ -226,6 +227,7 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/api/ps", get(ps))
         .route("/api/show", post(show))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/responses", post(openai_responses))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/api/chat", post(ollama_chat))
         .route("/api/generate", post(ollama_generate))
@@ -1203,6 +1205,75 @@ async fn anthropic_messages(State(ctx): Shared, headers: HeaderMap, body: Bytes)
                     json!({ "type": "error", "error": { "type": "api_error", "message": message } }),
                 );
                 let _ = tx.send(event(&err)).await;
+                return;
+            }
+            for e in tr.chunk(&v) {
+                if tx.send(event(&e)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        for e in tr.finish() {
+            if tx.send(event(&e)).await.is_err() {
+                return;
+            }
+        }
+    });
+    channel_body(rx, "text/event-stream")
+}
+
+/// OpenAI's Responses API (Codex): a whole `response`, or the Responses
+/// SSE events with `stream: true`.
+async fn openai_responses(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    const ROUTE: &str = "/v1/responses";
+    if let Err((s, m)) = check(&headers, &ctx.cfg) {
+        return error(Style::OpenAi, s, &m);
+    }
+    let t = match parse(&body)
+        .and_then(|req| responses::request(&req).map_err(|m| (StatusCode::BAD_REQUEST, m)))
+    {
+        Ok(t) => t,
+        Err((s, m)) => return error(Style::OpenAi, s, &m),
+    };
+    let (id, up) = match open(&ctx, &t.model, false, None).await {
+        Ok(x) => x,
+        Err((s, m)) => return error(Style::OpenAi, s, &m),
+    };
+    let resp = match send(&ctx, &up, "/v1/chat/completions", t.body).await {
+        Ok(r) => r,
+        Err((s, m)) => {
+            ctx.backend.record(ROUTE, &id, false);
+            return error(Style::OpenAi, s, &m);
+        }
+    };
+    ctx.backend.record(ROUTE, &id, true);
+    let resp_id = message_id().trim_start_matches("msg_").to_string();
+    if !t.stream {
+        return match resp.json::<Value>().await {
+            Ok(v) => axum::Json(responses::whole(&t.model, &resp_id, &v)).into_response(),
+            Err(e) => error(Style::OpenAi, StatusCode::BAD_GATEWAY, &e.to_string()),
+        };
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let hold = up.hold.clone();
+    let mut tr = responses::StreamTranslator::new(&t.model, resp_id);
+    tokio::spawn(async move {
+        let _in_use = hold;
+        let event = |e: &responses::Event| Ok(Bytes::from(responses::sse(e)));
+        for e in tr.start() {
+            if tx.send(event(&e)).await.is_err() {
+                return;
+            }
+        }
+        let mut values = Box::pin(sse_values(resp));
+        // Stops when the client goes away, even while nothing is sent.
+        while let Some(v) = next_unless_gone(&mut values, &tx).await {
+            if let Some(e) = v.get("error") {
+                let message = e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("erro no motor");
+                let _ = tx.send(event(&tr.failed(message))).await;
                 return;
             }
             for e in tr.chunk(&v) {

@@ -8,7 +8,7 @@ use buro_api_server::{
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 struct Fake {
@@ -1130,4 +1130,83 @@ async fn anthropic_tools_round_trip_like_claude_code() {
     let m: Value = r.json().await.unwrap();
     assert_eq!(m["stop_reason"], "end_turn");
     assert_eq!(m["content"][0]["text"], "Diz: olá mundo");
+}
+
+/// The real Codex CLI against BURO's `/v1/responses`, with a fake engine: a
+/// command call first, then the answer after the command's output. Needs
+/// `codex` installed: `cargo test -p buro-api-server --test api -- --ignored codex`.
+#[tokio::test]
+#[ignore = "needs the Codex CLI installed"]
+async fn real_codex_runs_a_command_through_buro() {
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"exec_command\",\"arguments\":\"\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"cmd\\\":\\\"echo BURO_OK_123\\\"}\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: [DONE]\n\n";
+    let answer = "data: {\"choices\":[{\"delta\":{\"content\":\"Pronto: o comando respondeu.\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":70,\"completion_tokens\":6}}\n\n\
+data: [DONE]\n\n";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(call, "text/event-stream"))
+        .mount(&mock)
+        .await;
+    // The second turn carries the command's output.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("BURO_OK_123"))
+        .and(body_string_contains("\"role\":\"tool\""))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(answer, "text/event-stream"))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    let dir = std::env::temp_dir().join(format!("buro-codex-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let codex = if cfg!(windows) { "codex.cmd" } else { "codex" };
+    let out = tokio::process::Command::new(codex)
+        .current_dir(&dir)
+        .args([
+            "exec",
+            "--skip-git-repo-check",
+            "-s",
+            "read-only",
+            "-c",
+            "model_provider=\"buro\"",
+            "-c",
+            "model_providers.buro.name=\"BURO\"",
+            "-c",
+            &format!("model_providers.buro.base_url=\"{base}/v1\""),
+            "-c",
+            "model_providers.buro.wire_api=\"responses\"",
+            "-c",
+            "model_providers.buro.request_max_retries=0",
+            "-c",
+            "model_providers.buro.stream_max_retries=0",
+            "-m",
+            "gemma3-12b",
+            "rode echo BURO_OK_123",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .expect("codex");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(text.contains("Pronto: o comando respondeu."), "{text}");
+    let asked: Vec<String> = mock
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(asked.len() >= 2, "{asked:?}");
+    assert!(
+        asked[0].contains("\"exec_command\""),
+        "the command tool went to the engine"
+    );
 }

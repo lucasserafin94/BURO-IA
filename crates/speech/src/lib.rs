@@ -22,7 +22,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 /// Pinned upstream release; update [`ASSETS`] together with it.
-pub const WHISPER_TAG: &str = "b5454";
+pub const WHISPER_TAG: &str = "b5907";
 const GITHUB_DOWNLOAD: &str = "https://github.com/ggml-org/whisper.cpp/releases/download";
 const HF_BASE: &str = "https://huggingface.co";
 
@@ -46,8 +46,8 @@ const ASSETS: &[(&str, &str, WhisperAsset)] = &[
         "x86_64",
         WhisperAsset {
             name: "whisper-bin-x64.zip",
-            size: 8_928_640,
-            sha256: "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb",
+            size: 9_168_428,
+            sha256: "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
             kind: ArchiveKind::Zip,
         },
     ),
@@ -56,8 +56,8 @@ const ASSETS: &[(&str, &str, WhisperAsset)] = &[
         "aarch64",
         WhisperAsset {
             name: "whisper-bin-win-cpu-arm64.zip",
-            size: 4_371_193,
-            sha256: "28c37e7b598c3d9bbfef94f3bd67f2ee6f12b7c86f3da5edcf5e4308d615ff6d",
+            size: 4_379_517,
+            sha256: "4e522946827dcbc517d3cd7ee8d6cfe760e8143076924ac8513622694aa3ccfd",
             kind: ArchiveKind::Zip,
         },
     ),
@@ -66,8 +66,8 @@ const ASSETS: &[(&str, &str, WhisperAsset)] = &[
         "x86_64",
         WhisperAsset {
             name: "whisper-bin-ubuntu-x64.tar.gz",
-            size: 10_364_195,
-            sha256: "a72becf15d7917f990f6313867a52638b82b7f9ef237fb0c980dac56a135781c",
+            size: 10_413_708,
+            sha256: "a6199027fe5b4239c84171d2bca4c0ff44ec86a515494d5a39b237b212d429bd",
             kind: ArchiveKind::TarGz,
         },
     ),
@@ -76,8 +76,8 @@ const ASSETS: &[(&str, &str, WhisperAsset)] = &[
         "aarch64",
         WhisperAsset {
             name: "whisper-bin-ubuntu-arm64.tar.gz",
-            size: 4_608_377,
-            sha256: "6b95ebfc60447df48e70ef00a73bdc3f41679ed2d01ef465827206a2ff325149",
+            size: 4_623_550,
+            sha256: "da2e86ac058e1db0281167355428665b82c0d92e4506d186a3894bec55ceefef",
             kind: ArchiveKind::TarGz,
         },
     ),

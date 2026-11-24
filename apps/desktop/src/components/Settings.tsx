@@ -18,6 +18,7 @@ import { HuggingFaceBrowser } from './HuggingFace';
 import { CloudSettings } from './CloudSettings';
 import { CloudOptions } from './ModelControls';
 import { UpdateSettings } from './Updates';
+import { EngineSettings } from './EngineSettings';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
@@ -524,20 +525,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
       <h2>Avançado</h2>
       {msg && <div className="notice-card">{msg}</div>}
       <h3 className="sub">Motor de IA</h3>
-      {runtimes.data?.map((r) => (
-        <div key={r.kind} className="installed-row">
-          <div>
-            <div className="model-name">Motor do BURO (llama.cpp, embutido)</div>
-            <div className="model-desc">
-              {r.running
-                ? `Em execução · ${r.version ?? ''} · ${r.endpoint}`
-                : r.installed
-                  ? `Instalado · ${r.version ?? ''} · inicia com a primeira mensagem`
-                  : 'Instalado junto com o primeiro modelo'}
-            </div>
-          </div>
-        </div>
-      ))}
+      <EngineSettings runtime={runtimes.data?.[0]} />
 
       <h3 className="sub">Modelos na memória</h3>
       {(loaded.data ?? []).length === 0 && <div className="muted small">Nenhum modelo carregado agora.</div>}

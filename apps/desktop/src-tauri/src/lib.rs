@@ -20,6 +20,7 @@ mod context_auto;
 mod custom_models;
 mod delegate;
 mod dialogs;
+mod engine_builds;
 mod error;
 mod escalation;
 mod guru;
@@ -179,6 +180,10 @@ pub fn run() {
             guru::set_team,
             updates::install_update,
             updates::update_now,
+            engine_builds::engine_status,
+            engine_builds::check_engine_update,
+            engine_builds::install_engine,
+            engine_builds::rollback_engine,
             commands::system::update_registry,
             commands::system::get_settings,
             commands::system::update_settings,

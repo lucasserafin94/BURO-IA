@@ -4199,3 +4199,20 @@ svg.flip {
 .canvas-spacer {
   flex: 1;
 }
+
+/* Motor de IA (Avançado) */
+.engine-card {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.engine-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.engine-update {
+  display: grid;
+  gap: 6px;
+}

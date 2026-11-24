@@ -39,6 +39,8 @@ import type {
   OutputPreview,
   CodingTool,
   CodingToolView,
+  EngineView,
+  EngineUpdateView,
   RecommendationsView,
   RuntimeKind,
   RuntimeStatus,
@@ -305,6 +307,12 @@ export const api = {
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
   previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
   listCodingTools: () => invoke<CodingToolView[]>('list_coding_tools'),
+  engineStatus: () => invoke<EngineView>('engine_status'),
+  /** Asks GitHub for the newest llama.cpp release (only on this click). */
+  checkEngineUpdate: () => invoke<EngineUpdateView>('check_engine_update'),
+  /** Installs a variant of the newest release (`latest`) or of the pinned one and puts it in use. */
+  installEngine: (variantId: string, latest: boolean) => invoke<EngineView>('install_engine', { variantId, latest }),
+  rollbackEngine: () => invoke<EngineView>('rollback_engine'),
   /** Asks for the folder (native dialog), then opens the tool in a terminal. `false` = cancelled. */
   launchCodingTool: (tool: CodingTool, model: string) => invoke<boolean>('launch_coding_tool', { tool, model }),
   /** Saves the Canvas text (native dialog in the backend). `null` = cancelled. */
@@ -383,6 +391,8 @@ export const api = {
 
 export const DOWNLOAD_EVENT = 'buro://download';
 export const UPDATE_EVENT = 'buro://update';
+/** Download progress of an engine change. */
+export const ENGINE_EVENT = 'buro://engine-progress';
 export const UPDATE_AVAILABLE_EVENT = 'buro://update-available';
 export const JOB_EVENT = 'buro://job-event';
 export const VOICE_EVENT = 'buro://voice-keyboard';

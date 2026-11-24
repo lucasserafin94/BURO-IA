@@ -106,7 +106,9 @@ versão sem perguntar. Uma versão com assinatura que não confere é recusada.
 
 ## Configurações → Avançado
 
-Motor de IA (o motor do BURO, llama.cpp embutido), Modelos na memória, Catálogo de modelos, Quando
+Motor de IA (o motor do BURO, llama.cpp embutido: Procurar versão nova do motor e Atualizar o motor,
+Tipo do motor para trocar entre CUDA 13, CUDA 12, Vulkan e CPU, e Voltar para a versão anterior),
+Modelos na memória, Catálogo de modelos, Quando
 um modelo não couber na placa de vídeo (perguntar antes de usar a RAM, usar a RAM ou só placa de
 vídeo), Janela de contexto, Mostrar detalhes técnicos nas respostas e Hardware (detalhes).
 

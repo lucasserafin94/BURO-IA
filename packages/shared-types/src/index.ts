@@ -863,6 +863,42 @@ export interface CodingToolView {
   installCommand: string;
 }
 
+/** A variant of the engine (CUDA 13, CUDA 12, Vulkan, CPU…) that runs on this computer. */
+export interface EngineVariant {
+  id: string;
+  label: string;
+  help: string;
+  /** Download of this variant, in bytes. */
+  size: number;
+  current: boolean;
+  recommended: boolean;
+}
+
+/** Configurações → Avançado → Motor de IA. */
+export interface EngineView {
+  installed: boolean;
+  /** The llama.cpp release in use (b12007, b12668…). */
+  tag: string;
+  /** The release this BURO version ships with. */
+  pinnedTag: string;
+  variant: string | null;
+  /** The build before the last change, to go back to. */
+  previous: string | null;
+  variants: EngineVariant[];
+}
+
+export interface EngineUpdateView {
+  current: string;
+  latest: string;
+  newer: boolean;
+  size: number;
+}
+
+export interface EngineProgress {
+  done: number;
+  total: number;
+}
+
 /** A file shown inside BURO ("Ver"). */
 export interface OutputPreview {
   fileName: string;

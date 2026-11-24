@@ -10,6 +10,7 @@
 //! - [`LlamaPuller`]: installs the engine and a model through the download
 //!   queue.
 
+pub mod builds;
 mod engine;
 pub mod gguf;
 mod puller;

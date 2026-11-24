@@ -2,6 +2,7 @@
 //! BURO's own directory and runs one supervised `llama-server` process,
 //! bound to 127.0.0.1 with a per-process API key, for the active model.
 
+use crate::builds::{Build, ReleaseAsset, Selection};
 use crate::gguf::{flavor_for_tensor_types, read_info, GgufInfo};
 use crate::release::{
     package_by_id, Flavor, Package, GITHUB_DOWNLOAD, LLAMA_CPP_TAG, PRISM_DOWNLOAD,
@@ -30,6 +31,14 @@ pub const DEFAULT_CONTEXT: u32 = 8192;
 /// Loading a large model from a slow disk can take minutes.
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const HF_BASE: &str = "https://huggingface.co";
+/// The newest llama.cpp releases (tag, files and their sha256): see
+/// [`crate::builds::parse_latest`].
+const LLAMA_RELEASE_API: &str =
+    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
+/// Which engine build runs, under `runtime/` (see [`Selection`]).
+const SELECTION_FILE: &str = "official.json";
+/// Longest a new engine may take to answer `--version` before it is refused.
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 const MANIFEST: &str = ".verified";
 const STDERR_LINES: usize = 40;
 const LOAD_TIMEOUT: &str = "o modelo não terminou de carregar em 5 minutos";
@@ -521,7 +530,13 @@ pub struct LlamaEngine {
     /// Name of the GPU to run on (from the hardware profile).
     gpu_hint: std::sync::Mutex<Option<String>>,
     /// Devices reported by `--list-devices`, read once.
-    devices: tokio::sync::OnceCell<Vec<(String, String)>>,
+    /// Read once per engine build (switching builds clears it).
+    devices: tokio::sync::Mutex<Option<Vec<(String, String)>>>,
+    /// Where the latest llama.cpp release is read (tests use a mock).
+    release_api: String,
+    /// Run `--version` on a new build before using it (off only in tests,
+    /// whose fake builds are not programs).
+    smoke_test: bool,
     info: std::sync::Mutex<HashMap<String, GgufInfo>>,
     /// Memory choices per model (see [`Tuning`]).
     tuning: std::sync::Mutex<HashMap<String, Tuning>>,
@@ -555,7 +570,9 @@ impl LlamaEngine {
             abort_load: std::sync::atomic::AtomicBool::new(false),
             slot_owner: std::sync::Mutex::new(None),
             gpu_hint: std::sync::Mutex::new(None),
-            devices: tokio::sync::OnceCell::new(),
+            devices: tokio::sync::Mutex::new(None),
+            release_api: LLAMA_RELEASE_API.into(),
+            smoke_test: true,
             info: std::sync::Mutex::new(HashMap::new()),
             tuning: std::sync::Mutex::new(HashMap::new()),
             overrides: std::sync::Mutex::new(HashMap::new()),
@@ -567,6 +584,20 @@ impl LlamaEngine {
             #[cfg(windows)]
             job: kill_on_close_job(),
         }
+    }
+
+    /// Skips running a new build before using it. Tests only: their fake
+    /// builds are not programs.
+    #[doc(hidden)]
+    pub fn without_smoke_test(mut self) -> Self {
+        self.smoke_test = false;
+        self
+    }
+
+    /// Overrides where the latest llama.cpp release is read (tests).
+    pub fn with_release_api(mut self, url: impl Into<String>) -> Self {
+        self.release_api = url.into();
+        self
     }
 
     /// Overrides download hosts (tests / mirrors).
@@ -700,7 +731,231 @@ impl LlamaEngine {
     }
 
     fn runtime_dir_for(&self, flavor: Flavor) -> PathBuf {
+        if flavor == Flavor::Official {
+            if let Some(sel) = self.selection() {
+                return self.root.join("runtime").join(sel.dir);
+            }
+        }
         self.root.join("runtime").join(flavor.tag())
+    }
+
+    /// The build chosen in Configurações → Avançado (a newer release or
+    /// another variant), when its folder still holds an engine. Without one
+    /// BURO runs the pinned build in `runtime/<tag>`.
+    pub fn selection(&self) -> Option<Selection> {
+        let text = std::fs::read_to_string(self.root.join("runtime").join(SELECTION_FILE)).ok()?;
+        let sel: Selection = serde_json::from_str(&text).ok()?;
+        safe_component(&sel.dir).ok()?;
+        find_file(&self.root.join("runtime").join(&sel.dir), server_name(), 3)?;
+        Some(sel)
+    }
+
+    /// The llama.cpp release that runs (`b12007`, or a newer one).
+    pub fn official_tag(&self) -> String {
+        self.selection()
+            .map(|s| s.tag)
+            .unwrap_or_else(|| LLAMA_CPP_TAG.to_string())
+    }
+
+    /// What runs now, as a selection (the pinned build has none saved).
+    fn current_selection(&self) -> Option<Selection> {
+        if let Some(s) = self.selection() {
+            return Some(s);
+        }
+        let package = self.installed_package()?;
+        Some(Selection {
+            tag: LLAMA_CPP_TAG.to_string(),
+            package: package.id.to_string(),
+            dir: LLAMA_CPP_TAG.to_string(),
+            previous: None,
+        })
+    }
+
+    /// The newest llama.cpp release on GitHub: its tag and files (with the
+    /// sha256 GitHub publishes). Only when the person asks.
+    pub async fn latest_release(&self) -> RuntimeResult<(String, Vec<ReleaseAsset>)> {
+        let resp = self
+            .client
+            .get(&self.release_api)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "BURO")
+            .send()
+            .await
+            .map_err(|e| err(format!("não consegui falar com o GitHub: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(err(format!("o GitHub respondeu {}", resp.status())));
+        }
+        let v: serde_json::Value = resp.json().await.map_err(err)?;
+        crate::builds::parse_latest(&v)
+            .ok_or_else(|| err("o GitHub não mostrou nenhuma versão do motor com arquivos"))
+    }
+
+    /// Installs an engine build (a newer release or another variant), checks
+    /// that it runs and makes it the one in use. The build in use before is
+    /// kept for [`Self::rollback_engine`]; older ones are removed. Refused
+    /// while a reply is being written. The next message starts the new one.
+    pub async fn install_build(
+        &self,
+        build: &Build,
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> RuntimeResult<()> {
+        if self.busy() {
+            return Err(err(
+                "o motor está respondendo agora; tente de novo quando a resposta terminar",
+            ));
+        }
+        let dir = build.dir_name();
+        safe_component(&dir)?;
+        let total = build.download_size();
+        let mut done_before = 0u64;
+        let mut files = Vec::new();
+        for a in &build.archives {
+            safe_component(&a.name)?;
+            let dest = self.root.join("downloads").join(&a.name);
+            let url = format!("{}/{}/{}", self.gh_base, build.tag, a.name);
+            let progress = |done: u64, _t: u64| on_progress(done_before + done, total);
+            download_file(
+                &self.client,
+                &url,
+                &dest,
+                Some(a.size),
+                Some(&a.sha256),
+                &progress,
+                cancel,
+            )
+            .await?;
+            done_before += a.size;
+            files.push(dest);
+        }
+        let runtime = self.root.join("runtime");
+        let target = runtime.join(&dir);
+        let staging = target.with_extension("staging");
+        let staging_task = staging.clone();
+        let files_task = files.clone();
+        tokio::task::spawn_blocking(move || -> RuntimeResult<()> {
+            let _ = buro_model_manager::cleanup::remove_dir_all_auto(
+                &staging_task,
+                "llama.cpp engine staging",
+            );
+            for (i, f) in files_task.iter().enumerate() {
+                let into = if i == 0 {
+                    staging_task.clone()
+                } else {
+                    find_file(&staging_task, server_name(), 3)
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                        .unwrap_or_else(|| staging_task.clone())
+                };
+                extract(f, &into)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(err)??;
+        for f in &files {
+            buro_model_manager::cleanup::remove_file_auto(f, "llama.cpp engine archive");
+        }
+        let bin = find_file(&staging, server_name(), 3)
+            .ok_or_else(|| err("o pacote baixado não contém o llama-server"))?;
+        // A build that does not even start is never put in use.
+        let checked = if self.smoke_test {
+            smoke_test(&bin).await
+        } else {
+            Ok(())
+        };
+        if let Err(e) = checked {
+            let _ = buro_model_manager::cleanup::remove_dir_all_auto(
+                &staging,
+                "llama.cpp engine that did not start",
+            );
+            return Err(e);
+        }
+        std::fs::write(staging.join(".package"), build.package.id).map_err(err)?;
+        let previous = self.current_selection().filter(|p| p.dir != dir);
+        // The server running the old build stops; the next message starts
+        // the new one.
+        self.stop_server().await;
+        self.stop_embedding_server().await;
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old llama.cpp engine")
+            .map_err(|e| err(format!("erro ao instalar o motor: {e}")))?;
+        let sel = Selection {
+            tag: build.tag.clone(),
+            package: build.package.id.to_string(),
+            dir: dir.clone(),
+            previous: previous.map(|mut p| {
+                p.previous = None;
+                Box::new(p)
+            }),
+        };
+        self.save_selection(&sel)?;
+        tracing::info!(tag = %build.tag, package = build.package.id, "engine build in use");
+        Ok(())
+    }
+
+    /// "Voltar para a versão anterior": the build in use before the last
+    /// change runs again (the current one becomes the way back).
+    pub async fn rollback_engine(&self) -> RuntimeResult<Selection> {
+        if self.busy() {
+            return Err(err(
+                "o motor está respondendo agora; tente de novo quando a resposta terminar",
+            ));
+        }
+        let current = self
+            .current_selection()
+            .ok_or_else(|| err("nenhum motor instalado"))?;
+        let previous = current
+            .previous
+            .clone()
+            .ok_or_else(|| err("não há versão anterior guardada"))?;
+        find_file(
+            &self.root.join("runtime").join(&previous.dir),
+            server_name(),
+            3,
+        )
+        .ok_or_else(|| err("a versão anterior não está mais no disco"))?;
+        self.stop_server().await;
+        self.stop_embedding_server().await;
+        let sel = Selection {
+            previous: Some(Box::new(Selection {
+                previous: None,
+                ..current
+            })),
+            ..*previous
+        };
+        self.save_selection(&sel)?;
+        Ok(sel)
+    }
+
+    /// Saves the build in use, forgets what the old one reported and
+    /// removes builds that are neither in use nor the way back (forks a
+    /// model needs stay).
+    fn save_selection(&self, sel: &Selection) -> RuntimeResult<()> {
+        let runtime = self.root.join("runtime");
+        std::fs::create_dir_all(&runtime).map_err(err)?;
+        let text = serde_json::to_vec_pretty(sel).map_err(err)?;
+        std::fs::write(runtime.join(SELECTION_FILE), text).map_err(err)?;
+        if let Ok(mut d) = self.devices.try_lock() {
+            *d = None;
+        }
+        let keep: Vec<String> = std::iter::once(sel.dir.clone())
+            .chain(sel.previous.as_ref().map(|p| p.dir.clone()))
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(&runtime) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let is_build = e.path().is_dir()
+                    && name.starts_with('b')
+                    && !name.ends_with(".staging")
+                    && name[1..].chars().next().is_some_and(|c| c.is_ascii_digit());
+                if is_build && !keep.contains(&name) {
+                    let _ = buro_model_manager::cleanup::remove_dir_all_auto(
+                        &e.path(),
+                        "llama.cpp engine no longer used",
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Path of the installed official `llama-server`, if any.
@@ -1077,24 +1332,25 @@ impl LlamaEngine {
     }
 
     async fn list_devices(&self, bin: &Path) -> Vec<(String, String)> {
-        self.devices
-            .get_or_init(|| async {
-                let mut cmd = tokio::process::Command::new(bin);
-                cmd.arg("--list-devices");
-                hidden(&mut cmd, bin);
-                cmd.stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
-                    Ok(Ok(out)) => {
-                        let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                        text.push_str(&String::from_utf8_lossy(&out.stderr));
-                        parse_devices(&text)
-                    }
-                    _ => Vec::new(),
-                }
-            })
-            .await
-            .clone()
+        let mut cache = self.devices.lock().await;
+        if let Some(d) = cache.as_ref() {
+            return d.clone();
+        }
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.arg("--list-devices");
+        hidden(&mut cmd, bin);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let found = match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                parse_devices(&text)
+            }
+            _ => Vec::new(),
+        };
+        *cache = Some(found.clone());
+        found
     }
 
     /// Arguments for `llama-server` (exposed for tests).
@@ -2048,6 +2304,35 @@ fn hidden(cmd: &mut tokio::process::Command, bin: &Path) {
     }
 }
 
+/// A new engine must answer `--version` before it is used: an archive that
+/// does not run on this machine (missing driver, wrong CPU) is refused.
+async fn smoke_test(bin: &Path) -> RuntimeResult<()> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("--version");
+    hidden(&mut cmd, bin);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match tokio::time::timeout(SMOKE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => Ok(()),
+        Ok(Ok(out)) => {
+            let text = String::from_utf8_lossy(&out.stderr);
+            let last = text.lines().last().unwrap_or("").trim();
+            Err(err(format!(
+                "o motor novo não abriu neste computador ({}); nada mudou",
+                if last.is_empty() {
+                    "sem mensagem"
+                } else {
+                    last
+                }
+            )))
+        }
+        Ok(Err(e)) => Err(err(format!(
+            "o motor novo não abriu neste computador ({e}); nada mudou"
+        ))),
+        Err(_) => Err(err("o motor novo não respondeu; nada mudou")),
+    }
+}
+
 fn free_port() -> RuntimeResult<u16> {
     let l = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|e| RuntimeError::StartFailed(format!("sem porta livre: {e}")))?;
@@ -2141,8 +2426,8 @@ impl RuntimeAdapter for LlamaEngine {
             version: self
                 .runtime_installed()
                 .then(|| match self.installed_package() {
-                    Some(p) => format!("{LLAMA_CPP_TAG} ({})", p.backend.label()),
-                    None => LLAMA_CPP_TAG.to_string(),
+                    Some(p) => format!("{} ({})", self.official_tag(), p.backend.label()),
+                    None => self.official_tag(),
                 }),
             executable: self.binary().map(|p| p.display().to_string()),
             endpoint: endpoint.unwrap_or_else(|| "http://127.0.0.1".into()),

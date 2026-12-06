@@ -33,7 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        # macOS minutes cost the most: pull requests run Linux and Windows,
+        # main also runs macOS.
+        os: ${{ github.event_name == 'push' && fromJSON('["ubuntu-22.04","windows-latest","macos-latest"]') || fromJSON('["ubuntu-22.04","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       # Smaller test builds (the Linux runner ran out of disk): file and
@@ -74,13 +76,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: ubuntu-22.04
-            args: ''
-          - platform: windows-latest
-            args: ''
-          - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
+        # As above: the macOS build only on main.
+        include: ${{ github.event_name == 'push' && fromJSON('[{"platform":"ubuntu-22.04","args":""},{"platform":"windows-latest","args":""},{"platform":"macos-latest","args":"--target aarch64-apple-darwin"}]') || fromJSON('[{"platform":"ubuntu-22.04","args":""},{"platform":"windows-latest","args":""}]') }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4

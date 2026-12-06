@@ -12,6 +12,7 @@ use serde::Deserialize;
 pub struct StartApp {
     #[serde(rename = "Name")]
     pub name: String,
+    #[cfg(windows)]
     #[serde(rename = "AppID")]
     pub id: String,
 }

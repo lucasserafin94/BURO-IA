@@ -9,6 +9,8 @@ import { HardwareCard, ModelCard } from './models';
 import { Icon } from './Icon';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
+import { ApiServerSettings } from './ApiServer';
+import { ModelPresets } from './ModelPresets';
 import { SkillsSettings } from './SkillsSettings';
 import { McpSettings } from './McpSettings';
 import { TasksSettings } from './TasksSettings';
@@ -16,6 +18,8 @@ import { HuggingFaceBrowser } from './HuggingFace';
 import { CloudSettings } from './CloudSettings';
 import { CloudOptions } from './ModelControls';
 import { UpdateSettings } from './Updates';
+import { EngineSettings, Packages } from './EngineSettings';
+import { ModelsFolder, RoleModelsSettings } from './ModelsFolder';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
@@ -27,8 +31,10 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'memory', label: 'Memória' },
   { id: 'agents', label: 'Agente' },
   { id: 'connections', label: 'Conexões' },
+  { id: 'api', label: 'Servidor local (API)' },
   { id: 'audio', label: 'Áudio' },
   { id: 'privacy', label: 'Privacidade' },
+  { id: 'updates', label: 'Atualizações' },
   { id: 'advanced', label: 'Avançado' },
 ];
 
@@ -42,6 +48,7 @@ const CATEGORIES: { cap: Capability; label: string }[] = [
   { cap: 'SPEECH_TO_TEXT', label: 'Transcrição' },
   { cap: 'TEXT_TO_SPEECH', label: 'Voz' },
   { cap: 'VIDEO_GENERATION', label: 'Vídeo' },
+  { cap: 'EMBEDDINGS', label: 'Embeddings (API)' },
 ];
 
 function useSettingsMutation() {
@@ -129,6 +136,26 @@ function General({ settings }: { settings: AppSettings }) {
       </div>
       <div className="field">
         <div>
+          <div className="field-label">Liberar a placa de vídeo quando parado</div>
+          <div className="field-help">
+            Depois desse tempo sem nenhum pedido, o modelo sai da placa de vídeo e ela fica livre para jogos e outros
+            programas. A conversa é guardada: a próxima mensagem recarrega o modelo e continua de onde parou.
+          </div>
+        </div>
+        <select
+          value={settings.freeGpuAfterMinutes}
+          onChange={(e) => set({ freeGpuAfterMinutes: Number(e.target.value) })}
+          aria-label="Liberar a placa de vídeo quando parado"
+        >
+          <option value={5}>5 minutos</option>
+          <option value={15}>15 minutos</option>
+          <option value={30}>30 minutos</option>
+          <option value={60}>1 hora</option>
+          <option value={0}>Nunca</option>
+        </select>
+      </div>
+      <div className="field">
+        <div>
           <div className="field-label">Modo sem censura</div>
           <div className="field-help">
             Respostas diretas sobre qualquer assunto, sem sermões; imagens e vídeos seguem o pedido como foi feito; e o
@@ -144,7 +171,6 @@ function General({ settings }: { settings: AppSettings }) {
           aria-label="Modo sem censura"
         />
       </div>
-      <UpdateSettings enabled={settings.checkUpdates} onToggle={(on) => set({ checkUpdates: on })} />
       <div className="field">
         <div>
           <div className="field-label">Aparência</div>
@@ -174,7 +200,8 @@ function General({ settings }: { settings: AppSettings }) {
   );
 }
 
-function InstalledList() {
+/** Every installed model (llama.cpp, image, speech, voice) can be removed from here. */
+export function InstalledList() {
   const qc = useQueryClient();
   const { data: models = [], isLoading } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
   const [confirm, setConfirm] = useState<string | null>(null);
@@ -205,9 +232,18 @@ function InstalledList() {
               {m.parameterSize ? ` · ${m.parameterSize}` : ''}
             </div>
           </div>
-          {confirm === m.name ? (
+          {m.linked ? (
+            <span className="muted small" title="Usado direto da sua pasta; o BURO não apaga esse arquivo">
+              Da sua pasta
+            </span>
+          ) : confirm === `${m.runtime}:${m.name}` ? (
             <div className="row-actions">
-              <button type="button" className="ghost-btn small danger" onClick={() => remove.mutate(m)}>
+              <button
+                type="button"
+                className="ghost-btn small danger"
+                disabled={remove.isPending}
+                onClick={() => remove.mutate(m)}
+              >
                 Remover
               </button>
               <button type="button" className="ghost-btn small" onClick={() => setConfirm(null)}>
@@ -218,8 +254,8 @@ function InstalledList() {
             <button
               type="button"
               className="ghost-btn small"
-              disabled={m.runtime !== 'ollama'}
-              onClick={() => setConfirm(m.name)}
+              disabled={remove.isPending}
+              onClick={() => setConfirm(`${m.runtime}:${m.name}`)}
             >
               <Icon name="trash" size={14} /> Remover
             </button>
@@ -303,8 +339,8 @@ function Discover() {
   );
 }
 
-function Models() {
-  const [tab, setTab] = useState<'installed' | 'discover'>('installed');
+function Models({ settings }: { settings: AppSettings }) {
+  const [tab, setTab] = useState<'installed' | 'discover' | 'roles' | 'presets'>('installed');
   return (
     <div className="settings-body">
       <h2>Modelos de IA</h2>
@@ -327,8 +363,34 @@ function Models() {
         >
           Descobrir
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'roles'}
+          className={tab === 'roles' ? 'active' : ''}
+          onClick={() => setTab('roles')}
+        >
+          Funções
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'presets'}
+          className={tab === 'presets' ? 'active' : ''}
+          onClick={() => setTab('presets')}
+        >
+          Ajustes
+        </button>
       </div>
-      {tab === 'installed' ? <InstalledList /> : <Discover />}
+      {tab === 'installed' && (
+        <>
+          <ModelsFolder />
+          <InstalledList />
+        </>
+      )}
+      {tab === 'roles' && <RoleModelsSettings settings={settings} />}
+      {tab === 'discover' && <Discover />}
+      {tab === 'presets' && <ModelPresets />}
     </div>
   );
 }
@@ -483,20 +545,8 @@ function Advanced({ settings }: { settings: AppSettings }) {
       <h2>Avançado</h2>
       {msg && <div className="notice-card">{msg}</div>}
       <h3 className="sub">Motor de IA</h3>
-      {runtimes.data?.map((r) => (
-        <div key={r.kind} className="installed-row">
-          <div>
-            <div className="model-name">Motor do BURO (llama.cpp, embutido)</div>
-            <div className="model-desc">
-              {r.running
-                ? `Em execução · ${r.version ?? ''} · ${r.endpoint}`
-                : r.installed
-                  ? `Instalado · ${r.version ?? ''} · inicia com a primeira mensagem`
-                  : 'Instalado junto com o primeiro modelo'}
-            </div>
-          </div>
-        </div>
-      ))}
+      <EngineSettings runtime={runtimes.data?.[0]} />
+      <Packages />
 
       <h3 className="sub">Modelos na memória</h3>
       {(loaded.data ?? []).length === 0 && <div className="muted small">Nenhum modelo carregado agora.</div>}
@@ -566,8 +616,11 @@ function Advanced({ settings }: { settings: AppSettings }) {
         <div>
           <div className="field-label">Janela de contexto</div>
           <div className="field-help">
-            Quanto da conversa o modelo enxerga de uma vez. Janelas maiores lembram mais, mas usam mais memória da placa
-            de vídeo. Limitada ao máximo de cada modelo.
+            Quanto da conversa os modelos deste computador enxergam de uma vez. Janelas maiores lembram mais, mas usam
+            mais memória da placa de vídeo. Limitada ao máximo de cada modelo; no automático, a maior que cabe na placa
+            de vídeo. Na nuvem o BURO usa o máximo do modelo (até 1 milhão de tokens no Claude, dentro do limite de
+            gasto), qualquer que seja esta opção; quando a conversa passa para um modelo menor, as mensagens antigas
+            viram um resumo só para ele.
           </div>
         </div>
         <select
@@ -578,9 +631,10 @@ function Advanced({ settings }: { settings: AppSettings }) {
           }}
           aria-label="Janela de contexto"
         >
+          <option value={0}>Automático (recomendado)</option>
           {[4096, 8192, 16384, 32768, 65536, 131072].map((n) => (
             <option key={n} value={n}>
-              {(n / 1024).toFixed(0)}k tokens{n === 8192 ? ' (padrão)' : ''}
+              {(n / 1024).toFixed(0)}k tokens
             </option>
           ))}
         </select>
@@ -674,7 +728,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
             <Icon name="x" />
           </button>
           {section === 'general' && <General settings={settings} />}
-          {section === 'models' && <Models />}
+          {section === 'models' && <Models settings={settings} />}
           {section === 'cloud' && <CloudSettings settings={settings} />}
           {section === 'tasks' && <TasksSettings />}
           {section === 'skills' && <SkillsSettings />}
@@ -682,8 +736,10 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           {section === 'memory' && <MemorySettings />}
           {section === 'agents' && <AgentSettings />}
           {section === 'connections' && <ConnectionsSettings />}
+          {section === 'api' && <ApiServerSettings />}
           {section === 'audio' && <AudioSettings />}
           {section === 'privacy' && <Privacy settings={settings} />}
+          {section === 'updates' && <UpdateSettings settings={settings} />}
           {section === 'advanced' && <Advanced settings={settings} />}
         </div>
       </div>

@@ -4,6 +4,27 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-06
+
+### Adicionado
+- Projetos de código: pasta ligada à conversa, mudanças linha a linha, Desfazer e terminal do projeto.
+- Documentos de verdade (Word, Excel, PowerPoint e PDF), prévia dentro do BURO e Canvas.
+- Claude Code, Codex e OpenCode com modelos locais; API da Anthropic com ferramentas e API Responses da OpenAI.
+- Teclado de voz em qualquer programa (Ctrl+Alt+Espaço, desligado por padrão).
+- Pasta dos modelos à sua escolha; modelos do Bionic e do LM Studio usados no lugar, sem cópia e sem apagar.
+- Um modelo para cada função: principal, visão, código, raciocínio, agente e subagente.
+- Configurações → Atualizações, e Configurações → Avançado para atualizar ou trocar o motor de IA.
+- Ramificações com modelo, agente e tarefa próprios; escolha do agente por mensagem; modo "Até concluir".
+- Aviso quando outra conversa termina, painel de atividade ajustável e roteador gratuito do OpenRouter.
+
+### Corrigido
+- Uma resposta que só mostra um comando não é mais trocada por "não consegui executar".
+- O modo "Até concluir" e o agente escolhido não viajam mais dentro do texto da mensagem.
+- Testes e build no Linux e no macOS.
+
+### Segurança
+- Bibliotecas com falhas conhecidas atualizadas, entre elas a da criptografia do pareamento com o celular (snow).
+
 ## [0.4.0] — 2026-11-02
 
 ### Adicionado

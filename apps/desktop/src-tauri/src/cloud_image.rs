@@ -10,10 +10,13 @@ use buro_runtime::{CloudProvider, OpenAiImages, RuntimeError};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+/// Generates `prompt` (what the confirmation card showed) for the message
+/// `user` with the cloud image model.
 pub async fn run(
     state: &AppState,
     cid: &str,
     user: Message,
+    prompt: &str,
     plan: &ExecutionPlan,
     send: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
@@ -82,14 +85,14 @@ pub async fn run(
     }
     // Same rule as local images, in any mode: no sexual content involving
     // minors. Checked before anything (text or photo) leaves the computer.
-    if crate::image::refuses_minors(state, &user.content, &CancellationToken::new()).await {
+    if crate::image::refuses_minors(state, prompt, &CancellationToken::new()).await {
         return Err(CommandError::invalid(
             "O pedido foi recusado: o BURO não cria conteúdo sexual envolvendo menores.",
         ));
     }
     let started = std::time::Instant::now();
     let assistant = state.store()?.add_message_with_meta(cid, Role::Assistant, "", MessageStatus::Streaming,
-        Some(json!({"type":"image","status":"generating","model":format!("OpenAI · {model}"),"request":user.content})))?;
+        Some(json!({"type":"image","status":"generating","model":format!("OpenAI · {model}"),"request":prompt})))?;
     let token = CancellationToken::new();
     if let Ok(mut generations) = state.generations.lock() {
         if let Some(old) = generations.insert(cid.into(), token.clone()) {
@@ -111,7 +114,7 @@ pub async fn run(
     });
     let result = async {
         let bytes = OpenAiImages::new()?
-            .generate(&key, model, &user.content, reference, token.clone())
+            .generate(&key, model, prompt, reference, token.clone())
             .await?;
         if token.is_cancelled() {
             return Err(RuntimeError::Cancelled.into());
@@ -137,14 +140,24 @@ pub async fn run(
         Ok::<_, CommandError>((asset.id, size.width, size.height))
     }
     .await;
-    if let Ok(mut generations) = state.generations.lock() {
-        generations.remove(cid);
-    }
+    // "Parar" leaves this turn's token as the conversation's current one; a
+    // newer turn replaced it (and owns the entry now).
+    let still_current = match state.generations.lock() {
+        Ok(mut generations) => {
+            let current = generations.get(cid) == Some(&token);
+            if current {
+                generations.remove(cid);
+            }
+            current
+        }
+        Err(_) => false,
+    };
+    let reason = crate::image::CancelReason::of(still_current);
     let (status, error, meta) = match result {
         Ok((asset, width, height)) => (
             MessageStatus::Complete,
             None,
-            json!({"type":"image","status":"done","assetId":asset,"model":format!("OpenAI · {model}"),"width":width,"height":height,"durationMs":started.elapsed().as_millis() as u64,"prompt":user.content}),
+            json!({"type":"image","status":"done","assetId":asset,"model":format!("OpenAI · {model}"),"width":width,"height":height,"durationMs":started.elapsed().as_millis() as u64,"prompt":prompt}),
         ),
         Err(e) => {
             let cancelled = e.code == "cancelled" || token.is_cancelled();
@@ -155,7 +168,13 @@ pub async fn run(
                     MessageStatus::Error
                 },
                 Some(e.message.clone()),
-                json!({"type":"image","status":if cancelled {"cancelled"} else {"failed"},"model":model,"error":e.message}),
+                failed_meta(
+                    model,
+                    prompt,
+                    &user.id,
+                    &e.message,
+                    cancelled.then_some(reason),
+                ),
             )
         }
     };
@@ -200,6 +219,28 @@ pub async fn run(
     Ok(())
 }
 
+/// Meta of a cloud image that did not finish: a cancelled one says why and
+/// keeps the user message so the card can offer "Responder à mensagem".
+fn failed_meta(
+    model: &str,
+    prompt: &str,
+    user_message_id: &str,
+    error: &str,
+    cancelled: Option<crate::image::CancelReason>,
+) -> serde_json::Value {
+    match cancelled {
+        Some(reason) => json!({
+            "type": "image",
+            "status": "cancelled",
+            "model": model,
+            "request": prompt,
+            "cancelReason": reason.name(),
+            "userMessageId": user_message_id,
+        }),
+        None => json!({"type":"image","status":"failed","model":model,"error":error}),
+    }
+}
+
 fn reference_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -236,5 +277,32 @@ mod tests {
         assert_eq!(reference_mime(b"GIF89a"), None);
         assert!(needs_reference("Crie uma foto com meu rosto"));
         assert!(!needs_reference("Crie uma paisagem"));
+    }
+
+    #[test]
+    fn a_cancelled_cloud_image_says_why_and_can_be_answered() {
+        use crate::image::CancelReason;
+        let m = failed_meta(
+            "gpt-image-1",
+            "um gato",
+            "u1",
+            "cancelled",
+            Some(CancelReason::Stop),
+        );
+        assert_eq!(m["status"], "cancelled");
+        assert_eq!(m["cancelReason"], "stop");
+        assert_eq!(m["userMessageId"], "u1");
+        assert_eq!(m["request"], "um gato");
+        let m = failed_meta(
+            "gpt-image-1",
+            "um gato",
+            "u1",
+            "x",
+            Some(CancelReason::NewMessage),
+        );
+        assert_eq!(m["cancelReason"], "newMessage");
+        let m = failed_meta("gpt-image-1", "um gato", "u1", "chave inválida", None);
+        assert_eq!(m["status"], "failed");
+        assert!(m.get("userMessageId").is_none());
     }
 }

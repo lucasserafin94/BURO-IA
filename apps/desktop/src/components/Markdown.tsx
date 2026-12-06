@@ -60,6 +60,7 @@ function textOf(node: ReactNode): string {
 function CodeBlock({ children }: { children?: ReactNode }) {
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
+  const [wrap, setWrap] = useState(false);
   const child = Array.isArray(children) ? children[0] : children;
   const className =
     child && typeof child === 'object' && 'props' in child
@@ -87,10 +88,13 @@ function CodeBlock({ children }: { children?: ReactNode }) {
     setTimeout(() => setSaved(null), 2500);
   };
   return (
-    <div className="codeblock">
+    <div className={`codeblock${wrap ? ' wrap-lines' : ''}`}>
       <div className="codeblock-bar">
         <span>{lang || 'código'}</span>
         <span className="codeblock-actions">
+          <button type="button" className="ghost-btn small" aria-pressed={wrap} onClick={() => setWrap((v) => !v)}>
+            Quebrar linhas
+          </button>
           <button type="button" className="ghost-btn small" onClick={() => void download()} aria-label="Baixar código">
             <Icon name="download" size={14} />
             {saved ?? 'Baixar'}
@@ -108,6 +112,11 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 
 const components: Components = {
   pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+  table: ({ children }) => (
+    <div className="markdown-table-scroll" role="region" aria-label="Tabela da resposta" tabIndex={0}>
+      <table>{children}</table>
+    </div>
+  ),
   // Model output must not navigate the app webview, and opening arbitrary
   // URLs will go through the permissions engine (Phase 3). Until then links
   // render as text with the URL in the tooltip, and remote images are not

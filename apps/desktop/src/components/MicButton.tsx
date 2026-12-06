@@ -19,7 +19,7 @@ export interface Voice {
   recorder: Recorder | null;
   /** Mic button: start, or stop and hand the text to `onText`. */
   toggle: () => Promise<void>;
-  /** Stops and returns the transcript (used by Send while recording). */
+  /** Stops and returns the transcript, without handing it to `onText`. */
   finish: () => Promise<string | null>;
 }
 

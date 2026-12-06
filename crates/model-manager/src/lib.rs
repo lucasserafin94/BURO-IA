@@ -8,6 +8,7 @@
 //! `Verifying` phase.
 
 pub mod archive;
+pub mod cleanup;
 pub mod http;
 
 use async_trait::async_trait;

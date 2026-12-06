@@ -200,6 +200,7 @@ async fn injected_mcp_result_cannot_trigger_a_destructive_tool() {
         artifacts_dir: dir.path().join("art"),
         vision: false,
         browser: None,
+        project: None,
     };
     let events = Mutex::new(Vec::new());
     let on_event = |e: AgentEvent| events.lock().unwrap().push(e);
@@ -215,6 +216,10 @@ async fn injected_mcp_result_cannot_trigger_a_destructive_tool() {
             on_event: &on_event,
             on_audit: &on_audit,
             max_steps: 6,
+            untrusted_input: false,
+            outside_orders: false,
+            native_calls: false,
+            keep_working: false,
         },
         vec![AgentMessage::new("user", "o que tem nas minhas notas?")],
         CancellationToken::new(),

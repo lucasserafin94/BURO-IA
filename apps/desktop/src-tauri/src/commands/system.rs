@@ -62,7 +62,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
         data_dir: state.paths.data_dir.display().to_string(),
         log_dir: state.paths.log_dir.display().to_string(),
         db_path: state.paths.db_path.display().to_string(),
-        models_dir: state.llamacpp.root().join("models").display().to_string(),
+        models_dir: state.llamacpp.models_dir().display().to_string(),
         registry_version: reg.version(),
         registry_updated_at: reg.updated_at().to_string(),
         registry_origin: reg.origin(),
@@ -98,10 +98,15 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<AppSettings> {
 
 #[tauri::command]
 pub fn update_settings(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> CmdResult<AppSettings> {
     settings.validate().map_err(CommandError::invalid)?;
+    let before = state.settings()?.voice_keyboard;
     state.save_settings(&settings)?;
+    if before != settings.voice_keyboard {
+        crate::voice_keyboard::apply(&app, settings.voice_keyboard);
+    }
     Ok(settings)
 }

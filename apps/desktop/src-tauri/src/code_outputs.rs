@@ -137,14 +137,27 @@ pub fn save_code(state: &AppState, conversation_id: &str, message_id: &str, answ
 /// Files the agent created or changed ("Criar C:\…\a.txt"), as paths.
 pub fn written_files<'a>(steps: impl IntoIterator<Item = (&'a str, bool, &'a str)>) -> Vec<String> {
     const VERBS: &[&str] = &["Criar ", "Substituir ", "Acrescentar texto em "];
+    // fs_document: "Criar planilha do Excel C:\…".
+    const KINDS: &[&str] = &[
+        "documento do Word ",
+        "planilha do Excel ",
+        "apresentação do PowerPoint ",
+        "PDF ",
+    ];
     let mut out: Vec<String> = Vec::new();
     for (tool, ok, summary) in steps {
-        if tool != "fs_write" || !ok {
+        if !ok || !matches!(tool, "fs_write" | "fs_document") {
             continue;
         }
-        let Some(path) = VERBS.iter().find_map(|v| summary.strip_prefix(v)) else {
+        let Some(mut path) = VERBS.iter().find_map(|v| summary.strip_prefix(v)) else {
             continue;
         };
+        if tool == "fs_document" {
+            let Some(p) = KINDS.iter().find_map(|k| path.strip_prefix(k)) else {
+                continue;
+            };
+            path = p;
+        }
         if Path::new(path).is_file() && !out.iter().any(|p| p == path) {
             out.push(path.to_string());
         }
@@ -212,6 +225,14 @@ mod tests {
             ("fs_list", true, "Listar C:/"),
         ];
         assert_eq!(written_files(steps), vec![f.display().to_string()]);
+        // Documents made by fs_document are outputs too.
+        let x = dir.join("vendas.xlsx");
+        std::fs::write(&x, "PK").unwrap();
+        let summary = format!("Criar planilha do Excel {}", x.display());
+        assert_eq!(
+            written_files([("fs_document", true, summary.as_str())]),
+            vec![x.display().to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

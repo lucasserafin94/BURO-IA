@@ -7,10 +7,12 @@
 
 mod compaction;
 mod export;
+mod history;
 mod migrations;
 
 pub use compaction::{Compaction, MAIN_MEMBER};
 pub use export::{export_conversation, ExportFormat};
+pub use history::{ForkFile, ForkFiles, RemovedFiles};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -97,6 +99,8 @@ pub struct Conversation {
     pub title: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// One model of a conversation's team (Guru): `` in a message sends
@@ -210,6 +214,75 @@ pub struct Task {
 
 /// Longest memory kept, in characters.
 pub const MEMORY_MAX_CHARS: usize = 500;
+
+/// Text that carries no fact: no letters at all, or mostly one repeated
+/// character ("xxxx…", "abababab", "!!!!!!"). Such a "memory" once reached
+/// every prompt as 600 "x".
+pub fn is_degenerate_memory(content: &str) -> bool {
+    let chars: Vec<char> = content
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if chars.is_empty() || !chars.iter().any(|c| c.is_alphabetic()) {
+        return true;
+    }
+    let mut counts: std::collections::HashMap<char, usize> = std::collections::HashMap::new();
+    for c in &chars {
+        *counts.entry(*c).or_default() += 1;
+    }
+    let most = counts.values().copied().max().unwrap_or(0);
+    let mut run = 1;
+    let mut longest = 1;
+    for w in chars.windows(2) {
+        run = if w[0] == w[1] { run + 1 } else { 1 };
+        longest = longest.max(run);
+    }
+    if (chars.len() >= 8 && (most * 2 > chars.len() || counts.len() <= 2)) || longest >= 12 {
+        return true;
+    }
+    // "abcabcabc…", "testetesteteste…": a short piece repeated at least 4 times.
+    if chars.len() >= 16 {
+        let periodic = (1..=(chars.len() / 4).min(20))
+            .any(|p| (p..chars.len()).all(|i| chars[i] == chars[i - p]));
+        if periodic {
+            return true;
+        }
+    }
+    // "teste teste teste …", "ok ok sim ok ok sim …": a few words over and over.
+    let words: Vec<String> = content
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let distinct: std::collections::HashSet<&String> = words.iter().collect();
+    words.len() >= 8 && distinct.len() * 4 <= words.len()
+}
+
+/// Why `content` cannot be stored as a memory, in Portuguese for the user;
+/// `None` when it can.
+pub fn memory_problem(content: &str) -> Option<String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Some("Escreva o que o BURO deve lembrar.".into());
+    }
+    if content.chars().count() > MEMORY_MAX_CHARS {
+        return Some(format!(
+            "Uma memória tem até {MEMORY_MAX_CHARS} caracteres: guarde um fato curto."
+        ));
+    }
+    if is_degenerate_memory(content) {
+        return Some(
+            "Isso não parece um fato para lembrar. Escreva uma frase com palavras, por exemplo \
+             \"meu nome é Ana\"."
+                .into(),
+        );
+    }
+    None
+}
 /// Most memories kept; the oldest are dropped first.
 pub const MEMORY_MAX_ITEMS: usize = 200;
 /// Events kept per conversation (older ones are covered by `GetMessages`).
@@ -340,6 +413,7 @@ impl Store {
             title: title.to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            parent_id: None,
         };
         self.conn.execute(
             "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -359,13 +433,14 @@ impl Store {
             title: r.get(1)?,
             created_at: ts(r.get(2)?),
             updated_at: ts(r.get(3)?),
+            parent_id: r.get(4)?,
         })
     }
 
     pub fn get_conversation(&self, id: &str) -> StoreResult<Conversation> {
         self.conn
             .query_row(
-                "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?1",
+                "SELECT id, title, created_at, updated_at, parent_id FROM conversations WHERE id = ?1",
                 [id],
                 Self::row_conversation,
             )
@@ -375,7 +450,7 @@ impl Store {
 
     pub fn list_conversations(&self) -> StoreResult<Vec<Conversation>> {
         let mut st = self.conn.prepare(
-            "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC",
+            "SELECT id, title, created_at, updated_at, parent_id FROM conversations ORDER BY updated_at DESC",
         )?;
         let rows = st.query_map([], Self::row_conversation)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -393,7 +468,7 @@ impl Store {
             .replace('_', "\\_");
         let pattern = format!("%{escaped}%");
         let mut st = self.conn.prepare(
-            "SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at
+            "SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at, c.parent_id
              FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
              WHERE c.title LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'
              ORDER BY c.updated_at DESC",
@@ -460,6 +535,33 @@ impl Store {
         Ok(())
     }
 
+    /// The folder of a code project this conversation works in.
+    pub fn project_folder(&self, conversation_id: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT project_folder FROM conversation_flags WHERE conversation_id = ?1",
+                [conversation_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Ties the conversation to a folder (`None` unties it).
+    pub fn set_project_folder(
+        &self,
+        conversation_id: &str,
+        folder: Option<&str>,
+    ) -> StoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO conversation_flags (conversation_id, project_folder) VALUES (?1, ?2)
+             ON CONFLICT(conversation_id) DO UPDATE SET project_folder = excluded.project_folder",
+            params![conversation_id, folder],
+        )?;
+        Ok(())
+    }
+
     pub fn rename_conversation(&self, id: &str, title: &str) -> StoreResult<()> {
         let n = self.conn.execute(
             "UPDATE conversations SET title = ?2, updated_at = ?3 WHERE id = ?1",
@@ -505,13 +607,38 @@ impl Store {
         status: MessageStatus,
         meta: Option<serde_json::Value>,
     ) -> StoreResult<Message> {
+        self.insert_message(conversation_id, role, content, status, meta, Utc::now())
+    }
+
+    /// Adds a message listed right before `before` (a note about the answer
+    /// being written, stored once the answer already exists).
+    pub fn add_message_before(
+        &self,
+        before: &Message,
+        role: Role,
+        content: &str,
+        status: MessageStatus,
+    ) -> StoreResult<Message> {
+        let at = before.created_at - chrono::Duration::microseconds(1);
+        self.insert_message(&before.conversation_id, role, content, status, None, at)
+    }
+
+    fn insert_message(
+        &self,
+        conversation_id: &str,
+        role: Role,
+        content: &str,
+        status: MessageStatus,
+        meta: Option<serde_json::Value>,
+        created_at: DateTime<Utc>,
+    ) -> StoreResult<Message> {
         let m = Message {
             id: new_id(),
             conversation_id: conversation_id.to_string(),
             role,
             content: content.to_string(),
             status,
-            created_at: Utc::now(),
+            created_at,
             execution: None,
             meta,
         };
@@ -607,6 +734,20 @@ impl Store {
         )?)
     }
 
+    /// Like [`Self::pending_count_for_message`], without the rows of
+    /// `capability` (a confirmation card is not an install that failed).
+    pub fn pending_count_for_message_except(
+        &self,
+        user_message_id: &str,
+        capability: &str,
+    ) -> StoreResult<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_executions WHERE user_message_id = ?1 AND capability != ?2",
+            params![user_message_id, capability],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn set_pending_notice(&self, id: &str, notice_message_id: &str) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE pending_executions SET notice_message_id = ?2 WHERE id = ?1",
@@ -697,10 +838,29 @@ impl Store {
             [],
         )?;
         // Image, video and agent cards must not stay "generating" forever.
+        // An image or video says it stopped because the app was closed.
+        self.conn.execute(
+            "UPDATE messages SET meta = json_set(meta, '$.status', 'cancelled', '$.cancelReason', 'appClosed')
+             WHERE meta IS NOT NULL AND json_valid(meta)
+               AND json_extract(meta, '$.type') IN ('image', 'video')
+               AND json_extract(meta, '$.status') = 'generating'",
+            [],
+        )?;
         self.conn.execute(
             "UPDATE messages SET meta = json_set(meta, '$.status', 'cancelled')
              WHERE meta IS NOT NULL AND json_valid(meta)
                AND json_extract(meta, '$.status') IN ('generating', 'running')",
+            [],
+        )?;
+        // A confirmation card whose job was cut goes back to its buttons
+        // (its pending row goes back to waiting just below).
+        self.conn.execute(
+            "UPDATE messages SET meta = json_set(meta, '$.status', 'waiting')
+             WHERE meta IS NOT NULL AND json_valid(meta)
+               AND json_extract(meta, '$.type') = 'confirmMedia'
+               AND json_extract(meta, '$.status') IN ('accepted', 'answered')
+               AND json_extract(meta, '$.pendingId') IN
+                   (SELECT id FROM pending_executions WHERE status = 'running')",
             [],
         )?;
         let pending = self.conn.execute(
@@ -893,6 +1053,27 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Attachment paths of a conversation. Read before deleting it: the
+    /// cascade removes the rows, never the files. A file another
+    /// conversation still uses (a branch that shares it) is left out.
+    pub fn conversation_attachment_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT a.path FROM attachments a JOIN messages m ON m.id = a.message_id
+             WHERE m.conversation_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM attachments b JOIN messages n ON n.id = b.message_id
+                               WHERE b.path = a.path AND n.conversation_id != ?1)",
+        )?;
+        let rows = st.query_map([conversation_id], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every attachment path still referenced, to find abandoned copies.
+    pub fn all_attachment_paths(&self) -> StoreResult<Vec<String>> {
+        let mut st = self.conn.prepare("SELECT path FROM attachments")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     // ------------------------------------------------------------------ assets
 
     /// Records a file BURO produced (export, and later generated media).
@@ -944,6 +1125,18 @@ impl Store {
              WHERE ?1 IS NULL OR conversation_id = ?1 ORDER BY created_at DESC LIMIT 200",
         )?;
         let rows = st.query_map([conversation_id], Self::row_asset)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Every asset path of a conversation (no limit, unlike `list_assets`),
+    /// except files another conversation still uses (a branch).
+    pub fn conversation_asset_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT path FROM generated_assets g WHERE conversation_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM generated_assets h
+                               WHERE h.path = g.path AND h.conversation_id != ?1)",
+        )?;
+        let rows = st.query_map([conversation_id], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -1032,16 +1225,17 @@ impl Store {
 
     // ---------------------------------------------------------------- memories
 
-    /// Stores a memory (trimmed, capped). An identical one is not duplicated.
+    /// Stores a memory (trimmed). Empty, oversized or degenerate text is
+    /// refused (see [`memory_problem`]). An identical one is not duplicated.
     pub fn add_memory(
         &self,
         content: &str,
         source_conversation_id: Option<&str>,
     ) -> StoreResult<Memory> {
-        let content: String = content.trim().chars().take(MEMORY_MAX_CHARS).collect();
-        if content.is_empty() {
-            return Err(StoreError::Invalid("memória vazia".into()));
+        if let Some(problem) = memory_problem(content) {
+            return Err(StoreError::Invalid(problem));
         }
+        let content = content.trim().to_string();
         if let Some(existing) = self
             .list_memories()?
             .into_iter()
@@ -1315,6 +1509,26 @@ mod tests {
     }
 
     #[test]
+    fn a_message_added_before_another_is_listed_before_it() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        s.add_message(&c.id, Role::User, "pergunta", MessageStatus::Complete)
+            .unwrap();
+        let answer = s
+            .add_message(&c.id, Role::Assistant, "", MessageStatus::Streaming)
+            .unwrap();
+        s.add_message_before(&answer, Role::Notice, "aviso", MessageStatus::Complete)
+            .unwrap();
+        let order: Vec<String> = s
+            .list_messages(&c.id)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        assert_eq!(order, vec!["pergunta", "aviso", ""]);
+    }
+
+    #[test]
     fn events_are_numbered_per_conversation_and_compacted() {
         let s = Store::open_in_memory().unwrap();
         let a = s.create_conversation("a").unwrap();
@@ -1352,6 +1566,39 @@ mod tests {
         assert_eq!(s.append_event(&a.id, "TurnStarted", None, &v).unwrap(), 4);
         s.delete_conversation(&a.id).unwrap();
         assert_eq!(s.last_event_seq(&a.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn files_of_a_conversation_are_listed_before_delete() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("a").unwrap();
+        let b = s.create_conversation("b").unwrap();
+        let m = s
+            .add_message(&a.id, Role::User, "oi", MessageStatus::Complete)
+            .unwrap();
+        let other = s
+            .add_message(&b.id, Role::User, "oi", MessageStatus::Complete)
+            .unwrap();
+        s.add_attachment(&m.id, "pdf", "/d/attachments/1/x.pdf", None, 1)
+            .unwrap();
+        s.add_attachment(&other.id, "pdf", "/d/attachments/2/y.pdf", None, 1)
+            .unwrap();
+        s.add_asset(&a.id, None, "image", "/d/assets/a.png")
+            .unwrap();
+        s.add_asset(&b.id, None, "image", "/d/assets/b.png")
+            .unwrap();
+        assert_eq!(
+            s.conversation_attachment_paths(&a.id).unwrap(),
+            vec!["/d/attachments/1/x.pdf".to_string()]
+        );
+        assert_eq!(
+            s.conversation_asset_paths(&a.id).unwrap(),
+            vec!["/d/assets/a.png".to_string()]
+        );
+        assert_eq!(s.all_attachment_paths().unwrap().len(), 2);
+        s.delete_conversation(&a.id).unwrap();
+        assert!(s.conversation_attachment_paths(&a.id).unwrap().is_empty());
+        assert_eq!(s.all_attachment_paths().unwrap().len(), 1);
     }
 
     #[test]
@@ -1433,6 +1680,20 @@ mod tests {
             Some("qwen3:8b")
         );
         assert_eq!(s.last_model_for_runtime("llamacpp").unwrap(), None);
+    }
+
+    #[test]
+    fn a_conversation_can_be_tied_to_a_project_folder() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        assert_eq!(s.project_folder(&c.id).unwrap(), None);
+        s.set_local_only(&c.id, true).unwrap();
+        s.set_project_folder(&c.id, Some("G:/site")).unwrap();
+        assert_eq!(s.project_folder(&c.id).unwrap().as_deref(), Some("G:/site"));
+        // The other flag of the conversation is kept.
+        assert!(s.local_only(&c.id).unwrap());
+        s.set_project_folder(&c.id, None).unwrap();
+        assert_eq!(s.project_folder(&c.id).unwrap(), None);
     }
 
     #[test]
@@ -1537,6 +1798,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_video_cut_by_closing_the_app_says_so() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        let video = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Assistant,
+                "",
+                MessageStatus::Streaming,
+                Some(serde_json::json!({ "type": "video", "status": "generating", "userMessageId": "u1" })),
+            )
+            .unwrap();
+        let agent = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Assistant,
+                "",
+                MessageStatus::Complete,
+                Some(serde_json::json!({ "type": "agent", "status": "running" })),
+            )
+            .unwrap();
+        s.recover_interrupted().unwrap();
+        let meta = s.get_message(&c.id, &video.id).unwrap().meta.unwrap();
+        assert_eq!(meta["status"], "cancelled");
+        assert_eq!(meta["cancelReason"], "appClosed");
+        assert_eq!(meta["userMessageId"], "u1");
+        let meta = s.get_message(&c.id, &agent.id).unwrap().meta.unwrap();
+        assert_eq!(meta["status"], "cancelled");
+        assert!(meta.get("cancelReason").is_none());
+    }
+
     /// Acceptance: closing and reopening the app keeps history.
     #[test]
     fn history_survives_reopen() {
@@ -1636,11 +1929,93 @@ mod tests {
         assert_eq!(s.list_memories().unwrap().len(), 2);
         assert_eq!(s.forget_matching("respostas").unwrap(), 1);
         assert_eq!(s.list_memories().unwrap()[0].content, "Meu nome é Lucas");
-        let long = "x".repeat(MEMORY_MAX_CHARS + 50);
+        let long = "Meu nome é Lucas. ".repeat(40);
+        assert!(s.add_memory(&long, None).is_err(), "too long");
+        assert!(s.add_memory(&"x".repeat(600), None).is_err(), "degenerate");
+        assert_eq!(s.list_memories().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn degenerate_text_is_not_a_memory() {
+        for junk in [
+            "",
+            "   ",
+            "xxxxxxxxxxxxxxxxxxxx",
+            &"x".repeat(600),
+            "x x x x x x x x x x",
+            "abababababab",
+            "!!!!!!!!!!",
+            "1234567890",
+            "12/12/2024 15:30",
+            "Nome: aaaaaaaaaaaaaaaaaaaaaaaa",
+            &"abc".repeat(160),
+            &"teste ".repeat(80),
+            &"ok sim ".repeat(10),
+            &"Lucas ".repeat(5),
+            &"meu nome ".repeat(20),
+        ] {
+            assert!(memory_problem(junk).is_some(), "{junk:?}");
+            assert!(is_degenerate_memory(junk), "{junk:?}");
+        }
+        for fact in [
+            "Meu nome é Lucas",
+            "Prefiro respostas curtas",
+            "Moro em Curitiba desde 2019",
+            "Meu CEP é 80000-000",
+            "Uso Windows 11",
+            "Sou vegano",
+            "Meu filho se chama Ana Ana",
+            "Trabalho de segunda a sexta, das 9h às 18h, e almoço ao meio-dia",
+            "Gosto de café, gosto de chá e gosto de suco de laranja",
+        ] {
+            assert_eq!(memory_problem(fact), None, "{fact}");
+        }
+        assert!(memory_problem(&"a".repeat(MEMORY_MAX_CHARS + 1)).is_some());
+    }
+
+    #[test]
+    fn recovery_reopens_a_confirmation_card_cut_mid_job() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let u = s
+            .add_message(
+                &c.id,
+                Role::User,
+                "crie um vídeo de um gato",
+                MessageStatus::Complete,
+            )
+            .unwrap();
+        let p = s
+            .add_pending(&c.id, &u.id, "MEDIA_CONFIRM", "crie um vídeo de um gato")
+            .unwrap();
+        let card = |status: &str| {
+            s.add_message_with_meta(
+                &c.id,
+                Role::Notice,
+                "x",
+                MessageStatus::Complete,
+                Some(serde_json::json!({"type": "confirmMedia", "pendingId": p.id, "status": status})),
+            )
+            .unwrap()
+        };
+        let cut = card("accepted");
+        // Not the install loop guard's business.
+        assert_eq!(s.pending_count_for_message(&u.id).unwrap(), 1);
         assert_eq!(
-            s.add_memory(&long, None).unwrap().content.chars().count(),
-            MEMORY_MAX_CHARS
+            s.pending_count_for_message_except(&u.id, "MEDIA_CONFIRM")
+                .unwrap(),
+            0
         );
+        assert!(s.take_pending_by_id(&p.id).unwrap().is_some());
+        s.recover_interrupted().unwrap();
+        let got = s.get_message(&c.id, &cut.id).unwrap();
+        assert_eq!(got.meta.unwrap()["status"], "waiting");
+        // A card whose job finished stays as it is.
+        s.set_pending_status(&p.id, PendingStatus::Done).unwrap();
+        let done = card("accepted");
+        s.recover_interrupted().unwrap();
+        let got = s.get_message(&c.id, &done.id).unwrap();
+        assert_eq!(got.meta.unwrap()["status"], "accepted");
     }
 
     #[test]

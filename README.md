@@ -8,14 +8,14 @@ pedido para a capacidade adequada. **Sem dependências externas: o motor de IA v
 — nenhum outro programa precisa ser instalado ou aberto. O usuário não precisa saber o que é
 CUDA, GGUF ou quantização.
 
-> Status: **0.3.0** — primeira versão pública. Chat, imagem, vídeo, voz, arquivos, internet,
+> Status: **0.5.0**. Chat, imagem, vídeo, voz, arquivos, internet,
 > agente no PC, ferramentas MCP, modelos na nuvem com a sua chave e app do celular. Veja o que
 > funciona e o que falta em [docs/STATUS.md](docs/STATUS.md).
 
 ## Baixar
 
 Os instaladores ficam em [Releases](https://github.com/lucasserafin94/BURO-IA/releases):
-`BURO.AI_0.3.0_x64-setup.exe` para Windows (instala só para o seu usuário, sem senha de
+`BURO.AI_0.5.0_x64-setup.exe` para Windows (instala só para o seu usuário, sem senha de
 administrador). Na primeira mensagem, o BURO baixa sozinho o motor de IA e o modelo certo
 para o seu computador.
 
@@ -44,6 +44,16 @@ As versões para macOS e Linux são geradas pelo mesmo processo, mas ainda não 
 - **Compactar contexto**: resume as mensagens antigas quando a conversa fica longa (automático
   ou pelo botão), com desfazer.
 - **Guru, um time de modelos na conversa**: junte modelos locais e da nuvem, fale com cada um por `@apelido` ou deixe o coordenador dividir o pedido; imagens ficam prontas em segundo plano e "Só local" mantém a conversa fora da nuvem.
+- **Projetos de código**: ligue uma pasta à conversa, veja cada mudança linha a linha, desfaça a
+  resposta inteira e use o terminal do projeto.
+- **Documentos e Canvas**: cria Word, Excel, PowerPoint e PDF sem o Office, mostra a prévia e deixa
+  editar a resposta ao lado do chat.
+- **Agentes e ramificações**: escolha o agente de cada mensagem, deixe trabalhar "Até concluir" ou
+  divida o objetivo em ramos, cada um com o seu modelo.
+- **Sua pasta de modelos**: guarde os modelos onde quiser e use no lugar, sem copiar, os que o Bionic
+  ou o LM Studio já baixaram. Um modelo para cada função: visão, código, raciocínio, agente.
+- **Claude Code, Codex e OpenCode** com modelos deste computador, pelo servidor local.
+- **Motor atualizável**: troque entre CUDA, Vulkan e CPU ou atualize o llama.cpp pelo próprio app.
 - **Celular e WhatsApp**: o app do celular espelha o BURO do computador; o WhatsApp conecta por
   QR como aparelho vinculado (método não oficial, desligado por padrão).
 - Histórico local em SQLite, busca, renomear/excluir e exportação para Markdown, JSON e HTML.

@@ -23,6 +23,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "uncensoredMode",
     "imageModel",
     "speechModel",
+    "speechLanguage",
+    "speechFixNames",
     "internet",
     "searxngUrl",
     "memoryMode",
@@ -164,7 +166,7 @@ pub async fn call(
             )
             .await,
         ),
-        M::OpenOutput => to_value(crate::commands::outputs::open_output(
+        M::OpenOutput => to_value(crate::commands::outputs::open_output_from_phone(
             app.clone(),
             s(),
             arg(args, "id")?,
@@ -177,9 +179,10 @@ pub async fn call(
         M::GetRuntimeStatus => to_value(system::get_runtime_status(s()).await),
         M::TranscribeUpload => {
             let upload_id: String = arg(args, "uploadId")?;
+            // Dictation consumes the upload; its slot is free again.
             let staged_id = super::lock(&state.remote.uploads)
-                .get(&format!("{peer}/{upload_id}"))
-                .and_then(|u| u.staged.clone())
+                .remove(&format!("{peer}/{upload_id}"))
+                .and_then(|u| u.staged)
                 .ok_or_else(|| {
                     err(
                         "upload_missing",
@@ -314,7 +317,7 @@ pub async fn call(
             if widens(&old, &new) && !user_verified {
                 return Err(needs_verification());
             }
-            to_value(system::update_settings(s(), new))
+            to_value(system::update_settings(app.clone(), s(), new))
         }
         M::ListAuditLog => to_value(crate::agent::list_audit_log(s(), arg(args, "limit")?)),
         M::ListInstalledModels => to_value(models::list_installed_models(s()).await),

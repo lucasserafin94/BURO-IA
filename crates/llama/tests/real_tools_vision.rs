@@ -121,6 +121,7 @@ async fn real_tool_call_round_trip() {
         tools: tools.clone(),
         num_ctx: Some(4096),
         num_gpu: None,
+        ..Default::default()
     };
     let started = std::time::Instant::now();
     let step = engine
@@ -202,6 +203,7 @@ async fn real_vision_sees_the_colour() {
                 images: vec![image],
                 num_gpu: None,
                 effort: None,
+                sampling: Default::default(),
             },
             &|_| {},
             CancellationToken::new(),
@@ -237,6 +239,7 @@ async fn real_vision_sees_the_colour() {
                 images: vec![],
                 num_gpu: None,
                 effort: None,
+                sampling: Default::default(),
             },
             &|_| {},
             CancellationToken::new(),

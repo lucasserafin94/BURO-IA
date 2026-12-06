@@ -578,16 +578,17 @@ mod tests {
         assert!(recs
             .iter()
             .all(|r| !r.reasons.contains(&ReasonCode::RuntimeUnavailable)));
-        // A model with no file for it (only an Ollama tag) cannot be installed.
+        // The embedding model (local API) has its GGUF too.
         let emb = run_llamacpp(&h, Capability::Embeddings);
-        let ollama_only = emb
+        let nomic = emb
             .iter()
             .find(|r| r.model_id == "nomic-embed-text")
             .unwrap();
-        assert_eq!(ollama_only.rating, Rating::Incompatible);
-        assert!(ollama_only
-            .reasons
-            .contains(&ReasonCode::RuntimeUnavailable));
+        assert_ne!(nomic.rating, Rating::Incompatible);
+        assert_eq!(
+            nomic.install_ref.as_deref(),
+            Some("llamacpp:nomic-embed-text/f16")
+        );
         // Image models keep their own reference.
         let img = run_llamacpp(&h, Capability::ImageGeneration);
         assert!(img[0].install_ref.as_deref().unwrap().starts_with("sdcpp:"));

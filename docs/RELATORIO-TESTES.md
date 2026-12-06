@@ -282,6 +282,73 @@ três testes que estavam errados (a data esperava "29 de outubro"; "inflação" 
 | App em segundo plano 20 s no meio da resposta | ✅ ao voltar, a resposta estava lá |
 | Texto longo | ⚠️ o teste só conseguiu digitar 657 caracteres (limite do `adb input`, não do app); o modelo contou "100" palavras onde havia 78: contar palavras continua sendo um ponto fraco dos modelos |
 
+### BURO × Ollama no mesmo PC (03/11)
+
+Mesmo arquivo GGUF nos dois (importado no Ollama 0.40.12 com `ollama create` + `FROM <arquivo>`),
+mesmo pedido, contexto de 8k, cada motor sozinho na placa (RTX 5090 Laptop), mediana de 3 rodadas.
+Teste: `cargo test -p buro-llama --test real_api_server real_bench -- --ignored`.
+
+| Modelo | Geração (tok/s) BURO × Ollama | Leitura de 3 mil tokens | Carregar |
+|---|---|---|---|
+| Qwen3 4B | 155,6 × 171,9 (outra rodada: 173,2 × 171,9) | 8.582 × 8.688 | 2,2 s × 2,5 s |
+| Gemma 3 12B | 66,1 × 65,8 | 3.122 × 3.143 | 6,0 s × 4,5 s |
+| Qwen 3.8 27B (MTP) | **57,4 × 33,8 (+69%)** | 1.464 × 1.192 | 9,3 s × 8,5 s |
+| Qwen 3.6 35B MoE | 147,8 × 147,3 | 4.684 × 4.748 | 12,8 s × 10,7 s |
+
+- Empate dentro do ruído (±10% entre rodadas neste notebook) em geração e leitura nos modelos sem MTP;
+  nos que têm MTP o BURO gera ~70% mais rápido, porque o Ollama não usa a previsão de vários tokens.
+- O que a medição mudou no motor: lote de 1024 tokens quando sobra ≥1,5 GB na placa (leitura +5 a 9%;
+  o Gemma 12B passou de −2% para empate e o Qwen3 4B de −5% para empate) e carregamento sem `mmap` no
+  Windows com CUDA (27B: 7,1 → 3,8 s; 12B: 3,5 → 2,2 s, medido no llama-server sozinho). No teste, cada
+  modelo usa um motor novo, que detecta a placa de novo (~1 s), o que no app acontece uma vez só.
+- Testado e descartado: `--cache-reuse` desligado e lote de 2048 (sem ganho além do de 1024).
+- Uma medição feita com outro programa (Bionic, com o motor do LM Studio) usando 20 GB da placa dava o
+  BURO 7–17% atrás: os números acima são com a placa livre.
+
+### BURO × LM Studio no mesmo PC (03/11)
+
+Mesmos arquivos GGUF (links físicos na pasta de modelos do LM Studio, motor llama.cpp 2.68.0 CUDA 12
+dele), mesmos pedidos, contexto de 8k, `--gpu max` no LM Studio, cada um sozinho na placa, mediana
+de 3 rodadas. Teste: `cargo test -p buro-llama --test real_api_server real_bench_vs_lmstudio -- --ignored`.
+
+| Modelo | Geração (tok/s) BURO × LM Studio | Leitura de 3 mil tokens | Carregar |
+|---|---|---|---|
+| Qwen3 4B | **150,2 × 139,9 (+7%)** | 6.699 × 7.236 | **2,2 s × 3,4 s** |
+| Gemma 3 12B | **60,5 × 54,8 (+10%)** | **2.736 × 2.315 (+18%)** | 7,0 s × 5,6 s |
+| Qwen 3.8 27B (MTP nos dois) | **54,7 × 46,3 (+18%)** | 1.242 × 1.222 | 12,0 s × 9,4 s |
+| Qwen 3.6 35B MoE | **124,4 × 117,4 (+6%)** | 4.114 × 4.124 | **11,4 s × 12,3 s** |
+
+- O que a medição corrigiu: no MoE o BURO fazia **46,8 tok/s** contra 119,4. Causa: o projetor de visão
+  (0,9 GB) ia sempre para a placa e o modelo não cabia; e o carregamento direto (sem `mmap`) piorava
+  quando parte do modelo vai para a RAM. Agora o plano de memória tira primeiro o projetor da placa
+  (`--no-mmproj-offload`; a visão continua funcionando, só lê a foto mais devagar) e só carrega direto
+  quando o modelo cabe inteiro. No MoE o BURO ganhou **com a visão disponível**; no LM Studio o modelo
+  rodou sem projetor.
+- Ruído de ±10% entre rodadas neste notebook: diferenças menores que isso contam como empate.
+
+### Caça a falhas no motor e no agendador (03/11, noite)
+
+Baterias na janela (modo automático, Qwen 3.8 27B): sem internet 23/23, com internet 4/4, difícil 16/16.
+
+| Falha | Como aparecia | Correção | Reteste |
+|---|---|---|---|
+| Trocar de modelo cortava a resposta em andamento | Um programa pedindo outro modelo pela API (ou o chat, a compactação, o agente) matava o servidor que ainda respondia | A troca espera as respostas em curso (até 10 min); o pedido segura o motor dentro da mesma trava que o carrega; `keep_only` não derruba um modelo ocupado | ✅ resposta longa de A chegou inteira (500 de 500 tokens) e B respondeu depois |
+| Tarefas atrasadas rodavam todas juntas | Ao abrir o app, 6–8 tarefas com IA disputavam a placa e trocavam o modelo umas das outras (visto no registro: 8 "freed GPU" no mesmo milissegundo) | Uma tarefa com IA por vez; o próximo horário é marcado antes de esperar, então nunca roda duas vezes; lembretes simples não esperam | ✅ testes |
+| "Porta em uso" falso ao mudar a chave ou a porta do Servidor local | O servidor anterior ainda soltava a porta | Novas tentativas por até 2 s | ✅ testes |
+| Tela dizia "Ligado" com o servidor parado | O servidor caía sozinho e o estado não mudava | Ao terminar sem ser parado, o estado volta a "desligado" | ✅ testes |
+
+### Ver a IA trabalhando (03/11, noite)
+
+| Caso | Antes | Agora (testado na janela) |
+|---|---|---|
+| "resuma <vídeo do YouTube>" | Só "Abrindo o vídeo no navegador do BURO"; o painel não abria, e aberto à mão ficava em "Abrindo…" até o fim (a captura esperava a trava que a leitura segurava) | O painel Navegador abre sozinho e mostra o YouTube ao vivo (imagem 1280×860 em 3 s, 8 s, 15 s) |
+| Agente lista uma pasta e roda `ipconfig` | Passos só como linhas no chat | Painel **Atividade do agente** ao lado: "Pasta" com a lista, "Terminal" com a saída, estado e tempo de cada ação |
+| Saída do terminal | "Configura��o", "M�scara" | UTF-8 no PowerShell e código de página 850 para programas antigos: "Configuração", "Máscara" |
+| Listagem de 1 arquivo | "1 itens" | "1 item" |
+
+Ponto aberto: nessa leitura o YouTube estava passando um anúncio e o BURO não achou a transcrição
+(resumiu pelo título e pela descrição, avisando que era parcial).
+
 ### Ainda a melhorar
 
 - Resumo de documento enorme: os 233 s (108 KB) foram medidos com a placa disputada pela
@@ -303,3 +370,28 @@ três testes que estavam errados (a data esperava "29 de outubro"; "inflação" 
 O BURO de teste estava em **"Autorizar tudo"** e internet **"Total"**, alterados pelo celular
 (auditoria: `call.updateSettings` via Redmi A5). No seu BURO do dia a dia, confira o cadeado
 abaixo da caixa de mensagem.
+
+## Delegação "a nuvem manda, o modelo local faz, a nuvem confere" (2026-11-04)
+
+Na janela do BURO de teste (pasta própria, porta 9544), sem chave de nuvem real: a "nuvem" foi
+o Qwen 3.8 27B num llama-server separado, configurado como "Outro provedor compatível", com um
+proxy que conta os tokens como a conta de um provedor. Executor escolhido pelo BURO: Qwen3 4B.
+Pedido: criar um arquivo com três itens de mercado, ler e dizer quantas linhas tem.
+
+| Caso | Como | Tempo | Tokens no PC | Tokens da nuvem | Resultado |
+|---|---|---|---|---|---|
+| A | "Perguntar": cartão na tela, clique em "Rodar no Qwen3 4B" | 45 s | 4.623 | 1.889 (só a conferência) | aprovado, arquivo com 3 linhas |
+| B | "Sempre no modelo local", sem cartão | 23 s | 4.645 | 1.274 (só a conferência) | aprovado, arquivo com 3 linhas |
+| C | Delegação desligada: a nuvem faz tudo | 22 s | 0 | 5.200 (3 pedidos) | arquivo com 3 linhas |
+
+Com a delegação, a nuvem gastou cerca de 75% menos tokens (1.274 contra 5.200) no mesmo pedido.
+Numa tentativa anterior o modelo local errou a pasta, a gravação foi negada, a nuvem reprovou e
+o refazer acertou.
+
+Problemas achados e corrigidos neste teste:
+- O executor era escolhido pelo tamanho total da placa: com o LM Studio ocupando 21 GB, o BURO
+  escolhia o Qwen 3.8 27B, que não carregava, e o pedido parava. Agora vale a memória livre.
+- A conferência não tinha limite: o revisor que pensa muito escreveu mais de 3.000 tokens e a
+  conversa parecia travada. O adaptador de nuvem ignorava o `max_tokens` do pedido; agora
+  respeita, e a conferência para em 1.200 tokens ou 2 minutos.
+- O painel "Uso" abria por baixo do painel lateral.

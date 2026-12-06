@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react';
-import type { AgentPermissions, InternetAccess } from '@buro/shared-types';
+import type { AgentPermissions, InternetAccess, StagedAttachment } from '@buro/shared-types';
 import { Icon } from './Icon';
 import { MicButton, Waveform, useVoice } from './MicButton';
 import { api, errorMessage } from '../lib/ipc';
@@ -136,7 +136,7 @@ interface Props {
   onInternetChange?: (v: InternetAccess) => void;
   disabled?: boolean;
   placeholder?: string;
-  onSend: (text: string, attachments: string[]) => void;
+  onSend: (text: string, attachments: string[], keepWorking: boolean, agentMode: AgentMode) => void;
   onStop: () => void;
   /** The conversation on screen: a queued message never goes to another one. */
   conversationKey?: string | null;
@@ -150,10 +150,25 @@ interface Props {
 const PASTE_AS_FILE_CHARS = 20_000;
 /** The computer refuses messages longer than this (MAX_INPUT_CHARS in Rust). */
 const MAX_MESSAGE_CHARS = 100_000;
+type AgentMode = 'auto' | 'computer' | 'code';
+const AGENT_MODES: { value: AgentMode; label: string; help: string }[] = [
+  { value: 'auto', label: 'Automático', help: 'O BURO escolhe entre responder e agir.' },
+  { value: 'computer', label: 'Agente do computador', help: 'Usa as ferramentas do BURO para agir no PC.' },
+  {
+    value: 'code',
+    label: 'Agente de código',
+    help: 'Lê e altera arquivos do projeto e usa o terminal para implementar e conferir.',
+  },
+];
 
 interface Queued {
+  /** The conversation it was written for: it is sent only there. */
+  key: string | null;
   text: string;
-  files: string[];
+  /** Whole attachments, so they can go back to the box. */
+  files: StagedAttachment[];
+  keepWorking: boolean;
+  agentMode: AgentMode;
 }
 
 export function Composer({
@@ -179,6 +194,9 @@ export function Composer({
   const removeFile = useComposerFiles((st) => st.remove);
   const clearFiles = useComposerFiles((st) => st.clear);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [keepWorking, setKeepWorking] = useState(false);
+  const [agentMode, setAgentMode] = useState<AgentMode>('auto');
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
 
   const pickFiles = async () => {
     setFileError(null);
@@ -197,6 +215,21 @@ export function Composer({
   const recording = voice.phase === 'recording';
   const transcribing = voice.phase === 'transcribing';
 
+  // After a recording the box comes back: focus it with the cursor at the
+  // end, so the dictated text can be checked and edited before sending.
+  const wasListening = useRef(false);
+  useEffect(() => {
+    const listening = recording || transcribing;
+    if (wasListening.current && !listening) {
+      const el = ref.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }
+    wasListening.current = listening;
+  }, [recording, transcribing]);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -208,15 +241,28 @@ export function Composer({
     if (!busy) ref.current?.focus();
   }, [busy]);
 
+  const key = conversationKey ?? null;
   useEffect(() => {
-    if (busy || !queued) return;
+    if (busy || !queued || queued.key !== key) return;
     setQueued(null);
-    onSend(queued.text, queued.files);
-  }, [busy, queued, onSend]);
+    onSend(
+      queued.text,
+      queued.files.map((f) => f.id),
+      queued.keepWorking,
+      queued.agentMode,
+    );
+  }, [busy, queued, key, onSend]);
 
+  // Another conversation on screen: the queued message goes back to the box
+  // (text and attachments) instead of being sent there or lost.
   useEffect(() => {
+    if (!queued || queued.key === key) return;
+    setText((cur) => [queued.text, cur].filter(Boolean).join('\n\n'));
+    addFiles(queued.files);
+    setKeepWorking(queued.keepWorking);
+    setAgentMode(queued.agentMode);
     setQueued(null);
-  }, [conversationKey]);
+  }, [key, queued, addFiles]);
 
   /** Stages a long text as a file; null (and the reason shown) if it failed. */
   const asFile = async (long: string): Promise<string | null> => {
@@ -245,29 +291,34 @@ export function Composer({
       if (await asFile(text.trim())) setText('');
       return;
     }
+    // Send (or Enter) while recording: stop and put the text in the box to
+    // review; the next press sends it.
+    if (recording) {
+      await voice.toggle();
+      return;
+    }
     if (busy) {
       const t = text.trim();
-      if ((!t && files.length === 0) || recording) return;
+      if (!t && files.length === 0) return;
       // A second message while one waits joins it (Enter used to do nothing).
       setQueued((q) => ({
+        key,
         text: q ? [q.text, t].filter(Boolean).join('\n\n') : t,
-        files: [...(q?.files ?? []), ...files.map((f) => f.id)],
+        files: [...(q?.files ?? []), ...files],
+        keepWorking,
+        agentMode,
       }));
       setText('');
       clearFiles();
       return;
     }
-    let t = text.trim();
-    // Sending while recording: stop, transcribe and send it all at once.
-    if (recording) {
-      const spoken = await voice.finish();
-      if (!spoken && !t && files.length === 0) return;
-      t = [t, spoken ?? ''].filter(Boolean).join(' ');
-    }
+    const t = text.trim();
     if (!t && files.length === 0) return;
     onSend(
       t,
       files.map((f) => f.id),
+      keepWorking,
+      agentMode,
     );
     setText('');
     clearFiles();
@@ -281,7 +332,16 @@ export function Composer({
   };
 
   return (
-    <div className="composer">
+    <div
+      className="composer"
+      onKeyDown={(e) => {
+        // The box is hidden while recording: Enter stops and fills it.
+        if (recording && e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          void submit();
+        }
+      }}
+    >
       {files.length > 0 && (
         <div className="file-chips">
           {files.map((f) => (
@@ -315,9 +375,12 @@ export function Composer({
             type="button"
             className="icon-btn tiny"
             aria-label="Tirar da fila"
-            title="Tirar da fila (o texto volta para a caixa)"
+            title="Tirar da fila (o texto e os anexos voltam para a caixa)"
             onClick={() => {
               setText(queued.text);
+              addFiles(queued.files);
+              setKeepWorking(queued.keepWorking);
+              setAgentMode(queued.agentMode);
               setQueued(null);
             }}
           >
@@ -350,12 +413,63 @@ export function Composer({
           {permissions && onPermissionsChange && (
             <PermissionsControl value={permissions} onChange={onPermissionsChange} />
           )}
+          <div className="menu-wrap">
+            <button
+              type="button"
+              className={`icon-btn internet-btn${agentMode !== 'auto' ? ' on' : ''}`}
+              onClick={() => setAgentMenuOpen((open) => !open)}
+              aria-haspopup="menu"
+              aria-expanded={agentMenuOpen}
+              aria-label={`Agente: ${AGENT_MODES.find((mode) => mode.value === agentMode)?.label}`}
+              title="Escolher quem executa esta mensagem"
+            >
+              <Icon name={agentMode === 'code' ? 'file' : agentMode === 'computer' ? 'bolt' : 'chip'} size={15} />
+              <span className="internet-label">
+                {agentMode === 'auto' ? 'Agente: Auto' : agentMode === 'code' ? 'Agente: Código' : 'Agente: PC'}
+              </span>
+            </button>
+            {agentMenuOpen && (
+              <div className="menu up" role="menu" onMouseLeave={() => setAgentMenuOpen(false)}>
+                <div className="menu-title">Agente desta mensagem</div>
+                {AGENT_MODES.map((mode) => (
+                  <button
+                    key={mode.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={mode.value === agentMode}
+                    className={mode.value === agentMode ? 'checked' : ''}
+                    onClick={() => {
+                      setAgentMode(mode.value);
+                      setAgentMenuOpen(false);
+                    }}
+                  >
+                    <span className="menu-check">{mode.value === agentMode && <Icon name="check" size={14} />}</span>
+                    <span>
+                      <strong>{mode.label}</strong>
+                      <small>{mode.help}</small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className={`icon-btn internet-btn${keepWorking ? ' on' : ''}`}
+            onClick={() => setKeepWorking((value) => !value)}
+            aria-pressed={keepWorking}
+            title="Continue usando ferramentas até concluir e verificar o objetivo (limite de 512 etapas; você pode parar a qualquer momento)"
+            aria-label={`Execução até concluir: ${keepWorking ? 'ligada' : 'desligada'}`}
+          >
+            <Icon name="bolt" size={15} />
+            <span className="internet-label">Até concluir</span>
+          </button>
           <button
             type="button"
             className="icon-btn"
             onClick={() => void pickFiles()}
             disabled={disabled}
-            title="Anexar arquivos (código, texto, PDF, imagens, áudio)"
+            title="Anexar arquivos (código, texto, PDF, Word, Excel, PowerPoint, OpenDocument, imagens, áudio)"
             aria-label="Anexar arquivos"
           >
             <Icon name="paperclip" />
@@ -388,8 +502,8 @@ export function Composer({
             className="send-btn"
             onClick={() => void submit()}
             disabled={(!text.trim() && files.length === 0 && !recording) || transcribing || disabled}
-            aria-label={recording ? 'Parar e enviar' : 'Enviar'}
-            title={recording ? 'Parar a gravação e enviar' : 'Enviar'}
+            aria-label={recording ? 'Parar e revisar' : 'Enviar'}
+            title={recording ? 'Parar a gravação e colocar o texto na caixa para revisar' : 'Enviar'}
           >
             <Icon name="send" size={18} />
           </button>

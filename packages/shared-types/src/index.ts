@@ -183,6 +183,39 @@ export interface InstalledModelView {
   quantization: string | null;
   parameterSize: string | null;
   curated: boolean;
+  /** The files belong to another program (the person's models folder): never deleted by BURO. */
+  linked: boolean;
+}
+
+/** Configurações → Modelos → Funções. */
+export interface RoleModels {
+  vision: string | null;
+  coding: string | null;
+  reasoning: string | null;
+  agent: string | null;
+  subagent: string | null;
+}
+
+/** Configurações → Modelos → "Pasta dos modelos". */
+export interface ModelsFolderView {
+  folder: string;
+  defaultFolder: string;
+  isDefault: boolean;
+  /** False when the disk is unplugged or the folder was moved. */
+  available: boolean;
+  freeBytes: number | null;
+  /** Models of other programs in use from the folder. */
+  found: number;
+  skipped: { file: string; reason: string }[];
+}
+
+/** An engine BURO uses ("Pacotes instalados"). */
+export interface PackageView {
+  name: string;
+  purpose: string;
+  version: string;
+  installed: boolean;
+  ownUpdate: boolean;
 }
 
 // ---------------------------------------------------------------- downloads
@@ -213,18 +246,33 @@ export interface AppSettings {
   onboardingCompleted: boolean;
   autoMode: boolean;
   chatModel: string | null;
+  /** A model for each kind of work; null = the main model or BURO's choice. */
+  roleModels: RoleModels;
   theme: Theme;
   showDetails: boolean;
+  /** Tokens; 0 = "Automático" (BURO picks per model). */
   contextWindow: number;
+  /** Set by the desktop when it saves (an explicit 8192 is not the old default). */
+  contextMigrated?: boolean;
   autoInstall: boolean;
   /** "Modo sem censura": regras de prompt relaxadas e respostas mesmo com capacidade pendente. */
   uncensoredMode: boolean;
+  /** Teclado de voz: Ctrl+Alt+Espaço dictates into any program (off by default). */
+  voiceKeyboard: boolean;
   /** Looks for a new BURO version on GitHub at launch (nothing installs without a click). */
   checkUpdates: boolean;
+  /** Installs a version found at launch without a click (BURO restarts). Off by default. */
+  installUpdates: boolean;
   /** Loads the chat model in the background when the app opens (only when it fits without asking). */
   preloadModel: boolean;
+  /** Frees the GPU after this many idle minutes (0 = never). */
+  freeGpuAfterMinutes: number;
   imageModel: string | null;
   speechModel: string | null;
+  /** Language spoken to BURO (`pt`, `en`, … or `auto`); the phone and audio attachments use it. */
+  speechLanguage: string;
+  /** After a transcription, the loaded local model fixes technical names (off by default; never the cloud). */
+  speechFixNames: boolean;
   internet: InternetAccess;
   searxngUrl: string | null;
   memoryMode: MemoryMode;
@@ -250,6 +298,36 @@ export interface CloudSettings {
   customUrl: string | null;
   /** Cloud model references shown in the picker besides the curated ones. */
   pinned: string[];
+  /** Agent work of a cloud model done by a local model, then checked by the cloud. */
+  delegateAgents: DelegateAgents;
+}
+
+/** `ask`: a card each time; `local`: an installed local model without asking; `off`: never. */
+export type DelegateAgents = 'ask' | 'local' | 'off';
+
+/** How a local model's agent work fared in the cloud model's check. */
+/** `failed`: the local model stopped with an error before anything was checked. */
+export type DelegationVerdict = 'running' | 'approved' | 'fixed' | 'rejected' | 'failed' | 'unchecked';
+
+/** "Feito no <local> · conferido por <cloud>". */
+export interface AgentDelegation {
+  executor: string;
+  executorRef: string;
+  reviewer: string;
+  reviewerRef: string;
+  verdict: DelegationVerdict;
+  /** Local runs (1, or 2 after a redo). */
+  rounds: number;
+  localTokens: number;
+  cloudTokens: number;
+  problems: string[];
+  /** Why the check did not happen (spending limit, unreadable answer). */
+  note?: string;
+  userMessageId: string;
+  /** The agent intent (`computerTask` or `browserTask`), for "Refazer na nuvem". */
+  intent?: string;
+  /** "Refazer na nuvem" was used. */
+  redone?: boolean;
 }
 
 // ---------------------------------------------------------------- cloud
@@ -462,6 +540,7 @@ export interface Conversation {
   title: string;
   createdAt: string;
   updatedAt: string;
+  parentId?: string;
 }
 
 export interface Execution {
@@ -492,6 +571,12 @@ export interface Message {
   meta: MessageMeta | null;
 }
 
+/** What a confirmed media request makes. */
+export type MediaKind = 'image' | 'imageEdit' | 'video';
+
+/** `stop`: the person clicked "Parar"; `newMessage`: a newer message took over; `appClosed`: the app was closed. */
+export type MediaCancelReason = 'stop' | 'newMessage' | 'appClosed';
+
 /** Structured payload of non-text messages. */
 export type MessageMeta =
   | {
@@ -509,6 +594,26 @@ export type MessageMeta =
       durationMs?: number;
       freedModels?: string[];
       error?: string;
+      /** Why a cancelled generation stopped: "Parar" or a newer message. */
+      cancelReason?: MediaCancelReason;
+      /** The message that asked for it ("Responder à mensagem" answers it). */
+      userMessageId?: string;
+    }
+  | {
+      /** "Quer que eu gere…?": every image, edit, video (or its model download) waits for a click. */
+      type: 'confirmMedia';
+      pendingId: string;
+      kind: MediaKind;
+      /** What will be made (the subject of the request). */
+      prompt: string;
+      /** The model is not installed: "Baixar e gerar" downloads it first. */
+      needsDownload?: { modelName: string; size: number } | null;
+      /** `accepted`: generating; `answered`: answered as plain chat; `branched`: a copy in a branch. */
+      status: 'waiting' | 'accepted' | 'answered' | 'declined' | 'branched';
+      /** The turn was already answered as chat (Telegram, WhatsApp, the phone, a scheduled task, a Guru team): only "Gerar". */
+      remote?: boolean;
+      /** A Guru member makes it with its own model. */
+      team?: { model: string; alias: string };
     }
   | {
       type: 'agent';
@@ -516,6 +621,9 @@ export type MessageMeta =
       steps: AgentStep[];
       durationMs?: number;
       error?: string;
+      stoppedReason?: string | null;
+      /** The work was done by a local model and checked by a cloud one. */
+      delegation?: AgentDelegation;
     }
   | {
       type: 'answer';
@@ -542,12 +650,21 @@ export type MessageMeta =
       auto: boolean;
     }
   /** A settings change the person asked for in the chat, applied on confirmation. */
-  | { type: 'appAction'; patch: Partial<AppSettings>; label: string }
+  | { type: 'appAction'; patch: Partial<AppSettings>; label: string; route?: RouteRecord }
   /** A spoken answer (natural voice), played in the chat. */
   | { type: 'audio'; assetId: string; autoplay?: boolean }
   | { type: 'browser'; url: string }
-  | { type: 'task'; taskId: string }
-  | { type: 'attachments'; items: StagedAttachment[] }
+  | { type: 'task'; taskId: string; route?: RouteRecord }
+  /** "Guardei na memória" / "Apaguei da memória": a chat memory command's result. */
+  | { type: 'memory'; route?: RouteRecord }
+  /**
+   * A rule answered on its own (clock, arithmetic, an app opened…): only its
+   * route record, for the "Depuração" panel. Notices with a meta of their own
+   * (task, memory, appAction) carry it under `route` instead.
+   */
+  | { type: 'route'; route: RouteRecord }
+  /** `transcript`: what was heard in an audio file (the model read it too). */
+  | { type: 'attachments'; items: (StagedAttachment & { transcript?: string })[] }
   /** The "Contexto compactado" line; `summary` is shown by "Ver resumo". */
   | {
       type: 'compaction';
@@ -561,6 +678,8 @@ export type MessageMeta =
       tokensAfter?: number;
       automatic?: boolean;
       summary?: string;
+      /** "Começar do zero aqui": the earlier messages are out, with no summary. */
+      cutoff?: boolean;
     }
   /** A chat command ("compacte a conversa"); not part of what the model reads. */
   | { type: 'contextCommand' }
@@ -572,17 +691,45 @@ export type MessageMeta =
       vramBytes: number;
       ramAvailable: number;
       suggestedPercent: number;
-      status: 'waiting' | 'resumed' | 'declined';
+      /** `branched`: a copy in a branch; the request stayed in the original (no `pendingId`). */
+      status: 'waiting' | 'resumed' | 'declined' | 'branched';
       chosenPercent?: number;
     }
   | {
       type: 'installRequired';
       capability: Capability;
       pendingId: string;
-      status: 'waiting' | 'resumed';
+      /** `branched`: a copy in a branch; the request stayed in the original (no `pendingId`). */
+      status: 'waiting' | 'resumed' | 'branched';
       autoInstall: boolean;
       installRef?: string;
       modelName?: string;
+      /** Confirmed on a "confirmMedia" card: what runs after the install, without routing again. */
+      mediaKind?: MediaKind;
+      prompt?: string;
+      /** Parked by a message typed in the desktop: the resumed turn can show cards. */
+      desktop?: boolean;
+    }
+  | {
+      /** "Rodar no modelo local?": a cloud model's agent work offered to a local model. */
+      type: 'delegateLocal';
+      pendingId: string;
+      /** `cloud`: the person chose the cloud; `branched`: a copy in a branch (no `pendingId`). */
+      status: 'waiting' | 'downloading' | 'resumed' | 'cloud' | 'branched';
+      executor: {
+        ref: string;
+        name: string;
+        modelId: string | null;
+        installed: boolean;
+        downloadSize: number;
+      };
+      reviewer: { ref: string; name: string };
+      /** The cloud model was picked by hand under the message box. */
+      explicit: boolean;
+      /** The model picked by hand (`null`: "Automático"), kept for the resumed request. */
+      explicitModel?: string | null;
+      /** The agent intent the turn had found (`computerTask` or `browserTask`). */
+      intent?: string;
     }
   | {
       /** Guru: the coordinator handed a part of the request to a team member. */
@@ -662,6 +809,11 @@ export interface ContextUsage {
   modelName: string | null;
   runtime: RuntimeKind | null;
   contextWindow: number;
+  /**
+   * `contextWindow` is BURO's pick for this model: the setting is "Automático" (local), or the model
+   * runs in the cloud (always the most the model takes). False when the model has its own override.
+   */
+  contextAuto: boolean;
   modelMaxContext: number | null;
   systemTokens: number;
   messageTokens: number;
@@ -694,7 +846,10 @@ export interface Compaction {
   model: string | null;
   throughMessageId: string;
   messageCount: number;
+  /** Empty for a cutoff. */
   summary: string;
+  /** "Começar do zero aqui": the earlier messages left out, with no summary. */
+  cutoff: boolean;
   tokensBefore: number;
   tokensAfter: number;
   automatic: boolean;
@@ -734,13 +889,98 @@ export interface OutputView {
   exists: boolean;
 }
 
+/** A coding agent BURO can open on a local model ("Usar com Claude Code, Codex e OpenCode"). */
+export type CodingTool = 'claudeCode' | 'codex' | 'openCode';
+
+export interface CodingToolView {
+  tool: CodingTool;
+  label: string;
+  installed: boolean;
+  /** How to install it when it is missing. */
+  installCommand: string;
+}
+
+/** A variant of the engine (CUDA 13, CUDA 12, Vulkan, CPU…) that runs on this computer. */
+export interface EngineVariant {
+  id: string;
+  label: string;
+  help: string;
+  /** Download of this variant, in bytes. */
+  size: number;
+  current: boolean;
+  recommended: boolean;
+}
+
+/** Configurações → Avançado → Motor de IA. */
+export interface EngineView {
+  installed: boolean;
+  /** The llama.cpp release in use (b12007, b12668…). */
+  tag: string;
+  /** The release this BURO version ships with. */
+  pinnedTag: string;
+  variant: string | null;
+  /** The build before the last change, to go back to. */
+  previous: string | null;
+  variants: EngineVariant[];
+}
+
+export interface EngineUpdateView {
+  current: string;
+  latest: string;
+  newer: boolean;
+  size: number;
+}
+
+export interface EngineProgress {
+  done: number;
+  total: number;
+}
+
+/** A file shown inside BURO ("Ver"). */
+export interface OutputPreview {
+  fileName: string;
+  /** text: paragraphs; sheets: "Planilha: nome" sections with "a | b" rows; slides: "Slide N:" sections. */
+  kind: 'text' | 'sheets' | 'slides';
+  text: string;
+  truncated: boolean;
+}
+
 export interface ExecutionPlan {
   intent: string;
   requiredCapabilities: Capability[];
   steps: { capability: Capability; available: boolean }[];
   missing: Capability[];
   primary: Capability;
+  /** How the turn was routed (absent in plans stored before it existed). */
+  route?: RouteRecord;
 }
+
+/** What decided the route of a turn. */
+export type RouteSource =
+  'rules' | 'arbiter' | 'skill' | 'mcp' | 'tool-path' | 'delegation' | 'media-card' | 'shortcut';
+
+/** The route of one turn, stored in the answer's plan (`route`). */
+export interface RouteRecord {
+  /** camelCase intent: `conversation`, `imageGeneration`, `computerTask`… */
+  intent: string;
+  /** 0..100. */
+  confidence: number;
+  source: RouteSource;
+  /** Which rule answered (`clock`, `arithmetic`, `task`, `memory`, `appQuery`, `vagueCreate`, `appAction`). */
+  shortcut?: string;
+  skill?: string;
+  /** MCP server the request pointed at. */
+  mcp?: string;
+  /** Tools called (names and whether they worked; never arguments or output). */
+  tools: { name: string; ok: boolean }[];
+  /** The loaded model's verdict, when it was asked; `used` = it changed the route. */
+  arbiter?: { intent: string; confidence: number; used: boolean };
+  routingMs: number;
+  firstTokenMs?: number;
+}
+
+/** The bar shown after switching models mid-conversation ("Manter tudo" changes nothing). */
+export type SwitchChoice = 'summarize' | 'fresh';
 
 export type ChatEvent =
   | {
@@ -755,13 +995,17 @@ export type ChatEvent =
     }
   | { event: 'delta'; data: { text: string } }
   | { event: 'notice'; data: { message: Message } }
+  /** A stored message changed mid-turn (an audio attachment's transcript). */
+  | { event: 'messageUpdated'; data: { message: Message } }
   | { event: 'finished'; data: { message: Message } }
   | { event: 'failed'; data: { code: string; error: string; message: Message | null } }
   | {
       event: 'progress';
       data: { messageId: string; label: string; current: number | null; total: number | null };
     }
-  | { event: 'agent'; data: { messageId: string; event: AgentEvent } };
+  | { event: 'agent'; data: { messageId: string; event: AgentEvent } }
+  /** Opens a side panel so the work shows as it happens. */
+  | { event: 'showPanel'; data: { panel: 'browser' | 'activity' } };
 
 // ---------------------------------------------------------------- MCP
 
@@ -855,7 +1099,16 @@ export interface ApprovalRequest {
 
 export type AgentEvent =
   | { kind: 'stepStarted'; stepId: string; tool: string; summary: string }
-  | { kind: 'stepCompleted'; stepId: string; ok: boolean; summary: string; detail: string; images: string[] }
+  | {
+      kind: 'stepCompleted';
+      stepId: string;
+      ok: boolean;
+      summary: string;
+      detail: string;
+      images: string[];
+      /** Line-by-line changes to a project file (unified diff). */
+      diff?: string | null;
+    }
   | ({ kind: 'approvalRequired' } & ApprovalRequest)
   | { kind: 'approvalResolved'; approvalId: string; allowed: boolean }
   | { kind: 'textReset' };
@@ -869,6 +1122,12 @@ export interface AgentStep {
   decision?: string;
   /** Asset ids of images the step produced (screenshots). */
   images?: string[];
+  /** Line-by-line changes to a project file (unified diff). */
+  diff?: string | null;
+  /** When it started on this screen (live view only). */
+  startedAt?: number;
+  /** How long it took (live view only). */
+  ms?: number;
 }
 
 export interface ChatEventEnvelope {
@@ -950,6 +1209,62 @@ export interface PairedChat {
   pairedAt: string;
 }
 
+/** Generation settings beyond the temperature (null = engine default). */
+export interface Sampling {
+  topP: number | null;
+  topK: number | null;
+  minP: number | null;
+  repeatPenalty: number | null;
+  maxTokens: number | null;
+  seed: number | null;
+}
+
+/** How a local model is loaded (null = automatic, BURO's memory plan). */
+export interface LoadSettings {
+  /** Context window in tokens, clamped to the model's maximum. */
+  contextLength: number | null;
+  /** A number of layers or 'all'. */
+  gpuLayers: number | 'all' | null;
+  kvCache: 'f16' | 'q8_0' | null;
+  flashAttention: boolean | null;
+  /** A built-in llama-server template name; null = the GGUF's own. */
+  chatTemplate: string | null;
+}
+
+/** "Ajustes" of a local model (Configurações → Modelos). */
+export interface ModelPreset {
+  temperature: number | null;
+  sampling: Sampling;
+  instructions: string | null;
+  load: LoadSettings;
+}
+
+/** What the "Carregamento" form needs for a model. */
+export interface ModelLoadInfo {
+  maxContext: number | null;
+  layers: number | null;
+  templates: string[];
+  /** The saved load settings likely do not fit the memory free now. */
+  warning: string | null;
+}
+
+/** "Servidor local": BURO's models for other apps (OpenAI/Ollama API). */
+export interface ApiServerStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  /** http://127.0.0.1:<port> while running. */
+  url: string | null;
+  requireKey: boolean;
+  /** Only when a key is required. */
+  key: string | null;
+  error: string | null;
+  /** "Permitir acesso na rede local" (listens on 0.0.0.0; the key is then mandatory). */
+  lan: boolean;
+  /** http://<LAN address>:<port> while running with `lan`. */
+  lanUrls: string[];
+}
+
 export interface TelegramStatus {
   configured: boolean;
   enabled: boolean;
@@ -1025,6 +1340,8 @@ export interface BrowserFrame {
   height: number;
   url: string;
   title: string;
+  /** Shown in a window of its own too ("Abrir em janela"). */
+  windowed: boolean;
 }
 
 export interface SkillView {
@@ -1068,3 +1385,23 @@ export interface TaskView {
   /** e.g. "todo dia às 08:00" */
   when: string;
 }
+
+// ---------------------------------------------------------------- code projects
+
+/** The folder a conversation works in. */
+export interface ProjectView {
+  folder: string;
+  name: string;
+}
+
+/** Files one answer changed in the project, and whether they were put back. */
+export interface AnswerChanges {
+  messageId: string;
+  files: string[];
+  undone: boolean;
+}
+
+/** Output of a command typed in the project terminal. */
+export type TerminalEvent =
+  | { event: 'line'; data: { text: string; stderr: boolean } }
+  | { event: 'exit'; data: { code: number | null; stopped: boolean } };

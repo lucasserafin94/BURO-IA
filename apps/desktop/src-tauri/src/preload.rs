@@ -43,6 +43,8 @@ pub fn at_launch(app: &AppHandle) {
             return;
         };
         let state = state.inner();
+        // The engine learns each model's load settings (template, layers).
+        crate::model_presets::sync_all(state).await;
         let Ok(settings) = state.settings() else {
             return;
         };
@@ -62,8 +64,7 @@ pub fn at_launch(app: &AppHandle) {
             tracing::info!(model = %name, "not preloading: the first message decides how to fit it");
             return;
         };
-        let num_ctx =
-            crate::commands::chat::effective_context(&settings, state.model_max_context(&name));
+        let num_ctx = crate::model_presets::context_for(state, &settings, &name);
         let started = std::time::Instant::now();
         match state
             .llamacpp
@@ -76,6 +77,38 @@ pub fn at_launch(app: &AppHandle) {
                 "chat model preloaded at launch"
             ),
             Err(e) => tracing::info!(model = %name, error = %e, "preload skipped"),
+        }
+    });
+}
+
+/// How often the idle check runs.
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Frees the GPU when the chat model sat unused for
+/// `free_gpu_after_minutes` (like Ollama's keep-alive): games and other
+/// programs get the video memory back, and the next message reloads the
+/// model and goes on with the saved conversation.
+pub fn free_gpu_when_idle(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(IDLE_CHECK).await;
+            let Some(state) = app.try_state::<AppState>() else {
+                return;
+            };
+            let minutes = state
+                .settings()
+                .map(|s| s.free_gpu_after_minutes)
+                .unwrap_or(0);
+            if minutes == 0 {
+                continue;
+            }
+            let idle = std::time::Duration::from_secs(u64::from(minutes) * 60);
+            if let Some(model) = state.llamacpp.unload_if_idle(idle).await {
+                let _ = state
+                    .store()
+                    .map(|s| s.audit("system", "model.unload_idle", Some(&model), "ok", None));
+            }
         }
     });
 }

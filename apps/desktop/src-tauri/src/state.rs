@@ -61,6 +61,8 @@ pub struct AppState {
     pub mcp: crate::mcp::McpRuntime,
     /// Cached model lists of the cloud providers (opt-in).
     pub cloud: crate::cloud::CloudState,
+    /// "Servidor local": the models for other apps on this computer (off by default).
+    pub api_server: crate::api_server::ApiServerRuntime,
 }
 
 /// An installed model together with the runtime that serves it.
@@ -88,18 +90,25 @@ pub const IMPLEMENTED: [Capability; 13] = [
     Capability::TextToSpeech,
 ];
 
-/// Reading files is allowed without asking (system and credential folders
-/// stay blocked by the agent's path policy); everything else asks.
+/// Reading files, and terminal commands that only read (a strict allowlist,
+/// `buro_agent::shell_read`), are allowed without asking in every mode
+/// (system and credential folders stay blocked by the agent's path policy);
+/// everything else asks.
 fn default_permissions() -> buro_permissions::PermissionsEngine {
     let mut p = buro_permissions::PermissionsEngine::new();
-    let _ = p.grant(
-        &buro_permissions::PermissionRequest {
-            permission: buro_permissions::Permission::FilesystemRead,
-            conversation_id: None,
-            target: String::new(),
-        },
-        buro_permissions::GrantScope::Always,
-    );
+    for permission in [
+        buro_permissions::Permission::FilesystemRead,
+        buro_permissions::Permission::ShellRead,
+    ] {
+        let _ = p.grant(
+            &buro_permissions::PermissionRequest {
+                permission,
+                conversation_id: None,
+                target: String::new(),
+            },
+            buro_permissions::GrantScope::Always,
+        );
+    }
     p
 }
 
@@ -153,6 +162,7 @@ impl AppState {
             browser,
             dropped: crate::attachments::PendingDrop::default(),
             cloud,
+            api_server: Default::default(),
             installed_tx,
             http: reqwest::Client::builder()
                 .user_agent(concat!("BURO-AI/", env!("CARGO_PKG_VERSION")))
@@ -171,11 +181,18 @@ impl AppState {
         Ok(self
             .store()?
             .get_setting::<AppSettings>(SETTINGS_KEY)?
-            .unwrap_or_default())
+            .unwrap_or_default()
+            .migrate_context())
     }
 
+    /// Saves the settings; what is saved now is the person's choice (a
+    /// context of 8192 is no longer the old default).
     pub fn save_settings(&self, s: &AppSettings) -> CmdResult<()> {
-        self.store()?.set_setting(SETTINGS_KEY, s)?;
+        let s = AppSettings {
+            context_migrated: true,
+            ..s.clone()
+        };
+        self.store()?.set_setting(SETTINGS_KEY, &s)?;
         Ok(())
     }
 
@@ -240,7 +257,7 @@ impl AppState {
     }
 
     pub async fn free_disk_for_models(&self) -> Option<u64> {
-        self.free_disk_at(self.llamacpp.root()).await
+        self.free_disk_at(&self.llamacpp.models_dir()).await
     }
 
     /// Installed models: chat models of BURO's engine (usable once the
@@ -365,15 +382,26 @@ impl AppState {
 
     /// Capabilities executable right now (installed ∩ implemented).
     pub fn available_capabilities(&self, installed: &[RuntimeModel]) -> BTreeSet<Capability> {
-        let mut caps: BTreeSet<Capability> = installed
-            .iter()
-            .flat_map(|m| self.capabilities_of(&m.model.name))
-            .filter(|c| IMPLEMENTED.contains(c))
-            .collect();
-        // Every stable-diffusion.cpp image model can also edit (img2img).
-        if caps.contains(&Capability::ImageGeneration) {
-            caps.insert(Capability::ImageEditing);
-        }
-        caps
+        capabilities_available(
+            installed
+                .iter()
+                .flat_map(|m| self.capabilities_of(&m.model.name)),
+        )
     }
+}
+
+/// [`AppState::available_capabilities`] from the models' capabilities.
+pub fn capabilities_available(all: impl Iterator<Item = Capability>) -> BTreeSet<Capability> {
+    let mut caps: BTreeSet<Capability> = all.filter(|c| IMPLEMENTED.contains(c)).collect();
+    // Every stable-diffusion.cpp image model can also edit (img2img).
+    if caps.contains(&Capability::ImageGeneration) {
+        caps.insert(Capability::ImageEditing);
+    }
+    // Any text model can converse (it is what `select_model` answers
+    // with): a model listed only for code or reasoning never makes the
+    // router ask to install a chat model.
+    if caps.iter().any(|c| c.is_text_generation()) {
+        caps.insert(Capability::Chat);
+    }
+    caps
 }

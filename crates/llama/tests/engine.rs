@@ -1,3 +1,4 @@
+use buro_llama::builds::{build_from_release, Build, BuildArchive};
 use buro_llama::release::{Archive, LlamaBackend, Package};
 use buro_llama::{LlamaEngine, LlamaPuller};
 use buro_model_manager::Puller;
@@ -172,6 +173,7 @@ async fn unknown_or_uninstalled_models_fail_cleanly() {
                 images: Vec::new(),
                 num_gpu: None,
                 effort: None,
+                sampling: Default::default(),
             },
             &|_| {},
             CancellationToken::new(),
@@ -326,6 +328,7 @@ async fn real_install_chat_unload() {
                 images: Vec::new(),
                 num_gpu: None,
                 effort: None,
+                sampling: Default::default(),
             },
             &|t| deltas.lock().unwrap().push(t.to_string()),
             CancellationToken::new(),
@@ -374,6 +377,7 @@ async fn real_install_chat_unload() {
                 images: Vec::new(),
                 num_gpu: None,
                 effort: None,
+                sampling: Default::default(),
             },
             &|_| {},
             CancellationToken::new(),
@@ -386,4 +390,181 @@ async fn real_install_chat_unload() {
     engine.unload_model(&reference).await.unwrap();
     assert!(engine.loaded_models().await.unwrap().is_empty());
     assert!(!engine.detect().await.running);
+}
+
+/// "Atualizar o motor": the latest release from the GitHub API, its files
+/// checked by the sha256 GitHub publishes, a build that does not start is
+/// refused, the old one is kept for "Voltar para a anterior".
+#[tokio::test]
+async fn a_newer_engine_release_is_verified_switched_to_and_rolled_back() {
+    let server_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let s = MockServer::start().await;
+    let old = zip_with(&[(server_name, b"old")]).unwrap();
+    let new = zip_with(&[(server_name, b"new")]).unwrap();
+    let pinned_name = "llama-b12007-bin-win-vulkan-x64.zip";
+    let new_name = "llama-b99999-bin-win-vulkan-x64.zip";
+    for (tag, name, body) in [("b12007", pinned_name, &old), ("b99999", new_name, &new)] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{tag}/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&s)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "tag_name": "b99999",
+            "assets": [{ "name": new_name, "size": new.len(), "digest": format!("sha256:{}", sha(&new)) }]
+        })))
+        .mount(&s)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let make = |smoke: bool| {
+        let e = LlamaEngine::new(dir.path().to_path_buf(), registry(b"a", b"b"))
+            .with_hosts(s.uri(), s.uri())
+            .with_release_api(format!("{}/releases/latest", s.uri()));
+        if smoke {
+            e
+        } else {
+            e.without_smoke_test()
+        }
+    };
+    let vulkan: &'static Package = buro_llama::release::package_by_id("win-vulkan").unwrap();
+    // The pinned build, as a first install leaves it.
+    let pinned = Build {
+        tag: "b12007".into(),
+        package: vulkan,
+        archives: vec![BuildArchive {
+            name: pinned_name.into(),
+            size: old.len() as u64,
+            sha256: sha(&old),
+        }],
+    };
+    let engine = make(false);
+    engine
+        .install_build(&pinned, &|_, _| {}, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(engine.official_tag(), "b12007");
+
+    let (tag, assets) = engine.latest_release().await.unwrap();
+    assert_eq!(tag, "b99999");
+    let newer = build_from_release(vulkan, &tag, &assets).unwrap();
+
+    // A build that does not run is refused and nothing changes.
+    let checked = make(true);
+    assert!(checked
+        .install_build(&newer, &|_, _| {}, &CancellationToken::new())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("nada mudou"));
+    assert_eq!(checked.official_tag(), "b12007");
+
+    engine
+        .install_build(&newer, &|_, _| {}, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(engine.official_tag(), "b99999");
+    assert_eq!(std::fs::read(engine.binary().unwrap()).unwrap(), b"new");
+    assert!(engine.detect().await.version.unwrap().starts_with("b99999"));
+    assert_eq!(engine.installed_package().map(|p| p.id), Some("win-vulkan"));
+
+    // A file that does not match its digest is refused.
+    let mut tampered = newer.clone();
+    tampered.archives[0].sha256 = "0".repeat(64);
+    assert!(engine
+        .install_build(&tampered, &|_, _| {}, &CancellationToken::new())
+        .await
+        .is_err());
+    assert_eq!(engine.official_tag(), "b99999");
+
+    let back = engine.rollback_engine().await.unwrap();
+    assert_eq!(back.tag, "b12007");
+    assert_eq!(std::fs::read(engine.binary().unwrap()).unwrap(), b"old");
+    assert_eq!(
+        back.previous.as_ref().map(|p| p.tag.as_str()),
+        Some("b99999")
+    );
+}
+
+/// The real GitHub: the newest llama.cpp release has every pinned variant,
+/// each file with its sha256. `cargo test -p buro-llama --test engine --
+/// --ignored newest_real_release`.
+#[tokio::test]
+#[ignore = "talks to the GitHub API"]
+async fn newest_real_release_has_every_variant_with_digests() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LlamaEngine::new(dir.path().to_path_buf(), registry(b"a", b"b"));
+    let (tag, assets) = engine.latest_release().await.unwrap();
+    assert!(buro_llama::builds::valid_tag(&tag), "{tag}");
+    for p in buro_llama::release::PACKAGES {
+        let b = build_from_release(p, &tag, &assets).unwrap_or_else(|e| panic!("{}: {e}", p.id));
+        println!(
+            "{tag} {}: {:?}",
+            p.id,
+            b.archives.iter().map(|a| &a.name).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// "Pasta dos modelos": new models go to the chosen folder, the old ones keep
+/// working, and a file of another program is used in place and never deleted.
+#[tokio::test]
+async fn a_chosen_folder_and_models_of_other_programs() {
+    let data = tempfile::tempdir().unwrap();
+    let chosen = tempfile::tempdir().unwrap();
+    let engine = LlamaEngine::new(data.path().to_path_buf(), registry(b"a", b"b"));
+    let old = data.path().join("antigo.gguf");
+    std::fs::write(&old, b"GGUF antigo").unwrap();
+    engine.adopt_local("llamacpp:antigo/gguf", &old).unwrap();
+
+    engine.set_models_dir(Some(chosen.path().to_path_buf()));
+    engine.adopt_local("llamacpp:novo/gguf", &old).unwrap();
+    assert!(chosen.path().join("novo/gguf/antigo.gguf").is_file());
+
+    let theirs = chosen.path().join("unsloth").join("Modelo-GGUF");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let file = theirs.join("Modelo-Q4_K_M.gguf");
+    std::fs::write(&file, b"GGUF do outro programa").unwrap();
+    engine
+        .link_model("llamacpp:pasta-modelo/gguf", &file, None, 22)
+        .unwrap();
+
+    let names: Vec<String> = engine
+        .list_models()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "llamacpp:antigo/gguf",
+            "llamacpp:novo/gguf",
+            "llamacpp:pasta-modelo/gguf"
+        ]
+    );
+    assert_eq!(
+        engine.model_file("llamacpp:pasta-modelo/gguf"),
+        Some(file.clone())
+    );
+    // Nothing of BURO is written next to the other program's files.
+    assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 1);
+
+    assert!(engine
+        .delete_model("llamacpp:pasta-modelo/gguf")
+        .await
+        .is_err());
+    engine.unlink_model("llamacpp:pasta-modelo/gguf").unwrap();
+    assert!(!engine.model_installed("llamacpp:pasta-modelo/gguf"));
+    assert!(file.is_file());
+    // A model BURO installed is never "unlinked".
+    engine.unlink_model("llamacpp:antigo/gguf").unwrap();
+    assert!(engine.model_installed("llamacpp:antigo/gguf"));
 }

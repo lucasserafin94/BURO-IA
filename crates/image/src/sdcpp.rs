@@ -12,7 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 /// Pinned upstream release. Bumping it means updating [`ASSETS`] with the
 /// new names, sizes and sha256 digests from the GitHub release API.
-pub const SD_CPP_TAG: &str = "master-1024-77b72a2";
+pub const SD_CPP_TAG: &str = "master-1122-3b12781";
+/// The Linux builds stay on this release: from master-1100 on they are
+/// built on Ubuntu 26.04 and would not start on older Linux (glibc).
+const SD_CPP_LINUX_TAG: &str = "master-1024-77b72a2";
 const GITHUB_DOWNLOAD: &str = "https://github.com/leejet/stable-diffusion.cpp/releases/download";
 const HF_BASE: &str = "https://huggingface.co";
 
@@ -25,6 +28,8 @@ pub enum ImageBackend {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseAsset {
+    /// The release that holds the file (see [`SD_CPP_LINUX_TAG`]).
+    pub tag: &'static str,
     pub name: &'static str,
     pub size: u64,
     pub sha256: &'static str,
@@ -36,9 +41,10 @@ const ASSETS: &[(&str, &str, ImageBackend, ReleaseAsset)] = &[
         "x86_64",
         ImageBackend::Vulkan,
         ReleaseAsset {
-            name: "sd-master-77b72a2-bin-win-vulkan-x64.zip",
-            size: 29_747_358,
-            sha256: "854cd219814e90ffd0a804a19bda60cdc04a7f89a6c52aa7e3b959227b495072",
+            tag: SD_CPP_TAG,
+            name: "sd-master-3b12781-bin-win-vulkan-x64.zip",
+            size: 30_956_351,
+            sha256: "efcc3785bcae2d1b2e70e1cee54fa163fa40e65185369f06ab8ff3e0c880b3aa",
         },
     ),
     (
@@ -46,9 +52,10 @@ const ASSETS: &[(&str, &str, ImageBackend, ReleaseAsset)] = &[
         "x86_64",
         ImageBackend::Cpu,
         ReleaseAsset {
-            name: "sd-master-77b72a2-bin-win-cpu-x64.zip",
-            size: 18_083_813,
-            sha256: "f56a021629bfbff2a4725af97147ae84090eb075489a5ce7883daaaf87d4169d",
+            tag: SD_CPP_TAG,
+            name: "sd-master-3b12781-bin-win-cpu-x64.zip",
+            size: 19_005_519,
+            sha256: "8f77526a3e2768ed710ab0050c57dc4e1c6bac9ab163a63f899721e785def6aa",
         },
     ),
     (
@@ -56,6 +63,7 @@ const ASSETS: &[(&str, &str, ImageBackend, ReleaseAsset)] = &[
         "x86_64",
         ImageBackend::Vulkan,
         ReleaseAsset {
+            tag: SD_CPP_LINUX_TAG,
             name: "sd-master-77b72a2-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip",
             size: 37_649_874,
             sha256: "3833cb636e1ecef8a5445c8547e13d1771583158880fb20a70a602fdc4da0f2e",
@@ -66,6 +74,7 @@ const ASSETS: &[(&str, &str, ImageBackend, ReleaseAsset)] = &[
         "x86_64",
         ImageBackend::Cpu,
         ReleaseAsset {
+            tag: SD_CPP_LINUX_TAG,
             name: "sd-master-77b72a2-bin-Linux-Ubuntu-24.04-x86_64.zip",
             size: 27_325_752,
             sha256: "d44a17e278412bd45c1847a91d30a69146b9bb9144c91a61fa0e357d7e2466af",
@@ -76,9 +85,10 @@ const ASSETS: &[(&str, &str, ImageBackend, ReleaseAsset)] = &[
         "aarch64",
         ImageBackend::Metal,
         ReleaseAsset {
-            name: "sd-master-77b72a2-bin-Darwin-macOS-26.6.2-arm64.zip",
-            size: 37_585_331,
-            sha256: "2bdbadad6592350158b08d43b2c52cde3146ab52bbe7bcd1cbcc0d3f23856512",
+            tag: SD_CPP_TAG,
+            name: "sd-master-3b12781-bin-Darwin-macOS-26.7.2-arm64.zip",
+            size: 39_644_163,
+            sha256: "efb501ec271393e43b08d25eed37ab26c154134fa495501923a5c17417b8782a",
         },
     ),
 ];
@@ -125,6 +135,7 @@ fn flag_for(role: &str) -> Option<&'static str> {
         "diffusionModel" => "--diffusion-model",
         "model" => "-m",
         "vae" => "--vae",
+        "audioVae" => "--audio-vae",
         "llm" => "--llm",
         "clipL" => "--clip_l",
         "clipG" => "--clip_g",
@@ -297,7 +308,7 @@ impl SdCppEngine {
             return Ok(());
         }
         let zip_path = self.root.join("downloads").join(asset.name);
-        let url = format!("{}/{SD_CPP_TAG}/{}", self.gh_base, asset.name);
+        let url = format!("{}/{}/{}", self.gh_base, asset.tag, asset.name);
         download_file(
             &self.client,
             &url,
@@ -315,10 +326,9 @@ impl SdCppEngine {
         tokio::task::spawn_blocking(move || extract_zip(&zip_for_task, &staging_for_task))
             .await
             .map_err(|e| RuntimeError::Remote(e.to_string()))??;
-        let _ = std::fs::remove_dir_all(&target);
-        std::fs::rename(&staging, &target)
+        buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old image engine")
             .map_err(|e| RuntimeError::Remote(format!("erro ao instalar o motor: {e}")))?;
-        let _ = std::fs::remove_file(&zip_path);
+        buro_model_manager::cleanup::remove_file_auto(&zip_path, "image engine archive");
         if !self.runtime_installed() {
             return Err(RuntimeError::Remote(
                 "o pacote baixado não contém o sd-cli".into(),
@@ -362,7 +372,10 @@ impl SdCppEngine {
         cancel: &CancellationToken,
     ) -> RuntimeResult<()> {
         let dir = self.model_dir(model_id, variant_id)?;
-        let _ = std::fs::remove_file(dir.join(".verified"));
+        buro_model_manager::cleanup::remove_file_auto(
+            &dir.join(".verified"),
+            "manifest reset before installing a model",
+        );
         for f in &spec.files {
             let dest = dir.join(local_name(&f.path));
             if std::fs::metadata(&dest).is_ok_and(|m| m.len() == f.size) {
@@ -650,7 +663,7 @@ async fn read_lines<R: tokio::io::AsyncRead + Unpin>(
 /// directory (zip-slip).
 fn extract_zip(zip_path: &Path, target: &Path) -> RuntimeResult<()> {
     let err = |e: &dyn std::fmt::Display| RuntimeError::Remote(format!("erro ao extrair: {e}"));
-    let _ = std::fs::remove_dir_all(target);
+    let _ = buro_model_manager::cleanup::remove_dir_all_auto(target, "image engine extraction");
     std::fs::create_dir_all(target).map_err(|e| err(&e))?;
     let file = std::fs::File::open(zip_path).map_err(|e| err(&e))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| err(&e))?;
@@ -868,6 +881,40 @@ mod tests {
         );
         e.remove_model("m", "v").unwrap();
         assert!(!e.model_installed("m", "v", &sp));
+    }
+
+    #[test]
+    fn ltx_catalog_entry_passes_audio_vae_and_gemma_encoder() {
+        let doc =
+            buro_model_registry::RegistryDocument::parse(buro_model_registry::BUNDLED_REGISTRY)
+                .unwrap();
+        let m = doc.models.iter().find(|m| m.id == "ltx-2.5-22b").unwrap();
+        let spec = m.variants[0].runtime_refs.sd_cpp.clone().unwrap();
+        let e = SdCppEngine::new(std::path::PathBuf::from("root"));
+        let req = GenerateRequest {
+            prompt: "p".into(),
+            negative_prompt: None,
+            width: None,
+            height: None,
+            seed: 1,
+            offload_to_cpu: true,
+            device: None,
+            init_image: None,
+            strength: None,
+            low_memory: false,
+        };
+        let a = e
+            .build_args(
+                std::path::Path::new("m"),
+                &spec,
+                &req,
+                std::path::Path::new("o.webm"),
+            )
+            .unwrap()
+            .join(" ");
+        assert!(a.contains("--audio-vae"), "{a}");
+        assert!(a.contains("--llm"), "{a}");
+        assert!(a.contains("-M vid_gen --video-frames 97 --fps 24"), "{a}");
     }
 
     #[test]

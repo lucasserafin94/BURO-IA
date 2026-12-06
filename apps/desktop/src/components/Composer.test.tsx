@@ -21,7 +21,7 @@ describe('Composer', () => {
     wrap(<Composer busy={false} onSend={onSend} onStop={() => {}} />);
     const box = screen.getByLabelText('Mensagem');
     await userEvent.type(box, 'Olá{Enter}');
-    expect(onSend).toHaveBeenCalledWith('Olá', []);
+    expect(onSend).toHaveBeenCalledWith('Olá', [], false, 'auto');
     expect(box).toHaveValue('');
   });
 
@@ -55,7 +55,7 @@ describe('Composer', () => {
         <Composer busy={false} onSend={onSend} onStop={() => {}} />
       </QueryClientProvider>,
     );
-    expect(onSend).toHaveBeenCalledWith('depois', []);
+    expect(onSend).toHaveBeenCalledWith('depois', [], false, 'auto');
   });
 
   it('a second message while one waits joins the queue', async () => {
@@ -70,7 +70,26 @@ describe('Composer', () => {
         <Composer busy={false} onSend={onSend} onStop={() => {}} />
       </QueryClientProvider>,
     );
-    expect(onSend).toHaveBeenCalledWith('primeira\n\nsegunda', []);
+    expect(onSend).toHaveBeenCalledWith('primeira\n\nsegunda', [], false, 'auto');
+  });
+
+  it('a queued message never goes to another conversation: it returns to the box', async () => {
+    const onSend = vi.fn();
+    const file = { id: 'f1', name: 'nota.txt', kind: 'text' as const, size: 10 };
+    useComposerFiles.getState().add([file]);
+    const { rerender } = wrap(<Composer busy onSend={onSend} onStop={() => {}} conversationKey="a" />);
+    await userEvent.type(screen.getByLabelText('Mensagem'), 'para A{Enter}');
+    expect(useComposerFiles.getState().files).toEqual([]);
+    // Conversation B, which is not answering, comes on screen.
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <Composer busy={false} onSend={onSend} onStop={() => {}} conversationKey="b" />
+      </QueryClientProvider>,
+    );
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Mensagem')).toHaveValue('para A');
+    expect(useComposerFiles.getState().files).toEqual([file]);
+    useComposerFiles.getState().clear();
   });
 
   it('a queued message can be taken back', async () => {

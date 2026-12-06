@@ -3,13 +3,15 @@
 //! store. Only chats paired with a one-time code are served; each paired
 //! chat is a BURO conversation, and agent approvals arrive as buttons.
 
-use crate::commands::chat::{orchestrate, strip_thinking, ChatEvent};
+use crate::commands::chat::{strip_thinking, ChatEvent};
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use buro_agent::{AgentEvent, ApprovalAnswer};
 use buro_conversations::{MessageStatus, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
@@ -47,6 +49,24 @@ pub struct TelegramRuntime {
     worker: std::sync::Mutex<Option<CancellationToken>>,
     pairing: std::sync::Mutex<Option<(String, Instant)>>,
     last_error: std::sync::Mutex<Option<String>>,
+    /// One turn at a time per chat: messages sent in a burst used to run
+    /// together and cancel each other ("A resposta foi interrompida.").
+    turns: std::sync::Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// "SIM/NÃO" questions waiting in paired chats.
+    confirms: crate::channel_media::ParkedConfirms,
+}
+
+impl TelegramRuntime {
+    fn turn_lock(&self, chat_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns.entry(chat_id).or_default().clone()
+    }
+}
+
+/// Telegram keeps undelivered updates for 24 h: what was sent while the PC
+/// was off arrives all at once on start.
+fn is_stale(date: i64, now: i64) -> bool {
+    date > 0 && now.saturating_sub(date) > crate::whatsapp::MAX_AGE.as_secs() as i64
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -85,6 +105,27 @@ pub struct TgMessage {
     pub from: Option<User>,
     pub text: Option<String>,
     pub caption: Option<String>,
+    /// A voice note (Ogg/Opus).
+    #[serde(default)]
+    pub voice: Option<Voice>,
+    /// Unix time; 0 for an inaccessible message in a callback.
+    #[serde(default)]
+    pub date: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Voice {
+    pub file_id: String,
+    /// Seconds.
+    #[serde(default)]
+    pub duration: Option<u32>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TgFile {
+    file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +228,42 @@ impl Bot {
         } else {
             Err(env.description.unwrap_or_default())
         }
+    }
+
+    /// Downloads a file the bot received (voice notes), at most `max` bytes.
+    async fn download(&self, file_id: &str, max: u64) -> Result<Vec<u8>, String> {
+        let f: TgFile = self.call("getFile", json!({ "file_id": file_id })).await?;
+        let path = f
+            .file_path
+            .ok_or_else(|| "arquivo indisponível".to_string())?;
+        let url = format!("{API}/file/bot{}/{path}", self.token);
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| e.without_url().to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        if resp.content_length().is_some_and(|n| n > max) {
+            return Err("arquivo grande demais".into());
+        }
+        // Read in chunks and stop at `max`: a missing or false length never
+        // fills memory.
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
+            if (bytes.len() + chunk.len()) as u64 > max {
+                return Err("arquivo grande demais".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     /// Sends text as Telegram HTML, falling back to plain text if the
@@ -303,7 +380,7 @@ pub fn markdown_to_html(md: &str) -> String {
                     if j % 2 == 1 && j < bolds.len() - 1 {
                         html.push_str(&format!("<b>{b}</b>"));
                     } else {
-                        if j > 0 && j == bolds.len() - 1 && bolds.len() % 2 == 0 {
+                        if j > 0 && j == bolds.len() - 1 && bolds.len().is_multiple_of(2) {
                             html.push_str("**");
                         }
                         html.push_str(b);
@@ -426,12 +503,14 @@ async fn poll_loop(app: AppHandle, bot: Bot, cancel: CancellationToken) {
             Ok(list) => {
                 set_error(&state, None);
                 backoff = Duration::from_secs(2);
+                // Chats already told, in this batch, that old messages were skipped.
+                let mut told_stale = HashSet::new();
                 for u in list {
                     offset = offset.max(u.update_id + 1);
                     if let Some(q) = u.callback_query {
                         handle_callback(&app, &bot, q).await;
                     } else if let Some(m) = u.message {
-                        handle_message(&app, &bot, m).await;
+                        handle_message(&app, &bot, m, &mut told_stale).await;
                     }
                 }
             }
@@ -454,7 +533,7 @@ async fn poll_loop(app: AppHandle, bot: Bot, cancel: CancellationToken) {
     tracing::info!("telegram connector stopped");
 }
 
-async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage) {
+async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage, told_stale: &mut HashSet<i64>) {
     let state = app.state::<AppState>();
     let Ok(cfg) = config(&state) else { return };
     let chat_id = m.chat.id;
@@ -526,14 +605,25 @@ async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage) {
         return;
     };
 
+    if is_stale(m.date, chrono::Utc::now().timestamp()) {
+        if told_stale.insert(chat_id) {
+            let _ = bot
+                .send_text(
+                    chat_id,
+                    "Recebi mensagens enviadas com o computador desligado e não vou executá-las. \
+                     Mande de novo o que ainda precisa.",
+                    None,
+                )
+                .await;
+        }
+        return;
+    }
+
     let text = text.trim().to_string();
-    if text.is_empty() {
+    let voice = m.voice.clone().filter(|_| text.is_empty());
+    if text.is_empty() && voice.is_none() {
         let _ = bot
-            .send_text(
-                chat_id,
-                "Por enquanto eu entendo só mensagens de texto por aqui.",
-                None,
-            )
+            .send_text(chat_id, crate::channel_media::ONLY_TEXT_AND_VOICE, None)
             .await;
         return;
     }
@@ -559,10 +649,127 @@ async fn handle_message(app: &AppHandle, bot: &Bot, m: TgMessage) {
     let app = app.clone();
     let bot = bot.clone();
     // Each message runs on its own task so the poller keeps reading
-    // (approval buttons must be handled while the agent waits).
+    // (approval buttons must be handled while the agent waits), but a chat
+    // answers its messages in order.
+    let turn = state.telegram.turn_lock(chat_id);
+    let is_voice = voice.is_some();
     tauri::async_runtime::spawn(async move {
-        answer(app, bot, paired, truncate_chars(&text, MAX_INPUT_CHARS)).await;
+        let turn_guard = turn.lock().await;
+        let state = app.state::<AppState>();
+        let text = match voice {
+            Some(v) => match listen(&app, &bot, chat_id, &v).await {
+                Some(t) => t,
+                None => return,
+            },
+            None => text,
+        };
+        // A paired chat is the owner: "SIM/NÃO" answers a parked media card
+        // that still waits. Any other message disarms the question.
+        let confirm = crate::channel_media::take_answer(
+            &state,
+            &state.telegram.confirms,
+            &chat_id.to_string(),
+            &text,
+        );
+        let turn = match confirm {
+            Some((parked, reply)) => {
+                // The confirmed job may wait for a multi-GB download: the
+                // chat's next messages must not queue behind it (they stop
+                // the wait instead, like "/parar"; the download goes on).
+                drop(turn_guard);
+                Turn::Confirm {
+                    parked,
+                    yes: reply == crate::channel_media::Reply::Yes,
+                }
+            }
+            None if is_voice => Turn::Voice(truncate_chars(&text, MAX_INPUT_CHARS)),
+            None => Turn::Text(truncate_chars(&text, MAX_INPUT_CHARS)),
+        };
+        answer(app, bot, paired, turn).await;
     });
+}
+
+/// What a chat turn answers (see `crate::whatsapp`).
+enum Turn {
+    Text(String),
+    /// A transcribed voice note: voice reply.
+    Voice(String),
+    /// "SIM" or "NÃO" to a parked media card.
+    Confirm {
+        parked: crate::channel_media::Parked,
+        yes: bool,
+    },
+}
+
+/// Transcribes a voice note (installing speech recognition first when
+/// missing: every paired chat is the owner). `None` when it was answered.
+async fn listen(app: &AppHandle, bot: &Bot, chat_id: i64, v: &Voice) -> Option<String> {
+    use crate::channel_media as cm;
+    let state = app.state::<AppState>();
+    if !cm::within_limits(v.duration, v.file_size) {
+        let _ = bot.send_text(chat_id, cm::TOO_LONG, None).await;
+        return None;
+    }
+    let say = {
+        let bot = bot.clone();
+        move |t: String| {
+            let bot = bot.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = bot.send_text(chat_id, &t, None).await;
+            });
+        }
+    };
+    if let Err(reply) = cm::ready_to_listen(app, &state, "telegram", true, &say).await {
+        let _ = bot.send_text(chat_id, &reply, None).await;
+        return None;
+    }
+    let bytes = match bot.download(&v.file_id, cm::MAX_VOICE_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "telegram voice note download failed");
+            let _ = bot.send_text(chat_id, cm::NOT_UNDERSTOOD, None).await;
+            return None;
+        }
+    };
+    match cm::transcribe(&state, bytes).await {
+        Ok(t) if !t.is_empty() => Some(t),
+        Ok(_) => {
+            let _ = bot.send_text(chat_id, cm::NOT_UNDERSTOOD, None).await;
+            None
+        }
+        Err(reply) => {
+            let _ = bot.send_text(chat_id, &reply, None).await;
+            None
+        }
+    }
+}
+
+/// Chat connectors cannot edit a sent message. A compaction line is
+/// re-emitted at every step (and the previous one as "superseded"), so each
+/// re-emission used to arrive as a new message: send "running" once per
+/// line, the final state, and never the replaced one.
+#[derive(Default)]
+pub(crate) struct NoticeFilter {
+    running: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl NoticeFilter {
+    pub(crate) fn should_send(&self, message: &buro_conversations::Message) -> bool {
+        let meta = message.meta.as_ref();
+        let field = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_str);
+        if field("type") != Some("compaction") {
+            return true;
+        }
+        match field("status") {
+            Some("running") => self
+                .running
+                .lock()
+                .map(|mut r| r.insert(message.id.clone()))
+                .unwrap_or(false),
+            Some("superseded") => false,
+            _ => true,
+        }
+    }
 }
 
 /// Outgoing items, sent in order by one task.
@@ -579,9 +786,23 @@ enum Outgoing {
         path: std::path::PathBuf,
         caption: String,
     },
+    /// A voice note (`sendVoice`) from this WAV; `fallback` is sent if it
+    /// cannot be.
+    Voice {
+        wav: std::path::PathBuf,
+        fallback: Option<String>,
+    },
 }
 
-async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
+/// Sends a WAV (Piper's output) as a Telegram voice note (Ogg/Opus).
+async fn send_voice(bot: &Bot, chat_id: i64, wav: &std::path::Path) -> Result<(), String> {
+    let (ogg, _) = crate::channel_media::voice_note_from_wav(wav).await?;
+    let r = bot.send_file("sendVoice", "voice", chat_id, &ogg, "").await;
+    let _ = std::fs::remove_file(&ogg);
+    r
+}
+
+async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
     let state = app.state::<AppState>();
     // The conversation may have been deleted in the app: start a new one.
     let conversation_id = match state
@@ -614,16 +835,24 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
             }
         },
     };
-    let user_message = match state.store().and_then(|s| {
-        Ok(s.add_message(&conversation_id, Role::User, &text, MessageStatus::Complete)?)
-    }) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = bot
-                .send_text(paired.chat_id, &format!("Erro: {}", e.message), None)
-                .await;
-            return;
-        }
+    let (text, voice_in) = match &turn {
+        Turn::Text(t) => (Some(t.clone()), false),
+        Turn::Voice(t) => (Some(t.clone()), true),
+        Turn::Confirm { .. } => (None, false),
+    };
+    let user_message = match text {
+        Some(text) => match state.store().and_then(|s| {
+            Ok(s.add_message(&conversation_id, Role::User, &text, MessageStatus::Complete)?)
+        }) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                let _ = bot
+                    .send_text(paired.chat_id, &format!("Erro: {}", e.message), None)
+                    .await;
+                return;
+            }
+        },
+        None => None,
     };
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Outgoing>();
@@ -690,6 +919,16 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
                         };
                         bot.send_file(method, field, chat_id, &path, &caption).await
                     }
+                    Outgoing::Voice { wav, fallback } => {
+                        match send_voice(&bot, chat_id, &wav).await {
+                            Err(e) if fallback.is_some() => {
+                                tracing::warn!(error = %e, "telegram voice note send failed");
+                                let t = fallback.unwrap_or_default();
+                                bot.send_text(chat_id, &t, None).await.map(|_| ())
+                            }
+                            r => r,
+                        }
+                    }
                 };
                 if let Err(e) = r {
                     tracing::warn!(error = %e, "telegram send failed");
@@ -700,13 +939,59 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
 
     let app_for_emit = app.clone();
     let cid = conversation_id.clone();
+    let notices = NoticeFilter::default();
+    // A voice turn holds the answer to send it as a voice note at the end.
+    let held: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let spoken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tx_after = tx.clone();
+    let tx_ack = tx.clone();
+    let (held_in, spoken_in) = (held.clone(), spoken.clone());
+    let chat_key = paired.chat_id.to_string();
     let send = move |ev: ChatEvent| {
         // Mirror everything to the desktop window.
         crate::image::emit_global(&app_for_emit, &cid, ev.clone());
         let state = app_for_emit.state::<AppState>();
         match ev {
             ChatEvent::Notice { message } => {
-                let _ = tx.send(Outgoing::Text(message.content));
+                use crate::channel_media::{audio_asset_path, notice_action, NoticeAction};
+                let meta = message.meta.clone().unwrap_or(Value::Null);
+                // A paired chat is the owner.
+                match notice_action(true, &meta) {
+                    // A media card: answered here with SIM/NÃO.
+                    NoticeAction::Ask {
+                        question,
+                        pending_id,
+                    } => {
+                        state.telegram.confirms.park(
+                            &chat_key,
+                            &pending_id,
+                            &cid,
+                            &message.id,
+                            Instant::now(),
+                        );
+                        let _ = tx.send(Outgoing::Text(question));
+                    }
+                    // "Me mande um áudio": the answer's audio as a voice note.
+                    NoticeAction::Audio { asset_id } => match audio_asset_path(&state, &asset_id) {
+                        Some(wav) => {
+                            spoken_in.store(true, std::sync::atomic::Ordering::Relaxed);
+                            let _ = tx.send(Outgoing::Voice {
+                                wav,
+                                fallback: None,
+                            });
+                        }
+                        None => {
+                            if notices.should_send(&message) {
+                                let _ = tx.send(Outgoing::Text(message.content));
+                            }
+                        }
+                    },
+                    NoticeAction::Other => {
+                        if notices.should_send(&message) {
+                            let _ = tx.send(Outgoing::Text(message.content));
+                        }
+                    }
+                }
             }
             ChatEvent::Agent {
                 event: AgentEvent::ApprovalRequired(a),
@@ -741,7 +1026,13 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
                     _ => {
                         let body = strip_thinking(&message.content);
                         if !body.is_empty() {
-                            let _ = tx.send(Outgoing::Text(body));
+                            if crate::channel_media::hold_for_voice(voice_in, message.status) {
+                                if let Ok(mut h) = held_in.lock() {
+                                    h.push(body);
+                                }
+                            } else {
+                                let _ = tx.send(Outgoing::Text(body));
+                            }
                         } else if message.status != MessageStatus::Complete {
                             let _ = tx.send(Outgoing::Text("A resposta foi interrompida.".into()));
                         }
@@ -758,7 +1049,71 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, text: String) {
             _ => {}
         }
     };
-    let res = orchestrate(&app, &state, conversation_id, user_message, None, &send).await;
+    let res = match (turn, user_message) {
+        (Turn::Confirm { parked, yes }, _) => {
+            let ack = move |t: &'static str| {
+                let _ = tx_ack.send(Outgoing::Text(t.into()));
+            };
+            let r = crate::media_confirm::confirm_from_channel(
+                &app,
+                &state,
+                "telegram",
+                &parked.pending_id,
+                yes,
+                &ack,
+                &send,
+            )
+            .await;
+            // Busy (an answer is being written): "sim" works again later.
+            if matches!(&r, Err(e) if e.code == "busy") {
+                state
+                    .telegram
+                    .confirms
+                    .restore(&paired.chat_id.to_string(), parked);
+            }
+            r
+        }
+        (turn, Some(user_message)) => {
+            let options = crate::commands::chat::TurnOptions {
+                spoken_reply: matches!(turn, Turn::Voice(_)),
+                ..Default::default()
+            };
+            crate::commands::chat::orchestrate_with(
+                options,
+                &app,
+                &state,
+                conversation_id.clone(),
+                user_message,
+                None,
+                &send,
+            )
+            .await
+        }
+        (_, None) => Ok(()),
+    };
+    if voice_in {
+        let answer_text = held.lock().map(|h| h.join("\n\n")).unwrap_or_default();
+        let out = |s: crate::channel_media::Spoken| {
+            let _ = tx_after.send(match s {
+                crate::channel_media::Spoken::Text(t) => Outgoing::Text(t),
+                crate::channel_media::Spoken::Voice { wav, fallback } => {
+                    Outgoing::Voice { wav, fallback }
+                }
+            });
+        };
+        crate::channel_media::finish_voice_turn(
+            &app,
+            &state,
+            "telegram",
+            &conversation_id,
+            true,
+            &answer_text,
+            spoken.load(std::sync::atomic::Ordering::Relaxed),
+            &out,
+        )
+        .await;
+    }
+    drop(tx_after);
     if let Err(e) = res {
         crate::image::emit_everywhere(
             &app,
@@ -989,6 +1344,24 @@ mod tests {
     }
 
     #[test]
+    fn voice_notes_parse() {
+        let u: Update = serde_json::from_value(json!({
+            "update_id": 1,
+            "message": {
+                "message_id": 2,
+                "chat": { "id": 3, "type": "private" },
+                "voice": { "file_id": "abc", "duration": 4, "mime_type": "audio/ogg", "file_size": 5000 },
+                "date": 0
+            }
+        }))
+        .unwrap();
+        let v = u.message.unwrap().voice.unwrap();
+        assert_eq!(v.file_id, "abc");
+        assert_eq!((v.duration, v.file_size), (Some(4), Some(5000)));
+        assert!(crate::channel_media::within_limits(v.duration, v.file_size));
+    }
+
+    #[test]
     fn markdown_becomes_safe_telegram_html() {
         assert_eq!(markdown_to_html("**oi** <b>"), "<b>oi</b> &lt;b&gt;");
         assert_eq!(markdown_to_html("use `a<b`"), "use <code>a&lt;b</code>");
@@ -1009,11 +1382,53 @@ mod tests {
     #[test]
     fn updates_parse() {
         let u: Update = serde_json::from_str(
-            r#"{"update_id":7,"message":{"message_id":1,"chat":{"id":42,"type":"private","first_name":"Lu"},"from":{"first_name":"Lu"},"text":"oi"}}"#,
+            r#"{"update_id":7,"message":{"message_id":1,"chat":{"id":42,"type":"private","first_name":"Lu"},"from":{"first_name":"Lu"},"date":1700000000,"text":"oi"}}"#,
         )
         .unwrap();
         let m = u.message.unwrap();
         assert_eq!(m.chat.id, 42);
+        assert_eq!(m.date, 1_700_000_000);
         assert_eq!(chat_name(&m), "Lu");
+    }
+
+    #[test]
+    fn messages_from_while_the_pc_was_off_are_stale() {
+        let now = 1_700_000_000;
+        assert!(!is_stale(now - 60, now));
+        assert!(is_stale(now - 3 * 3600, now));
+        // No date (inaccessible message): never dropped for age.
+        assert!(!is_stale(0, now));
+    }
+
+    fn notice(id: &str, meta: Option<Value>) -> buro_conversations::Message {
+        buro_conversations::Message {
+            id: id.into(),
+            conversation_id: "c".into(),
+            role: Role::Notice,
+            content: "x".into(),
+            status: MessageStatus::Complete,
+            created_at: chrono::Utc::now(),
+            execution: None,
+            meta,
+        }
+    }
+
+    #[test]
+    fn a_compaction_line_reaches_the_chat_once_running_and_once_done() {
+        let f = NoticeFilter::default();
+        let running = || Some(json!({ "type": "compaction", "status": "running" }));
+        assert!(f.should_send(&notice("n1", running())));
+        assert!(!f.should_send(&notice("n1", running())), "progress step");
+        assert!(f.should_send(&notice(
+            "n1",
+            Some(json!({ "type": "compaction", "status": "active" }))
+        )));
+        assert!(!f.should_send(&notice(
+            "old",
+            Some(json!({ "type": "compaction", "status": "superseded" }))
+        )));
+        assert!(f.should_send(&notice("n2", running())), "a new compaction");
+        assert!(f.should_send(&notice("t", None)));
+        assert!(f.should_send(&notice("t", None)), "other notices always go");
     }
 }

@@ -1,19 +1,28 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
 import { formatUsd } from '../lib/cloud';
 import { Markdown } from './Markdown';
-import { Activity, formatElapsed } from './Activity';
+import { Activity, formatElapsed, messageTime } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
+import { DelegateLocalCard, DelegationBadge } from './Delegation';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
+import { MediaConfirmCard } from './MediaConfirm';
 import { selectDownloadFor, useDownloads, type StreamState } from '../store/ui';
 import { DownloadProgress } from './models';
 import { Icon } from './Icon';
 import { splitThinking } from '../lib/think';
 import { formatBytes, formatDuration } from '../lib/format';
 import { api, errorMessage } from '../lib/ipc';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { qk, sendChat } from '../lib/chat';
+import { modelBadge } from '../lib/modelBadge';
+import { routeOf } from '../lib/route';
 import { useUi } from '../store/ui';
+import { useCanvas } from '../lib/canvas';
+import { DiffView } from './DiffView';
+import { ProjectChanges } from './ProjectMenu';
+import { AnswerDocuments } from './DocumentPreview';
+import { RouteRows } from './RouteInfo';
 
 /** A settings change asked in the chat: nothing changes until the person confirms. */
 function AppActionCard({ patch, label }: { patch: Partial<AppSettings>; label: string }) {
@@ -236,14 +245,156 @@ function useVoice(conversationId: string, messageId: string, text: string) {
   return { state, error, click, choose, cancelChoice: () => setState('idle') };
 }
 
+/** "Regenerar" (last answer only) and "Ramificar daqui", under a message. */
+function HistoryActions({
+  busy,
+  onRegenerate,
+  onFork,
+}: {
+  busy: boolean;
+  onRegenerate?: () => void;
+  onFork?: () => void;
+}) {
+  return (
+    <>
+      {onRegenerate && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={busy}
+          onClick={onRegenerate}
+          title="Descarta esta resposta e responde de novo à sua última mensagem"
+        >
+          <Icon name="sparkle" size={13} /> Regenerar
+        </button>
+      )}
+      {onFork && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          onClick={onFork}
+          title="Cria uma nova conversa com as mensagens até aqui; esta fica como está"
+        >
+          <Icon name="copy" size={13} /> Ramificar daqui
+        </button>
+      )}
+    </>
+  );
+}
+
+/** A message you wrote: "Editar" sends it again (what came after it is removed). */
+function UserMessage({
+  message,
+  busy,
+  keepsEffects,
+  onEdit,
+  onFork,
+}: {
+  message: Message;
+  busy: boolean;
+  keepsEffects: boolean;
+  onEdit?: (text: string) => void;
+  onFork?: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.content);
+  const hasFiles = message.meta?.type === 'attachments' && message.meta.items.length > 0;
+  const canSend = !busy && (draft.trim() !== '' || hasFiles);
+  const submit = () => {
+    if (!canSend || !onEdit) return;
+    setEditing(false);
+    onEdit(draft);
+  };
+  return (
+    <div className="msg user">
+      {message.meta?.type === 'attachments' && (
+        <div className="file-chips sent">
+          {message.meta.items.map((f) => (
+            <span key={f.id} className={`file-chip kind-${f.kind}`} title={f.name}>
+              <Icon name={f.kind === 'audio' ? 'mic' : 'file'} size={13} />
+              <span className="file-chip-name">{f.name}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {message.meta?.type === 'attachments' &&
+        message.meta.items.map((f) =>
+          f.transcript ? (
+            <details key={`t-${f.id}`} className="file-transcript">
+              <summary>O que ouvi em {f.name}</summary>
+              <p>{f.transcript}</p>
+            </details>
+          ) : null,
+        )}
+      {editing ? (
+        <div className="msg-edit">
+          <textarea
+            aria-label="Editar mensagem"
+            value={draft}
+            autoFocus
+            rows={Math.min(10, Math.max(2, draft.split('\n').length))}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setEditing(false);
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+          />
+          <div className="answer-actions">
+            <button type="button" className="primary-btn small" disabled={!canSend} onClick={submit}>
+              Enviar
+            </button>
+            <button type="button" className="ghost-btn small" onClick={() => setEditing(false)}>
+              Cancelar
+            </button>
+            <span className="muted small">As mensagens depois desta serão apagadas.</span>
+          </div>
+          {keepsEffects && (
+            <div className="muted small">
+              Lembretes, tarefas e memórias criados depois desta mensagem continuam salvos; se o novo texto pedir o
+              mesmo, eles serão criados de novo. Veja em Tarefas e em Configurações → Memória.
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="bubble">{message.content}</div>
+      )}
+      {!editing && (onEdit || onFork) && (
+        <div className="answer-actions">
+          {onEdit && (
+            <button
+              type="button"
+              className="ghost-btn small"
+              disabled={busy}
+              onClick={() => {
+                setDraft(message.content);
+                setEditing(true);
+              }}
+            >
+              <Icon name="edit" size={13} /> Editar
+            </button>
+          )}
+          <HistoryActions busy={busy} onFork={onFork} />
+        </div>
+      )}
+      {!editing && <MessageTime message={message} />}
+    </div>
+  );
+}
+
 function AnswerActions({
   text,
   conversationId,
   messageId,
+  children,
 }: {
   text: string;
   conversationId: string;
   messageId: string;
+  /** More actions on the same row ("Regenerar", "Ramificar daqui"). */
+  children?: ReactNode;
 }) {
   const [copied, setCopied] = useState(false);
   const voice = useVoice(conversationId, messageId, text);
@@ -292,13 +443,25 @@ function AnswerActions({
           <div className="muted small">Você pode trocar depois em Configurações → Áudio.</div>
         </div>
       )}
+      <button
+        type="button"
+        className="ghost-btn small"
+        title="Abrir esta resposta no Canvas para editar e pedir mudanças"
+        onClick={() => {
+          useUi.getState().setBrowserOpen(false);
+          useCanvas.getState().openWith(conversationId, text);
+        }}
+      >
+        <Icon name="edit" size={13} /> Canvas
+      </button>
+      {children}
       {voice.error && <span className="error-text">{voice.error}</span>}
     </div>
   );
 }
 import type { AgentStep, ApprovalRequest } from '@buro/shared-types';
 
-function StepImage({ id }: { id: string }) {
+export function StepImage({ id }: { id: string }) {
   const url = useAssetUrl(id);
   if (!url.data) return null;
   return (
@@ -308,20 +471,26 @@ function StepImage({ id }: { id: string }) {
   );
 }
 
-function AgentSteps({ steps }: { steps: AgentStep[] }) {
+function AgentSteps({ steps, conversationId }: { steps: AgentStep[]; conversationId: string }) {
   if (steps.length === 0) return null;
   return (
-    <ol className="agent-steps">
-      {steps.map((s) => (
-        <li key={s.stepId} className={s.ok === undefined ? 'running' : s.ok ? 'ok' : 'failed'} title={s.detail}>
-          <Icon name={s.ok === undefined ? 'chevronRight' : s.ok ? 'check' : 'info'} size={13} />
-          <span>{s.summary}</span>
-          {s.images?.map((id) => (
-            <StepImage key={id} id={id} />
-          ))}
-        </li>
-      ))}
-    </ol>
+    <>
+      <button type="button" className="ghost-btn small" onClick={() => useUi.getState().showActivity(conversationId)}>
+        Ver atividade
+      </button>
+      <ol className="agent-steps">
+        {steps.map((s) => (
+          <li key={s.stepId} className={s.ok === undefined ? 'running' : s.ok ? 'ok' : 'failed'} title={s.detail}>
+            <Icon name={s.ok === undefined ? 'chevronRight' : s.ok ? 'check' : 'info'} size={13} />
+            <span>{s.summary}</span>
+            {s.images?.map((id) => (
+              <StepImage key={id} id={id} />
+            ))}
+            {s.diff && <DiffView diff={s.diff} />}
+          </li>
+        ))}
+      </ol>
+    </>
   );
 }
 
@@ -385,6 +554,16 @@ interface Props {
   stream?: StreamState;
   /** Guru: which model of the team wrote this ("@qwen · Qwen3 8B · local"). */
   author?: string;
+  /** The conversation is answering: history actions wait. */
+  historyBusy?: boolean;
+  /** "Regenerar" (only on the last answer). */
+  onRegenerate?: () => void;
+  /** "Editar" (only on your messages). */
+  onEdit?: (text: string) => void;
+  /** Messages after this one created tasks, reminders or memories (they are not undone by "Editar"). */
+  editKeepsEffects?: boolean;
+  /** "Ramificar daqui". */
+  onFork?: () => void;
 }
 
 function Thinking({ text, open }: { text: string; open: boolean }) {
@@ -407,6 +586,27 @@ function engineSentence(plan: unknown): string | null {
   return typeof plan.engine === 'string' ? plan.engine : null;
 }
 
+/** "Gemma 3 12B · LOCAL" above an answer: which model wrote it, always shown. */
+function ModelLine({
+  model,
+  locality,
+  runtime,
+}: {
+  model?: string | null;
+  locality?: 'LOCAL' | 'CLOUD' | null;
+  runtime?: string | null;
+}) {
+  const { data: installed } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
+  const info = modelBadge(model, { locality, runtime }, installed ?? []);
+  if (!info) return null;
+  return (
+    <div className="msg-author msg-model" title={model ?? undefined}>
+      {info.name}{' '}
+      {info.cloud ? <span className="badge cloud">☁ NUVEM</span> : <span className="badge local">LOCAL</span>}
+    </div>
+  );
+}
+
 function Details({ message }: { message: Message }) {
   const e = message.execution;
   if (!e) return null;
@@ -415,6 +615,7 @@ function Details({ message }: { message: Message }) {
       ? (e.completionTokens / (e.latencyMs / 1000)).toFixed(1)
       : null;
   const engine = engineSentence(e.plan);
+  const route = routeOf(message);
   return (
     <dl className="msg-details">
       {e.model && (
@@ -468,6 +669,7 @@ function Details({ message }: { message: Message }) {
           <dd>{e.error}</dd>
         </>
       )}
+      {route && <RouteRows route={route} />}
     </dl>
   );
 }
@@ -487,7 +689,9 @@ function CompactionLine({
   if (meta.status === 'running') {
     return <Activity label={meta.progress || 'Resumindo as mensagens antigas'} since={null} />;
   }
-  if (!meta.summary || !meta.compactionId) return null;
+  // A cutoff ("Começar do zero aqui") has no summary, only the undo.
+  const cutoff = meta.cutoff === true;
+  if ((!meta.summary && !cutoff) || !meta.compactionId) return null;
   const id = meta.compactionId;
   const undo = async () => {
     setBusy(true);
@@ -505,16 +709,18 @@ function CompactionLine({
   return (
     <div className="compaction-line">
       <div className="compaction-actions">
-        <button type="button" className="ip-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
-          {open ? 'Esconder resumo' : 'Ver resumo'}
-        </button>
+        {!cutoff && (
+          <button type="button" className="ip-link" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+            {open ? 'Esconder resumo' : 'Ver resumo'}
+          </button>
+        )}
         {meta.status === 'active' && (
           <button type="button" className="ip-link" disabled={busy} onClick={() => void undo()}>
             {busy ? 'Desfazendo…' : 'Desfazer'}
           </button>
         )}
         {meta.status === 'superseded' && <span className="muted">Substituído por uma compactação mais nova.</span>}
-        {meta.tokensBefore !== undefined && meta.tokensAfter !== undefined && (
+        {!cutoff && meta.tokensBefore !== undefined && meta.tokensAfter !== undefined && (
           <span className="muted">
             ≈{meta.tokensBefore.toLocaleString('pt-BR')} → ≈{meta.tokensAfter.toLocaleString('pt-BR')} tokens
           </span>
@@ -534,32 +740,56 @@ function hostOf(url: string): string {
   }
 }
 
-export function MessageItem({ message, liveText, streaming, showDetails, stream, author }: Props) {
+export function MessageItem({
+  message,
+  liveText,
+  streaming,
+  showDetails,
+  stream,
+  author,
+  historyBusy = false,
+  onRegenerate,
+  onEdit,
+  editKeepsEffects = false,
+  onFork,
+}: Props) {
   const meta = message.meta;
+  const history = !streaming && (onRegenerate || onFork) && (
+    <HistoryActions busy={historyBusy} onRegenerate={onRegenerate} onFork={onFork} />
+  );
   if (meta?.type === 'memorySplit') {
     return <MemorySplitCard message={message} meta={meta} />;
   }
   if (meta?.type === 'installRequired') {
     return <InstallCard message={message} meta={meta} />;
   }
+  if (meta?.type === 'delegateLocal') {
+    return <DelegateLocalCard message={message} meta={meta} />;
+  }
+  if (meta?.type === 'confirmMedia') {
+    return <MediaConfirmCard message={message} meta={meta} busy={historyBusy} />;
+  }
   if (meta?.type === 'image' || meta?.type === 'video') {
-    return <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} />;
+    const card = (
+      <ImageMessage message={message} meta={meta} stream={stream} showDetails={showDetails} busy={historyBusy} />
+    );
+    if (!history || meta.status === 'generating') return card;
+    return (
+      <>
+        {card}
+        <div className="answer-actions history-row">{history}</div>
+      </>
+    );
   }
   if (message.role === 'user') {
     return (
-      <div className="msg user">
-        {message.meta?.type === 'attachments' && (
-          <div className="file-chips sent">
-            {message.meta.items.map((f) => (
-              <span key={f.id} className={`file-chip kind-${f.kind}`} title={f.name}>
-                <Icon name={f.kind === 'audio' ? 'mic' : 'file'} size={13} />
-                <span className="file-chip-name">{f.name}</span>
-              </span>
-            ))}
-          </div>
-        )}
-        <div className="bubble">{message.content}</div>
-      </div>
+      <UserMessage
+        message={message}
+        busy={historyBusy}
+        keepsEffects={editKeepsEffects}
+        onEdit={onEdit}
+        onFork={onFork}
+      />
     );
   }
   if (message.role === 'notice') {
@@ -585,6 +815,7 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
               <Icon name="globe" size={13} /> Mostrar navegador
             </button>
           )}
+          {history && <div className="answer-actions">{history}</div>}
         </div>
       </div>
     );
@@ -593,11 +824,23 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
   const { thinking, answer, thinkingOpen } = splitThinking(content);
   return (
     <div className="msg assistant">
-      {author && <div className="msg-author">{author}</div>}
-      {streaming && stream ? (
-        <AgentSteps steps={stream.steps} />
+      {author ? (
+        <div className="msg-author">{author}</div>
+      ) : streaming ? (
+        <ModelLine model={stream?.model} runtime={stream?.runtime} />
       ) : (
-        meta?.type === 'agent' && <AgentSteps steps={meta.steps} />
+        <ModelLine model={message.execution?.model} locality={message.execution?.locality} />
+      )}
+      {streaming && stream ? (
+        <AgentSteps steps={stream.steps} conversationId={message.conversationId} />
+      ) : (
+        meta?.type === 'agent' && <AgentSteps steps={meta.steps} conversationId={message.conversationId} />
+      )}
+      {!streaming && meta?.type === 'agent' && (
+        <>
+          <AnswerDocuments conversationId={message.conversationId} messageId={message.id} />
+          <ProjectChanges conversationId={message.conversationId} messageId={message.id} />
+        </>
       )}
       {streaming && stream?.approval && <ApprovalCard req={stream.approval} />}
       {(!streaming || answer) && <Thinking text={thinking} open={false} />}
@@ -620,7 +863,15 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
       {answer && <Markdown text={answer} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
       {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
-      {!streaming && message.status === 'error' && <div className="msg-flag error">A resposta falhou</div>}
+      {!streaming && message.status === 'error' && (
+        <div className="msg-flag error">
+          {/rate limited by the provider|\b429\b/i.test(
+            message.execution?.error ?? (meta?.type === 'agent' ? (meta.error ?? '') : ''),
+          )
+            ? 'O provedor atingiu o limite de requisições (HTTP 429). Aguarde ou escolha outro modelo.'
+            : 'A resposta falhou'}
+        </div>
+      )}
       {meta?.type === 'answer' && meta.sources.length > 0 && !streaming && (
         <div className="sources">
           <div className="sources-title">
@@ -653,15 +904,39 @@ export function MessageItem({ message, liveText, streaming, showDetails, stream,
           ))}
         </div>
       )}
+      {meta?.type === 'agent' && meta.delegation && meta.delegation.verdict !== 'running' && !streaming && (
+        <DelegationBadge message={message} delegation={meta.delegation} />
+      )}
       {meta?.type === 'answer' && meta.skill && !streaming && (
         <div className="skill-tag muted small">
           <Icon name="bolt" size={12} /> Skill: {meta.skill}
         </div>
       )}
-      {!streaming && answer && message.status === 'complete' && (
-        <AnswerActions text={answer} conversationId={message.conversationId} messageId={message.id} />
+      {!streaming && answer && message.status === 'complete' ? (
+        <AnswerActions text={answer} conversationId={message.conversationId} messageId={message.id}>
+          {history}
+        </AnswerActions>
+      ) : (
+        history && <div className="answer-actions">{history}</div>
       )}
+      {!streaming && <MessageTime message={message} />}
       {showDetails && !streaming && <Details message={message} />}
+    </div>
+  );
+}
+
+/** "14:32" under your message; "14:32 · 12 s" (time to answer) under an answer. */
+function MessageTime({ message }: { message: Message }) {
+  const latency = message.role === 'assistant' ? message.execution?.latencyMs : null;
+  const text = messageTime(message.createdAt, latency);
+  if (!text) return null;
+  const full = new Date(message.createdAt).toLocaleString('pt-BR');
+  return (
+    <div
+      className="msg-time"
+      title={latency != null ? `Enviada em ${full}; respondeu em ${formatElapsed(latency)}` : full}
+    >
+      {text}
     </div>
   );
 }

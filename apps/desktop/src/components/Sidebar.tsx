@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Conversation } from '@buro/shared-types';
 import { api } from '../lib/ipc';
 import { qk } from '../lib/chat';
-import { useUi } from '../store/ui';
+import { chatResultLabel, useChat, useUi } from '../store/ui';
 import { Icon, Logo } from './Icon';
 
 function groupLabel(iso: string): string {
@@ -21,6 +21,13 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
   const setActive = useUi((s) => s.setActiveConversation);
   const [mode, setMode] = useState<'view' | 'rename' | 'confirm'>('view');
   const [title, setTitle] = useState(c.title);
+  // Work in the background shows here, so a request for authorization is not missed.
+  const waiting = useChat((s) => !!s.streams[c.id]?.approval);
+  const answering = useChat((s) => {
+    const stream = s.streams[c.id];
+    return !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
+  });
+  const result = useUi((s) => s.unreadChatResults[c.id]);
 
   const rename = useMutation({
     mutationFn: (t: string) => api.renameConversation(c.id, t),
@@ -30,6 +37,8 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
     mutationFn: () => api.deleteConversation(c.id),
     onSuccess: () => {
       if (active) setActive(null);
+      useUi.getState().clearChatResult(c.id);
+      useUi.getState().rememberConversationModel(c.id, null);
       qc.removeQueries({ queryKey: qk.messages(c.id) });
     },
     onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
@@ -74,8 +83,25 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
   return (
     <div className={`conv-row${active ? ' active' : ''}`}>
       <button type="button" className="conv-title" onClick={() => setActive(c.id)} title={c.title}>
+        {c.parentId && <Icon name="branch" size={13} className="conv-branch-icon" />}
         {c.title}
       </button>
+      {waiting ? (
+        <span className="conv-state waiting" title="Aguardando sua autorização">
+          autorizar?
+        </span>
+      ) : answering ? (
+        <span className="conv-state" role="img" title="Respondendo…" aria-label="Respondendo…" />
+      ) : result ? (
+        <span
+          className={`conv-state result ${result}`}
+          role="img"
+          title={chatResultLabel[result]}
+          aria-label={chatResultLabel[result]}
+        >
+          <Icon name={result === 'complete' ? 'check' : result === 'cancelled' ? 'x' : 'alert'} size={14} />
+        </span>
+      ) : null}
       <div className="conv-actions">
         <button
           type="button"

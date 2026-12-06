@@ -2,39 +2,59 @@
 //! exposes typed commands; domain logic lives in `crates/*`.
 
 mod agent;
+mod api_server;
 mod app_actions;
 mod apps;
 mod arbiter;
 mod attachments;
 mod browser_panel;
+mod channel_media;
 mod cloud;
 mod cloud_image;
 mod code_outputs;
+mod coding_tools;
 mod commands;
 mod compaction;
+mod computer;
+mod context_auto;
 mod custom_models;
+mod delegate;
 mod dialogs;
+mod engine_builds;
 mod error;
 mod escalation;
 mod guru;
+mod help;
 mod image;
+mod lite_prompt;
 mod longtext;
 mod mcp;
+mod media_confirm;
 mod memory;
 mod model_controls;
+mod model_presets;
+mod models_folder;
+mod oauth_openrouter;
+mod office;
 mod preload;
+mod projects;
 mod remote;
 mod resume;
+mod route;
+mod script_guard;
 mod secrets;
 mod settings;
 mod skills;
 mod speech;
 mod state;
+mod sum_check;
 mod tasks;
 mod telegram;
+mod terminal;
 mod tts;
 mod updates;
 mod user_memory;
+mod voice_keyboard;
 mod web;
 mod whatsapp;
 
@@ -66,6 +86,15 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        voice_keyboard::toggle(app);
+                    }
+                })
+                .build(),
+        )
         .on_webview_event(|webview, event| {
             // Dropped paths are taken from the native event, never from the
             // webview, so the UI cannot name arbitrary files to attach.
@@ -112,16 +141,29 @@ pub fn run() {
             let mut registry = ModelRegistry::load(Some(paths.registry_cache.clone()))?;
             registry.set_custom(custom_models::load(&paths.data_dir));
             let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
-            app.manage(AppState::new(paths, store, registry, installed_tx));
+            let state = AppState::new(paths, store, registry, installed_tx);
+            models_folder::apply(&state);
+            app.manage(state);
+            models_folder::at_launch(app.handle());
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
             telegram::start_if_configured(app.handle());
             whatsapp::start_if_configured(app.handle());
             remote::start(app.handle());
+            api_server::start_if_configured(app.handle());
             tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
             mcp::start_enabled(app.handle());
             app.manage(updates::PendingUpdate::default());
             updates::check_at_launch(app.handle());
+            app.manage(voice_keyboard::VoiceKeyboard::default());
+            if app
+                .try_state::<AppState>()
+                .and_then(|s| s.settings().ok())
+                .is_some_and(|s| s.voice_keyboard)
+            {
+                voice_keyboard::apply(app.handle(), true);
+            }
             preload::at_launch(app.handle());
+            preload::free_gpu_when_idle(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -129,9 +171,28 @@ pub fn run() {
             commands::system::get_runtime_status,
             commands::system::get_app_info,
             updates::check_update,
+            projects::get_project,
+            projects::choose_project,
+            projects::close_project,
+            projects::list_project_changes,
+            projects::undo_project_changes,
+            terminal::run_project_command,
+            terminal::stop_project_command,
+            voice_keyboard::voice_keyboard_type,
+            voice_keyboard::voice_keyboard_cancel,
             guru::get_team,
             guru::set_team,
+            guru::plan_branch_tasks,
             updates::install_update,
+            updates::update_now,
+            engine_builds::engine_status,
+            engine_builds::list_packages,
+            models_folder::get_models_folder,
+            models_folder::choose_models_folder,
+            models_folder::reset_models_folder,
+            engine_builds::check_engine_update,
+            engine_builds::install_engine,
+            engine_builds::rollback_engine,
             commands::system::update_registry,
             commands::system::get_settings,
             commands::system::update_settings,
@@ -156,17 +217,27 @@ pub fn run() {
             compaction::get_conversation_context,
             compaction::compact_context,
             compaction::undo_compaction,
+            compaction::switch_model_context,
             commands::outputs::list_outputs,
             commands::outputs::open_output,
             commands::outputs::reveal_output,
             commands::outputs::get_asset_data,
             commands::outputs::save_asset_copy,
+            commands::outputs::preview_output,
+            commands::outputs::save_canvas,
+            coding_tools::list_coding_tools,
+            coding_tools::launch_coding_tool,
             attachments::pick_attachments,
             attachments::attach_dropped_files,
             attachments::remove_attachment,
             attachments::save_text_file,
             attachments::attach_pasted_text,
             web::search_key_status,
+            api_server::api_server_status,
+            model_presets::get_model_preset,
+            model_presets::set_model_preset,
+            api_server::set_api_server,
+            api_server::new_api_server_key,
             web::set_search_key,
             cloud::cloud_status,
             cloud::set_cloud_key,
@@ -217,6 +288,7 @@ pub fn run() {
             browser_panel::browser_input,
             browser_panel::browser_nav,
             browser_panel::browser_close,
+            browser_panel::browser_window,
             tasks::list_tasks,
             tasks::create_task,
             tasks::set_task_enabled,
@@ -239,6 +311,22 @@ pub fn run() {
             mcp::mcp_set_tool_policy,
             mcp::mcp_set_secret,
             mcp::mcp_remove,
+            // Group A: chat history controls (Regenerar, Editar, Ramificar daqui)
+            commands::history::regenerate_message,
+            commands::history::edit_message,
+            commands::history::fork_conversation,
+            // Group B: local API server on the local network
+            api_server::set_api_server_lan,
+            // Group D: per-model load settings.
+            model_presets::get_model_load_info,
+            // Group L: agent work delegated to a local model, checked by the cloud.
+            delegate::resolve_delegate_local,
+            media_confirm::resolve_media_confirm,
+            media_confirm::answer_as_chat,
+            delegate::redo_agent_in_cloud,
+            // Group O: "Conectar com OpenRouter" (OAuth PKCE)
+            oauth_openrouter::openrouter_connect,
+            oauth_openrouter::openrouter_connect_cancel,
         ])
         .build(tauri::generate_context!());
 
@@ -263,12 +351,20 @@ pub fn run() {
         }
         if let tauri::RunEvent::Exit = event {
             tracing::info!("BURO exiting");
-            // Stop the chat engine (llama-server) with the app.
+            // Stop the chat engine (llama-server) with the app, and its
+            // embedding server: outside Windows no job object kills them.
+            // Bounded: the window is gone, and a process left holding the
+            // GPU for minutes would look like a hang.
             if let Some(state) = handle.try_state::<AppState>() {
                 let llamacpp = state.llamacpp.clone();
                 let mcp = state.mcp.host.clone();
                 tauri::async_runtime::block_on(async move {
-                    llamacpp.stop_server().await;
+                    if tokio::time::timeout(std::time::Duration::from_secs(5), llamacpp.shutdown())
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("llama-server did not stop in time");
+                    }
                     // MCP servers would die with BURO anyway (job object);
                     // this closes them politely first.
                     mcp.stop_all().await;

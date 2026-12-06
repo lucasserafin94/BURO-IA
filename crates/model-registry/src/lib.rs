@@ -234,7 +234,7 @@ pub struct WhisperRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelFile {
-    /// What the file is for: `diffusionModel`, `model`, `vae`, `llm`,
+    /// What the file is for: `diffusionModel`, `model`, `vae`, `audioVae`, `llm`,
     /// `clipL`, `t5xxl`.
     pub role: String,
     /// Hugging Face repository.

@@ -61,6 +61,11 @@ impl LlamaCppAdapter {
         &self.endpoint
     }
 
+    /// Key for requests made outside this client (BURO's local API).
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.endpoint, path)
     }
@@ -153,6 +158,28 @@ pub(crate) fn error_message(text: &str) -> Option<String> {
 }
 
 /// MIME type of a base64 image from its first bytes (PNG, JPEG, GIF, WebP).
+/// The person's generation settings as llama-server fields.
+pub fn apply_sampling(body: &mut serde_json::Value, s: &Sampling) {
+    if let Some(v) = s.top_p {
+        body["top_p"] = json!(v);
+    }
+    if let Some(v) = s.top_k {
+        body["top_k"] = json!(v);
+    }
+    if let Some(v) = s.min_p {
+        body["min_p"] = json!(v);
+    }
+    if let Some(v) = s.repeat_penalty {
+        body["repeat_penalty"] = json!(v);
+    }
+    if let Some(v) = s.max_tokens {
+        body["max_tokens"] = json!(v);
+    }
+    if let Some(v) = s.seed {
+        body["seed"] = json!(v);
+    }
+}
+
 pub fn image_mime(b64: &str) -> &'static str {
     if b64.starts_with("/9j/") {
         "image/jpeg"
@@ -385,6 +412,7 @@ impl LlamaCppAdapter {
         if let Some(t) = request.temperature {
             body["temperature"] = json!(t);
         }
+        apply_sampling(&mut body, &request.sampling);
         // Template switches: `enable_thinking` (Qwen3 style) or
         // `reasoning_effort` (gpt-oss).
         let mut kwargs = serde_json::Map::new();
@@ -647,6 +675,27 @@ impl RuntimeAdapter for LlamaCppAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_settings_given_reach_the_engine() {
+        let mut body = json!({ "temperature": 0.7 });
+        apply_sampling(
+            &mut body,
+            &Sampling {
+                top_p: Some(0.9),
+                max_tokens: Some(256),
+                seed: Some(42),
+                ..Sampling::default()
+            },
+        );
+        assert_eq!(body["top_p"], json!(0.9f32));
+        assert_eq!(body["max_tokens"], 256);
+        assert_eq!(body["seed"], 42);
+        assert!(body.get("top_k").is_none() && body.get("repeat_penalty").is_none());
+        let mut empty = json!({});
+        apply_sampling(&mut empty, &Sampling::default());
+        assert_eq!(empty, json!({}));
+    }
 
     #[test]
     fn tool_results_answer_calls_in_order() {

@@ -19,6 +19,12 @@ pub enum Permission {
     FilesystemDelete,
     #[serde(rename = "shell.execute")]
     ShellExecute,
+    /// A terminal command that only reads (listing a folder, reading a
+    /// file the agent may read, `git status`, versions…), recognised by a
+    /// strict allowlist (`buro_agent::shell_read`). Same risk as reading
+    /// files; still audited.
+    #[serde(rename = "shell.read")]
+    ShellRead,
     #[serde(rename = "browser.navigate")]
     BrowserNavigate,
     #[serde(rename = "browser.download")]
@@ -28,6 +34,45 @@ pub enum Permission {
     BrowserInput,
     #[serde(rename = "software.install")]
     SoftwareInstall,
+    /// Opening an installed program (by name, from the Start menu, or a
+    /// terminal command that launches one). Confirmed every time unless
+    /// the mode is "Autorizar tudo".
+    #[serde(rename = "app.launch")]
+    AppLaunch,
+    /// Typing or clicking in other programs' windows (simulated keys or
+    /// mouse, bringing a window to the front). Asks every time, in every
+    /// mode: whatever has focus would receive the input.
+    #[serde(rename = "input.simulate")]
+    InputSimulation,
+    /// A terminal command whose real content cannot be read from its text
+    /// (an encoded command, a script file, code assembled or evaluated at
+    /// run time). Asks every time, in every mode: it could type into other
+    /// windows or open programs without saying so.
+    #[serde(rename = "shell.hidden")]
+    HiddenCommand,
+    /// Reading the text on the clipboard. Asks every time, in every mode:
+    /// it may hold a password or a private message copied elsewhere.
+    #[serde(rename = "clipboard.read")]
+    ClipboardRead,
+    /// Replacing the text on the clipboard.
+    #[serde(rename = "clipboard.write")]
+    ClipboardWrite,
+    /// A picture of the screen or of a window. Asks every time, in every
+    /// mode: whatever is open (a bank, a chat) ends up in the picture.
+    #[serde(rename = "screen.capture")]
+    ScreenCapture,
+    /// The titles and programs of the open windows (titles can name a
+    /// document, a chat or a site). A "yes" covers the conversation.
+    #[serde(rename = "window.list")]
+    WindowList,
+    /// Bringing a window to the front, minimizing, maximizing or restoring
+    /// it: the level of opening a program.
+    #[serde(rename = "window.control")]
+    WindowControl,
+    /// Closing another program's window. Asks every time, in every mode:
+    /// unsaved work could be lost.
+    #[serde(rename = "window.close")]
+    WindowClose,
     #[serde(rename = "network.local")]
     NetworkLocal,
     #[serde(rename = "network.internet")]
@@ -66,19 +111,35 @@ impl Permission {
     pub fn risk(self) -> RiskLevel {
         use Permission::*;
         match self {
-            FilesystemRead | NetworkLocal | McpRead => RiskLevel::ReadOnly,
+            FilesystemRead | ShellRead | NetworkLocal | McpRead | WindowList => RiskLevel::ReadOnly,
             BrowserNavigate | NetworkInternet => RiskLevel::SafeAction,
-            FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera | McpWrite => {
-                RiskLevel::Write
+            FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera | McpWrite
+            | ClipboardWrite => RiskLevel::Write,
+            FilesystemDelete | ShellExecute | AppLaunch | McpDestructive | WindowControl => {
+                RiskLevel::Destructive
             }
-            FilesystemDelete | ShellExecute | McpDestructive => RiskLevel::Destructive,
-            SoftwareInstall | Privileged | Payments => RiskLevel::Privileged,
+            SoftwareInstall | InputSimulation | HiddenCommand | Privileged | Payments
+            | ClipboardRead | ScreenCapture | WindowClose => RiskLevel::Privileged,
         }
     }
 
     /// Blocked unless the user explicitly enables the category in settings.
     pub fn blocked_by_default(self) -> bool {
         matches!(self, Permission::Payments | Permission::Privileged)
+    }
+
+    /// A "yes" on the card covers the rest of the conversation even when
+    /// the person answered "só desta vez": the action is asked once per
+    /// conversation (listing the open windows).
+    pub fn approval_covers_conversation(self) -> bool {
+        matches!(self, Permission::WindowList)
+    }
+
+    /// Whether an earlier grant stops covering it once a tool result tried
+    /// to give orders: anything that acts or reaches the internet, and the
+    /// open windows' titles (they name documents, chats and sites).
+    pub fn asks_again_after_injection(self) -> bool {
+        self.risk() >= RiskLevel::SafeAction || self == Permission::WindowList
     }
 
     /// Whether a persistent "always allow" grant is acceptable.
@@ -381,9 +442,78 @@ mod tests {
         assert_eq!(Permission::FilesystemDelete.risk(), RiskLevel::Destructive);
         assert_eq!(Permission::SoftwareInstall.risk(), RiskLevel::Privileged);
         assert!(!Permission::ShellExecute.allows_always());
+        // A read-only terminal command reads like `fs_read`.
+        assert_eq!(Permission::ShellRead.risk(), RiskLevel::ReadOnly);
+        assert!(Permission::ShellRead.allows_always());
         assert_eq!(Permission::McpRead.risk(), RiskLevel::ReadOnly);
         assert_eq!(Permission::McpWrite.risk(), RiskLevel::Write);
         assert_eq!(Permission::McpDestructive.risk(), RiskLevel::Destructive);
         assert!(!Permission::McpDestructive.allows_always());
+        // Opening a program: "Autorizar tudo" (destructive) runs it,
+        // "Autorizar edições" (write) still asks.
+        assert_eq!(Permission::AppLaunch.risk(), RiskLevel::Destructive);
+        assert!(!Permission::AppLaunch.allows_always());
+        // Simulated keys or mouse: above every mode, asks every time.
+        assert_eq!(Permission::InputSimulation.risk(), RiskLevel::Privileged);
+        assert!(!Permission::InputSimulation.blocked_by_default());
+        let mut e = PermissionsEngine::new();
+        let r = req(Permission::InputSimulation, "SendKeys");
+        e.grant(&r, GrantScope::Conversation).unwrap();
+        e.consume(&r);
+        assert_eq!(e.evaluate(&r), Decision::Ask);
+        // A command that hides what it runs: the same, never blocked.
+        assert_eq!(Permission::HiddenCommand.risk(), RiskLevel::Privileged);
+        assert!(!Permission::HiddenCommand.blocked_by_default());
+    }
+
+    /// The computer tools (clipboard, screen, windows): reading the
+    /// clipboard, capturing the screen and closing a window ask every time
+    /// in every mode; writing the clipboard is an edit; moving windows is
+    /// the level of opening a program; the window list is asked once.
+    #[test]
+    fn computer_tool_levels() {
+        use Permission::*;
+        for p in [ClipboardRead, ScreenCapture, WindowClose] {
+            assert_eq!(p.risk(), RiskLevel::Privileged, "{p:?}");
+            assert!(!p.blocked_by_default(), "{p:?}");
+            assert!(!p.allows_always(), "{p:?}");
+            // Above "Autorizar tudo" (Destructive): the card every time.
+            assert!(p.risk() > RiskLevel::Destructive, "{p:?}");
+            let mut e = PermissionsEngine::new();
+            let r = req(p, "x");
+            e.grant(&r, GrantScope::Conversation).unwrap();
+            e.consume(&r);
+            assert_eq!(e.evaluate(&r), Decision::Ask, "{p:?}");
+        }
+        assert_eq!(ClipboardWrite.risk(), RiskLevel::Write);
+        assert_eq!(WindowControl.risk(), AppLaunch.risk());
+        assert!(!WindowControl.allows_always());
+        assert_eq!(WindowList.risk(), RiskLevel::ReadOnly);
+        assert!(WindowList.approval_covers_conversation());
+        assert!(!InputSimulation.approval_covers_conversation());
+        assert!(!ScreenCapture.approval_covers_conversation());
+        // A conversation grant of the list covers later calls.
+        let mut e = PermissionsEngine::new();
+        let r = req(WindowList, "janelas abertas");
+        e.grant(&r, GrantScope::Conversation).unwrap();
+        e.consume(&r);
+        assert_eq!(e.evaluate(&r), Decision::Allow);
+        // After an injection attempt that grant no longer covers the list;
+        // plain reads (files) keep theirs.
+        assert!(WindowList.asks_again_after_injection());
+        assert!(ClipboardWrite.asks_again_after_injection());
+        assert!(BrowserNavigate.asks_again_after_injection());
+        assert!(!FilesystemRead.asks_again_after_injection());
+        assert!(!McpRead.asks_again_after_injection());
+        for (p, s) in [
+            (ClipboardRead, "\"clipboard.read\""),
+            (ClipboardWrite, "\"clipboard.write\""),
+            (ScreenCapture, "\"screen.capture\""),
+            (WindowList, "\"window.list\""),
+            (WindowControl, "\"window.control\""),
+            (WindowClose, "\"window.close\""),
+        ] {
+            assert_eq!(serde_json::to_string(&p).unwrap(), s);
+        }
     }
 }

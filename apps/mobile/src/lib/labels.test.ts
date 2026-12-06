@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { contextReport, elapsed } from './labels';
+import { answerModel, contextReport, elapsed, messageTime } from './labels';
 
 describe('elapsed', () => {
   it('shows seconds, then minutes, then hours', () => {
@@ -16,6 +16,7 @@ describe('contextReport', () => {
     modelName: 'Llama 3.2 3B',
     runtime: 'llamaCpp' as const,
     contextWindow: 8192,
+    contextAuto: false,
     modelMaxContext: 131072,
     systemTokens: 800,
     messageTokens: 1500,
@@ -49,6 +50,7 @@ describe('contextReport', () => {
         throughMessageId: 'm',
         messageCount: 36,
         summary: 'resumo',
+        cutoff: false,
         tokensBefore: 7000,
         tokensAfter: 1200,
         automatic: true,
@@ -60,5 +62,37 @@ describe('contextReport', () => {
     expect(r).toContain('36 mensagens antigas compactadas (automático)');
     expect(r).toContain('Resumo das mensagens antigas: 1.200');
     expect(r).toContain('Sem compactar: 9.800');
+  });
+  it('says a cloud model uses its whole window', () => {
+    const r = contextReport({
+      ...base,
+      runtime: 'cloud',
+      contextAuto: true,
+      contextWindow: 795_600,
+      modelMaxContext: 1_000_000,
+    });
+    expect(r).toContain('· máximo do modelo');
+    expect(r).not.toContain('aumente em Ajustes');
+  });
+});
+
+describe('messageTime', () => {
+  it('shows the hour and, for an answer, how long it took', () => {
+    const at = new Date(2026, 10, 4, 14, 32, 5).toISOString();
+    expect(messageTime(at)).toBe('14:32');
+    expect(messageTime(at, 12_400)).toBe('14:32 · 12 s');
+    expect(messageTime(at, 75_000)).toBe('14:32 · 1 min 15 s');
+    expect(messageTime('não é data')).toBeNull();
+  });
+});
+
+describe('answerModel', () => {
+  it('names the model and where it ran', () => {
+    expect(answerModel({ model: 'llamacpp:gemma3-12b/q4_k_m', locality: 'LOCAL' })).toBe('gemma3-12b · local');
+    expect(answerModel({ model: 'cloud:openrouter/deepseek/deepseek-v4-pro', locality: 'CLOUD' })).toBe(
+      'deepseek-v4-pro · ☁ nuvem',
+    );
+    expect(answerModel({ model: null })).toBeNull();
+    expect(answerModel(undefined)).toBeNull();
   });
 });

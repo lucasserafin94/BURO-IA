@@ -47,7 +47,44 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "excluir",
             "lixeira",
             "renomeie",
+            "renomeia",
+            "renomear",
             "mova",
+            "mover",
+            // Copy, create folder (fs_copy, fs_mkdir).
+            "copie",
+            "copiar",
+            "duplique",
+            "crie a pasta",
+            "crie uma pasta",
+            "criar a pasta",
+            "criar uma pasta",
+            "nova pasta",
+            // Search inside files (fs_grep).
+            "dentro dos arquivos",
+            "dentro do arquivo",
+            "dentro de arquivos",
+            "conteudo dos arquivos",
+            "procure o texto",
+            "procure a palavra",
+            "busque o texto",
+            "busque a palavra",
+            // Documents on disk (fs_read).
+            "pdf",
+            // Documents BURO makes (fs_document).
+            "planilhas",
+            "apresentacao",
+            "slides",
+            "em word",
+            "em excel",
+            "em powerpoint",
+            "documento do word",
+            "arquivo do word",
+            ".xlsx",
+            ".pptx",
+            ".odt",
+            ".ods",
+            ".odp",
             "area de trabalho",
             "downloads",
             "desktop",
@@ -66,6 +103,8 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "processos",
             "command",
         ],
+        // Installing and opening programs ("abra o Spotify", "abre o
+        // bloco de notas" → app_open).
         "apps" => &[
             "instale",
             "instalar",
@@ -75,6 +114,17 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "aplicativo",
             "winget",
             "install",
+            "abra o",
+            "abra a",
+            "abre o",
+            "abre a",
+            "abrir o",
+            "abrir a",
+            "inicie o",
+            "inicia o",
+            "execute o",
+            "open",
+            "launch",
         ],
         "web" => &[
             "pesquise",
@@ -87,6 +137,62 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "noticia",
             "noticias",
             "search the web",
+        ],
+        // clipboard_read, clipboard_write.
+        "clipboard" => &[
+            "area de transferencia",
+            "copie para a area",
+            "copia para a area",
+            "copiar para a area",
+            "o que eu copiei",
+            "o que copiei",
+            "copiei",
+            "texto copiado",
+            "clipboard",
+            "ctrl+c",
+            "ctrl+v",
+        ],
+        // screenshot.
+        "screen" => &[
+            "captura de tela",
+            "captura da tela",
+            "capture a tela",
+            "capturar a tela",
+            "print da tela",
+            "print de tela",
+            "printscreen",
+            "print screen",
+            "tire um print",
+            "tira um print",
+            "veja minha tela",
+            "veja a minha tela",
+            "olhe minha tela",
+            "olhe a minha tela",
+            "na minha tela",
+            "screenshot",
+        ],
+        // window_list, window_action, type_text, press_keys.
+        "windows" => &[
+            "janela",
+            "janelas",
+            "minimize",
+            "minimizar",
+            "maximize",
+            "maximizar",
+            "restaure a janela",
+            "feche a janela",
+            "fechar a janela",
+            "digite",
+            "digitar",
+            "escreva no bloco de notas",
+            "escreve no bloco de notas",
+            "escreva no notepad",
+            "aperte enter",
+            "aperta enter",
+            "pressione enter",
+            "aperte a tecla",
+            "pressione a tecla",
+            "ctrl+s",
         ],
         "browser" => &[
             "site",
@@ -175,6 +281,10 @@ const PT_EN: &[(&str, &str)] = &[
     ("colunas", "schema"),
     ("edite", "edit"),
     ("mova", "move"),
+    ("mover", "move"),
+    ("copie", "copy"),
+    ("copiar", "copy"),
+    ("renomeie", "rename"),
 ];
 
 fn with_english(words: Vec<String>) -> Vec<String> {
@@ -241,14 +351,69 @@ pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize)
         .collect()
 }
 
+/// Server words that are also everyday words of a story or of the chat
+/// ("a que horário o tanque enche?", "a tabela da resposta anterior",
+/// "um poema de 4 linhas"). The others ("sqlite", "banco", "issue",
+/// "fuso", "notion") always name their server.
+const TIME_WORDS: &[&str] = &[
+    "horario",
+    "horarios",
+    "que horas",
+    "hora em",
+    "horas em",
+    "hora",
+    "horas",
+    "time in",
+];
+const TABLE_WORDS: &[&str] = &[
+    "tabela",
+    "tabelas",
+    "linhas",
+    "registros",
+    "consulta",
+    "table",
+    "tables",
+    "query",
+];
+
 /// Whether the request clearly points at one of the given (MCP) families:
 /// such a request goes to the agent even if it reads like a question
 /// ("quantos clientes tem no banco?").
+///
+/// In a story or a check of the previous answer ("Ana pinta uma cerca em 3
+/// horas… a que horas terminam?", "confira a tabela da resposta
+/// anterior") the generic words above are part of the text: they count
+/// only with a cue that names the server ("agora", "fuso", "que horas são
+/// em…", "a tabela clientes"). The distinctive words always count.
 pub fn points_at(message: &str, candidates: &[ToolCandidate<'_>]) -> bool {
     let text = format!(" {} ", normalize(message));
-    candidates
-        .iter()
-        .any(|c| group_score(&text, c.group, c.keywords) > 0)
+    let story = crate::story_like(message);
+    let zone = crate::zone_cue(&text);
+    // "A que horas eles terminam?" asks about the story, not the clock,
+    // unless a place or a zone follows ("a que horas é em Tóquio?").
+    let time_text = if zone || crate::place_cue(message) {
+        text.clone()
+    } else {
+        crate::without_story_times(&text)
+    };
+    let time_ok = zone || !story;
+    let table_ok = !story || crate::names_a_table(&text);
+    let counts = |k: &str| {
+        if TIME_WORDS.contains(&k.trim()) {
+            time_ok && any(&time_text, &[k])
+        } else if TABLE_WORDS.contains(&k.trim()) {
+            table_ok && any(&text, &[k])
+        } else {
+            any(&text, &[k])
+        }
+    };
+    candidates.iter().any(|c| {
+        builtin_keywords(c.group).iter().any(|k| counts(k))
+            || c.keywords
+                .iter()
+                .map(|k| normalize(k))
+                .any(|k| !k.trim().is_empty() && counts(&k))
+    })
 }
 
 #[cfg(test)]
@@ -265,10 +430,18 @@ mod tests {
             ("fs_read", "Lê um arquivo de texto.", "files"),
             ("fs_search", "Procura arquivos/pastas pelo nome.", "files"),
             (
+                "fs_grep",
+                "Procura um texto dentro do conteúdo dos arquivos.",
+                "files",
+            ),
+            (
                 "fs_write",
                 "Cria ou substitui um arquivo de texto.",
                 "files",
             ),
+            ("fs_mkdir", "Cria uma pasta.", "files"),
+            ("fs_move", "Move ou renomeia um arquivo ou pasta.", "files"),
+            ("fs_copy", "Copia um arquivo ou pasta.", "files"),
             ("fs_delete", "Exclui um arquivo ou pasta.", "files"),
             ("shell_run", "Executa um comando no terminal.", "shell"),
             (
@@ -277,6 +450,7 @@ mod tests {
                 "apps",
             ),
             ("app_install", "Instala um programa pelo ID.", "apps"),
+            ("app_open", "Abre um programa instalado pelo nome.", "apps"),
             ("web_search", "Pesquisa na internet.", "web"),
             (
                 "web_fetch",
@@ -288,6 +462,33 @@ mod tests {
             ("browser_click", "Clica num elemento.", "browser"),
             ("browser_type", "Digita num campo.", "browser"),
             ("browser_scroll", "Rola a página.", "browser"),
+            (
+                "clipboard_read",
+                "Lê o texto que está na área de transferência.",
+                "clipboard",
+            ),
+            (
+                "clipboard_write",
+                "Coloca um texto na área de transferência.",
+                "clipboard",
+            ),
+            (
+                "screenshot",
+                "Tira uma captura da tela inteira ou da janela ativa.",
+                "screen",
+            ),
+            ("window_list", "Lista as janelas abertas.", "windows"),
+            (
+                "window_action",
+                "Traz para a frente, minimiza, maximiza ou fecha uma janela.",
+                "windows",
+            ),
+            ("type_text", "Digita um texto em outro programa.", "windows"),
+            (
+                "press_keys",
+                "Aperta teclas ou atalhos em outro programa.",
+                "windows",
+            ),
         ]
         .into_iter()
         .map(|(name, description, group)| ToolCandidate {
@@ -392,10 +593,92 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_program_gets_app_open() {
+        for msg in [
+            "abra o Spotify",
+            "abre o bloco de notas",
+            "por favor, abrir o Word",
+            "open spotify",
+        ] {
+            let s = select_tools(msg, &builtins(), MAX_TOOLS);
+            assert!(s.contains(&"app_open".to_string()), "{msg}: {s:?}");
+        }
+        // A site still gets the browser first.
+        let s = select_tools("abra o site www.exemplo.com", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "browser_open", "{s:?}");
+    }
+
+    /// The computer tools come with the words a person uses for them, the
+    /// asked one among the first.
+    #[test]
+    fn computer_requests_get_their_tools() {
+        for (msg, tool) in [
+            ("leia o que está na área de transferência", "clipboard_read"),
+            ("o que eu copiei?", "clipboard_read"),
+            (
+                "copie para a área de transferência o endereço da reunião",
+                "clipboard_write",
+            ),
+            ("tire um print da tela", "screenshot"),
+            ("faça uma captura de tela", "screenshot"),
+            ("veja minha tela e me diga o que está aberto", "screenshot"),
+            ("quais janelas estão abertas?", "window_list"),
+            ("minimize a janela do Word", "window_action"),
+            ("feche a janela do bloco de notas", "window_action"),
+            ("digite olá no bloco de notas", "type_text"),
+            ("escreva no bloco de notas a lista de compras", "type_text"),
+            ("aperte enter no Word", "press_keys"),
+        ] {
+            let s = select_tools(msg, &builtins(), MAX_TOOLS);
+            assert!(s.contains(&tool.to_string()), "{msg}: {s:?}");
+            assert!(
+                s.iter().position(|n| n == tool).is_some_and(|i| i < 4),
+                "{msg}: {s:?}"
+            );
+            assert!(!s.iter().any(|n| n.starts_with("browser")), "{msg}: {s:?}");
+        }
+        // Copying a file is still a file operation.
+        let s = select_tools("copie o arquivo a.txt", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "fs_copy", "{s:?}");
+        assert!(!s.contains(&"clipboard_write".to_string()), "{s:?}");
+    }
+
+    #[test]
     fn nothing_matches_falls_back_to_files_and_terminal() {
         let s = select_tools("faça aquilo de novo", &builtins(), 10);
-        assert_eq!(s.len(), 6);
+        assert_eq!(s.len(), 10);
         assert!(s.iter().all(|n| n.starts_with("fs_") || n == "shell_run"));
+        assert!(s.contains(&"shell_run".to_string()), "{s:?}");
+    }
+
+    /// Moving, copying, creating folders, searching inside files and
+    /// reading documents get the file tools, the asked one among them.
+    #[test]
+    fn file_operations_get_their_tools() {
+        for (msg, tool) in [
+            ("mova o relatório para a pasta Projetos", "fs_move"),
+            ("renomeie foto1.jpg para praia.jpg", "fs_move"),
+            ("copie a planilha para o pendrive", "fs_copy"),
+            ("copiar notas.txt para backup", "fs_copy"),
+            ("crie a pasta Viagem 2026 nos documentos", "fs_mkdir"),
+            ("crie uma pasta chamada Fotos", "fs_mkdir"),
+            (
+                "procure o texto \"fatura vencida\" dentro dos arquivos da pasta Documentos",
+                "fs_grep",
+            ),
+            ("quais arquivos têm a palavra contrato dentro?", "fs_grep"),
+            ("leia o PDF do contrato", "fs_read"),
+            ("resuma o relatorio.xlsx", "fs_read"),
+        ] {
+            let s = select_tools(msg, &builtins(), MAX_TOOLS);
+            assert!(s.contains(&tool.to_string()), "{msg}: {s:?}");
+            assert!(!s.iter().any(|n| n.starts_with("browser")), "{msg}: {s:?}");
+        }
+        // The asked operation comes before the others of the family.
+        let s = select_tools("copie o arquivo a.txt", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "fs_copy", "{s:?}");
+        let s = select_tools("mova o arquivo a.txt para b", &builtins(), MAX_TOOLS);
+        assert_eq!(s[0], "fs_move", "{s:?}");
     }
 
     #[test]
@@ -429,5 +712,27 @@ mod tests {
         // "bancos" is not "banco" followed by a word boundary in "embancado".
         assert!(!points_at("conte uma piada", &mcp));
         assert!(!points_at("o desembancado", &mcp));
+    }
+
+    /// The same requests reach the agent (and so these tools). "Leia o
+    /// PDF" alone does not: it may be the attached one.
+    #[test]
+    fn file_operations_go_to_the_agent() {
+        for m in [
+            "mova o relatório para a pasta Projetos",
+            "renomeie foto1.jpg para praia.jpg",
+            "copie a planilha para o pendrive",
+            "copie notas.txt para a pasta backup",
+            "crie a pasta Viagem 2026 nos documentos",
+            "procure o texto \"fatura vencida\" dentro dos arquivos da pasta Documentos",
+            "leia o PDF contrato.pdf na minha área de trabalho",
+            "resuma o relatorio.xlsx da pasta Downloads",
+        ] {
+            assert_eq!(crate::classify(m, &[]), crate::Intent::ComputerTask, "{m}");
+        }
+        assert_ne!(
+            crate::classify("leia o PDF anexado", &[crate::AttachmentKind::Document]),
+            crate::Intent::ComputerTask
+        );
     }
 }

@@ -2,6 +2,10 @@
 //! the prompt. The messages are never deleted; undoing a compaction only
 //! marks it undone, and the one before it (if any) applies again.
 //!
+//! A cutoff ("Começar do zero aqui", after switching models) is a
+//! compaction with no summary: the messages up to it stop reaching the
+//! model, and nothing stands in for them.
+//!
 //! Each model of a conversation has its own window, so a compaction belongs
 //! to a `member`: today one model per conversation ([`MAIN_MEMBER`]); with a
 //! team of models (Guru), one per model.
@@ -26,7 +30,11 @@ pub struct Compaction {
     pub through_message_id: String,
     /// Messages covered, counting those of earlier compactions it folds in.
     pub message_count: u32,
+    /// Empty for a cutoff.
     pub summary: String,
+    /// A cutoff: the earlier messages are left out with no summary.
+    #[serde(default)]
+    pub cutoff: bool,
     /// Estimated prompt tokens of the covered messages, before and after.
     pub tokens_before: u32,
     pub tokens_after: u32,
@@ -49,6 +57,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Compaction> {
         model: r.get(3)?,
         through_message_id: r.get(4)?,
         message_count: r.get(5)?,
+        cutoff: r.get::<_, String>(6)?.trim().is_empty(),
         summary: r.get(6)?,
         tokens_before: r.get(7)?,
         tokens_after: r.get(8)?,
@@ -94,6 +103,38 @@ impl Store {
                 tokens_before,
                 tokens_after,
                 automatic,
+                now()
+            ],
+        )?;
+        self.get_compaction(&id)
+    }
+
+    /// Stores a cutoff: the messages up to `through_message_id` stop
+    /// reaching the model, with no summary. It replaces the member's active
+    /// compaction and is undone like one.
+    pub fn add_cutoff(
+        &self,
+        conversation_id: &str,
+        member: &str,
+        model: Option<&str>,
+        through_message_id: &str,
+        message_count: u32,
+        tokens_before: u32,
+    ) -> StoreResult<Compaction> {
+        let id = new_id();
+        self.conn.execute(
+            &format!(
+                "INSERT INTO context_compactions ({COLUMNS}) VALUES
+                 (?1, ?2, ?3, ?4, ?5, ?6, '', ?7, 0, 0, NULL, ?8, NULL)"
+            ),
+            params![
+                id,
+                conversation_id,
+                member,
+                model,
+                through_message_id,
+                message_count,
+                tokens_before,
                 now()
             ],
         )?;
@@ -165,12 +206,66 @@ impl Store {
         }
         Ok(c)
     }
+
+    /// Marks several compactions undone together, at the same instant (a
+    /// cutoff and the automatic summaries written after it): all or none.
+    /// Returns them as they are now, in the order given.
+    pub fn undo_compactions(
+        &self,
+        conversation_id: &str,
+        ids: &[&str],
+    ) -> StoreResult<Vec<Compaction>> {
+        let at = now();
+        let tx = self.conn.unchecked_transaction()?;
+        for id in ids {
+            let n = tx.execute(
+                "UPDATE context_compactions SET undone_at = ?3
+                 WHERE id = ?1 AND conversation_id = ?2 AND undone_at IS NULL",
+                params![id, conversation_id, at],
+            )?;
+            if n == 0 {
+                return Err(StoreError::Invalid(format!("compaction {id} not undone")));
+            }
+        }
+        tx.commit()?;
+        ids.iter().map(|id| self.get_compaction(id)).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{MessageStatus, Role};
+
+    #[test]
+    fn several_compactions_are_undone_together_or_not_at_all() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let other = s.create_conversation("o").unwrap();
+        let m1 = s
+            .add_message(&c.id, Role::User, "a", MessageStatus::Complete)
+            .unwrap();
+        let m2 = s
+            .add_message(&c.id, Role::User, "b", MessageStatus::Complete)
+            .unwrap();
+        let cut = s
+            .add_cutoff(&c.id, MAIN_MEMBER, Some("m"), &m1.id, 1, 10)
+            .unwrap();
+        let sum = s
+            .add_compaction(&c.id, MAIN_MEMBER, Some("m"), &m2.id, 1, "r", 10, 2, true)
+            .unwrap();
+        // Another conversation's id: nothing changes.
+        assert!(s
+            .undo_compactions(&other.id, &[cut.id.as_str(), sum.id.as_str()])
+            .is_err());
+        assert!(s.active_compaction(&c.id, MAIN_MEMBER).unwrap().is_some());
+        let done = s
+            .undo_compactions(&c.id, &[cut.id.as_str(), sum.id.as_str()])
+            .unwrap();
+        assert!(done[0].undone_at.is_some());
+        assert_eq!(done[0].undone_at, done[1].undone_at);
+        assert!(s.active_compaction(&c.id, MAIN_MEMBER).unwrap().is_none());
+    }
 
     #[test]
     fn compactions_stack_and_undo_brings_back_the_previous_one() {
@@ -217,5 +312,33 @@ mod tests {
 
         s.delete_conversation(&c.id).unwrap();
         assert!(s.list_compactions(&c.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_cutoff_has_no_summary_and_is_undone_like_a_compaction() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let m1 = s
+            .add_message(&c.id, Role::User, "a", MessageStatus::Complete)
+            .unwrap();
+        let summary = s
+            .add_compaction(&c.id, MAIN_MEMBER, Some("m"), &m1.id, 1, "r1", 10, 2, false)
+            .unwrap();
+        assert!(!summary.cutoff);
+        let cut = s
+            .add_cutoff(&c.id, MAIN_MEMBER, Some("novo"), &m1.id, 1, 10)
+            .unwrap();
+        assert!(cut.cutoff && cut.summary.is_empty() && cut.tokens_after == 0);
+        assert_eq!(cut.model.as_deref(), Some("novo"));
+        assert_eq!(
+            s.active_compaction(&c.id, MAIN_MEMBER).unwrap().unwrap().id,
+            cut.id
+        );
+        s.undo_compaction(&c.id, &cut.id).unwrap();
+        assert_eq!(
+            s.active_compaction(&c.id, MAIN_MEMBER).unwrap().unwrap().id,
+            summary.id
+        );
+        assert_eq!(s.list_messages(&c.id).unwrap().len(), 1);
     }
 }

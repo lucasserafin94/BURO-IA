@@ -133,11 +133,25 @@ function newId(): string {
 export const useRemote = create<Store>((set, get) => {
   const chat = (id: string): ConversationState => get().chats[id] ?? emptyConversation();
 
+  /** Stops waiting for a file, so its "Tentar de novo" shows up. */
+  const failAsset = (assetId: string, error: string) => {
+    assetParts.delete(assetId);
+    set((s) => {
+      const cur = s.assets[assetId];
+      if (!cur || cur.status !== 'loading') return {};
+      return { assets: { ...s.assets, [assetId]: { ...cur, status: 'error', error } } };
+    });
+  };
+
   const onEnvelope = (env: Envelope) => {
     switch (env.type) {
       case 'Welcome':
         // A new session: answers to the old one's lists will never come.
         listWaiters.length = 0;
+        // Nor the rest of a file that was coming when the connection dropped.
+        for (const [id, a] of Object.entries(get().assets)) {
+          if (a.status === 'loading') failAsset(id, 'A conexão caiu. Tente de novo.');
+        }
         get().refreshConversations();
         // Catch up on the conversations already open on this phone.
         for (const [id, c] of Object.entries(get().chats)) {
@@ -179,6 +193,7 @@ export const useRemote = create<Store>((set, get) => {
         return;
       }
       case 'Error':
+        if (env.payload.assetId) failAsset(env.payload.assetId, env.payload.message);
         set({ notice: env.payload.message });
         return;
       case 'CallResult': {
@@ -460,7 +475,9 @@ export const useRemote = create<Store>((set, get) => {
       assetMeta.set(assetId, { kind, name });
       assetParts.set(assetId, []);
       set((s) => ({ assets: { ...s.assets, [assetId]: { status: 'loading', received: 0, total: 0 } } }));
-      client?.send({ type: 'GetAsset', payload: { assetId, offset: 0, length: ASSET_CHUNK } });
+      if (!client?.send({ type: 'GetAsset', payload: { assetId, offset: 0, length: ASSET_CHUNK } })) {
+        failAsset(assetId, 'Sem conexão com o computador.');
+      }
     },
   };
 });

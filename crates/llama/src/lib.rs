@@ -10,13 +10,15 @@
 //! - [`LlamaPuller`]: installs the engine and a model through the download
 //!   queue.
 
+pub mod builds;
 mod engine;
 pub mod gguf;
 mod puller;
 pub mod release;
 
 pub use engine::{
-    parse_devices, parse_ref, pick_device, LaunchSettings, LlamaEngine, Tuning, DEFAULT_CONTEXT,
+    builtin_chat_template, parse_devices, parse_ref, pick_device, InUse, LaunchSettings,
+    LlamaEngine, LoadOverrides, Tuning, ALL_GPU_LAYERS, BUILTIN_CHAT_TEMPLATES, DEFAULT_CONTEXT,
     UNSUPPORTED_FORMAT,
 };
 pub use puller::LlamaPuller;

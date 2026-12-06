@@ -49,6 +49,7 @@ fn chat(model: &str, text: &str) -> ChatRequest {
         images: Vec::new(),
         num_gpu: None,
         effort: None,
+        sampling: Default::default(),
     }
 }
 
@@ -60,6 +61,44 @@ fn collector() -> (Arc<Mutex<String>>, impl Fn(&str) + Send + Sync) {
             s.push_str(t)
         }
     })
+}
+
+#[tokio::test]
+async fn free_router_offers_only_free_fallbacks_and_keeps_rate_limit_metadata() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(body.get("model").is_none());
+            assert_eq!(body["models"], serde_json::json!([
+                "openrouter/free", "nvidia/nemotron:free", "other/assistant:free"
+            ]));
+            ResponseTemplate::new(429)
+                .insert_header("x-ratelimit-reset", "1795824000000")
+                .set_body_string(r#"{"error":{"message":"Free tier quota reached","metadata":{"limit_source":"openrouter_free_tier_per_minute"}}}"#)
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let error = adapter(&s)
+        .with_free_fallbacks(vec![
+            "nvidia/nemotron:free".into(),
+            "paid/model".into(),
+            "other/assistant:free".into(),
+        ])
+        .chat_tools(
+            tool_request("cloud:openrouter/openrouter/free", serde_json::json!({})),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    let RuntimeError::RateLimited(message) = error else {
+        panic!("{error:?}")
+    };
+    assert!(message.contains("limit_source=openrouter_free_tier_per_minute"));
+    assert!(message.contains("reset_ms=1795824000000"));
 }
 
 #[tokio::test]
@@ -199,6 +238,7 @@ async fn tool_calls_arrive_in_fragments() {
                 }],
                 num_ctx: None,
                 num_gpu: None,
+                ..Default::default()
             },
             &on_delta,
             CancellationToken::new(),
@@ -404,6 +444,7 @@ async fn an_exhausted_budget_refuses_before_sending() {
                 tools: Vec::new(),
                 num_ctx: None,
                 num_gpu: None,
+                ..Default::default()
             },
             &|_| {},
             CancellationToken::new(),
@@ -438,6 +479,7 @@ async fn the_budget_spans_every_agent_step() {
         tools: Vec::new(),
         num_ctx: None,
         num_gpu: None,
+        ..Default::default()
     };
     assert_eq!(
         a.chat_tools(step(), &|_| {}, CancellationToken::new())
@@ -720,6 +762,7 @@ fn tool_request(model: &str, extra_args: serde_json::Value) -> ToolChatRequest {
         }],
         num_ctx: None,
         num_gpu: None,
+        ..Default::default()
     }
 }
 
@@ -743,7 +786,7 @@ async fn claude_streams_thinking_text_and_cost() {
         .and(header("anthropic-version", "2026-10-21"))
         .and(body_partial_json(serde_json::json!({
             "model": "claude-opus-5-5",
-            "system": "Seja breve.",
+            "system": [{"type": "text", "text": "Seja breve.", "cache_control": {"type": "ephemeral"}}],
             "stream": true,
             "output_config": {"effort": "low"},
             "thinking": {"type": "adaptive"}
@@ -780,7 +823,136 @@ async fn claude_streams_thinking_text_and_cost() {
     assert_eq!(out.completion_tokens, Some(30));
     assert_eq!(out.done_reason.as_deref(), Some("stop"));
     let m = a.meter();
-    assert!((m.cost_usd - (120.0 * 4.0 + 30.0 * 20.0) / 1e6).abs() < 1e-12);
+    // The 20 tokens read from the prompt cache cost a tenth.
+    assert_eq!(m.cache.read, 20);
+    assert!((m.cost_usd - (100.0 * 4.0 + 20.0 * 0.4 + 30.0 * 20.0) / 1e6).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn claude_marks_the_stable_prefix_for_the_prompt_cache() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{
+            "input_tokens":50,"cache_read_input_tokens":9000,"cache_creation_input_tokens":1000}}})),
+        named("content_block_start", serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Certo."}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}})),
+    ]
+    .concat();
+    let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let keep = seen.clone();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(move |req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            *keep.lock().unwrap() = Some(b);
+            stream_response(body.clone())
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into())).with_pricing(
+        Some(Pricing {
+            input_per_million: 3.0,
+            output_per_million: 15.0,
+        }),
+    );
+    let mut req = chat("cloud:anthropic/claude-sonnet-5-5", "e agora?");
+    req.messages[0].content =
+        format!("Regras estáveis.\n\n{TURN_CONTEXT_LABEL} (posto pelo app):\n(Relógio: 14:32.)");
+    req.messages.insert(
+        1,
+        ChatMessage {
+            role: ChatRole::User,
+            content: "primeira pergunta".into(),
+        },
+    );
+    req.messages.insert(
+        2,
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: "primeira resposta".into(),
+        },
+    );
+    let tools = vec![ToolSpec {
+        name: "list_dir".into(),
+        description: "Lista uma pasta".into(),
+        parameters: serde_json::json!({"type":"object"}),
+    }];
+    let (_, on_delta) = collector();
+    let out = a
+        .chat_tools(
+            ToolChatRequest::from_chat(&req, tools),
+            &on_delta,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "Certo.");
+    let b = seen.lock().unwrap().clone().unwrap();
+    let mark = serde_json::json!({"type": "ephemeral"});
+    // The stable system prompt is cached; the turn's clock comes after it.
+    assert_eq!(b["system"][0]["text"], "Regras estáveis.");
+    assert_eq!(b["system"][0]["cache_control"], mark);
+    assert!(b["system"][1]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with(TURN_CONTEXT_LABEL));
+    assert!(b["system"][1].get("cache_control").is_none());
+    // The history before the latest question is cached; the question not.
+    let msgs = b["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["content"][0]["cache_control"], mark);
+    assert!(msgs[2]["content"][0].get("cache_control").is_none());
+    // Tools come before the system prompt: its mark covers them.
+    assert!(b["tools"][0].get("cache_control").is_none());
+    // At most 4 breakpoints.
+    assert!(b.to_string().matches("cache_control").count() <= 4);
+    // Usage: the prompt is what was sent plus what the cache served and
+    // stored, each at its own price.
+    assert_eq!(out.prompt_tokens, Some(10_050));
+    let m = a.meter();
+    assert_eq!(m.cache.read, 9000);
+    assert_eq!(m.cache.written, 1000);
+    let want = (50.0 * 3.0 + 9000.0 * 0.3 + 1000.0 * 3.75 + 10.0 * 15.0) / 1e6;
+    assert!(
+        (m.cost_usd - want).abs() < 1e-12,
+        "{} vs {want}",
+        m.cost_usd
+    );
+}
+
+#[tokio::test]
+async fn claude_with_tools_and_no_system_caches_the_tools() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":5}}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(body_partial_json(serde_json::json!({
+            "tools": [{"name": "list_dir", "cache_control": {"type": "ephemeral"}}]
+        })))
+        .respond_with(move |req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(b.get("system").is_none());
+            // A single user turn: nothing before it to cache.
+            assert!(!b["messages"].to_string().contains("cache_control"));
+            stream_response(body.clone())
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()));
+    let mut req = tool_request("cloud:anthropic/claude-haiku-5-5", serde_json::json!({}));
+    req.messages.truncate(1);
+    let (_, on_delta) = collector();
+    a.chat_tools(req, &on_delta, CancellationToken::new())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1132,6 +1304,7 @@ async fn gemini_echoes_thought_signatures_between_agent_steps() {
         tools: vec![tool.clone()],
         num_ctx: None,
         num_gpu: None,
+        ..Default::default()
     };
     let mut history = vec![AgentMessage::new("user", "liste")];
     let out = a
@@ -1171,4 +1344,142 @@ async fn gemini_catalog_strips_the_models_prefix() {
         cards[0].curated.as_ref().unwrap().family,
         "gemini-3.8-flash"
     );
+}
+
+/// A chat turn with tools on offer keeps what plain chat sends: effort,
+/// temperature, the answer cap, the image on the last user turn, the web
+/// context folded into it; and the reasoning is shown.
+#[tokio::test]
+async fn a_chat_turn_with_tools_keeps_the_chat_settings() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["reasoning"]["effort"], "high", "{b}");
+            assert!((b["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+            assert_eq!(b["max_tokens"], 500);
+            assert_eq!(b["tools"][0]["function"]["name"], "app_open");
+            let msgs = b["messages"].as_array().unwrap();
+            assert_eq!(msgs[0]["role"], "system");
+            // The web context in the middle went into the user turn.
+            assert_eq!(msgs.len(), 2, "{b}");
+            let parts = msgs[1]["content"].as_array().unwrap();
+            assert!(parts[0]["text"].as_str().unwrap().contains("Fonte: web"));
+            assert!(parts[1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,"));
+            stream_response(sse(&[
+                serde_json::json!({"choices":[{"delta":{"reasoning":"pensando"}}]}),
+                delta("Olá"),
+            ]))
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let mut chat_req = chat("cloud:openrouter/m", "o que tem na foto?");
+    chat_req.messages.insert(
+        1,
+        ChatMessage {
+            role: ChatRole::System,
+            content: "Fonte: web".into(),
+        },
+    );
+    chat_req.images = vec!["iVBORw0KGgo=".into()];
+    chat_req.effort = Some(Effort::High);
+    chat_req.temperature = Some(0.3);
+    chat_req.sampling.max_tokens = Some(500);
+    let tool = ToolSpec {
+        name: "app_open".into(),
+        description: "Abre um programa".into(),
+        parameters: serde_json::json!({"type":"object"}),
+    };
+    let req = ToolChatRequest::from_chat(&chat_req, vec![tool]);
+    assert!(req.show_reasoning);
+    let (got, on_delta) = collector();
+    let out = adapter(&s)
+        .chat_tools(req, &on_delta, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(out.tool_calls.is_empty());
+    assert_eq!(out.content, "<think>pensando</think>Olá");
+    assert_eq!(*got.lock().unwrap(), out.content);
+}
+
+#[tokio::test]
+async fn claude_chat_turn_with_tools_keeps_effort_and_image() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":10}}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hum"}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Oi!"}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .and(body_partial_json(serde_json::json!({
+            "output_config": {"effort": "low"},
+            "max_tokens": 700
+        })))
+        .respond_with(move |req: &Request| {
+            let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["tools"][0]["name"], "app_open");
+            assert_eq!(b["messages"][0]["content"][0]["type"], "image");
+            stream_response(body.clone())
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()));
+    let mut chat_req = chat("cloud:anthropic/claude-opus-5-5", "veja");
+    chat_req.images = vec!["iVBORw0KGgo=".into()];
+    chat_req.effort = Some(Effort::Low);
+    chat_req.sampling.max_tokens = Some(700);
+    let tool = ToolSpec {
+        name: "app_open".into(),
+        description: "Abre um programa".into(),
+        parameters: serde_json::json!({"type":"object"}),
+    };
+    let out = a
+        .chat_tools(
+            ToolChatRequest::from_chat(&chat_req, vec![tool]),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "<think>hum</think>Oi!");
+}
+
+#[tokio::test]
+async fn claude_refusal_with_tools_says_so_as_plain_chat() {
+    let s = MockServer::start().await;
+    let body = [
+        named("message_start", serde_json::json!({"type":"message_start","message":{"usage":{"input_tokens":10}}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Não posso."}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":3}})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .and(path("/messages"))
+        .respond_with(stream_response(body))
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()));
+    let (got, on_delta) = collector();
+    let out = a
+        .chat_tools(
+            ToolChatRequest::from_chat(&chat("cloud:anthropic/claude-opus-5-5", "x"), Vec::new()),
+            &on_delta,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.content,
+        "Não posso.\n\n_(O modelo recusou este pedido.)_"
+    );
+    assert_eq!(*got.lock().unwrap(), out.content);
 }

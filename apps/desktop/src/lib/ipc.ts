@@ -4,6 +4,9 @@
 import { Channel, invoke as tauriInvoke, type InvokeArgs } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  ApiServerStatus,
+  ModelPreset,
+  ModelLoadInfo,
   AppInfo,
   CustomModelAdded,
   HfFile,
@@ -20,6 +23,7 @@ import type {
   CommandError,
   CompactResult,
   Compaction,
+  SwitchChoice,
   ContextUsage,
   ConversationContext,
   Conversation,
@@ -32,12 +36,22 @@ import type {
   MemoryStatus,
   Message,
   OutputView,
+  OutputPreview,
+  CodingTool,
+  CodingToolView,
+  EngineView,
+  ModelsFolderView,
+  PackageView,
+  EngineUpdateView,
   RecommendationsView,
   RuntimeKind,
   RuntimeStatus,
   SpeechStatus,
   StagedAttachment,
   AuditEntry,
+  AnswerChanges,
+  ProjectView,
+  TerminalEvent,
   UpdateInfo,
   TeamMember,
   TeamView,
@@ -90,11 +104,38 @@ export const api = {
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
   checkUpdate: () => invoke<UpdateInfo>('check_update'),
 
+  // code projects
+  getProject: (conversationId: string) => invoke<ProjectView | null>('get_project', { conversationId }),
+  chooseProject: (conversationId: string) => invoke<ProjectView | null>('choose_project', { conversationId }),
+  closeProject: (conversationId: string) => invoke<null>('close_project', { conversationId }),
+  listProjectChanges: (conversationId: string) => invoke<AnswerChanges[]>('list_project_changes', { conversationId }),
+  undoProjectChanges: (conversationId: string, messageId: string) =>
+    invoke<string[]>('undo_project_changes', { conversationId, messageId }),
+  runProjectCommand: (conversationId: string, commandText: string, onEvent: (e: TerminalEvent) => void) => {
+    const channel = new Channel<TerminalEvent>();
+    channel.onmessage = onEvent;
+    return invoke<null>('run_project_command', { conversationId, commandText, onEvent: channel });
+  },
+  stopProjectCommand: (conversationId: string) => invoke<boolean>('stop_project_command', { conversationId }),
+
+  // voice keyboard (the dictation pill window)
+  voiceKeyboardType: (text: string) => invoke<null>('voice_keyboard_type', { text }),
+  voiceKeyboardCancel: () => invoke<null>('voice_keyboard_cancel'),
+
   // team (Guru)
   getTeam: (conversationId: string) => invoke<TeamView>('get_team', { conversationId }),
+  planBranchTasks: (
+    conversationId: string,
+    messageId: string,
+    model: string | null,
+    objective: string,
+    branchCount: number,
+  ) => invoke<string[]>('plan_branch_tasks', { conversationId, messageId, model, objective, branchCount }),
   setTeam: (conversationId: string, members: TeamMember[], localOnly: boolean) =>
     invoke<TeamView>('set_team', { conversationId, members, localOnly }),
   installUpdate: () => invoke<null>('install_update'),
+  /** Looks for the latest version and installs it (BURO restarts); returns the check when already up to date. */
+  updateNow: () => invoke<UpdateInfo>('update_now'),
   updateRegistry: () => invoke<boolean>('update_registry'),
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
@@ -111,6 +152,12 @@ export const api = {
   hfSearch: (query: string) => invoke<HfRepo[]>('hf_search', { query }),
   // web search engine (Brave Search key in the OS credential store)
   searchKeyStatus: () => invoke<boolean>('search_key_status'),
+  apiServerStatus: () => invoke<ApiServerStatus>('api_server_status'),
+  getModelPreset: (model: string) => invoke<ModelPreset>('get_model_preset', { model }),
+  setModelPreset: (model: string, preset: ModelPreset) => invoke<ModelPreset>('set_model_preset', { model, preset }),
+  setApiServer: (enabled: boolean, port: number, requireKey: boolean) =>
+    invoke<ApiServerStatus>('set_api_server', { enabled, port, requireKey }),
+  newApiServerKey: () => invoke<ApiServerStatus>('new_api_server_key'),
   /** null removes the key. */
   setSearchKey: (key: string | null) => invoke<boolean>('set_search_key', { key }),
   hfRepoFiles: (repo: string) => invoke<HfFile[]>('hf_repo_files', { repo }),
@@ -153,11 +200,21 @@ export const api = {
     text: string,
     model: string | null,
     attachments: string[],
+    keepWorking: boolean,
+    agentMode: 'auto' | 'computer' | 'code',
     onEvent: (e: ChatEvent) => void,
   ) => {
     const channel = new Channel<ChatEvent>();
     channel.onmessage = onEvent;
-    return invoke<null>('send_message', { conversationId, text, model, attachments, onEvent: channel });
+    return invoke<null>('send_message', {
+      conversationId,
+      text,
+      model,
+      attachments,
+      keepWorking,
+      agentMode,
+      onEvent: channel,
+    });
   },
 
   // files
@@ -209,6 +266,8 @@ export const api = {
   browserNav: (action: 'back' | 'forward' | 'reload' | 'up' | 'down') =>
     invoke<BrowserFrame | null>('browser_nav', { action }),
   browserClose: () => invoke<null>('browser_close'),
+  /** Moves the browser into a window of its own (true) or back into the panel. */
+  browserWindow: (on: boolean) => invoke<BrowserFrame | null>('browser_window', { on }),
   listTasks: () => invoke<TaskView[]>('list_tasks'),
   createTask: (text: string) => invoke<TaskView>('create_task', { text }),
   setTaskEnabled: (id: string, enabled: boolean) => invoke<TaskView[]>('set_task_enabled', { id, enabled }),
@@ -257,11 +316,33 @@ export const api = {
     invoke<CompactResult[]>('compact_context', { conversationId, model, member }),
   undoCompaction: (conversationId: string, compactionId: string) =>
     invoke<Compaction>('undo_compaction', { conversationId, compactionId }),
+  /** The bar after switching models: a summary by the new model, or a cutoff ("Começar do zero aqui"). */
+  switchModelContext: (conversationId: string, model: string, choice: SwitchChoice) =>
+    invoke<CompactResult>('switch_model_context', { conversationId, model, choice }),
 
   // outputs
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
+  previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
+  listCodingTools: () => invoke<CodingToolView[]>('list_coding_tools'),
+  engineStatus: () => invoke<EngineView>('engine_status'),
+  listPackages: () => invoke<PackageView[]>('list_packages'),
+  /** Reads the models folder again (new files join, missing ones leave). */
+  getModelsFolder: () => invoke<ModelsFolderView>('get_models_folder'),
+  /** Native folder dialog; null = cancelled. */
+  chooseModelsFolder: () => invoke<ModelsFolderView | null>('choose_models_folder'),
+  resetModelsFolder: () => invoke<ModelsFolderView>('reset_models_folder'),
+  /** Asks GitHub for the newest llama.cpp release (only on this click). */
+  checkEngineUpdate: () => invoke<EngineUpdateView>('check_engine_update'),
+  /** Installs a variant of the newest release (`latest`) or of the pinned one and puts it in use. */
+  installEngine: (variantId: string, latest: boolean) => invoke<EngineView>('install_engine', { variantId, latest }),
+  rollbackEngine: () => invoke<EngineView>('rollback_engine'),
+  /** Asks for the folder (native dialog), then opens the tool in a terminal. `false` = cancelled. */
+  launchCodingTool: (tool: CodingTool, model: string) => invoke<boolean>('launch_coding_tool', { tool, model }),
+  /** Saves the Canvas text (native dialog in the backend). `null` = cancelled. */
+  saveCanvas: (conversationId: string, title: string, text: string, format: 'docx' | 'pdf' | 'md') =>
+    invoke<string | null>('save_canvas', { conversationId, title, text, format }),
   getAssetData: (id: string) => invoke<string>('get_asset_data', { id }),
   /** Opens the native save dialog in the backend. `false` = cancelled. */
   saveAssetCopy: (id: string, suggestedName: string | null) =>
@@ -281,10 +362,63 @@ export const api = {
   prepareSpeech: () => invoke<DownloadState | null>('prepare_speech'),
   transcribeAudio: (wavBase64: string, language: string | null) =>
     invoke<string>('transcribe_audio', { wavBase64, language }),
+
+  // Group A: chat history controls (Regenerar, Editar, Ramificar daqui)
+  /** Answers the last message again; `model` null = the model that wrote the answer. */
+  regenerateMessage: (
+    conversationId: string,
+    messageId: string,
+    model: string | null,
+    onEvent: (e: ChatEvent) => void,
+  ) => {
+    const channel = new Channel<ChatEvent>();
+    channel.onmessage = onEvent;
+    return invoke<null>('regenerate_message', { conversationId, messageId, model, onEvent: channel });
+  },
+  /** New text for a message of yours; what came after it is removed and it is answered again. */
+  editMessage: (
+    conversationId: string,
+    messageId: string,
+    text: string,
+    model: string | null,
+    onEvent: (e: ChatEvent) => void,
+  ) => {
+    const channel = new Channel<ChatEvent>();
+    channel.onmessage = onEvent;
+    return invoke<null>('edit_message', { conversationId, messageId, text, model, onEvent: channel });
+  },
+  /** A new conversation with the messages up to and including `messageId`. */
+  forkConversation: (conversationId: string, messageId: string, title?: string) =>
+    invoke<Conversation>('fork_conversation', { conversationId, messageId, title }),
+  // Group B: local API server on the local network
+  setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
+  // Group D: per-model load settings ("Carregamento")
+  getModelLoadInfo: (model: string) => invoke<ModelLoadInfo>('get_model_load_info', { model }),
+  // Group L: agent work delegated to a local model, checked by the cloud
+  /** Answer to the "Rodar no modelo local?" card; `remember` saves it as the policy. */
+  resolveDelegateLocal: (pendingId: string, choice: 'local' | 'cloud', remember: boolean) =>
+    invoke<null>('resolve_delegate_local', { pendingId, choice, remember }),
+  /** "Gerar" / "Baixar e gerar" (`generate`) or "Só responder" (`chat`) on a "confirmMedia" card. */
+  resolveMediaConfirm: (pendingId: string, choice: 'generate' | 'chat') =>
+    invoke<null>('resolve_media_confirm', { pendingId, choice }),
+  /** "Responder à mensagem": answers a message as plain chat (no image, video or action). */
+  answerAsChat: (conversationId: string, userMessageId: string) =>
+    invoke<null>('answer_as_chat', { conversationId, userMessageId }),
+  /** "Refazer na nuvem" on a delegated answer the check rejected. */
+  redoAgentInCloud: (conversationId: string, messageId: string) =>
+    invoke<null>('redo_agent_in_cloud', { conversationId, messageId }),
+  // Group O: "Conectar com OpenRouter" (OAuth PKCE in the system browser)
+  /** Opens the browser, waits (up to 5 min) for the authorization and saves the key. */
+  openrouterConnect: (enableCloud: boolean) => invoke<CloudStatus>('openrouter_connect', { enableCloud }),
+  /** Cancels the connection in progress. `false`: none, or the key is already being saved. */
+  openrouterConnectCancel: () => invoke<boolean>('openrouter_connect_cancel'),
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';
 export const UPDATE_EVENT = 'buro://update';
+/** Download progress of an engine change. */
+export const ENGINE_EVENT = 'buro://engine-progress';
 export const UPDATE_AVAILABLE_EVENT = 'buro://update-available';
 export const JOB_EVENT = 'buro://job-event';
+export const VOICE_EVENT = 'buro://voice-keyboard';
 export const CHAT_EVENT = 'buro://chat-event';

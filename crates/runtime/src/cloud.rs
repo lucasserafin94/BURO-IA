@@ -187,6 +187,33 @@ impl Pricing {
     pub fn is_free(&self) -> bool {
         self.input_per_million == 0.0 && self.output_per_million == 0.0
     }
+
+    /// Cost of a request whose `prompt_tokens` include `cache.read` tokens
+    /// read from the provider's prompt cache and `cache.written` tokens
+    /// written to it (Anthropic: a read costs [`CACHE_READ_FACTOR`] of the
+    /// input price, a 5-minute write [`CACHE_WRITE_FACTOR`]).
+    pub fn cost_cached(&self, prompt_tokens: u64, completion_tokens: u64, cache: Cache) -> f64 {
+        let plain = prompt_tokens.saturating_sub(cache.read + cache.written);
+        let input = plain as f64
+            + cache.read as f64 * CACHE_READ_FACTOR
+            + cache.written as f64 * CACHE_WRITE_FACTOR;
+        (input * self.input_per_million + completion_tokens as f64 * self.output_per_million)
+            / 1_000_000.0
+    }
+}
+
+/// Share of the input price a token read from the prompt cache costs.
+pub const CACHE_READ_FACTOR: f64 = 0.1;
+/// Share of the input price a token written to the 5-minute cache costs.
+pub const CACHE_WRITE_FACTOR: f64 = 1.25;
+
+/// Prompt tokens served from (`read`) or stored in (`written`) the
+/// provider's prompt cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cache {
+    pub read: u64,
+    pub written: u64,
 }
 
 /// What an adapter has used so far (all requests, e.g. every agent step).
@@ -203,12 +230,30 @@ pub struct Meter {
     pub cost_known: bool,
     /// A request was refused or cut by the spending limit.
     pub limited: bool,
+    /// Prompt tokens (part of `prompt_tokens`) the provider's cache served
+    /// or stored (Claude).
+    #[serde(default)]
+    pub cache: Cache,
 }
 
 /// Answer token cap for one request.
 pub(crate) struct Cap {
     pub(crate) max_tokens: Option<u64>,
     pub(crate) by_budget: bool,
+}
+
+impl Cap {
+    /// Also keeps the answer within what the request asked for
+    /// (`Sampling::max_tokens`): a short check never writes 3000 tokens.
+    pub(crate) fn within(self, requested: Option<u32>) -> Self {
+        match requested.map(u64::from) {
+            Some(r) if self.max_tokens.is_none_or(|m| r < m) => Cap {
+                max_tokens: Some(r),
+                by_budget: false,
+            },
+            _ => self,
+        }
+    }
 }
 
 pub(crate) fn estimate_tokens_of(chars: usize) -> u64 {
@@ -249,6 +294,8 @@ pub struct CloudAdapter {
     pub(crate) max_output: Option<u32>,
     pub(crate) effort: Option<Effort>,
     pub(crate) fast: bool,
+    /// Free OpenRouter alternatives for the free router; never include paid models.
+    free_fallbacks: Vec<String>,
     meter: Arc<Mutex<Meter>>,
     /// Gemini's thought signatures of past tool calls (name + arguments →
     /// `extra_content`), echoed back on the next steps of an agent run.
@@ -284,6 +331,7 @@ impl CloudAdapter {
             max_output: None,
             effort: None,
             fast: false,
+            free_fallbacks: Vec::new(),
             meter: Default::default(),
             signatures: Default::default(),
         }
@@ -313,6 +361,17 @@ impl CloudAdapter {
     /// throughput (which may cost more). No effect elsewhere.
     pub fn with_fast(mut self, fast: bool) -> Self {
         self.fast = fast;
+        self
+    }
+
+    pub fn with_free_fallbacks(mut self, models: Vec<String>) -> Self {
+        if self.provider == CloudProvider::OpenRouter {
+            self.free_fallbacks = models
+                .into_iter()
+                .filter(|m| m.ends_with(":free"))
+                .take(12)
+                .collect();
+        }
         self
     }
 
@@ -445,15 +504,31 @@ impl CloudAdapter {
         usage: Option<(Option<u64>, Option<u64>, Option<f64>)>,
         est: (u64, u64),
     ) {
+        self.record_cached(usage, est, Cache::default());
+    }
+
+    /// [`Self::record`] for a request part of whose prompt came from (or
+    /// went to) the provider's cache, priced accordingly.
+    pub(crate) fn record_cached(
+        &self,
+        usage: Option<(Option<u64>, Option<u64>, Option<f64>)>,
+        est: (u64, u64),
+        cache: Cache,
+    ) {
         let (prompt, completion, charge) = usage.unwrap_or((None, None, None));
         let estimated = prompt.is_none() || completion.is_none();
         let prompt = prompt.unwrap_or(est.0);
         let completion = completion.unwrap_or(est.1);
-        let cost = charge.or_else(|| self.price().map(|p| p.cost(prompt, completion)));
+        let cost = charge.or_else(|| {
+            self.price()
+                .map(|p| p.cost_cached(prompt, completion, cache))
+        });
         if let Ok(mut m) = self.meter.lock() {
             m.requests += 1;
             m.prompt_tokens += prompt;
             m.completion_tokens += completion;
+            m.cache.read += cache.read;
+            m.cache.written += cache.written;
             m.estimated |= estimated && cost.is_some() && charge.is_none();
             if let Some(c) = cost {
                 m.cost_usd += c;
@@ -481,6 +556,16 @@ impl CloudAdapter {
         if self.provider == CloudProvider::OpenRouter {
             // The exact charge comes back in the last chunk.
             body["usage"] = json!({ "include": true });
+            if api_model(model) == "openrouter/free" && !self.free_fallbacks.is_empty() {
+                // OpenRouter attempts these in order if its free router cannot
+                // serve the request. An account-wide free quota still applies.
+                let mut models = vec!["openrouter/free".to_string()];
+                models.extend(self.free_fallbacks.iter().cloned());
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("model");
+                }
+                body["models"] = json!(models);
+            }
             if self.fast {
                 body["provider"] = json!({ "sort": "throughput" });
             }
@@ -514,8 +599,50 @@ impl CloudAdapter {
         if status.is_success() {
             return Ok(resp);
         }
+        let reset = resp
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
         let text = resp.text().await.unwrap_or_default();
-        Err(status_error(status, &text, model))
+        let source = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v["error"]["metadata"]["limit_source"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        let mut error = if self.provider == CloudProvider::OpenRouter
+            && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("openrouter_free_tier_"))
+        {
+            RuntimeError::RateLimited(
+                error_message(&text).unwrap_or_else(|| "Free tier rate limit".into()),
+            )
+        } else {
+            status_error(status, &text, model)
+        };
+        if self.provider == CloudProvider::OpenRouter {
+            if let RuntimeError::RateLimited(ref mut message) = error {
+                if let Some(source) = source {
+                    message.push_str(&format!(" [limit_source={source}]"));
+                }
+                if let Some(ms) = reset {
+                    message.push_str(&format!(" [reset_ms={ms}]"));
+                }
+                if let Some(seconds) = retry_after {
+                    message.push_str(&format!(" [retry_after_s={seconds}]"));
+                }
+            }
+        }
+        Err(error)
     }
 
     /// Streams a chat answer (see [`RuntimeAdapter::chat_stream`]). When the
@@ -546,7 +673,9 @@ impl CloudAdapter {
             })
             .collect();
         let prompt_est = estimate_prompt(&messages, request.images.len());
-        let cap = self.answer_cap(prompt_est)?;
+        let cap = self
+            .answer_cap(prompt_est)?
+            .within(request.sampling.max_tokens);
         let effort = request.effort.or(self.effort).or(match request.think {
             Some(true) => Some(Effort::On),
             Some(false) => Some(Effort::Off),
@@ -654,9 +783,15 @@ impl CloudAdapter {
             .collect();
         let prompt_est =
             estimate_prompt(&messages, images) + estimate_tokens_of(json!(tools).to_string().len());
-        let cap = self.answer_cap(prompt_est)?;
-        let mut body = self.base_body(&request.model, messages, &cap, self.effort);
+        let cap = self
+            .answer_cap(prompt_est)?
+            .within(request.sampling.max_tokens);
+        let effort = request.effort.or(self.effort);
+        let mut body = self.base_body(&request.model, messages, &cap, effort);
         body["tools"] = json!(tools);
+        if let Some(t) = request.temperature {
+            body["temperature"] = json!(t);
+        }
         let mut out = ToolChatOutcome::default();
         let resp = tokio::select! {
             _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
@@ -670,6 +805,7 @@ impl CloudAdapter {
         // Tool calls arrive in fragments keyed by index.
         let mut calls: Vec<(String, String)> = Vec::new();
         let mut extras: Vec<Option<serde_json::Value>> = Vec::new();
+        let mut in_thinking = false;
         let finished = read_sse(resp, &stop, |chunk| {
             if let Some(u) = chunk.usage {
                 usage = Some((u.prompt_tokens, u.completion_tokens, u.cost));
@@ -680,11 +816,26 @@ impl CloudAdapter {
                 }
                 let Some(d) = c.delta else { continue };
                 // Reasoning is not shown in agent steps, but it is paid for.
+                // A chat turn with tools on offer shows it, as plain chat.
                 if let Some(r) = d.reasoning_content.or(d.reasoning) {
                     streamed += r.chars().count();
+                    if request.show_reasoning && !r.is_empty() {
+                        if !in_thinking {
+                            out.content.push_str("<think>");
+                            on_delta("<think>");
+                            in_thinking = true;
+                        }
+                        out.content.push_str(&r);
+                        on_delta(&r);
+                    }
                 }
                 if let Some(t) = d.content.filter(|t| !t.is_empty()) {
                     streamed += t.chars().count();
+                    if in_thinking {
+                        out.content.push_str("</think>");
+                        on_delta("</think>");
+                        in_thinking = false;
+                    }
                     out.content.push_str(&t);
                     on_delta(&t);
                 }
@@ -715,6 +866,10 @@ impl CloudAdapter {
         .await;
         self.record(usage, (prompt_est, estimate_tokens_of(streamed)));
         let finished = finished?;
+        if in_thinking {
+            out.content.push_str("</think>");
+            on_delta("</think>");
+        }
         if limited || (cap.by_budget && finish.as_deref() == Some("length")) {
             self.mark_limited();
             return Err(RuntimeError::SpendLimit);
@@ -1096,6 +1251,15 @@ mod tests {
         // 1000 prompt tokens cost $0.001; $0.009 left buys 900 answer tokens.
         let cap = a.answer_cap(1000).unwrap();
         assert_eq!(cap.max_tokens, Some(900));
+        // A shorter limit asked by the request wins, and is not "by budget".
+        let short = a.answer_cap(1000).unwrap().within(Some(200));
+        assert_eq!(short.max_tokens, Some(200));
+        assert!(!short.by_budget);
+        // A larger one does not lift the budget cap.
+        assert_eq!(
+            a.answer_cap(1000).unwrap().within(Some(5000)).max_tokens,
+            Some(900)
+        );
         assert!(cap.by_budget);
         // A model limit below what the budget buys wins.
         let cap = a

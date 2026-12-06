@@ -12,7 +12,16 @@ import {
   stopSpeaking,
   voicesReady,
 } from '../lib/speak';
+import type { AppSettings } from '@buro/shared-types';
 import { Icon } from './Icon';
+
+/** Languages offered for what is spoken to BURO (whisper codes). */
+const SPEECH_LANGUAGES: [string, string][] = [
+  ['pt', 'Português'],
+  ['en', 'Inglês'],
+  ['es', 'Espanhol'],
+  ['auto', 'Detectar sozinho'],
+];
 
 const memoriesKey = ['memories'] as const;
 
@@ -87,6 +96,7 @@ export function MemorySettings() {
 const DECISION_LABEL: Record<string, string> = {
   allowed: 'automático',
   approved_by_user: 'você autorizou',
+  approved_by_mode: 'autorizado pelo modo',
   denied_by_user: 'você negou',
   denied_by_policy: 'bloqueado',
 };
@@ -96,13 +106,36 @@ const ACTION_LABEL: Record<string, string> = {
   FilesystemWrite: 'Criar/alterar arquivo',
   FilesystemDelete: 'Apagar (Lixeira)',
   ShellExecute: 'Comando no terminal',
+  ShellRead: 'Consulta no terminal (só leitura)',
   SoftwareInstall: 'Instalar programa',
+  AppLaunch: 'Abrir programa',
+  InputSimulation: 'Simular teclado/mouse',
+  HiddenCommand: 'Script ou comando oculto',
+  ClipboardRead: 'Ler área de transferência',
+  ClipboardWrite: 'Copiar para a área de transferência',
+  ScreenCapture: 'Capturar a tela',
+  WindowList: 'Ver janelas abertas',
+  WindowControl: 'Mover/minimizar janela',
+  WindowClose: 'Fechar janela',
   NetworkInternet: 'Pesquisa na web',
   BrowserNavigate: 'Abrir página',
+  BrowserInput: 'Clicar/digitar em site',
+  BrowserDownload: 'Baixar arquivo de site',
   McpRead: 'Ferramenta MCP (leitura)',
   McpWrite: 'Ferramenta MCP (altera)',
   McpDestructive: 'Ferramenta MCP (pode apagar)',
 };
+
+/**
+ * Target shown for an audit entry. Older typing entries carry the typed
+ * text (`[5] ← "…"`), which may be a password: only the field is shown.
+ */
+export function auditTarget(action: string, target: string | null): string {
+  if (!target) return '';
+  if (action !== 'BrowserInput') return target;
+  const i = target.indexOf(' ← ');
+  return i === -1 ? target : `campo ${target.slice(0, i)}`;
+}
 
 /** What the agent can do, how it is protected, and what it did. */
 export function AgentSettings() {
@@ -124,14 +157,30 @@ export function AgentSettings() {
           <b>Ler arquivos</b>: automático, exceto pastas do sistema e de senhas/chaves (sempre bloqueadas).
         </li>
         <li>
-          <b>Criar ou alterar arquivos, rodar comandos</b>: pede sua autorização (uma vez ou para a conversa).
+          <b>Criar ou alterar arquivos, usar sites, rodar comandos</b>: pede sua autorização (uma vez ou para a
+          conversa), a não ser que o modo escolhido no chat autorize.
         </li>
         <li>
-          <b>Apagar</b>: pede toda vez e manda para a Lixeira.
+          <b>Apagar</b>: manda para a Lixeira; pede toda vez, exceto no modo &quot;Autorizar tudo&quot;.
         </li>
         <li>
           <b>Instalar programas</b> (catálogo oficial do Windows, winget): pede toda vez, mesmo com &quot;Autorizar
           tudo&quot;. Programas pagos continuam precisando da sua conta.
+        </li>
+        <li>
+          <b>Abrir programas</b> instalados (pelo nome do Menu Iniciar): pede toda vez, exceto no modo &quot;Autorizar
+          tudo&quot;.
+        </li>
+        <li>
+          <b>Digitar ou clicar em outros programas</b> (teclado ou mouse simulado): pede toda vez, mesmo com
+          &quot;Autorizar tudo&quot;. Antes de cada tecla o BURO confere se a janela aprovada ainda está na frente e
+          para se não estiver; nunca digita na própria janela nem em telas de senha do Windows.
+        </li>
+        <li>
+          <b>Ler a área de transferência, capturar a tela e fechar janelas</b> (só no Windows): pede toda vez, mesmo com
+          &quot;Autorizar tudo&quot;. Copiar um texto para a área de transferência é como criar um arquivo; trazer,
+          minimizar ou maximizar uma janela, como abrir um programa; ver a lista de janelas abertas pede uma vez por
+          conversa.
         </li>
         <li>
           <b>Internet</b>: segue o botão do globo (desligada, limitada ou total).
@@ -148,8 +197,8 @@ export function AgentSettings() {
               <tr key={e.id}>
                 <td className="muted small">{new Date(e.at).toLocaleString('pt-BR')}</td>
                 <td>{ACTION_LABEL[e.action] ?? e.action}</td>
-                <td className="audit-target" title={e.target ?? ''}>
-                  {e.target}
+                <td className="audit-target" title={auditTarget(e.action, e.target)}>
+                  {auditTarget(e.action, e.target)}
                 </td>
                 <td className={`audit-decision ${e.decision}`}>{DECISION_LABEL[e.decision] ?? e.decision}</td>
               </tr>
@@ -170,6 +219,11 @@ export function AudioSettings() {
   const setMode = useMutation({
     mutationFn: async (speakMode: 'system' | 'neural') =>
       api.updateSettings({ ...(await api.getSettings()), speakMode }),
+    onSuccess: (s) => qc.setQueryData(['settings'], s),
+  });
+  const setListening = useMutation({
+    mutationFn: async (patch: Partial<Pick<AppSettings, 'speechLanguage' | 'speechFixNames' | 'voiceKeyboard'>>) =>
+      api.updateSettings({ ...(await api.getSettings()), ...patch }),
     onSuccess: (s) => qc.setQueryData(['settings'], s),
   });
   const installVoice = useMutation({
@@ -195,6 +249,65 @@ export function AudioSettings() {
             ? 'O modelo de voz é instalado no primeiro clique no microfone.'
             : 'A transcrição de voz não está disponível neste sistema.'}
       </p>
+      {settings.data && (
+        <>
+          <div className="field">
+            <div>
+              <div className="field-label">Teclado de voz em qualquer programa</div>
+              <div className="field-help">
+                Aperte <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Espaço</kbd> em qualquer janela, fale e aperte de novo: o
+                BURO transcreve neste computador e digita o texto onde está o cursor. Nunca digita em campos de senha.
+                {!speech.data?.ready && ' Instale antes o modelo de voz (clique uma vez no microfone do chat).'}
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              className="switch"
+              checked={settings.data.voiceKeyboard}
+              onChange={(e) => setListening.mutate({ voiceKeyboard: e.target.checked })}
+              aria-label="Teclado de voz em qualquer programa"
+            />
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="speech-language">
+              Idioma da fala
+            </label>
+            <select
+              id="speech-language"
+              value={settings.data.speechLanguage}
+              disabled={setListening.isPending}
+              onChange={(e) => setListening.mutate({ speechLanguage: e.target.value })}
+            >
+              {SPEECH_LANGUAGES.some(([v]) => v === settings.data.speechLanguage) ? null : (
+                <option value={settings.data.speechLanguage}>{settings.data.speechLanguage}</option>
+              )}
+              {SPEECH_LANGUAGES.map(([v, label]) => (
+                <option key={v} value={v}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <p className="field-help">
+              Usado nos áudios do celular e nos arquivos de áudio anexados. O microfone desta tela segue o idioma do
+              sistema.
+            </p>
+          </div>
+          <label className="toggle-inline">
+            <input
+              type="checkbox"
+              checked={settings.data.speechFixNames}
+              disabled={setListening.isPending}
+              onChange={(e) => setListening.mutate({ speechFixNames: e.target.checked })}
+            />
+            Corrigir nomes técnicos com o modelo
+          </label>
+          <p className="field-help">
+            Depois de transcrever, o modelo local já carregado corrige só nomes como Claude Code, ChatGPT ou API. Se ele
+            mudar mais do que isso, fica o texto original. Nunca usa a nuvem.
+          </p>
+          {setListening.error && <div className="error-text">{errorMessage(setListening.error)}</div>}
+        </>
+      )}
       <h3 className="sub">Voz das respostas</h3>
       <p className="field-help">
         Usada no botão <b>Ouvir</b> e quando você pede &quot;me mande um áudio&quot;. Tudo é gerado neste computador.

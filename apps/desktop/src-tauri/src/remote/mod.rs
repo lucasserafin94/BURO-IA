@@ -8,7 +8,7 @@
 //!   `conversation_events` so a phone resumes with `Resume { after_seq }`.
 //! - `host`: relay connection, handshakes, sessions, device commands.
 
-mod audio;
+pub(crate) mod audio;
 pub mod bus;
 mod calls;
 mod host;
@@ -493,6 +493,8 @@ fn valid_relay_url(url: &str) -> bool {
 /// Starts the event bus, and the relay worker when remote access is on.
 pub fn start(app: &AppHandle) {
     let state = app.state::<AppState>();
+    // Half-received phone uploads from the last run; nothing refers to them.
+    let _ = std::fs::remove_dir_all(state.paths.data_dir.join("remote-uploads"));
     let (tx, rx) = mpsc::unbounded_channel();
     *lock(&state.remote.bus_tx) = Some(tx);
     tauri::async_runtime::spawn(bus_task(app.clone(), rx));

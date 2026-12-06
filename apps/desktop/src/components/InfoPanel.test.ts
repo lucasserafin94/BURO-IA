@@ -7,9 +7,24 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 
-import { contextSegments } from './InfoPanel';
+import { contextSegments, contextTitle, fmtTokens } from './InfoPanel';
+
+describe('fmtTokens', () => {
+  it('shows thousands as k and millions as M, with a decimal comma', () => {
+    expect(fmtTokens(950)).toBe('950');
+    expect(fmtTokens(8192)).toBe('8,2k');
+    expect(fmtTokens(200_000)).toBe('200k');
+    expect(fmtTokens(131_072)).toBe('131,1k');
+    expect(fmtTokens(1_000_000)).toBe('1M');
+    expect(fmtTokens(1_048_576)).toBe('1M');
+    expect(fmtTokens(1_200_000)).toBe('1,2M');
+    expect(fmtTokens(2_000_000)).toBe('2M');
+    expect(fmtTokens(999_949)).toBe('999,9k');
+  });
+});
 
 const noCompaction = {
+  contextAuto: false,
   member: 'main',
   summaryTokens: 0,
   compaction: null,
@@ -65,5 +80,30 @@ describe('contextSegments', () => {
     });
     expect(segs.map((s) => s.key)).toEqual(['messages', 'summary', 'system', 'reserved', 'free']);
     expect(segs.reduce((a, s) => a + s.pct, 0)).toBeCloseTo(100, 5);
+  });
+});
+
+describe('contextTitle', () => {
+  const u = {
+    model: 'cloud:anthropic/claude-opus-4-7',
+    modelName: null,
+    runtime: 'cloud' as const,
+    contextWindow: 795_600,
+    modelMaxContext: 1_000_000,
+    systemTokens: 0,
+    messageTokens: 0,
+    reservedTokens: 1024,
+    freeTokens: 0,
+    messagesIncluded: 0,
+    messagesTotal: 0,
+    lastMeasuredPromptTokens: null,
+    estimated: true,
+    ...noCompaction,
+  };
+  it('says the cloud uses the most the model takes', () => {
+    expect(contextTitle({ ...u, contextAuto: true })).toContain('Na nuvem o BURO usa o máximo do modelo (1.000.000');
+    expect(contextTitle({ ...u, contextAuto: true })).toContain('até o que o limite de gasto cobre');
+    expect(contextTitle({ ...u, runtime: 'llamaCpp', contextAuto: true })).toContain('automática');
+    expect(contextTitle(u)).toBeUndefined();
   });
 });

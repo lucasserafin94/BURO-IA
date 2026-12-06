@@ -178,6 +178,14 @@ fn fixtures() -> Vec<(&'static str, Envelope)> {
             .with_seq(61),
         ),
         (
+            "asset_error",
+            env(Message::Error {
+                code: "asset".into(),
+                message: "O arquivo não está mais no computador.".into(),
+                asset_id: Some("as-1".into()),
+            }),
+        ),
+        (
             "message_reset",
             env(Message::MessageReset {
                 message_id: "a-m".into(),

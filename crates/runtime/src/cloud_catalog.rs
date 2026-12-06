@@ -400,7 +400,12 @@ pub fn parse_openai_models(
                     video: has("video"),
                     file: has("file"),
                 },
-                tools: params.iter().any(|p| p == "tools"),
+                // A generic OpenAI-compatible /models endpoint often returns
+                // only model IDs (the NVIDIA endpoint does this). For that
+                // provider, don't disable the agent solely because capability
+                // metadata is absent; the chat-completions endpoint is already
+                // expected to support the standard tool-calling shape.
+                tools: provider == CloudProvider::Custom || params.iter().any(|p| p == "tools"),
                 reasoning: params.iter().any(|p| p == "reasoning"),
                 parameters_b: None,
                 active_parameters_b: None,
@@ -830,14 +835,21 @@ mod tests {
 
     #[test]
     fn minimal_compatible_list() {
-        let cards = parse_openai_models(
-            CloudProvider::Custom,
-            r#"{"object":"list","data":[{"id":"meu-modelo","object":"model"}]}"#,
-        )
-        .unwrap();
+        let models = r#"{"object":"list","data":[{"id":"meu-modelo","object":"model"}]}"#;
+        let cards = parse_openai_models(CloudProvider::Custom, models).unwrap();
         assert_eq!(cards[0].reference, "cloud:custom/meu-modelo");
         assert!(cards[0].input.text);
+        assert!(
+            cards[0].tools,
+            "compatible providers get tool support by default"
+        );
         assert_eq!(cards[0].pricing, None);
+
+        let openrouter = parse_openai_models(CloudProvider::OpenRouter, models).unwrap();
+        assert!(
+            !openrouter[0].tools,
+            "other providers still require explicit metadata"
+        );
     }
 
     #[test]

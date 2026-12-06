@@ -1,0 +1,19 @@
+[package]
+name = "buro-agents"
+description = "Agents that keep working in the background: created from a sentence in the chat, run on a schedule or when a folder changes, and controlled from the phone, Telegram or WhatsApp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+buro-capability-router.workspace = true
+buro-tasks.workspace = true
+chrono.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

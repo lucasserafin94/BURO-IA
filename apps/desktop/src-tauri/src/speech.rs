@@ -2,14 +2,17 @@
 //! transcribes microphone recordings locally.
 
 use crate::error::{CmdResult, CommandError};
+use crate::settings::{valid_speech_language, AppSettings};
 use crate::state::{AppState, RuntimeModel};
 use async_trait::async_trait;
+use buro_conversations::Message;
 use buro_core::{Capability, RuntimeKind};
 use buro_model_manager::{DownloadState, Puller};
 use buro_model_registry::{ModelRegistry, WhisperRef, WHISPER_REF_PREFIX};
 use buro_recommendation::{recommend, top_pick, Preferences, RecommendationInput};
+use buro_runtime::{ChatMessage, ChatRequest, ChatRole};
 use buro_runtime::{InstalledModel, PullProgress, RuntimeError, RuntimeResult};
-use buro_speech::{select_asset, WhisperAsset, WhisperEngine};
+use buro_speech::{accept_correction, select_asset, WhisperAsset, WhisperEngine};
 use serde::Serialize;
 use std::sync::{Arc, RwLock};
 use tauri::{AppHandle, State};
@@ -17,6 +20,15 @@ use tokio_util::sync::CancellationToken;
 
 /// Largest recording accepted (≈ 25 min of 16 kHz mono PCM16).
 const MAX_WAV_BYTES: usize = 48 * 1024 * 1024;
+/// Longest transcript the model corrects (longer ones keep the table's fix).
+const MAX_FIX_CHARS: usize = 1500;
+/// Longest transcript kept with an audio attachment for the person to read.
+const MAX_SHOWN_TRANSCRIPT_CHARS: usize = 50_000;
+const FIX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const FIX_PROMPT: &str = "Você corrige transcrições de voz em português. Corrija SOMENTE nomes \
+técnicos escritos errado, por exemplo: Claude, Claude Code, BURO, BURO IA, API, LLM, LLMs, ChatGPT, \
+Ollama, skill, plugin, limitações. Não mude mais nada: mantenha as outras palavras, a pontuação e a \
+ordem, não responda ao texto e não traduza. Responda só com o texto corrigido.";
 
 pub fn parse_whisper_ref(reference: &str) -> Option<(String, String)> {
     let rest = reference.strip_prefix(WHISPER_REF_PREFIX)?;
@@ -164,10 +176,36 @@ fn chosen_model(state: &AppState) -> Option<String> {
 
 #[tauri::command]
 pub async fn get_speech_status(state: State<'_, AppState>) -> CmdResult<SpeechStatus> {
-    let installed_ref = chosen_model(&state);
-    let rec = recommended(&state).await;
+    status(&state).await
+}
+
+/// A speech model is installed and ready to transcribe.
+pub fn is_ready(state: &AppState) -> bool {
+    chosen_model(state).is_some()
+}
+
+/// A whisper build exists for this platform or one is installed.
+pub fn is_supported(state: &AppState) -> bool {
+    runtime_asset().is_some() || state.speech.runtime_installed()
+}
+
+/// What installing speech recognition takes: the recommended model's
+/// reference, name and download size (with the engine, when missing).
+pub async fn install_offer(state: &AppState) -> Option<(String, String, u64)> {
+    let (reference, name, size) = recommended(state).await?;
+    let runtime = if state.speech.runtime_installed() {
+        0
+    } else {
+        runtime_asset().map(|a| a.size).unwrap_or(0)
+    };
+    Some((reference, name, size + runtime))
+}
+
+async fn status(state: &AppState) -> CmdResult<SpeechStatus> {
+    let installed_ref = chosen_model(state);
+    let rec = recommended(state).await;
     Ok(SpeechStatus {
-        supported: runtime_asset().is_some() || state.speech.runtime_installed(),
+        supported: is_supported(state),
         ready: installed_ref.is_some(),
         installed_ref,
         recommended_ref: rec.as_ref().map(|r| r.0.clone()),
@@ -200,17 +238,147 @@ pub async fn prepare_speech(
     Ok(Some(d))
 }
 
-/// Transcribes an audio file (WAV/MP3/FLAC/OGG) with the local model.
+/// The language set in Configurações → Áudio; `None` means auto-detect.
+fn setting_language(settings: &AppSettings) -> Option<String> {
+    let l = settings.speech_language.as_str();
+    (valid_speech_language(l) && l != "auto").then(|| l.to_string())
+}
+
+/// The loaded local chat model fixes technical names in `text`, when the
+/// person turned it on. Never loads a model, never calls the cloud; any
+/// failure, or a correction that changed more than names, keeps `text`.
+async fn fix_with_model(state: &AppState, settings: &AppSettings, text: String) -> String {
+    if !settings.speech_fix_names || text.trim().is_empty() || text.chars().count() > MAX_FIX_CHARS
+    {
+        return text;
+    }
+    let installed = state.installed_models().await;
+    let Some(model) =
+        crate::commands::chat::resolve_model(state, Capability::Chat, settings, None, &installed)
+    else {
+        return text;
+    };
+    if model.runtime != RuntimeKind::LlamaCpp {
+        return text;
+    }
+    let Ok(adapter) = state.adapter(model.runtime) else {
+        return text;
+    };
+    let (num_ctx, num_gpu) =
+        crate::commands::chat::aux_options(state, settings, &model.model.name).await;
+    let serving = state.llamacpp.loading_model().is_none()
+        && state
+            .llamacpp
+            .is_serving(&model.model.name, num_gpu, num_ctx)
+            .await;
+    if !serving {
+        tracing::info!("transcript name fix skipped: model not loaded");
+        return text;
+    }
+    let mut req = ChatRequest {
+        model: model.model.name.clone(),
+        messages: vec![
+            ChatMessage {
+                role: ChatRole::System,
+                content: FIX_PROMPT.into(),
+            },
+            ChatMessage {
+                role: ChatRole::User,
+                content: text.clone(),
+            },
+        ],
+        temperature: Some(0.0),
+        num_ctx,
+        think: Some(false),
+        images: Vec::new(),
+        num_gpu,
+        effort: None,
+        sampling: Default::default(),
+    };
+    let run = |r: ChatRequest| {
+        let adapter = adapter.clone();
+        async move {
+            tokio::time::timeout(
+                FIX_TIMEOUT,
+                adapter.chat_stream(r, &|_| {}, CancellationToken::new()),
+            )
+            .await
+        }
+    };
+    let mut out = run(req.clone()).await;
+    if matches!(&out, Ok(Err(RuntimeError::Remote(m))) if m.contains("think")) {
+        req.think = None;
+        out = run(req).await;
+    }
+    let fixed = match out {
+        Ok(Ok(o)) => crate::commands::chat::strip_thinking(&o.content),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "transcript name fix failed");
+            return text;
+        }
+        Err(_) => {
+            tracing::warn!("transcript name fix timed out");
+            return text;
+        }
+    };
+    let fixed = fixed.trim().trim_matches('"').trim().to_string();
+    if accept_correction(&text, &fixed) {
+        tracing::info!(changed = fixed != text, "transcript name fix applied");
+        fixed
+    } else {
+        tracing::info!("transcript name fix refused: it changed more than names");
+        text
+    }
+}
+
+/// Transcribes an audio file (WAV/MP3/FLAC/OGG) with the local model, in
+/// the language set in Configurações → Áudio (the phone, attachments).
 pub async fn transcribe_path(state: &AppState, path: &std::path::Path) -> CmdResult<String> {
     let reference = chosen_model(state).ok_or_else(|| {
         CommandError::new("no_model", "O sistema de voz ainda não está instalado.")
     })?;
     let (model_id, variant_id, _, w) = resolve(&state.registry, &reference)?;
     let model = state.speech.model_path(&model_id, &variant_id, &w.file)?;
-    Ok(state
+    let settings = state.settings()?;
+    let language = setting_language(&settings);
+    let text = state
         .speech
-        .transcribe(&model, path, None, &CancellationToken::new())
-        .await?)
+        .transcribe(&model, path, language.as_deref(), &CancellationToken::new())
+        .await?;
+    Ok(fix_with_model(state, &settings, text).await)
+}
+
+/// Keeps the transcript of the `index`-th of `count` attachments of a user
+/// message in its meta, so the person can read what the model was given.
+/// Returns the updated message (for the screen), or `None` when unchanged.
+pub fn record_transcript(
+    state: &AppState,
+    conversation_id: &str,
+    message_id: &str,
+    (index, count): (usize, usize),
+    text: &str,
+) -> Option<Message> {
+    let store = state.store().ok()?;
+    let message = store.get_message(conversation_id, message_id).ok()?;
+    let mut meta = message.meta?;
+    if meta.get("type").and_then(|t| t.as_str()) != Some("attachments") {
+        return None;
+    }
+    let items = meta.get_mut("items")?.as_array_mut()?;
+    // Items and files are stored in the same order; a mismatch is left alone.
+    if items.len() != count {
+        return None;
+    }
+    let mut shown: String = text.chars().take(MAX_SHOWN_TRANSCRIPT_CHARS).collect();
+    if text.chars().count() > MAX_SHOWN_TRANSCRIPT_CHARS {
+        shown.push('…');
+    }
+    items
+        .get_mut(index)?
+        .as_object_mut()?
+        .insert("transcript".into(), serde_json::Value::String(shown));
+    store.set_message_meta(message_id, &meta).ok()?;
+    store.get_message(conversation_id, message_id).ok()
 }
 
 /// Transcribes a 16 kHz mono WAV recording (base64) with the local model.
@@ -234,9 +402,12 @@ pub async fn transcribe_audio(
     if bytes.len() > MAX_WAV_BYTES {
         return Err(CommandError::invalid("Gravação longa demais."));
     }
+    let settings = state.settings()?;
+    // The screen's language; without one, the language set in Áudio.
     let language = language
         .filter(|l| l.len() <= 5 && l.chars().all(|c| c.is_ascii_alphabetic()))
-        .map(|l| l.to_ascii_lowercase());
+        .map(|l| l.to_ascii_lowercase())
+        .or_else(|| setting_language(&settings));
     let tmp = state.paths.data_dir.join("tmp");
     std::fs::create_dir_all(&tmp)?;
     let wav = tmp.join(format!("{}.wav", uuid::Uuid::new_v4()));
@@ -248,7 +419,7 @@ pub async fn transcribe_audio(
         .transcribe(&model, &wav, language.as_deref(), &CancellationToken::new())
         .await;
     let _ = std::fs::remove_file(&wav);
-    let text = res?;
+    let text = fix_with_model(&state, &settings, res?).await;
     tracing::info!(
         ms = started.elapsed().as_millis() as u64,
         chars = text.len(),
@@ -264,4 +435,19 @@ pub async fn transcribe_audio(
         );
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setting_language_auto_means_detect() {
+        let mut s = AppSettings::default();
+        assert_eq!(setting_language(&s).as_deref(), Some("pt"));
+        s.speech_language = "auto".into();
+        assert_eq!(setting_language(&s), None);
+        s.speech_language = "EN-us".into();
+        assert_eq!(setting_language(&s), None);
+    }
 }

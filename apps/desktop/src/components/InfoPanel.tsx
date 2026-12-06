@@ -1,15 +1,36 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { CompactResult, ContextUsage, LoadedSplit, MemoryMode, MemoryStatus } from '@buro/shared-types';
+import type {
+  CompactResult,
+  ContextUsage,
+  LoadedSplit,
+  MemoryMode,
+  MemoryStatus,
+  Message,
+  OutputView,
+} from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { canPreview, DocumentPreview } from './DocumentPreview';
 import { formatBytes, formatMemory } from '../lib/format';
 import { useChat, useUi } from '../store/ui';
 import { Icon } from './Icon';
 import { SplitBar, SplitSlider } from './MemorySplit';
+import { debugTurns, fmtMs, intentLabel, SOURCE_LABEL } from '../lib/route';
+import { RouteDetails } from './RouteInfo';
 
-function Section({ title, right, children }: { title: string; right?: ReactNode; children: ReactNode }) {
-  const [open, setOpen] = useState(true);
+function Section({
+  title,
+  right,
+  children,
+  defaultOpen = true,
+}: {
+  title: string;
+  right?: ReactNode;
+  children: ReactNode;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
   return (
     <section className="ip-section">
       <header className="ip-head">
@@ -45,8 +66,13 @@ function Row({
   );
 }
 
-const fmtTokens = (n: number) =>
-  n >= 1000 ? `${(n / 1000).toFixed(1).replace('.', ',').replace(',0', '')}k` : String(n);
+/** 950 → "950", 8192 → "8,2k", 200000 → "200k", 1048576 → "1M", 1200000 → "1,2M". */
+export const fmtTokens = (n: number) => {
+  const short = (v: number, unit: string) => `${v.toFixed(1).replace('.', ',').replace(/,0$/, '')}${unit}`;
+  if (n >= 999_950) return short(n / 1_000_000, 'M');
+  if (n >= 1000) return short(n / 1000, 'k');
+  return String(n);
+};
 
 /** Segments of the context bar, in display order. */
 export function contextSegments(u: ContextUsage) {
@@ -59,7 +85,15 @@ export function contextSegments(u: ContextUsage) {
   });
   return [
     seg('messages', 'Mensagens', u.messageTokens),
-    ...(u.summaryTokens > 0 ? [seg('summary', 'Resumo das mensagens antigas', u.summaryTokens)] : []),
+    ...(u.summaryTokens > 0
+      ? [
+          seg(
+            'summary',
+            u.compaction?.cutoff ? 'Aviso de recomeço (sem resumo)' : 'Resumo das mensagens antigas',
+            u.summaryTokens,
+          ),
+        ]
+      : []),
     seg('system', 'Instruções do sistema', u.systemTokens),
     seg('reserved', 'Reservado para a resposta', u.reservedTokens),
     seg('free', 'Espaço livre', u.freeTokens),
@@ -127,6 +161,16 @@ function Environment() {
 }
 
 /** Share of the window, as "42%". */
+/** Hover text of the window: who picked it. */
+export function contextTitle(u: ContextUsage): string | undefined {
+  if (!u.contextAuto) return undefined;
+  if (u.runtime === 'cloud') {
+    const max = u.modelMaxContext ? ` (${u.modelMaxContext.toLocaleString('pt-BR')} tokens)` : '';
+    return `Na nuvem o BURO usa o máximo do modelo${max}, menos o espaço da resposta e uma margem; num modelo pago, até o que o limite de gasto cobre.`;
+  }
+  return 'Janela de contexto automática: o BURO escolhe pelo modelo';
+}
+
 const pctOf = (tokens: number, total: number) => `${Math.round((tokens / Math.max(total, 1)) * 100)}%`;
 
 /** What is compacted, before and after, and the summary/undo controls. */
@@ -142,6 +186,21 @@ function Compacted({ u, conversationId }: { u: ContextUsage; conversationId: str
     },
   });
   if (!c) return null;
+  if (c.cutoff) {
+    return (
+      <div className="ip-compact">
+        <div>
+          <strong>Conversa recomeçada</strong>: {c.messageCount} mensagens anteriores fora do contexto, sem resumo.
+        </div>
+        <div className="ip-compact-actions">
+          <button type="button" className="ip-link" disabled={undo.isPending} onClick={() => undo.mutate(c.id)}>
+            {undo.isPending ? 'Desfazendo…' : 'Desfazer'}
+          </button>
+        </div>
+        {undo.error && <div className="error-text">{errorMessage(undo.error)}</div>}
+      </div>
+    );
+  }
   const now = u.systemTokens + u.summaryTokens + u.messageTokens;
   return (
     <div className="ip-compact">
@@ -191,8 +250,9 @@ function ContextMember({
       {titled && <div className="ip-member-name">{u.modelName ?? u.model ?? 'Modelo'}</div>}
       <div className="ip-ctx-top">
         <strong>{pct}% usado</strong>
-        <span>
+        <span title={contextTitle(u)}>
           {fmtTokens(used)} / {fmtTokens(u.contextWindow)}
+          {u.contextAuto ? (u.runtime === 'cloud' ? ' · máximo do modelo' : ' · Automático') : ''}
         </span>
       </div>
       <div className="ip-bar" role="img" aria-label={`Contexto ${pct}% usado`}>
@@ -232,11 +292,13 @@ function ContextMember({
       <div className="ip-notes">
         {u.messagesTotal > 0 && (
           <div>
-            {u.compaction
-              ? `${u.messagesIncluded} mensagens recentes inteiras + o resumo de ${u.compaction.messageCount} antigas.`
-              : `${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na janela${
-                  u.messagesIncluded < u.messagesTotal ? ' — as mais antigas ficam de fora' : ''
-                }.`}
+            {u.compaction?.cutoff
+              ? `${u.messagesIncluded} mensagens desde o recomeço; as ${u.compaction.messageCount} anteriores ficam de fora.`
+              : u.compaction
+                ? `${u.messagesIncluded} mensagens recentes inteiras + o resumo de ${u.compaction.messageCount} antigas.`
+                : `${u.messagesIncluded} de ${u.messagesTotal} mensagens cabem na janela${
+                    u.messagesIncluded < u.messagesTotal ? ' — as mais antigas ficam de fora' : ''
+                  }.`}
           </div>
         )}
         <div>
@@ -540,7 +602,7 @@ function Memory() {
         </div>
         <UsageBar used={ramUsed} total={data.ramTotal} />
       </div>
-      <Connector status={data} currentModel={usage.data?.runtime === 'ollama' ? usage.data.model : null} />
+      <Connector status={data} currentModel={usage.data?.runtime === 'llamaCpp' ? (usage.data.model ?? null) : null} />
       {data.loaded.length === 0 ? (
         <div className="muted small">Nenhum modelo carregado. Eles são carregados quando você conversa.</div>
       ) : (
@@ -554,6 +616,7 @@ function Outputs() {
   const activeId = useUi((s) => s.activeConversationId);
   const [showAll, setShowAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [preview, setPreview] = useState<OutputView | null>(null);
   const { data = [] } = useQuery({
     queryKey: qk.outputs(activeId ?? ''),
     queryFn: () => api.listOutputs(activeId),
@@ -585,6 +648,17 @@ function Outputs() {
               >
                 {o.fileName}
               </button>
+              {o.exists && canPreview(o.fileName) && (
+                <button
+                  type="button"
+                  className="icon-btn tiny"
+                  aria-label={`Ver ${o.fileName}`}
+                  title="Ver aqui"
+                  onClick={() => setPreview(o)}
+                >
+                  <Icon name="eye" size={14} />
+                </button>
+              )}
               {o.exists && (
                 <button
                   type="button"
@@ -619,6 +693,58 @@ function Outputs() {
         </>
       )}
       {error && <div className="error-text">{error}</div>}
+      {preview && <DocumentPreview output={preview} onClose={() => setPreview(null)} />}
+    </Section>
+  );
+}
+
+/** "Depuração": how the last turns of the conversation were routed, the running one included. */
+export function Debug() {
+  const activeId = useUi((s) => s.activeConversationId);
+  const live = useChat((s) => (activeId ? s.streams[activeId] : undefined));
+  const { data: messages = [] } = useQuery<Message[]>({
+    queryKey: qk.messages(activeId ?? ''),
+    queryFn: () => api.getMessages(activeId ?? ''),
+    enabled: !!activeId,
+  });
+  const [open, setOpen] = useState<string | null>(null);
+  const turns = debugTurns(messages);
+  const liveRoute =
+    live?.route && live.assistantId && !turns.some((t) => t.message.id === live.assistantId) ? live.route : null;
+  return (
+    <Section title="Depuração" defaultOpen={false}>
+      {!activeId || (turns.length === 0 && !liveRoute) ? (
+        <div className="ip-notes">Ainda não há respostas roteadas nesta conversa.</div>
+      ) : (
+        <ul className="debug-turns">
+          {liveRoute && (
+            <li className="debug-turn live">
+              <div className="debug-turn-head">
+                <span className="badge local">agora</span> {intentLabel(liveRoute.intent)} ·{' '}
+                {SOURCE_LABEL[liveRoute.source]} · {fmtMs(liveRoute.routingMs)}
+              </div>
+              <RouteDetails route={liveRoute} />
+            </li>
+          )}
+          {turns.map((t) => {
+            const expanded = open === t.message.id;
+            return (
+              <li key={t.message.id} className="debug-turn">
+                <button
+                  type="button"
+                  className="debug-turn-head ip-link"
+                  aria-expanded={expanded}
+                  onClick={() => setOpen(expanded ? null : t.message.id)}
+                >
+                  {intentLabel(t.route.intent)} · {SOURCE_LABEL[t.route.source]} · {t.route.confidence}%
+                </button>
+                {t.question && <div className="debug-turn-q muted">“{t.question}”</div>}
+                {expanded && <RouteDetails route={t.route} />}
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </Section>
   );
 }
@@ -630,6 +756,7 @@ export function InfoPanel() {
       <Context />
       <Memory />
       <Outputs />
+      <Debug />
     </aside>
   );
 }

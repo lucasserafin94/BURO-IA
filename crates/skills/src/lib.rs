@@ -150,10 +150,136 @@ pub fn contains_at_word(hay: &str, needle: &str) -> bool {
         })
 }
 
-fn has_any(normalized: &str, phrases: &[String]) -> bool {
-    phrases
+/// Words of a request to act on the computer (a folder path, the terminal,
+/// running a program). Writing skills only answer with text, so they must
+/// not take these: "rode o teste no terminal e, se falhar, corrija o
+/// defeito" went to the proofreader and nothing was run or fixed.
+fn acts_on_computer(original: &str, normalized: &str) -> bool {
+    let path = original.contains(":\\") || original.contains(":/") && !original.contains("://");
+    path || [
+        " terminal ",
+        " no terminal",
+        " powershell",
+        " prompt de comando",
+        " rode ",
+        " rodar ",
+        " execute ",
+        " executar ",
+        " na pasta ",
+        " da pasta ",
+        " o arquivo ",
+        " os arquivos ",
+    ]
+    .iter()
+    .any(|w| normalized.contains(w))
+}
+
+/// Correction verbs that say nothing about *what* to correct: "corrija"
+/// fits a text and a sum alike.
+const GENERIC_FIX: &[&str] = &[
+    "corrija",
+    "corrige",
+    "corrigir",
+    "revise",
+    "revisa",
+    "revisar",
+    "confira",
+    "confere",
+    "verifique",
+];
+
+/// Words of a calculation to check ("refaça as somas", "o orçamento"),
+/// matched as whole words ("total" is not "totalmente").
+const NUMBER_WORDS: &[&str] = &[
+    "soma",
+    "somas",
+    "somar",
+    "conta",
+    "contas",
+    "calculo",
+    "calculos",
+    "total",
+    "totais",
+    "subtotal",
+    "orcamento",
+    "tabela",
+    "planilha",
+    "valores",
+    "porcentagem",
+    "media",
+];
+
+/// Words that make the object a text ("revise este texto", "corrija a
+/// ortografia", "revise meu e-mail"): then it is proofreading, numbers or
+/// not. "resposta" is left out: "confira a tabela da resposta anterior"
+/// checks numbers.
+const TEXT_WORDS: &[&str] = &[
+    "texto",
+    "textos",
+    "ortografia",
+    "gramatica",
+    "portugues",
+    "frase",
+    "frases",
+    "redacao",
+    "paragrafo",
+    "acentuacao",
+    "pontuacao",
+    "concordancia",
+    "escrita",
+    "mensagem",
+    "email",
+    "mail",
+    "carta",
+    "legenda",
+    "post",
+];
+
+/// The instruction part of a message: up to the first ':' or line break
+/// after the first correction verb. What follows is usually the text to
+/// fix ("corrija: nós vai pagar a conta"), whose words say nothing about
+/// what kind of fix is asked.
+fn instruction(normalized: &str) -> &str {
+    let verb = GENERIC_FIX
         .iter()
-        .any(|p| contains_at_word(normalized, normalize(p).as_str()))
+        .filter_map(|v| {
+            normalized
+                .match_indices(v)
+                .find(|(i, _)| !normalized[..*i].ends_with(|c: char| c.is_alphanumeric()))
+                .map(|(i, _)| i)
+        })
+        .min()
+        .unwrap_or(0);
+    let end = normalized[verb..]
+        .find([':', '\n'])
+        .map_or(normalized.len(), |e| verb + e);
+    &normalized[..end]
+}
+
+/// An equation written out ("7 + 8 = 16"): a number on each side of '='.
+fn has_equation(text: &str) -> bool {
+    text.match_indices('=').any(|(i, _)| {
+        text[..i].trim_end().ends_with(|c: char| c.is_ascii_digit())
+            && text[i + 1..]
+                .trim_start()
+                .starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// The message checks numbers (a table, sums, a budget, an equation), not
+/// a text: a bare "corrija"/"revise" must not pick a writing skill.
+/// "Confira a tabela de orçamento, refaça as somas… se não fechar,
+/// corrija" went to the proofreader.
+fn checks_numbers(normalized: &str) -> bool {
+    let ask = instruction(normalized);
+    let words: Vec<&str> = ask
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let numbers = words.iter().any(|w| NUMBER_WORDS.contains(w))
+        || ask.contains("r$")
+        || has_equation(normalized);
+    numbers && !words.iter().any(|w| TEXT_WORDS.contains(w))
 }
 
 /// Picks the skill for a message among the enabled ones. Built-ins whose
@@ -166,6 +292,14 @@ pub fn match_skill(
     let t = format!(" {} ", normalize(message));
     let url = first_url(message);
     let has_doc = attachments.contains(&AttachmentKind::Document);
+    let computer = acts_on_computer(message, &t);
+    let numbers = checks_numbers(&t);
+    // A trigger counts unless it is a bare correction verb in a message
+    // about numbers.
+    let counts = |p: &String| {
+        let p = normalize(p);
+        contains_at_word(&t, p.as_str()) && !(numbers && GENERIC_FIX.contains(&p.trim()))
+    };
 
     // A YouTube link always goes to the video pipeline: whatever the user
     // asks about it ("resuma", "do que fala", "transcreva"), it needs the
@@ -189,19 +323,23 @@ pub fn match_skill(
         if s.builtin == Some(Builtin::YoutubeSummary) {
             continue;
         }
+        // A writing skill (instructions only) cannot run or change anything.
+        if computer && s.builtin.is_none() && !has_doc {
+            continue;
+        }
         // Built-ins that take a URL also run when the message is mostly the link.
         let link_only = s.needs_url
             && url
                 .as_deref()
                 .is_some_and(|u| message.trim().len() <= u.len() + 25);
-        if !(link_only || has_any(&t, &s.triggers)) {
+        if !(link_only || s.triggers.iter().any(counts)) {
             continue;
         }
         // Prefer built-ins, then the longest matching trigger.
         let longest = s
             .triggers
             .iter()
-            .filter(|p| contains_at_word(&t, normalize(p).as_str()))
+            .filter(|p| counts(p))
             .map(|p| p.len())
             .max()
             .unwrap_or(0);
@@ -375,9 +513,113 @@ pub fn rank_apps(query: &AppQuery, names: &[String]) -> Vec<usize> {
     hits.into_iter().map(|h| h.0).collect()
 }
 
+/// A program named directly (the agent's `app_open`: "Spotify", "bloco de
+/// notas"). Never a link, a path or a command: only a name to look up in
+/// the installed programs.
+pub fn app_name_query(name: &str) -> Option<AppQuery> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.chars().count() > 80
+        || first_url(name).is_some()
+        || name.contains(['/', '\\', ':', ';', '|', '&', '<', '>', '"', '`', '$'])
+    {
+        return None;
+    }
+    let n = normalize(name);
+    let all: Vec<String> = n
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let words: Vec<String> = all
+        .iter()
+        .filter(|w| !APP_WORDS.contains(&w.as_str()) && !APP_FILLER.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    // "Meu app" → nothing left: keep what was written ("App").
+    let words = if words.is_empty() { all } else { words };
+    if words.is_empty() || words.len() > 6 {
+        return None;
+    }
+    Some(AppQuery {
+        words,
+        explicit: false,
+    })
+}
+
+/// Which installed program a name means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppMatch {
+    /// This one (index in the names).
+    One(usize),
+    /// More than one fits and none is exactly the name: ask which.
+    Ambiguous(Vec<usize>),
+    None,
+}
+
+/// The program `query` names among `names`: the only one that fits, or the
+/// one whose name is exactly the query; otherwise the candidates, best
+/// first (at most 8).
+pub fn match_app(query: &AppQuery, names: &[String]) -> AppMatch {
+    let ranked = rank_apps(query, names);
+    match ranked.as_slice() {
+        [] => AppMatch::None,
+        [one] => AppMatch::One(*one),
+        _ => {
+            let wanted = query.words.join(" ");
+            let exact = ranked.iter().copied().find(|&i| {
+                normalize(&names[i])
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    == wanted
+            });
+            match exact {
+                Some(i) => AppMatch::One(i),
+                None => AppMatch::Ambiguous(ranked.into_iter().take(8).collect()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_named_directly() {
+        let names: Vec<String> = [
+            "Spotify",
+            "Visual Studio Code",
+            "Visual Studio 2022",
+            "Word",
+            "WordPad",
+            "Bloco de Notas",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let m = |n: &str| match_app(&app_name_query(n).unwrap(), &names);
+        assert_eq!(m("Spotify"), AppMatch::One(0));
+        assert_eq!(m("spotify"), AppMatch::One(0));
+        assert_eq!(m("o bloco de notas"), AppMatch::One(5));
+        // "Word" is a program and the start of another: the exact one.
+        assert_eq!(m("Word"), AppMatch::One(3));
+        assert_eq!(m("visual studio"), AppMatch::Ambiguous(vec![1, 2]));
+        assert_eq!(m("Photoshop"), AppMatch::None);
+        for bad in [
+            "",
+            "https://example.com",
+            "www.example.com",
+            r"C:\Windows\System32\cmd.exe",
+            "notepad; calc",
+            "../evil",
+            "$env:TEMP",
+        ] {
+            assert!(app_name_query(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn links_without_scheme() {
@@ -499,6 +741,19 @@ mod tests {
     fn instruction_skills_and_no_match() {
         let m = match_skill("traduza para inglês: bom dia", &[], &enabled()).unwrap();
         assert_eq!(m.skill.id, "translate");
+        // A task on the computer is not a text to proofread.
+        assert!(match_skill(
+            r"Na pasta C:\Users\x\bug, rode no terminal: python test_conta.py. Se falhar, corrija o defeito.",
+            &[],
+            &enabled()
+        )
+        .is_none());
+        assert!(match_skill(
+            "revise o arquivo notas.txt da pasta Documentos",
+            &[],
+            &enabled()
+        )
+        .is_none());
         let m = match_skill("corrija este texto: eu vai na escola", &[], &enabled()).unwrap();
         assert_eq!(m.skill.id, "proofread");
         assert!(match_skill("oi, tudo bem?", &[], &enabled()).is_none());
@@ -511,6 +766,43 @@ mod tests {
         assert_eq!(doc.skill.id, "document-summary");
         assert!(match_skill("resuma esse documento", &[], &enabled())
             .is_none_or(|m| m.skill.id != "document-summary"));
+    }
+
+    #[test]
+    fn checking_sums_is_not_proofreading() {
+        let skill = |m: &str| match_skill(m, &[], &enabled()).map(|m| m.skill.id);
+        for m in [
+            "Agora (você é outro modelo, continuando a mesma conversa): confira a tabela de \
+             orçamento da resposta anterior, refaça as somas e diga se o total fecha em \
+             R$ 3.000. Se não fechar, corrija.",
+            "confira as contas da planilha e corrija o total",
+            "refaça as somas da tabela e corrija se estiver errado",
+            "revise o orçamento: as somas fecham?",
+            "corrija o cálculo da média: 7, 8 e 9",
+            // Punctuation right after the word.
+            "corrija a conta: 7 + 8 = 16",
+            "revise a média. Deu 8 com 7, 8 e 9?",
+            "corrija: 7 + 8 = 16",
+        ] {
+            assert_ne!(skill(m).as_deref(), Some("proofread"), "{m}");
+        }
+        // Real proofreading still is.
+        for m in [
+            "revise este texto: eu vai na escola amanhã",
+            "corrija a ortografia: ontem eu vou no mercado",
+            "corrija este texto da tabela: os aluno foi",
+            "revisa a gramática dessa frase pra mim",
+            "corrija: a gente vamos sair",
+            // Words of the pasted text ("conta", "valores", "orçamento") or
+            // "totalmente" do not make it a calculation.
+            "corrija: nós vai pagar a conta amanhã e os cliente reclamou",
+            "revise meu e-mail pro cliente sobre o orçamento: prezado senhor, segue os valores",
+            "corrija, estou totalmente perdido: vou a praia amanhã",
+            "revise minha mensagem:\nsegue a tabela com os total do mês",
+            "corrija a legenda do post: o total de seguidor cresceu",
+        ] {
+            assert_eq!(skill(m).as_deref(), Some("proofread"), "{m}");
+        }
     }
 
     #[test]

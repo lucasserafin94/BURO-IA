@@ -195,4 +195,13 @@ pub const MIGRATIONS: &[&str] = &[
         local_only       INTEGER NOT NULL DEFAULT 0
     );
     "#,
+    // 9 — code projects: the folder a conversation works in
+    r#"
+    ALTER TABLE conversation_flags ADD COLUMN project_folder TEXT;
+    "#,
+    // 10 — keep branches linked to the conversation they were copied from.
+    r#"
+    ALTER TABLE conversations ADD COLUMN parent_id TEXT REFERENCES conversations(id) ON DELETE SET NULL;
+    CREATE INDEX idx_conversations_parent ON conversations(parent_id);
+    "#,
 ];

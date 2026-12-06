@@ -54,4 +54,22 @@ describe('HuggingFaceBrowser', () => {
     expect(buttons[0]).toBeEnabled();
     expect(buttons[1]).toBeDisabled();
   });
+
+  it('refreshes the installed list (and so the chat picker) after importing a .gguf', async () => {
+    mocked.mockImplementation(async (cmd: string) => {
+      if (cmd === 'hf_search') return [];
+      if (cmd === 'import_local_gguf') return { modelId: 'custom/meu', name: 'meu.gguf' };
+      return null;
+    });
+    const qc = new QueryClient();
+    const invalidate = vi.spyOn(qc, 'invalidateQueries');
+    render(
+      <QueryClientProvider client={qc}>
+        <HuggingFaceBrowser />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(screen.getByRole('button', { name: /Importar .gguf do PC/ }));
+    expect(await screen.findByText(/foi importado/)).toBeInTheDocument();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['installed-models'] });
+  });
 });

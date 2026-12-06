@@ -9,9 +9,16 @@
 //! Phase 1 classification is rule-based (pt-BR + en). It is deliberately
 //! conservative: when unsure, it routes to CHAT, which always works.
 
+mod numbers;
+mod scoring;
 pub mod tools;
 
+pub use scoring::{
+    classify_scored, is_media, Classification, CHECK_BELOW, HIGH_CONFIDENCE, MAX_PROMPT_CHARS,
+};
+
 use buro_core::Capability;
+pub use numbers::{evaluate_in, parse_number, Evaluation, NumberStyle};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -58,6 +65,105 @@ pub struct ExecutionPlan {
     pub missing: Vec<Capability>,
     /// The capability whose model should generate the final answer text.
     pub primary: Capability,
+    /// How the turn was routed, for the "Depuração" panel and the answer
+    /// details. Absent in plans stored before it existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<Box<RouteRecord>>,
+}
+
+/// What decided the route of a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteSource {
+    /// The rules' classification.
+    Rules,
+    /// The loaded model's verdict changed the rules' route.
+    Arbiter,
+    /// A skill matched by rules.
+    Skill,
+    /// A request about a connected MCP server (the agent).
+    Mcp,
+    /// A cloud model answering with BURO's tools on offer.
+    ToolPath,
+    /// A local model does the work and the cloud model checks it.
+    Delegation,
+    /// A media request answered as conversation while its card waits.
+    MediaCard,
+    /// A rule answered without a model (clock, arithmetic, tasks, …).
+    Shortcut,
+}
+
+/// A tool called during the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteTool {
+    pub name: String,
+    pub ok: bool,
+}
+
+/// What the arbiter (the loaded model, from a closed list) answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArbiterNote {
+    pub intent: Intent,
+    /// 0..=100.
+    pub confidence: u8,
+    /// Whether the verdict changed the route.
+    pub used: bool,
+}
+
+/// The route of one turn: intent, how sure, what decided it, and timings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteRecord {
+    pub intent: Intent,
+    /// 0..=100, from [`classify_scored`] (or the arbiter).
+    pub confidence: u8,
+    pub source: RouteSource,
+    /// Which rule answered (`clock`, `arithmetic`, `task`, …) for a shortcut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcut: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    /// The MCP server the request pointed at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<String>,
+    pub tools: Vec<RouteTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arbiter: Option<ArbiterNote>,
+    /// From the message arriving to the route being decided.
+    pub routing_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<u64>,
+}
+
+/// A 0..1 confidence as a percentage.
+pub fn percent(confidence: f32) -> u8 {
+    (confidence.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+impl RouteRecord {
+    pub fn new(intent: Intent, confidence: f32, source: RouteSource, routing_ms: u64) -> Self {
+        Self {
+            intent,
+            confidence: percent(confidence),
+            source,
+            shortcut: None,
+            skill: None,
+            mcp: None,
+            tools: Vec::new(),
+            arbiter: None,
+            routing_ms,
+            first_token_ms: None,
+        }
+    }
+
+    /// A rule that answered on its own, before any model.
+    pub fn shortcut(kind: &str, routing_ms: u64) -> Self {
+        let mut r = Self::new(Intent::Conversation, 1.0, RouteSource::Shortcut, routing_ms);
+        r.shortcut = Some(kind.to_string());
+        r
+    }
 }
 
 impl ExecutionPlan {
@@ -261,14 +367,205 @@ const COMPUTER: &[&str] = &[
     "mova os arquivos",
     "copie o arquivo",
     "copie a pasta",
+    "copie os arquivos",
     "crie um arquivo",
     "crie uma pasta",
+    "crie a pasta",
+    "criar a pasta",
+    "criar uma pasta",
+    "dentro dos arquivos",
     "salve um arquivo",
     "renomeie",
     "in my folder",
     "my files",
     "run the command",
+    // The computer tools (clipboard, screen, windows, typing).
+    "area de transferencia",
+    "o que eu copiei",
+    "tire um print",
+    "tira um print",
+    "capture a tela",
+    "captura da minha tela",
+    "faca uma captura de tela",
+    "tire uma captura de tela",
+    "veja minha tela",
+    "veja a minha tela",
+    "olhe minha tela",
+    "olhe a minha tela",
+    "janelas abertas",
+    "minimize a janela",
+    "maximize a janela",
+    "restaure a janela",
+    "feche a janela",
+    "digite no ",
+    "digite na ",
+    "escreva no bloco de notas",
+    "escreve no bloco de notas",
+    "aperte enter",
+    "aperta enter",
+    "pressione enter",
 ];
+/// Imperative verbs that move or copy something ("copie a planilha …").
+const TRANSFER_VERBS: &[&str] = &[
+    "mova ",
+    "copie ",
+    "transfira ",
+    "salve ",
+    "coloque ",
+    "passe ",
+];
+/// Where it goes. Alone they are not a file task: "como formatar um
+/// pendrive?" is a question and "um script que copia os logs para a pasta
+/// backup" is code.
+const TRANSFER_PLACES: &[&str] = &[
+    "para a pasta",
+    "pra pasta",
+    "para o pendrive",
+    "pro pendrive",
+    "no pendrive",
+];
+
+/// Verbs that ask for a document to be made.
+const MAKE_VERBS: &[&str] = &[
+    "crie",
+    "cria",
+    "criar",
+    "faca",
+    "faz",
+    "fazer",
+    "gere",
+    "gera",
+    "gerar",
+    "monte",
+    "monta",
+    "montar",
+    "prepare",
+    "prepara",
+    "preparar",
+    "elabore",
+    "elabora",
+    "elaborar",
+    "exporte",
+    "exporta",
+    "exportar",
+    "salve",
+    "salva",
+    "salvar",
+    "transforme",
+    "transforma",
+    "converta",
+    "converte",
+    "escreva",
+    "escreve",
+    "redija",
+    "make",
+    "create",
+    "generate",
+    "build",
+    "export",
+];
+/// The document itself, right after the verb ("crie uma planilha").
+const DOC_NOUNS: &[&str] = &[
+    "planilha",
+    "planilhas",
+    "apresentacao",
+    "apresentacoes",
+    "slides",
+    "slide",
+    "powerpoint",
+    "excel",
+    "docx",
+    "xlsx",
+    "pptx",
+    "spreadsheet",
+    "presentation",
+    "deck",
+];
+/// The format named anywhere ("um relatório em PDF", "no Word").
+const DOC_FORMATS: &[&str] = &[
+    "em pdf",
+    "para pdf",
+    "pra pdf",
+    "num pdf",
+    "um pdf",
+    "arquivo pdf",
+    "formato pdf",
+    "em word",
+    "para word",
+    "pra word",
+    "no word",
+    "arquivo word",
+    "documento word",
+    "documento do word",
+    "arquivo do word",
+    "em excel",
+    "para excel",
+    "pra excel",
+    "no excel",
+    "em powerpoint",
+    "no powerpoint",
+    "para powerpoint",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".pdf",
+    "as pdf",
+    "to pdf",
+    "in word",
+    "in excel",
+];
+/// Words that may sit between the verb and the document ("crie para mim
+/// uma planilha").
+const FILLER: &[&str] = &[
+    "um",
+    "uma",
+    "o",
+    "a",
+    "me",
+    "pra",
+    "para",
+    "mim",
+    "nova",
+    "novo",
+    "rapidamente",
+    "agora",
+    "an",
+    "a",
+    "new",
+    "me",
+    "the",
+];
+
+/// An order to make a Word, Excel, PowerPoint or PDF file. "Faça um resumo
+/// deste PDF" is not one (the PDF is what is read, not what is made).
+fn document_request(t: &str) -> bool {
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut verb_seen = false;
+    for (i, w) in words.iter().enumerate() {
+        if !MAKE_VERBS.contains(w) {
+            continue;
+        }
+        verb_seen = true;
+        let mut j = i + 1;
+        while j < words.len() && j <= i + 4 && FILLER.contains(&words[j]) {
+            j += 1;
+        }
+        if words.get(j).is_some_and(|n| DOC_NOUNS.contains(n)) {
+            return true;
+        }
+    }
+    verb_seen && (any(t, DOC_FORMATS) && !t.contains("deste pdf") && !t.contains("desse pdf"))
+}
+
+/// A file task: one of the [`COMPUTER`] phrases, an order to move or copy
+/// something to a folder or a pendrive, or to make a document.
+fn computer_task(t: &str) -> bool {
+    any(t, COMPUTER) || (any(t, TRANSFER_VERBS) && any(t, TRANSFER_PLACES)) || document_request(t)
+}
+
 const CODING: &[&str] = &[
     "codigo",
     "programa ",
@@ -328,8 +625,14 @@ const REASONING: &[&str] = &[
     "puzzle",
 ];
 
-/// Classifies the primary intent of a message.
+/// Classifies the primary intent of a message (see [`classify_scored`]).
 pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
+    classify_scored(message, attachments).intent
+}
+
+/// The keyword rules alone: a create verb and a media noun anywhere in the
+/// text make a media intent. [`classify_scored`] then checks the wording.
+fn classify_rules(message: &str, attachments: &[AttachmentKind]) -> Intent {
     let t = format!(" {} ", normalize(message));
     let has_image = attachments.contains(&AttachmentKind::Image);
     let has_audio = attachments.contains(&AttachmentKind::Audio);
@@ -374,10 +677,26 @@ pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
     {
         return Intent::ImageEditing;
     }
+    rules_after_media(&t, has_image, has_audio)
+}
+
+/// The keyword rules without the media ones: what a message is when it is
+/// not a request for an image, an edit or a video.
+fn non_media_rules(message: &str, attachments: &[AttachmentKind]) -> Intent {
+    let t = format!(" {} ", normalize(message));
+    rules_after_media(
+        &t,
+        attachments.contains(&AttachmentKind::Image),
+        attachments.contains(&AttachmentKind::Audio),
+    )
+}
+
+fn rules_after_media(t: &str, has_image: bool, has_audio: bool) -> Intent {
+    let t = t.to_string();
     if any(&t, SPEECH_OUT) {
         return Intent::SpeechSynthesis;
     }
-    if any(&t, COMPUTER) {
+    if computer_task(&t) {
         return Intent::ComputerTask;
     }
     if any(&t, BROWSER) || (t.contains("http") && any(&t, &["abra", "acesse", "open"])) {
@@ -395,10 +714,459 @@ pub fn classify(message: &str, attachments: &[AttachmentKind]) -> Intent {
     if any(&t, CODING) {
         return Intent::Coding;
     }
-    if any(&t, REASONING) {
+    if any(&t, REASONING) || any(&t, RECHECK) || story_problem(&t) {
         return Intent::Reasoning;
     }
     Intent::Conversation
+}
+
+/// Checking sums or a calculation the user (or the previous answer) gave
+/// ("refaça as somas"): reasoning, not proofreading.
+const RECHECK: &[&str] = &[
+    "refaca as somas",
+    "refaca a soma",
+    "refaca as contas",
+    "refaca a conta",
+    "refaca o calculo",
+    "refaca os calculos",
+    "confira as somas",
+    "confira a soma",
+    "confira as contas",
+    "confira a conta",
+    "confira o calculo",
+    "confira os calculos",
+    "confira o resultado",
+    "confira o total",
+    "o total fecha",
+    "a conta fecha",
+    "mostre o raciocinio",
+    "mostre o calculo",
+];
+
+/// Questions a story problem ends with ("quantas horas…", "a que horas…").
+const STORY_QUESTIONS: &[&str] = &[
+    "quantos",
+    "quantas",
+    "quanto ",
+    "que horas",
+    "qual e ",
+    "qual o ",
+    "qual a ",
+    "quando ",
+    "em que ",
+];
+
+/// Numbers the text gives as data. A clock time ("8h00", "14:30") or a
+/// decimal ("3.000", "1,5") is one number; a date ("10/11/2026",
+/// "2026-11-05") is a reference, not data, and does not count.
+fn number_count(t: &str) -> usize {
+    let chars: Vec<char> = t.chars().collect();
+    let mut count = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut date = false;
+        let mut j = i;
+        while let Some(&c) = chars.get(j) {
+            let next_digit = chars.get(j + 1).is_some_and(|n| n.is_ascii_digit());
+            if c.is_ascii_digit() {
+                j += 1;
+            } else if matches!(c, '/' | '-') && next_digit {
+                date = true;
+                j += 1;
+            } else if (matches!(c, ':' | '.' | ',') && next_digit)
+                || (c == 'h' && !chars.get(j + 1).is_some_and(|n| n.is_alphabetic()))
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if !date {
+            count += 1;
+        }
+        i = j.max(i + 1);
+    }
+    count
+}
+
+/// A story that carries its own numbers and asks for a result ("Ana pinta
+/// uma cerca em 3 horas… a que horas terminam?"). It only picks a model
+/// that reasons: it never takes a request away from a server or the agent.
+fn story_problem(t: &str) -> bool {
+    let n = number_count(t);
+    (n >= 2 && (any(t, REASONING) || any(t, RECHECK))) || (n >= 3 && any(t, STORY_QUESTIONS))
+}
+
+/// Explicit requests to reason about the text itself ("mostre o
+/// raciocínio", "passo a passo"). Topic words such as "a que horas" or
+/// "lucro" are not enough to keep a request away from a server.
+const EXPLICIT_REASONING: &[&str] = &[
+    "passo a passo",
+    "raciocine",
+    "raciocinio",
+    "prove",
+    "demonstre",
+    "resolva",
+    "justifique",
+    "enigma",
+    "charada",
+    "step by step",
+    "puzzle",
+    "riddle",
+];
+
+/// Words that name a connected server or ask it to act ("no banco",
+/// "crie a issue", "salve no Notion"): such a message is never answered
+/// from the text alone.
+const SERVER_TARGETS: &[&str] = &[
+    "no banco",
+    "do banco",
+    "na base",
+    "da base",
+    "sqlite",
+    ".db",
+    "github",
+    "notion",
+    "repositorio",
+    "na pasta",
+    "da pasta",
+    "salve",
+    "salva ",
+    "grave",
+    "insira",
+    "cadastre",
+    "registre",
+    "crie",
+    "atualize",
+];
+
+/// Whether the message is a self-contained word problem or puzzle that
+/// asks to be reasoned out: the numbers it needs are in the text and it
+/// asks for the reasoning ("mostre o raciocínio", "refaça as somas"), so
+/// no tool or server is needed. Its verbs and times ("Bruno sai às 9h00",
+/// "a que horas terminam?") are part of the story.
+pub fn word_problem(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    !computer_task(&t)
+        && !any(&t, BROWSER)
+        && !any(&t, SERVER_TARGETS)
+        && number_count(&t) >= 2
+        && (any_word(&t, EXPLICIT_REASONING) || any(&t, RECHECK))
+}
+
+/// Like [`any`], but the needle must also end where a word ends ("prove"
+/// is not in "provedores").
+fn any_word(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| {
+        text.match_indices(n).any(|(i, _)| {
+            let starts = n.starts_with(|c: char| !c.is_alphanumeric())
+                || !text[..i].ends_with(|c: char| c.is_alphanumeric());
+            let ends = n.ends_with(|c: char| !c.is_alphanumeric())
+                || !text[i + n.len()..].starts_with(|c: char| c.is_alphanumeric());
+            starts && ends
+        })
+    })
+}
+
+/// Whether the message reads like a story or a check of the conversation
+/// (a word problem, numbers with a story question, "confira a resposta
+/// anterior"): its generic words ("horário", "tabela", "linhas") are part
+/// of the text, so they only point at a server together with a cue that
+/// names it (see [`crate::tools::points_at`]).
+pub(crate) fn story_like(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    word_problem(message)
+        || story_problem(&t)
+        || (number_count(&t) >= 2 && any(&t, STORY_QUESTIONS))
+        || about_the_chat(message)
+}
+
+/// Words that ask for a clock or a time zone, not for a time in a story
+/// ("que horas são em Tóquio", "agora", "fuso", "aqui são 15h").
+const ZONE_CUES: &[&str] = &[
+    "fuso",
+    "timezone",
+    "time zone",
+    "utc",
+    "gmt",
+    "que horas sao",
+    "que horas e ",
+    "que hora e ",
+    "agora",
+    "neste momento",
+    "aqui sao",
+    "aqui e ",
+    "aqui forem",
+    "aqui for ",
+    "horario de brasilia",
+    "horario local",
+    "converta",
+    "converter",
+];
+
+/// Whether the normalized, padded text asks for a clock or a time zone.
+pub(crate) fn zone_cue(text: &str) -> bool {
+    any(text, ZONE_CUES)
+}
+
+/// Whether the message names a place after "em", "no" or "na" ("a que
+/// horas é em Tóquio?", "no Japão"): a time there is a time-zone question.
+pub(crate) fn place_cue(message: &str) -> bool {
+    let words: Vec<&str> = message
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.windows(2).any(|w| {
+        matches!(normalize(w[0]).as_str(), "em" | "no" | "na" | "nos" | "nas")
+            && w[1].starts_with(|c: char| c.is_uppercase())
+    })
+}
+
+/// Words after "tabela" that do not name a database table ("a tabela de
+/// orçamento", "a tabela acima", "a tabela que você mandou").
+const NOT_A_TABLE_NAME: &[&str] = &[
+    "de",
+    "da",
+    "do",
+    "das",
+    "dos",
+    "com",
+    "que",
+    "e",
+    "a",
+    "o",
+    "as",
+    "os",
+    "um",
+    "uma",
+    "acima",
+    "abaixo",
+    "anterior",
+    "seguinte",
+    "final",
+    "completa",
+    "inteira",
+    "toda",
+    "nutricional",
+    "periodica",
+    "verdade",
+    "mostrada",
+    "enviada",
+    "gerada",
+    "sua",
+    "minha",
+    "essa",
+    "esta",
+    "para",
+    "pra",
+    "no",
+    "na",
+    "em",
+    "por",
+    "ja",
+    "tem",
+    "tinha",
+    "possui",
+    "ficou",
+    "fica",
+    "foi",
+    "nao",
+    "se",
+    "sem",
+];
+
+/// Whether the normalized text names a database table ("da tabela
+/// vendas", "a tabela clientes", "na tabela").
+pub(crate) fn names_a_table(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        if !matches!(*w, "tabela" | "tabelas") {
+            return false;
+        }
+        let next = words.get(i + 1).copied();
+        let named = next.is_some_and(|n| !NOT_A_TABLE_NAME.contains(&n));
+        let read_in = i > 0
+            && matches!(words[i - 1], "na" | "nas")
+            && !next.is_some_and(|n| {
+                matches!(
+                    n,
+                    "acima" | "abaixo" | "anterior" | "que" | "da" | "de" | "do"
+                )
+            });
+        named || read_in
+    })
+}
+
+/// Questions about when something in a story happens ("a que horas eles
+/// terminam?", "em que horário o tanque enche?"). They never ask for the
+/// current time or a conversion, which is what a time server answers
+/// ("que horas são em Tóquio?").
+const STORY_TIMES: &[&str] = &[
+    " a que horas",
+    " a que hora ",
+    " ate que horas",
+    " de que horas",
+    " em que hora ",
+    " em que horario",
+    " a que horario",
+    " ate que horario",
+];
+
+/// The normalized, space-padded text with the story time questions
+/// blanked out, for matching server keywords.
+pub(crate) fn without_story_times(text: &str) -> String {
+    let mut out = text.to_string();
+    for p in STORY_TIMES {
+        out = out.replace(p, "  ");
+    }
+    out
+}
+
+/// Words that point at the conversation itself ("a tabela da resposta
+/// anterior").
+const ABOUT_THE_CHAT: &[&str] = &[
+    "resposta anterior",
+    "mensagem anterior",
+    "sua resposta",
+    "sua ultima resposta",
+    "ultima resposta",
+    "que voce mandou",
+    "que voce enviou",
+    "que voce escreveu",
+    "que voce respondeu",
+    "que voce calculou",
+    "tabela acima",
+    "lista acima",
+    "texto acima",
+    "resposta acima",
+    "conta acima",
+    "calculo acima",
+];
+/// Verbs that check or redo an answer.
+const CHECK_VERBS: &[&str] = &[
+    "confira",
+    "confere",
+    "conferir",
+    "verifique",
+    "verifica",
+    "refaca",
+    "refaz",
+    "revise",
+    "revisa",
+    "corrija",
+    "corrige",
+    "explique",
+    "explica",
+    "recalcule",
+    "check",
+    "redo",
+];
+
+/// Whether the message is about the conversation itself ("confira a tabela
+/// da resposta anterior"), not about data on the computer or a server
+/// ("tabela" is also an SQLite keyword). A message that also names a
+/// server or asks it to act ("…já existem no banco clientes.db", "crie a
+/// issue no GitHub") is not: the server still gets it.
+pub fn about_the_chat(message: &str) -> bool {
+    let t = format!(" {} ", normalize(message));
+    any(&t, ABOUT_THE_CHAT) && any(&t, CHECK_VERBS) && !any(&t, SERVER_TARGETS)
+}
+
+/// Third-person verbs of a story ("Ana pinta", "Bruno sai", "a loja
+/// abre"). Said to the assistant the same words are requests ("abre o
+/// Chrome"), so they only count after a subject.
+const STORY_VERBS: &[&str] = &[
+    "pinta", "pintam", "pintou", "pintaram", "sai", "saem", "saiu", "sairam", "volta", "voltam",
+    "voltou", "abre", "abrem", "abriu", "fecha", "fecham", "fechou", "roda", "rodam", "rodou",
+    "termina", "terminam", "chega", "chegam", "chegou", "enche", "enchem", "anda", "andam",
+    "comeca", "comecam",
+];
+/// Capitalized words before a verb that are not its subject: the
+/// assistant's name, interjections and leads ("Buro, abre…", "Ei, roda…",
+/// "Você pinta…").
+const NOT_A_SUBJECT: &[&str] = &[
+    "buro", "ei", "oi", "ola", "hey", "e", "tambem", "entao", "agora", "depois", "por", "favor",
+    "voce", "vc", "tu", "me", "pode", "poderia", "consegue", "ai", "so", "porfavor",
+];
+/// Third-person pronouns that are the subject of a story verb.
+const STORY_PRONOUNS: &[&str] = &["ele", "ela", "eles", "elas", "quem", "ambos", "ambas"];
+/// Articles (and contractions) before the noun that is a story's subject
+/// ("a loja abre", "o portão da escola abre").
+const ARTICLES: &[&str] = &[
+    "a", "o", "as", "os", "um", "uma", "uns", "umas", "da", "do", "das", "dos", "na", "no",
+];
+/// Imperatives of an action: with one of them it is a request, not a story.
+const ACTION_IMPERATIVES: &[&str] = &[
+    "abra", "apague", "apaga", "crie", "gere", "desenhe", "pinte", "faca", "liste", "instale",
+    "rode", "execute", "mova", "renomeie", "exclua", "baixe", "edite", "feche", "open", "delete",
+    "run", "draw", "create", "make", "close",
+];
+
+/// A short story question the rules left as conversation ("Ana pinta a
+/// casa de manhã e Bruno sai às 9h. Quem termina primeiro?"): a question
+/// with a number, a story verb after its subject and no imperative. Its
+/// "pinta" or "abre" must not send it to the arbiter.
+fn story_question(message: &str) -> bool {
+    if !message.contains('?') {
+        return false;
+    }
+    if number_count(&normalize(message)) == 0 {
+        return false;
+    }
+    // Each word as written (for capitals), normalized, and whether a
+    // comma comes right before it ("Ana, abre…" calls Ana: a vocative).
+    let mut words: Vec<(&str, String, bool)> = Vec::new();
+    let mut comma = false;
+    let mut start = None;
+    for (i, c) in message.char_indices().chain([(message.len(), ' ')]) {
+        if c.is_alphanumeric() {
+            start.get_or_insert(i);
+            continue;
+        }
+        if let Some(s) = start.take() {
+            let w = &message[s..i];
+            words.push((w, normalize(w), comma));
+            comma = false;
+        }
+        comma |= c == ',';
+    }
+    if words
+        .iter()
+        .any(|(_, n, _)| ACTION_IMPERATIVES.contains(&n.as_str()))
+    {
+        return false;
+    }
+    // The verb must follow a third-person subject: a name ("Ana pinta"),
+    // a pronoun ("ele sai") or an article and a noun ("a loja abre").
+    // After "Buro,", "Ei," or "e" it is a request ("Buro, abre o Spotify").
+    words
+        .iter()
+        .enumerate()
+        .skip(1)
+        .any(|(i, (_, verb, after_comma))| {
+            if !STORY_VERBS.contains(&verb.as_str()) || *after_comma {
+                return false;
+            }
+            let (prev_raw, prev) = (words[i - 1].0, words[i - 1].1.as_str());
+            if NOT_A_SUBJECT.contains(&prev) {
+                return false;
+            }
+            let name = prev_raw.starts_with(|c: char| c.is_uppercase())
+                && prev.chars().all(char::is_alphabetic);
+            let pronoun = STORY_PRONOUNS.contains(&prev);
+            let noun = i >= 2
+                && ARTICLES.contains(&words[i - 2].1.as_str())
+                && prev.chars().all(char::is_alphabetic)
+                && !ARTICLES.contains(&prev);
+            name || pronoun || noun
+        })
 }
 
 /// Capability pipeline for an intent, in execution order.
@@ -483,14 +1251,24 @@ const ACTION_HINTS: &[&str] = &[
 /// Whether a message the rules classified as plain conversation might be
 /// a request for an action, so a model should confirm the intent.
 pub fn needs_arbitration(message: &str, attachments: &[AttachmentKind]) -> bool {
-    if !attachments.is_empty() || message.chars().count() > 400 {
+    if !attachments.is_empty() {
         return false;
     }
-    if classify(message, attachments) != Intent::Conversation {
+    if classify(message, attachments) != Intent::Conversation || story_question(message) {
         return false;
     }
-    let t = format!(" {} ", normalize(message));
-    any(&t, ACTION_HINTS)
+    match scoring::turned_down(message, attachments) {
+        // A description of the app, a "não crie", a how-to question: the
+        // model is not asked again.
+        Some(scoring::TurnedDown::OnPurpose) => false,
+        // A long message, a script for a video, a video someone saw: the
+        // model may still find a request in it (the text sent is cut).
+        Some(scoring::TurnedDown::Unsure) => true,
+        None => {
+            let t = format!(" {} ", normalize(message));
+            message.chars().count() <= 400 && any(&t, ACTION_HINTS)
+        }
+    }
 }
 
 /// Imperative "create" verbs. Infinitives ("criar", "fazer") are left out:
@@ -729,64 +1507,14 @@ pub fn arithmetic(message: &str) -> Option<(String, f64)> {
 }
 
 /// Value of an arithmetic expression as written in an answer: "(3847 × 29)
-/// − 617", "111.463 − 617" (Brazilian thousands), "1.234,56 + 1". `None`
-/// when it is not plain arithmetic.
+/// − 617", "111.463 − 617" (Brazilian thousands), "1.234,56 + 1". Read in
+/// Brazilian notation first, then English. `None` when it is not plain
+/// arithmetic.
 pub fn evaluate(expr: &str) -> Option<f64> {
-    let mut s = String::new();
-    for ch in expr.chars() {
-        match ch {
-            '×' => s.push('*'),
-            '÷' => s.push('/'),
-            '−' | '–' => s.push('-'),
-            c if c.is_whitespace() => {}
-            c => s.push(c),
-        }
-    }
-    // "3 x 4" (x between numbers) is a multiplication.
-    let s = s.replace(['x', 'X'], "*");
-    // Each number in Brazilian or plain notation, to plain.
-    let mut plain = String::new();
-    let mut num = String::new();
-    let flush = |num: &mut String, out: &mut String| {
-        if num.is_empty() {
-            return;
-        }
-        let n = if num.contains(',') {
-            num.replace('.', "").replace(',', ".")
-        } else if num.matches('.').count() > 1
-            || (num.len() > 4
-                && num.rsplit('.').next().is_some_and(|d| d.len() == 3)
-                && num.contains('.'))
-        {
-            num.replace('.', "")
-        } else {
-            num.clone()
-        };
-        out.push_str(&n);
-        num.clear();
-    };
-    for c in s.chars() {
-        if c.is_ascii_digit() || c == '.' || c == ',' {
-            num.push(c);
-        } else {
-            flush(&mut num, &mut plain);
-            plain.push(c);
-        }
-    }
-    flush(&mut num, &mut plain);
-    if plain.is_empty()
-        || !plain.chars().all(|c| {
-            c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | '.')
-        })
-    {
-        return None;
-    }
-    let mut p = Calc {
-        s: plain.as_bytes(),
-        i: 0,
-    };
-    let v = p.expr()?;
-    (p.i == p.s.len() && v.is_finite()).then_some(v)
+    [NumberStyle::Brazilian, NumberStyle::English]
+        .into_iter()
+        .find_map(|s| evaluate_in(expr, s))
+        .map(|e| e.value)
 }
 
 /// Recursive-descent calculator: + - * / ^ and parentheses. Numbers use
@@ -892,12 +1620,37 @@ pub fn plan_intent(intent: Intent, available: &BTreeSet<Capability>) -> Executio
         steps,
         missing,
         primary,
+        route: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn making_a_document_is_a_computer_task() {
+        for m in [
+            "Crie uma planilha de gastos do mês",
+            "monte uma apresentação sobre o projeto",
+            "gere um relatório de vendas em PDF",
+            "faça para mim uma planilha com as notas",
+            "escreva uma carta de apresentação no Word",
+            "salve isso como relatorio.docx",
+            "converta essa tabela para Excel",
+            "create a spreadsheet with my expenses",
+        ] {
+            assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
+        }
+        for m in [
+            "faça um resumo deste pdf",
+            "como faço uma planilha no excel?",
+            "o que é uma apresentação de slides?",
+            "explique o que é powerpoint",
+        ] {
+            assert_ne!(classify(m, &[]), Intent::ComputerTask, "{m}");
+        }
+    }
 
     fn avail(caps: &[Capability]) -> BTreeSet<Capability> {
         caps.iter().copied().collect()
@@ -935,6 +1688,65 @@ mod tests {
         ] {
             assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
         }
+    }
+
+    /// Clipboard, screen, windows and typing are work on the computer.
+    #[test]
+    fn computer_tool_requests_go_to_the_agent() {
+        for m in [
+            "leia o que está na área de transferência",
+            "copie para a área de transferência o meu endereço",
+            "tire um print da tela",
+            "veja minha tela e diga o que está aberto",
+            "quais janelas abertas eu tenho?",
+            "minimize a janela do Word",
+            "feche a janela do bloco de notas",
+            "digite no bloco de notas: lista de compras",
+            "escreva no bloco de notas um poema curto",
+            "aperte enter no Word",
+        ] {
+            assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
+        }
+        // Talking about windows is not acting on them.
+        assert_ne!(
+            classify("o que é uma janela de contexto em LLMs?", &[]),
+            Intent::ComputerTask
+        );
+    }
+
+    /// "pendrive" or "para a pasta" alone is not an order to move files.
+    #[test]
+    fn talking_about_folders_and_pendrives_is_not_a_file_task() {
+        assert_eq!(
+            classify("como formatar um pendrive em FAT32?", &[]),
+            Intent::Conversation
+        );
+        assert_ne!(
+            classify("qual o melhor pendrive para comprar em 2026?", &[]),
+            Intent::ComputerTask
+        );
+        assert_eq!(
+            classify(
+                "escreva um script python que copia os logs para a pasta backup",
+                &[]
+            ),
+            Intent::Coding
+        );
+        assert_eq!(
+            classify(
+                "que nome dou para a pasta com essas fotos?",
+                &[AttachmentKind::Image]
+            ),
+            Intent::ImageUnderstanding
+        );
+        assert_eq!(
+            classify("copie a planilha para o pendrive", &[]),
+            Intent::ComputerTask
+        );
+        assert_eq!(
+            classify("salve o relatório na pasta de downloads", &[]),
+            Intent::ComputerTask
+        );
     }
 
     #[test]
@@ -987,6 +1799,11 @@ mod tests {
         ] {
             assert!(asks_about_assistant(m), "{m}");
         }
+        // A question about the assistant is not an image request.
+        assert_eq!(
+            classify("como faço para criar uma imagem?", &[]),
+            Intent::Conversation
+        );
         for m in [
             "qual a capital da França?",
             "oi, tudo bem?",
@@ -1210,5 +2027,39 @@ mod tests {
         assert_eq!(p.intent, Intent::Conversation);
         let p = plan_for("Como você está hoje?", &[Capability::Chat]);
         assert_eq!(p.intent, Intent::Conversation);
+    }
+
+    #[test]
+    fn the_route_record_is_serialized_only_when_there_is_one() {
+        let mut p = plan_for("Olá", &[Capability::Chat]);
+        let v = serde_json::to_value(&p).unwrap();
+        // Plans stored before the record existed look the same.
+        assert!(v.get("route").is_none());
+        let mut r = RouteRecord::new(Intent::Conversation, 0.904, RouteSource::ToolPath, 12);
+        r.tools.push(RouteTool {
+            name: "read_file".into(),
+            ok: true,
+        });
+        r.arbiter = Some(ArbiterNote {
+            intent: Intent::ImageGeneration,
+            confidence: 70,
+            used: false,
+        });
+        p.route = Some(Box::new(r));
+        let v = serde_json::to_value(&p).unwrap();
+        let route = &v["route"];
+        assert_eq!(route["intent"], "conversation");
+        assert_eq!(route["confidence"], 90);
+        assert_eq!(route["source"], "tool-path");
+        assert_eq!(route["tools"][0]["name"], "read_file");
+        assert_eq!(route["arbiter"]["intent"], "imageGeneration");
+        assert_eq!(route["routingMs"], 12);
+        assert!(route.get("skill").is_none() && route.get("firstTokenMs").is_none());
+        let s = serde_json::to_value(RouteRecord::shortcut("clock", 3)).unwrap();
+        assert_eq!(s["source"], "shortcut");
+        assert_eq!(s["shortcut"], "clock");
+        assert_eq!(s["confidence"], 100);
+        assert_eq!(percent(1.7), 100);
+        assert_eq!(percent(-1.0), 0);
     }
 }

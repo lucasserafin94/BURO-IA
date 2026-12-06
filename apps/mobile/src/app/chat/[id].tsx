@@ -27,7 +27,7 @@ import { ModelControls } from '../../components/ModelControls';
 import { ErrorBanner, QuickSettings, Suggestions, Thinking, Working } from '../../components/ChatExtras';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, CompactStart, ContextUsage } from '@buro/shared-types';
-import { contextReport } from '../../lib/labels';
+import { answerModel, contextReport, messageTime } from '../../lib/labels';
 import {
   AnswerActions,
   AppActionCard,
@@ -212,6 +212,12 @@ export default function Chat() {
             : undefined);
         const attached = mine && meta?.type === 'attachments' ? ((meta.items as { name: string }[]) ?? []) : [];
         const progress = conv.progress[m.id];
+        const latency =
+          m.role === 'assistant' && m.details && typeof m.details === 'object'
+            ? (m.details as { latencyMs?: number | null }).latencyMs
+            : null;
+        const time = messageTime(m.createdAt, latency);
+        const answeredBy = m.role === 'assistant' ? answerModel(m.details) : null;
         return (
           <View
             style={[
@@ -226,6 +232,7 @@ export default function Chat() {
                   },
             ]}
           >
+            {answeredBy ? <Text style={{ color: t.textFaint, fontSize: 11 }}>{answeredBy}</Text> : null}
             {meta && !mine ? <SavedSteps meta={meta} /> : null}
             {attached.length ? (
               <Text style={{ color: t.textSoft, fontSize: 12 }}>📎 {attached.map((a) => a.name).join(', ')}</Text>
@@ -263,6 +270,11 @@ export default function Chat() {
             {m.role === 'assistant' && settings.data?.showDetails ? <Details details={m.details} /> : null}
             {m.status === 'error' || m.status === 'cancelled' ? (
               <Text style={{ color: t.danger, fontSize: 12 }}>{m.status === 'error' ? 'Falhou' : 'Interrompida'}</Text>
+            ) : null}
+            {m.status !== 'streaming' && time ? (
+              <Text style={{ color: t.textFaint, fontSize: 11, alignSelf: mine ? 'flex-end' : 'flex-start' }}>
+                {time}
+              </Text>
             ) : null}
           </View>
         );

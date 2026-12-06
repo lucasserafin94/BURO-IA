@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { useMutation } from '@tanstack/react-query';
-import type { UpdateInfo, UpdateProgress } from '@buro/shared-types';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { AppSettings, UpdateInfo, UpdateProgress } from '@buro/shared-types';
 import { api, errorMessage, UPDATE_AVAILABLE_EVENT, UPDATE_EVENT } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
+import { qk } from '../lib/chat';
 import { Icon } from './Icon';
 
 /** Download progress of an update the person started. */
@@ -48,47 +49,75 @@ function InstallButton({ version }: { version: string }) {
   );
 }
 
-/** Configurações → Geral → Atualizações. */
-export function UpdateSettings({ enabled, onToggle }: { enabled: boolean; onToggle: (on: boolean) => void }) {
-  const check = useMutation({ mutationFn: api.checkUpdate });
-  const found: UpdateInfo | undefined = check.data;
+/** Configurações → Atualizações: the version, "Atualizar agora" and the automatic options. */
+export function UpdateSettings({ settings }: { settings: AppSettings }) {
+  const qc = useQueryClient();
+  const info = useQuery({ queryKey: ['app-info'], queryFn: api.getAppInfo });
+  const progress = useUpdateProgress();
+  const now = useMutation({ mutationFn: api.updateNow });
+  const save = useMutation({
+    mutationFn: (patch: Partial<AppSettings>) => api.updateSettings({ ...settings, ...patch }),
+    onSuccess: (s) => qc.setQueryData(qk.settings, s),
+  });
+  const installing = now.isPending && !!progress && progress.status !== 'failed';
+  const latest = now.data && !now.data.version;
   return (
-    <>
+    <div className="settings-body">
+      <h2>Atualizações</h2>
+      <p className="field-help">
+        Versão instalada: <strong>{info.data?.version ?? '…'}</strong>. As versões novas vêm do GitHub do BURO e cada
+        uma é conferida pela assinatura do BURO antes de instalar: uma versão adulterada é recusada e nada muda.
+      </p>
+      <div className="update-check">
+        <button type="button" className="primary-btn" disabled={now.isPending} onClick={() => now.mutate()}>
+          {now.isPending ? (installing ? 'Atualizando…' : 'Procurando…') : 'Atualizar agora'}
+        </button>
+        {installing && progress && <span className="muted small">{progressLabel(progress)}</span>}
+        {latest && now.data && (
+          <span className="muted small">Você já está na versão mais nova ({now.data.currentVersion}).</span>
+        )}
+      </div>
+      <p className="field-help">
+        Procura a versão mais nova; se houver, baixa, instala e reinicia o BURO. Suas conversas e modelos ficam como
+        estão. Se uma resposta estiver sendo escrita, espere terminar.
+      </p>
+      {now.error && <div className="error-text">{errorMessage(now.error)}</div>}
       <div className="field">
         <div>
-          <div className="field-label">Procurar atualizações</div>
+          <div className="field-label">Procurar ao abrir</div>
           <div className="field-help">
-            Ao abrir, o BURO pergunta ao GitHub se há uma versão nova. Nada é instalado sem você clicar, e cada
-            atualização é conferida pela assinatura do BURO antes de instalar.
+            Ao abrir, o BURO pergunta ao GitHub se há uma versão nova e mostra um aviso no topo. É a única conexão
+            automática com a internet.
           </div>
         </div>
         <input
           type="checkbox"
           className="switch"
-          checked={enabled}
-          onChange={(e) => onToggle(e.target.checked)}
-          aria-label="Procurar atualizações"
+          checked={settings.checkUpdates}
+          disabled={save.isPending}
+          onChange={(e) => save.mutate({ checkUpdates: e.target.checked })}
+          aria-label="Procurar atualizações ao abrir"
         />
       </div>
-      <div className="update-check">
-        <button type="button" className="ghost-btn small" disabled={check.isPending} onClick={() => check.mutate()}>
-          {check.isPending ? 'Procurando…' : 'Procurar agora'}
-        </button>
-        {found && !found.version && (
-          <span className="muted small">Você já está na versão mais nova ({found.currentVersion}).</span>
-        )}
-        {check.error && <div className="error-text">{errorMessage(check.error)}</div>}
-      </div>
-      {found?.version && (
-        <div className="notice-card update-card">
-          <div>
-            <strong>BURO {found.version}</strong> está disponível (você tem a {found.currentVersion}).
+      <div className="field">
+        <div>
+          <div className="field-label">Instalar sozinho</div>
+          <div className="field-help">
+            Quando a procura ao abrir encontra uma versão nova, o BURO instala e reinicia sem perguntar (a assinatura é
+            conferida do mesmo jeito). Se uma resposta estiver sendo escrita, ele só avisa.
           </div>
-          {found.notes && <div className="update-notes">{found.notes}</div>}
-          <InstallButton version={found.version} />
         </div>
-      )}
-    </>
+        <input
+          type="checkbox"
+          className="switch"
+          checked={settings.checkUpdates && settings.installUpdates}
+          disabled={save.isPending || !settings.checkUpdates}
+          onChange={(e) => save.mutate({ installUpdates: e.target.checked })}
+          aria-label="Instalar atualizações sozinho"
+        />
+      </div>
+      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+    </div>
   );
 }
 

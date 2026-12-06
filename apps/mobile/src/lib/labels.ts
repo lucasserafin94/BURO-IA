@@ -60,6 +60,17 @@ export function elapsed(secs: number): string {
 }
 
 /** The conversation's context, as on the computer's panel (also what is compacted). */
+/**
+ * Small line under a message, same as the computer: when it was sent
+ * ("14:32") and, for an answer, how long it took ("14:32 · 12 s").
+ */
+export function messageTime(createdAt: string, latencyMs?: number | null): string | null {
+  const d = new Date(createdAt);
+  if (Number.isNaN(d.getTime())) return null;
+  const hm = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return latencyMs != null && latencyMs >= 0 ? `${hm} · ${elapsed(Math.floor(latencyMs / 1000))}` : hm;
+}
+
 export function contextReport(u: ContextUsage): string {
   const n = (v: number) => v.toLocaleString('pt-BR');
   const pct = (v: number) => `${Math.round((100 * v) / Math.max(1, u.contextWindow))}%`;
@@ -67,7 +78,9 @@ export function contextReport(u: ContextUsage): string {
   const c = u.compaction;
   return [
     `${u.modelName ?? u.model ?? 'Modelo'}${u.runtime ? ` · ${u.runtime}` : ''}`,
-    `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}`,
+    `${n(used)} de ${n(u.contextWindow)} tokens (${pct(used)})${u.estimated ? ', estimado' : ''}${
+      u.contextAuto ? (u.runtime === 'cloud' ? ' · máximo do modelo' : ' · janela automática') : ''
+    }`,
     '',
     `Instruções e memória: ${n(u.systemTokens)} (${pct(u.systemTokens)})`,
     `Mensagens: ${n(u.messageTokens)} (${pct(u.messageTokens)})`,
@@ -81,8 +94,24 @@ export function contextReport(u: ContextUsage): string {
     u.autoPaused
       ? 'Compactação automática pausada: você desfez a última. "Compactar agora" volta a ligá-la.'
       : `Compacta sozinho acima de ${n(u.autoCompactAt)} tokens (80% da janela).`,
-    ...(u.modelMaxContext && u.modelMaxContext > u.contextWindow
+    ...(!u.contextAuto && u.modelMaxContext && u.modelMaxContext > u.contextWindow
       ? [`O modelo aceita até ${n(u.modelMaxContext)} tokens: aumente em Ajustes.`]
       : []),
   ].join('\n');
+}
+
+/**
+ * "gemma3-12b · local" / "claude-sonnet-4-5 · ☁ nuvem": which model wrote an
+ * answer, from its serialized execution (`details`), like the line above
+ * every answer on the computer.
+ */
+export function answerModel(details: unknown): string | null {
+  if (!details || typeof details !== 'object') return null;
+  const e = details as { model?: unknown; locality?: unknown };
+  if (typeof e.model !== 'string' || !e.model) return null;
+  const cloud = e.locality === 'CLOUD' || e.model.startsWith('cloud:');
+  const name = e.model.startsWith('cloud:')
+    ? e.model.slice('cloud:'.length).split('/').pop()
+    : e.model.replace(/^[a-zA-Z]+:/, '').split('/')[0];
+  return `${name || e.model} · ${cloud ? '☁ nuvem' : 'local'}`;
 }

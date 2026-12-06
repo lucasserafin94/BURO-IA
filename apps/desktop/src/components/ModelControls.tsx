@@ -43,7 +43,17 @@ export function CloudOptions() {
   );
 }
 
-export function ModelPicker({ value, onChange }: { value: string | null; onChange: (v: string | null) => void }) {
+export function ModelPicker({
+  value,
+  onChange,
+  label = 'Modelo',
+  localOnly = false,
+}: {
+  value: string | null;
+  onChange: (v: string | null) => void;
+  label?: string;
+  localOnly?: boolean;
+}) {
   const { data: models = [] } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
   const chat = models.filter((m) => m.capabilities.some((c) => c === 'CHAT' || c === 'CODING' || c === 'REASONING'));
   return (
@@ -52,7 +62,7 @@ export function ModelPicker({ value, onChange }: { value: string | null; onChang
       title={isCloudRef(value) ? 'Modelo de nuvem: esta conversa sai do computador' : 'Modelo usado nesta conversa'}
     >
       <Icon name="bolt" size={14} />
-      <select value={value ?? ''} onChange={(e) => onChange(e.target.value || null)} aria-label="Modelo">
+      <select value={value ?? ''} onChange={(e) => onChange(e.target.value || null)} aria-label={label}>
         <option value="">Automático</option>
         <optgroup label="Neste computador">
           {chat.map((m) => (
@@ -61,7 +71,7 @@ export function ModelPicker({ value, onChange }: { value: string | null; onChang
             </option>
           ))}
         </optgroup>
-        <CloudOptions />
+        {!localOnly && <CloudOptions />}
       </select>
       <Icon name="chevronDown" size={14} />
     </label>
@@ -169,7 +179,7 @@ function EffortMenu({
         <Icon name="chevronDown" size={12} />
       </button>
       {open && (
-        <div className="menu up" role="menu" onMouseLeave={() => setOpen(false)}>
+        <div className="menu up align-end" role="menu" onMouseLeave={() => setOpen(false)}>
           <div className="menu-title">{onOff ? 'Raciocínio' : 'Esforço de raciocínio'}</div>
           {[...levels].reverse().map((l) => (
             <button

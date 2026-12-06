@@ -24,6 +24,9 @@ pub struct InstalledModelView {
     pub quantization: Option<String>,
     pub parameter_size: Option<String>,
     pub curated: bool,
+    /// The files belong to another program (the person's models folder):
+    /// BURO uses them and never deletes them.
+    pub linked: bool,
 }
 
 #[tauri::command]
@@ -47,6 +50,8 @@ pub async fn list_installed_models(
                 description: matched.map(|(m, _)| m.description.clone()),
                 capabilities: state.capabilities_of(&rm.model.name),
                 curated: matched.is_some(),
+                linked: rm.runtime == RuntimeKind::LlamaCpp
+                    && state.llamacpp.is_linked(&rm.model.name),
                 name: rm.model.name,
                 runtime: rm.runtime,
                 size: rm.model.size,
@@ -395,6 +400,10 @@ pub async fn delete_model(
     }
     // Forget the selection if the user removed the chosen model.
     let mut s = state.settings()?;
+    if s.role_models.all().any(|m| *m == name) {
+        s.role_models.forget(&name);
+        state.save_settings(&s)?;
+    }
     if s.chat_model.as_deref() == Some(name.as_str()) {
         s.chat_model = None;
         state.save_settings(&s)?;

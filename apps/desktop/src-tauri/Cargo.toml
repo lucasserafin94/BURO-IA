@@ -15,7 +15,11 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 buro-agent.workspace = true
+buro-documents.workspace = true
 buro-browser.workspace = true
+buro-computer.workspace = true
+# Screenshots of the agent's `screenshot` tool (already in the tree via tauri).
+png = "0.18"
 buro-skills.workspace = true
 buro-tasks.workspace = true
 buro-capability-router.workspace = true
@@ -26,6 +30,7 @@ buro-hardware.workspace = true
 buro-image.workspace = true
 buro-llama.workspace = true
 buro-mcp.workspace = true
+buro-api-server.workspace = true
 buro-relay.workspace = true
 buro-web.workspace = true
 buro-remote-crypto.workspace = true
@@ -37,6 +42,8 @@ symphonia = { version = "0.5", features = ["aac", "isomp4"] }
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 buro-speech.workspace = true
 pdf-extract = "0.12"
+quick-xml = { version = "0.42", default-features = false }
+zip.workspace = true
 imagesize = "0.13"
 async-trait.workspace = true
 base64.workspace = true
@@ -45,6 +52,8 @@ buro-model-registry.workspace = true
 buro-recommendation.workspace = true
 buro-runtime.workspace = true
 chrono.workspace = true
+# The system time zone's IANA name for the prompt (already in the tree via chrono).
+iana-time-zone = "0.1"
 reqwest = { workspace = true, features = ["multipart"] }
 futures-util.workspace = true
 serde.workspace = true
@@ -54,8 +63,12 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-updater = "2"
+tauri-plugin-global-shortcut = "2"
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
+# Group O: OpenRouter OAuth PKCE (verifier from the OS CSPRNG, S256 challenge).
+getrandom = "0.3"
+sha2.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
@@ -64,6 +77,7 @@ uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+winreg = "0.56"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
@@ -73,6 +87,7 @@ keyring = { version = "3", features = ["linux-native"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

@@ -8,6 +8,17 @@ export function formatElapsed(ms: number): string {
 }
 
 /**
+ * Small line under a message: when it was sent ("14:32") and, for an
+ * answer, how long it took ("14:32 · 12 s"). `null` when the date is bad.
+ */
+export function messageTime(createdAt: string, latencyMs?: number | null): string | null {
+  const d = new Date(createdAt);
+  if (Number.isNaN(d.getTime())) return null;
+  const hm = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return latencyMs != null && latencyMs >= 0 ? `${hm} · ${formatElapsed(latencyMs)}` : hm;
+}
+
+/**
  * What BURO is doing right now: animated mark, a short operational label
  * and the elapsed time. Shows activity, never the model's private reasoning.
  */

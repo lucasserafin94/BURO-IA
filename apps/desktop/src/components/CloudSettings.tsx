@@ -2,10 +2,16 @@
 // Ollama Cloud, any compatible provider). Off by default; turning it on
 // first says plainly that the conversation leaves the computer.
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { AppSettings, CloudModelView, CloudProvider, CloudProviderStatus } from '@buro/shared-types';
-import { api, errorMessage } from '../lib/ipc';
+import type {
+  AppSettings,
+  CloudModelView,
+  CloudProvider,
+  CloudProviderStatus,
+  DelegateAgents,
+} from '@buro/shared-types';
+import { api, errorMessage, isCommandError } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { contextLabel, formatUsd, sizeLabel } from '../lib/cloud';
 
@@ -33,6 +39,18 @@ const PROVIDER_HELP: Record<CloudProvider, string> = {
   custom: 'Qualquer serviço com a API de chat da OpenAI: informe o endereço (termina em /v1) e a chave, se houver.',
 };
 const CLOUD_ALL = ['cloud-models', 'all'] as const;
+
+// The consent shown before cloud models are turned on, wherever that happens.
+function CloudNotice() {
+  return (
+    <p>
+      <b>Antes de ligar:</b> cada mensagem que você mandar para um modelo de nuvem, com o histórico da conversa e os
+      anexos, será enviada pela internet ao provedor (OpenRouter, Ollama ou o que você configurar), que cobra da sua
+      conta. Os limites de gasto abaixo cobrem chat com preço conhecido; imagens têm cobrança separada, não estimada
+      pelo BURO. O modo Automático continua só local, a menos que você permita abaixo.
+    </p>
+  );
+}
 
 function useCloudInvalidate() {
   const qc = useQueryClient();
@@ -91,12 +109,7 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
       </div>
       {confirming && !cloud.enabled && (
         <div className="cloud-confirm" role="alertdialog" aria-label="Confirmar modelos de nuvem">
-          <p>
-            <b>Antes de ligar:</b> cada mensagem que você mandar para um modelo de nuvem, com o histórico da conversa e
-            os anexos, será enviada pela internet ao provedor (OpenRouter, Ollama ou o que você configurar), que cobra
-            da sua conta. Os limites de gasto abaixo cobrem chat com preço conhecido; imagens têm cobrança separada, não
-            estimada pelo BURO. O modo Automático continua só local, a menos que você permita abaixo.
-          </p>
+          <CloudNotice />
           <div className="remote-actions">
             <button
               type="button"
@@ -160,6 +173,29 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
           />
           Permitir
         </label>
+      </div>
+
+      <div className="field">
+        <div>
+          <div className="field-label">Economize tokens no agente</div>
+          <div className="field-help">
+            Economize tokens: o modelo da nuvem planeja e confere, um modelo deste computador executa. Quando um pedido
+            age no computador (arquivos, terminal, sites) com um modelo ☁, um modelo local com ferramentas faz o
+            trabalho, com as mesmas autorizações de sempre, e o modelo da nuvem só lê um resumo no fim e diz se ficou
+            certo. Vale para a escolha automática de modelo: quando você escolhe um modelo ☁ no seletor da mensagem, ele
+            mesmo faz o trabalho, sem o cartão &quot;Rodar no modelo local?&quot;.
+          </div>
+        </div>
+        <select
+          aria-label="Economize tokens no agente"
+          value={cloud.delegateAgents}
+          disabled={!cloud.enabled}
+          onChange={(e) => set({ delegateAgents: e.target.value as DelegateAgents })}
+        >
+          <option value="ask">Perguntar</option>
+          <option value="local">Sempre no modelo local</option>
+          <option value="off">Nunca (a nuvem faz tudo)</option>
+        </select>
       </div>
 
       <Limits settings={settings} onSave={set} />
@@ -251,13 +287,52 @@ function ProviderRow({
     ...onStatus,
   });
   const refresh = useMutation({ mutationFn: (id: CloudProvider) => api.refreshCloudModels(id), ...onStatus });
+  // "Conectar com OpenRouter". It turns cloud models on only after the same
+  // notice as "Ligar…" (or when they are already on).
+  const connect = useMutation({
+    mutationFn: (enableCloud: boolean) => api.openrouterConnect(enableCloud),
+    onMutate: () => setCancelNote(null),
+    onSuccess: (s: Awaited<ReturnType<typeof api.cloudStatus>>) => {
+      onStatus.onSuccess(s);
+      void qc.invalidateQueries({ queryKey: qk.settings });
+    },
+  });
+  const [confirmingConnect, setConfirmingConnect] = useState(false);
+  const [cancelNote, setCancelNote] = useState<string | null>(null);
+  const cancelConnect = () => {
+    void api
+      .openrouterConnectCancel()
+      .then((cancelled) => {
+        if (!cancelled) setCancelNote('A chave já está sendo salva; não dá mais para cancelar.');
+      })
+      .catch(() => undefined);
+  };
+  // Closing Configurações mid-flow stops the flow in the backend too, so no
+  // hidden listener is left to save a key without this screen.
+  const pending = useRef(false);
+  useEffect(() => {
+    pending.current = connect.isPending;
+  }, [connect.isPending]);
+  useEffect(
+    () => () => {
+      if (pending.current) void api.openrouterConnectCancel().catch(() => undefined);
+    },
+    [],
+  );
+  const startConnect = () => {
+    if (settings.cloud.enabled) connect.mutate(true);
+    else setConfirmingConnect(true);
+  };
+  const connectError =
+    connect.error && !(isCommandError(connect.error) && connect.error.code === 'cancelled') ? connect.error : null;
+  const oauth = p.id === 'openrouter';
   const ready = p.baseUrl !== null && (p.hasKey || !p.requiresKey);
   const help = PROVIDER_HELP[p.id];
   return (
     <div className="field cloud-provider">
       <div>
         <div className="field-label">
-          {p.label} {p.hasKey && <span className="badge local">chave salva</span>}
+          {p.label} {p.hasKey && !oauth && <span className="badge local">chave salva</span>}
         </div>
         <div className="field-help">
           {help}
@@ -268,6 +343,13 @@ function ProviderRow({
             ? ` ${p.modelCount} modelos na lista (atualizada em ${new Date(p.fetchedAt).toLocaleDateString('pt-BR')}).`
             : ''}
         </div>
+        {oauth && (
+          <p className="field-help">
+            Com o OpenRouter você usa Claude, GPT, Gemini e outros com uma conta só; o gasto sai dos seus créditos no
+            OpenRouter e respeita os limites do BURO. &quot;Conectar com OpenRouter&quot; abre o navegador para você
+            autorizar e liga os modelos de nuvem; a conversa só sai deste computador quando um modelo ☁ responde.
+          </p>
+        )}
         {p.id === 'custom' && (
           <input
             className="text-input"
@@ -280,6 +362,21 @@ function ProviderRow({
         )}
       </div>
       <div className="cloud-provider-actions">
+        {oauth && p.hasKey && <span className="badge local">Conectado</span>}
+        {oauth && !p.hasKey && connect.isPending && (
+          <div className="oauth-wait" role="status">
+            <span className="oauth-spinner" aria-hidden="true" />
+            Aguardando autorização no navegador…
+            <button type="button" className="ghost-btn small" onClick={cancelConnect}>
+              Cancelar
+            </button>
+          </div>
+        )}
+        {oauth && !p.hasKey && !connect.isPending && (
+          <button type="button" className="primary-btn small" onClick={startConnect}>
+            Conectar com OpenRouter
+          </button>
+        )}
         {p.hasKey ? (
           <button
             type="button"
@@ -287,7 +384,7 @@ function ProviderRow({
             disabled={saveKey.isPending}
             onClick={() => saveKey.mutate(null)}
           >
-            Remover a chave
+            {oauth ? 'Desconectar' : 'Remover a chave'}
           </button>
         ) : (
           <form
@@ -300,7 +397,7 @@ function ProviderRow({
             <input
               type="password"
               className="text-input"
-              placeholder="Chave da API"
+              placeholder={oauth ? 'Ou cole uma chave da API' : 'Chave da API'}
               value={key}
               autoComplete="off"
               onChange={(e) => setKey(e.target.value)}
@@ -321,8 +418,39 @@ function ProviderRow({
           {refresh.isPending ? 'Buscando…' : 'Atualizar lista de modelos'}
         </button>
       </div>
-      {(saveKey.error || refresh.error) && (
-        <div className="error-text">{errorMessage(saveKey.error ?? refresh.error)}</div>
+      {oauth && confirmingConnect && !p.hasKey && !connect.isPending && (
+        <div className="cloud-confirm" role="alertdialog" aria-label="Confirmar conexão com o OpenRouter">
+          <CloudNotice />
+          <div className="remote-actions">
+            <button
+              type="button"
+              className="primary-btn small"
+              onClick={() => {
+                setConfirmingConnect(false);
+                connect.mutate(true);
+              }}
+            >
+              Entendi, conectar e ligar
+            </button>
+            <button
+              type="button"
+              className="ghost-btn small"
+              onClick={() => {
+                setConfirmingConnect(false);
+                connect.mutate(false);
+              }}
+            >
+              Só conectar, sem ligar
+            </button>
+            <button type="button" className="ghost-btn small" onClick={() => setConfirmingConnect(false)}>
+              Cancelar
+            </button>
+          </div>
+        </div>
+      )}
+      {cancelNote && connect.isPending && <div className="field-help">{cancelNote}</div>}
+      {(saveKey.error ?? refresh.error ?? connectError) && (
+        <div className="error-text">{errorMessage(saveKey.error ?? refresh.error ?? connectError)}</div>
       )}
     </div>
   );

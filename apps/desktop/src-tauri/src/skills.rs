@@ -224,12 +224,15 @@ pub async fn gather(
     model: &RuntimeModel,
     context_tokens: u32,
     status: &(dyn Fn(String) + Send + Sync),
+    show: &(dyn Fn(&str) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<Gathered, String> {
     let url = m.url.clone().unwrap_or_default();
     match m.skill.builtin {
         Some(Builtin::YoutubeSummary) => {
             status("Abrindo o vídeo no navegador do BURO".into());
+            // The person sees the video being read, not only a status line.
+            show("browser");
             let u = url.clone();
             let t = state
                 .browser
@@ -336,6 +339,7 @@ pub async fn gather(
                 // open in a real browser; try it before giving up.
                 Err(first) => {
                     status(format!("Abrindo {} no navegador do BURO", host(&url)));
+                    show("browser");
                     read_in_browser(state, &url)
                         .await
                         .map_err(|e| page_error(&url, &first.to_string(), &e))?

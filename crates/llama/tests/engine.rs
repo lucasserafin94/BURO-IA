@@ -511,3 +511,60 @@ async fn newest_real_release_has_every_variant_with_digests() {
         );
     }
 }
+
+/// "Pasta dos modelos": new models go to the chosen folder, the old ones keep
+/// working, and a file of another program is used in place and never deleted.
+#[tokio::test]
+async fn a_chosen_folder_and_models_of_other_programs() {
+    let data = tempfile::tempdir().unwrap();
+    let chosen = tempfile::tempdir().unwrap();
+    let engine = LlamaEngine::new(data.path().to_path_buf(), registry(b"a", b"b"));
+    let old = data.path().join("antigo.gguf");
+    std::fs::write(&old, b"GGUF antigo").unwrap();
+    engine.adopt_local("llamacpp:antigo/gguf", &old).unwrap();
+
+    engine.set_models_dir(Some(chosen.path().to_path_buf()));
+    engine.adopt_local("llamacpp:novo/gguf", &old).unwrap();
+    assert!(chosen.path().join("novo/gguf/antigo.gguf").is_file());
+
+    let theirs = chosen.path().join("unsloth").join("Modelo-GGUF");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let file = theirs.join("Modelo-Q4_K_M.gguf");
+    std::fs::write(&file, b"GGUF do outro programa").unwrap();
+    engine
+        .link_model("llamacpp:pasta-modelo/gguf", &file, None, 22)
+        .unwrap();
+
+    let names: Vec<String> = engine
+        .list_models()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "llamacpp:antigo/gguf",
+            "llamacpp:novo/gguf",
+            "llamacpp:pasta-modelo/gguf"
+        ]
+    );
+    assert_eq!(
+        engine.model_file("llamacpp:pasta-modelo/gguf"),
+        Some(file.clone())
+    );
+    // Nothing of BURO is written next to the other program's files.
+    assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 1);
+
+    assert!(engine
+        .delete_model("llamacpp:pasta-modelo/gguf")
+        .await
+        .is_err());
+    engine.unlink_model("llamacpp:pasta-modelo/gguf").unwrap();
+    assert!(!engine.model_installed("llamacpp:pasta-modelo/gguf"));
+    assert!(file.is_file());
+    // A model BURO installed is never "unlinked".
+    engine.unlink_model("llamacpp:antigo/gguf").unwrap();
+    assert!(engine.model_installed("llamacpp:antigo/gguf"));
+}

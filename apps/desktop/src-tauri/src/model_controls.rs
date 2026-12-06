@@ -54,19 +54,10 @@ fn local_cache() -> &'static Mutex<HashMap<String, Option<EffortControl>>> {
     CACHE.get_or_init(Default::default)
 }
 
-/// The chat template of an installed local model (largest `.gguf` that is
-/// not a vision projector).
+/// The chat template of an installed local model.
 fn local_template(state: &AppState, model: &str) -> Option<String> {
-    let dir = state.llamacpp.model_dir(model).ok()?;
-    let file = std::fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-            n.ends_with(".gguf") && !n.contains("mmproj")
-        })
-        .max_by_key(|e| e.metadata().map(|m| m.len()).unwrap_or(0))?;
-    buro_llama::gguf::read_metadata(&file.path())
+    let file = state.llamacpp.model_file(model)?;
+    buro_llama::gguf::read_metadata(&file)
         .ok()?
         .get("tokenizer.chat_template")?
         .as_str()

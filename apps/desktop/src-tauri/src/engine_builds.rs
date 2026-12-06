@@ -186,6 +186,57 @@ pub async fn install_engine(
     view(&state).await
 }
 
+/// One of the programs BURO installs to work.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageView {
+    pub name: &'static str,
+    pub purpose: &'static str,
+    pub version: String,
+    pub installed: bool,
+    /// True: updated here; false: the version comes with BURO.
+    pub own_update: bool,
+}
+
+/// "Pacotes instalados": every engine BURO uses and its version.
+#[tauri::command]
+pub fn list_packages(state: State<'_, AppState>) -> Vec<PackageView> {
+    let tools = |installed: bool, version: &str, name, purpose| PackageView {
+        name,
+        purpose,
+        version: version.to_string(),
+        installed,
+        own_update: false,
+    };
+    vec![
+        PackageView {
+            name: "llama.cpp",
+            purpose: "conversa, visão e agente",
+            version: state.llamacpp.official_tag(),
+            installed: state.llamacpp.runtime_installed(),
+            own_update: true,
+        },
+        tools(
+            state.speech.runtime_installed(),
+            buro_speech::WHISPER_TAG,
+            "whisper.cpp",
+            "voz para texto",
+        ),
+        tools(
+            state.tts.runtime_installed(),
+            buro_speech::PIPER_TAG,
+            "Piper",
+            "voz das respostas",
+        ),
+        tools(
+            state.image.runtime_installed(),
+            buro_image::SD_CPP_TAG,
+            "stable-diffusion.cpp",
+            "imagens e vídeos",
+        ),
+    ]
+}
+
 /// "Voltar para a versão anterior".
 #[tauri::command]
 pub async fn rollback_engine(state: State<'_, AppState>) -> CmdResult<EngineView> {

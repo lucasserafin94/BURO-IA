@@ -159,3 +159,24 @@ export function EngineSettings({ runtime }: { runtime: RuntimeStatus | undefined
     </div>
   );
 }
+
+/** "Pacotes instalados": every engine BURO uses, its version and where its updates come from. */
+export function Packages() {
+  const { data = [] } = useQuery({ queryKey: ['packages'], queryFn: api.listPackages });
+  return (
+    <>
+      <h3 className="sub">Pacotes instalados</h3>
+      <ul className="api-models">
+        {(data ?? []).map((p) => (
+          <li key={p.name}>
+            <b>{p.name}</b> <code>{p.version}</code>{' '}
+            <span className="muted small">
+              {p.purpose} · {p.installed ? 'instalado' : 'baixa no primeiro uso'} ·{' '}
+              {p.ownUpdate ? 'atualize acima' : 'a versão vem com o BURO'}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}

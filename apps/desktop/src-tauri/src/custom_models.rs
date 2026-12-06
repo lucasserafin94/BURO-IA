@@ -59,6 +59,35 @@ fn remember(state: &AppState, model: ModelDescriptor) -> CmdResult<()> {
     save(state, &mine)
 }
 
+/// Replaces the models whose id starts with `prefix` (the ones found in
+/// the person's folder); the rest of the personal catalog stays.
+pub(crate) fn replace_prefixed(
+    state: &AppState,
+    prefix: &str,
+    models: Vec<ModelDescriptor>,
+) -> CmdResult<()> {
+    let mut reg = state
+        .registry
+        .write()
+        .map_err(|_| CommandError::internal("registry lock"))?;
+    let before = reg.custom().to_vec();
+    let mut mine: Vec<ModelDescriptor> = before
+        .iter()
+        .filter(|m| !m.id.starts_with(prefix))
+        .cloned()
+        .collect();
+    mine.extend(models);
+    mine.truncate(MAX_CUSTOM);
+    let ids = |l: &[ModelDescriptor]| l.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    let changed = ids(&before) != ids(&mine);
+    reg.set_custom(mine.clone());
+    drop(reg);
+    if changed {
+        save(state, &mine)?;
+    }
+    Ok(())
+}
+
 /// `owner/name` with the characters Hugging Face allows.
 fn valid_repo(repo: &str) -> bool {
     let ok = |s: &str| {
@@ -87,7 +116,7 @@ fn valid_file(path: &str) -> bool {
 }
 
 /// Lower-case id usable as a folder name (≤ 80 characters).
-fn slug(text: &str) -> String {
+pub(crate) fn slug(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         let c = c.to_ascii_lowercase();
@@ -107,7 +136,7 @@ fn slug(text: &str) -> String {
 
 /// "Q4_K_M" from "Model-7B-Q4_K_M.gguf" (empty when unknown): the part of
 /// the name from the last quantization marker to the end.
-fn quant_of(file: &str) -> String {
+pub(crate) fn quant_of(file: &str) -> String {
     let stem = file.rsplit('/').next().unwrap_or(file);
     let stem = stem
         .strip_suffix(".gguf")
@@ -308,7 +337,7 @@ fn check_architecture(state: &AppState, arch: &str) -> CmdResult<()> {
 /// Refuses, before the download, a file quantized with a fork's own format
 /// that no build BURO knows loads. PrismML's (Ternary Bonsai PTQ1_0, PQ2_0)
 /// is accepted: its build is installed with the model.
-fn check_format(meta: &serde_json::Map<String, serde_json::Value>) -> CmdResult<()> {
+pub(crate) fn check_format(meta: &serde_json::Map<String, serde_json::Value>) -> CmdResult<()> {
     if buro_llama::gguf::flavor_for_file_type(meta).is_some() {
         Ok(())
     } else {
@@ -320,19 +349,19 @@ fn check_format(meta: &serde_json::Map<String, serde_json::Value>) -> CmdResult<
 }
 
 /// What is known about a model the person added.
-struct NewModel<'a> {
-    id: &'a str,
-    name: &'a str,
-    provider: &'a str,
-    quantization: &'a str,
+pub(crate) struct NewModel<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub provider: &'a str,
+    pub quantization: &'a str,
     /// Bytes to download (model plus vision projector).
-    size: u64,
-    vision: bool,
+    pub size: u64,
+    pub vision: bool,
     /// Where it came from, shown in its description and tags.
-    tag: &'a str,
+    pub tag: &'a str,
 }
 
-fn descriptor(
+pub(crate) fn descriptor(
     n: &NewModel<'_>,
     meta: &serde_json::Map<String, serde_json::Value>,
     hf: serde_json::Value,

@@ -15,11 +15,16 @@ tempo de cada resposta). As atualizações do BURO ficam em Configurações → 
 
 ## Configurações → Modelos
 
-Modelos de IA locais, que rodam neste computador. Três abas: Instalados (os modelos já baixados,
+Modelos de IA locais, que rodam neste computador. Quatro abas: Instalados (os modelos já baixados,
 com o botão Remover), Descobrir (catálogo do BURO por categoria: Conversa, Raciocínio, Código,
-Visão, Imagem, Transcrição, Voz, Vídeo, mais a busca no Hugging Face para qualquer arquivo GGUF) e
+Visão, Imagem, Transcrição, Voz, Vídeo, mais a busca no Hugging Face para qualquer arquivo GGUF), Funções e
 Ajustes (instruções, temperatura e como cada modelo é carregado na memória). Para instalar um
 modelo, abra Descobrir, escolha a categoria e clique em Instalar.
+
+Em Instalados, Pasta dos modelos mostra onde os modelos novos são guardados; Escolher pasta usa outro
+disco ou a pasta do Bionic ou do LM Studio, e os modelos que já estão nela aparecem na lista. Em
+Funções, escolha um modelo para cada trabalho: principal, visão, código, raciocínio, agente e
+subagente.
 
 ## Configurações → Nuvem
 

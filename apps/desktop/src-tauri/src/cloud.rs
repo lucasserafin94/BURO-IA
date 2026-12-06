@@ -297,9 +297,12 @@ pub fn chat_candidates(
     if settings.cloud.use_in_auto {
         out.extend(picker_models(state, settings).iter().map(as_runtime_model));
     }
-    if let Some(card) = chosen
+    // The model of this request and the ones chosen for a kind of work.
+    for card in chosen
+        .into_iter()
+        .chain(settings.role_models.all().map(String::as_str))
         .filter(|r| parse_cloud_ref(r).is_some_and(|(p, _)| provider_ready(p, settings)))
-        .and_then(|r| state.cloud.card(r))
+        .filter_map(|r| state.cloud.card(r))
     {
         if !out.iter().any(|m| m.model.name == card.reference) {
             out.push(as_runtime_model(&card));

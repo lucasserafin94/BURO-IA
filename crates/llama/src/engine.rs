@@ -92,6 +92,10 @@ struct Manifest {
     quantization: Option<String>,
     #[serde(default)]
     family: Option<String>,
+    /// The files are in this folder, which belongs to another program (LM
+    /// Studio, Bionic…): used where they are, never changed or deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<PathBuf>,
 }
 
 /// Memory choices for a model, made by the desktop's memory connector from
@@ -534,6 +538,8 @@ pub struct LlamaEngine {
     devices: tokio::sync::Mutex<Option<Vec<(String, String)>>>,
     /// Where the latest llama.cpp release is read (tests use a mock).
     release_api: String,
+    /// Where new models go ("Pasta dos modelos"); `None`: `<root>/models`.
+    models_dir: RwLock<Option<PathBuf>>,
     /// Run `--version` on a new build before using it (off only in tests,
     /// whose fake builds are not programs).
     smoke_test: bool,
@@ -572,6 +578,7 @@ impl LlamaEngine {
             gpu_hint: std::sync::Mutex::new(None),
             devices: tokio::sync::Mutex::new(None),
             release_api: LLAMA_RELEASE_API.into(),
+            models_dir: RwLock::new(None),
             smoke_test: true,
             info: std::sync::Mutex::new(HashMap::new()),
             tuning: std::sync::Mutex::new(HashMap::new()),
@@ -1043,6 +1050,7 @@ impl LlamaEngine {
             size,
             quantization: None,
             family: None,
+            folder: None,
         };
         std::fs::write(
             dir.join(MANIFEST),
@@ -1156,14 +1164,131 @@ impl LlamaEngine {
     pub fn model_dir(&self, reference: &str) -> RuntimeResult<PathBuf> {
         let (m, v) = parse_ref(reference)
             .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
-        Ok(self.root.join("models").join(m).join(v))
+        let dirs: Vec<PathBuf> = self
+            .model_roots()
+            .into_iter()
+            .map(|r| r.join(m).join(v))
+            .collect();
+        // Where it is installed, else where its download stopped, else the
+        // chosen folder.
+        Ok(dirs
+            .iter()
+            .find(|d| d.join(MANIFEST).is_file())
+            .or_else(|| dirs.iter().find(|d| d.is_dir()))
+            .or(dirs.first())
+            .cloned()
+            .unwrap_or_default())
     }
 
+    /// The folder of a model's files and what is installed there.
     fn manifest(&self, reference: &str) -> Option<(PathBuf, Manifest)> {
         let dir = self.model_dir(reference).ok()?;
         let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
         let m: Manifest = serde_json::from_str(&text).ok()?;
-        (m.reference == reference && dir.join(&m.file).is_file()).then_some((dir, m))
+        let files = m.folder.clone().unwrap_or(dir);
+        (m.reference == reference && files.join(&m.file).is_file()).then_some((files, m))
+    }
+
+    /// BURO's own folder for models (the default).
+    pub fn default_models_dir(&self) -> PathBuf {
+        self.root.join("models")
+    }
+
+    /// Where new models are downloaded to.
+    pub fn models_dir(&self) -> PathBuf {
+        self.models_dir
+            .read()
+            .ok()
+            .and_then(|d| d.clone())
+            .unwrap_or_else(|| self.default_models_dir())
+    }
+
+    /// Chooses where new models go (`None`: the default). Models already
+    /// installed in the default folder keep working from there.
+    pub fn set_models_dir(&self, dir: Option<PathBuf>) {
+        if let Ok(mut d) = self.models_dir.write() {
+            *d = dir;
+        }
+    }
+
+    /// The chosen folder first, then the default one.
+    fn model_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.models_dir()];
+        let default = self.default_models_dir();
+        if !roots.contains(&default) {
+            roots.push(default);
+        }
+        roots
+    }
+
+    /// The GGUF file of an installed model.
+    pub fn model_file(&self, reference: &str) -> Option<PathBuf> {
+        self.manifest(reference).map(|(dir, m)| dir.join(m.file))
+    }
+
+    /// Whether the model's files belong to another program (see
+    /// [`Self::link_model`]).
+    pub fn is_linked(&self, reference: &str) -> bool {
+        self.manifest(reference)
+            .is_some_and(|(_, m)| m.folder.is_some())
+    }
+
+    /// Makes a GGUF of another program an installed model, used where it
+    /// is: only a note about it is written, in BURO's own folder.
+    pub fn link_model(
+        &self,
+        reference: &str,
+        file: &Path,
+        mmproj: Option<&str>,
+        size: u64,
+    ) -> RuntimeResult<()> {
+        let (m, v) = parse_ref(reference)
+            .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
+        let (Some(folder), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(err("arquivo de modelo inválido"));
+        };
+        let dir = self.default_models_dir().join(m).join(v);
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        let manifest = Manifest {
+            reference: reference.to_string(),
+            file: name.to_string(),
+            mmproj: mmproj.map(String::from),
+            size,
+            quantization: None,
+            family: None,
+            folder: Some(folder.to_path_buf()),
+        };
+        std::fs::write(
+            dir.join(MANIFEST),
+            serde_json::to_vec_pretty(&manifest).map_err(err)?,
+        )
+        .map_err(err)?;
+        if let Ok(mut c) = self.info.lock() {
+            c.remove(reference);
+        }
+        Ok(())
+    }
+
+    /// Forgets a linked model: removes BURO's note, never the files.
+    pub fn unlink_model(&self, reference: &str) -> RuntimeResult<()> {
+        let (m, v) = parse_ref(reference)
+            .ok_or_else(|| RuntimeError::ModelNotFound(reference.to_string()))?;
+        let dir = self.default_models_dir().join(m).join(v);
+        let linked = std::fs::read_to_string(dir.join(MANIFEST))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Manifest>(&t).ok())
+            .is_some_and(|m| m.folder.is_some());
+        if linked {
+            std::fs::remove_file(dir.join(MANIFEST)).map_err(err)?;
+            // Only when empty: nothing but the note is ever removed here.
+            let _ = std::fs::remove_dir(&dir);
+            let _ = dir.parent().map(std::fs::remove_dir);
+        }
+        if let Ok(mut c) = self.info.lock() {
+            c.remove(reference);
+        }
+        Ok(())
     }
 
     pub fn model_installed(&self, reference: &str) -> bool {
@@ -1271,6 +1396,7 @@ impl LlamaEngine {
             size: hf.total_size(),
             quantization,
             family: Some(family),
+            folder: None,
         };
         std::fs::write(
             dir.join(MANIFEST),
@@ -1288,11 +1414,14 @@ impl LlamaEngine {
     }
 
     fn installed(&self) -> Vec<Manifest> {
-        let mut out = Vec::new();
-        let Ok(models) = std::fs::read_dir(self.root.join("models")) else {
-            return out;
-        };
-        for m in models.flatten() {
+        let mut out: Vec<Manifest> = Vec::new();
+        let folders = self
+            .model_roots()
+            .into_iter()
+            .filter_map(|r| std::fs::read_dir(r).ok())
+            .flatten()
+            .flatten();
+        for m in folders {
             let Ok(variants) = std::fs::read_dir(m.path()) else {
                 continue;
             };
@@ -1301,7 +1430,9 @@ impl LlamaEngine {
                     continue;
                 };
                 if let Ok(man) = serde_json::from_str::<Manifest>(&text) {
-                    if self.manifest(&man.reference).is_some() {
+                    if self.manifest(&man.reference).is_some()
+                        && !out.iter().any(|o| o.reference == man.reference)
+                    {
                         out.push(man);
                     }
                 }
@@ -2532,6 +2663,12 @@ impl RuntimeAdapter for LlamaEngine {
     }
 
     async fn delete_model(&self, model: &str) -> RuntimeResult<()> {
+        if self.is_linked(model) {
+            return Err(err(
+                "esse modelo está na sua pasta e é usado por outros programas; o BURO não apaga \
+                 arquivos dela",
+            ));
+        }
         if self.active_model().await.is_some_and(|(m, _)| m == model) {
             self.stop_server().await;
         }

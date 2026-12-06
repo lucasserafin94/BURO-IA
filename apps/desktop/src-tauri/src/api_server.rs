@@ -237,10 +237,10 @@ fn key(create: bool) -> CmdResult<Option<String>> {
     Ok(Some(k))
 }
 
-/// When the model folder was written (its install time).
+/// When the model file was written (its install time).
 fn installed_at(state: &AppState, id: &str) -> Option<String> {
-    let dir = state.paths.data_dir.join("llama").join("models").join(id);
-    let t = std::fs::metadata(dir).and_then(|m| m.modified()).ok()?;
+    let file = state.llamacpp.model_file(&format!("{PREFIX}{id}"))?;
+    let t = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
     Some(chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
 }
 

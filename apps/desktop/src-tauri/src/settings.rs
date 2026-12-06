@@ -132,6 +132,61 @@ impl Default for CloudSettings {
     }
 }
 
+/// The model for each kind of work, when the person chose one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoleModels {
+    /// Understands images.
+    pub vision: Option<String>,
+    pub coding: Option<String>,
+    pub reasoning: Option<String>,
+    /// Acts on the computer (needs tools).
+    pub agent: Option<String>,
+    /// Does the agent's work for a cloud model, which checks it (local).
+    pub subagent: Option<String>,
+}
+
+impl RoleModels {
+    pub fn all(&self) -> impl Iterator<Item = &String> {
+        [
+            &self.vision,
+            &self.coding,
+            &self.reasoning,
+            &self.agent,
+            &self.subagent,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The model chosen for a request's main capability.
+    pub fn for_capability(&self, c: buro_core::Capability) -> Option<&str> {
+        use buro_core::Capability;
+        match c {
+            Capability::Vision => self.vision.as_deref(),
+            Capability::Coding => self.coding.as_deref(),
+            Capability::Reasoning => self.reasoning.as_deref(),
+            Capability::Tools => self.agent.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// A removed model is nobody's choice any more.
+    pub fn forget(&mut self, name: &str) {
+        for m in [
+            &mut self.vision,
+            &mut self.coding,
+            &mut self.reasoning,
+            &mut self.agent,
+            &mut self.subagent,
+        ] {
+            if m.as_deref() == Some(name) {
+                *m = None;
+            }
+        }
+    }
+}
+
 /// User preferences. Persisted as one JSON document in the settings table.
 /// Never put secrets here (they go to the OS credential store).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +197,10 @@ pub struct AppSettings {
     pub auto_mode: bool,
     /// Main chat model used when `auto_mode` is off.
     pub chat_model: Option<String>,
+    /// A model for each kind of work (Configurações → Modelos → Funções).
+    /// `None`: the main model, or BURO's choice. A model picked in the
+    /// conversation wins over all of them.
+    pub role_models: RoleModels,
     pub theme: Theme,
     /// Show per-message execution details (model, tokens, latency).
     pub show_details: bool,
@@ -228,6 +287,7 @@ impl Default for AppSettings {
             onboarding_completed: false,
             auto_mode: true,
             chat_model: None,
+            role_models: RoleModels::default(),
             theme: Theme::System,
             show_details: false,
             context_window: CONTEXT_AUTO,
@@ -327,6 +387,7 @@ impl AppSettings {
         for m in [&self.chat_model, &self.speech_model, &self.image_model]
             .into_iter()
             .flatten()
+            .chain(self.role_models.all())
         {
             if m.len() > 200
                 || m.chars().any(|c| c.is_control() || c == '\\')
@@ -334,6 +395,15 @@ impl AppSettings {
             {
                 return Err("Nome de modelo inválido.".into());
             }
+        }
+        // The cloud model saves by handing the work to this computer.
+        if self
+            .role_models
+            .subagent
+            .as_deref()
+            .is_some_and(buro_runtime::is_cloud_ref)
+        {
+            return Err("O subagente é um modelo deste computador.".into());
         }
         Ok(())
     }

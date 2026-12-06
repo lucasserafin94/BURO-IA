@@ -1005,6 +1005,10 @@ pub fn select_model(
     if let Some(found) = explicit.and_then(find) {
         return Some(found);
     }
+    // The model chosen for this kind of work, when it is available.
+    if let Some(found) = settings.role_models.for_capability(primary).and_then(find) {
+        return Some(found);
+    }
     if !settings.auto_mode {
         if let Some(found) = settings.chat_model.as_deref().and_then(find) {
             return Some(found);
@@ -5349,6 +5353,49 @@ mod tests {
             "nomic-embed-text:latest" => vec![Capability::Embeddings],
             _ => vec![Capability::Chat],
         }
+    }
+
+    /// Configurações → Modelos → Funções.
+    #[test]
+    fn each_kind_of_work_uses_the_model_chosen_for_it() {
+        let rm = |name: &str| RuntimeModel {
+            runtime: RuntimeKind::LlamaCpp,
+            model: buro_runtime::InstalledModel {
+                name: name.into(),
+                size: 1,
+                digest: None,
+                family: None,
+                parameter_size: None,
+                quantization: None,
+                modified_at: None,
+            },
+        };
+        let installed = [rm("geral"), rm("olhos"), rm("codigo")];
+        let caps = |n: &str| match n {
+            "olhos" => vec![Capability::Chat, Capability::Vision],
+            _ => vec![Capability::Chat],
+        };
+        let scores = HashMap::from([(normalize_ollama_ref("geral"), 90.0)]);
+        let mut s = AppSettings::default();
+        s.role_models.coding = Some("codigo".into());
+        s.role_models.vision = Some("geral".into());
+        let pick = |s: &AppSettings, c, explicit| {
+            select_model(&installed, c, s, explicit, &caps, &scores)
+                .unwrap()
+                .model
+                .name
+        };
+        assert_eq!(pick(&s, Capability::Coding, None), "codigo");
+        // The conversation's own choice wins; plain chat is not a role.
+        assert_eq!(pick(&s, Capability::Coding, Some("olhos")), "olhos");
+        assert_eq!(pick(&s, Capability::Chat, None), "geral");
+        // A model that cannot see is never given the images.
+        assert_eq!(pick(&s, Capability::Vision, None), "olhos");
+        // A chosen model that is gone: BURO decides.
+        s.role_models.coding = Some("sumiu".into());
+        assert_eq!(pick(&s, Capability::Coding, None), "geral");
+        s.role_models.subagent = Some("cloud:openrouter/x/y".into());
+        assert!(s.validate().is_err());
     }
 
     #[test]

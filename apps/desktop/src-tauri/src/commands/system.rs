@@ -62,7 +62,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
         data_dir: state.paths.data_dir.display().to_string(),
         log_dir: state.paths.log_dir.display().to_string(),
         db_path: state.paths.db_path.display().to_string(),
-        models_dir: state.llamacpp.root().join("models").display().to_string(),
+        models_dir: state.llamacpp.models_dir().display().to_string(),
         registry_version: reg.version(),
         registry_updated_at: reg.updated_at().to_string(),
         registry_origin: reg.origin(),

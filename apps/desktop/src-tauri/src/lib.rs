@@ -33,6 +33,7 @@ mod media_confirm;
 mod memory;
 mod model_controls;
 mod model_presets;
+mod models_folder;
 mod oauth_openrouter;
 mod office;
 mod preload;
@@ -140,7 +141,10 @@ pub fn run() {
             let mut registry = ModelRegistry::load(Some(paths.registry_cache.clone()))?;
             registry.set_custom(custom_models::load(&paths.data_dir));
             let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
-            app.manage(AppState::new(paths, store, registry, installed_tx));
+            let state = AppState::new(paths, store, registry, installed_tx);
+            models_folder::apply(&state);
+            app.manage(state);
+            models_folder::at_launch(app.handle());
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
             telegram::start_if_configured(app.handle());
             whatsapp::start_if_configured(app.handle());
@@ -182,6 +186,10 @@ pub fn run() {
             updates::install_update,
             updates::update_now,
             engine_builds::engine_status,
+            engine_builds::list_packages,
+            models_folder::get_models_folder,
+            models_folder::choose_models_folder,
+            models_folder::reset_models_folder,
             engine_builds::check_engine_update,
             engine_builds::install_engine,
             engine_builds::rollback_engine,

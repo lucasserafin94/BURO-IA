@@ -289,7 +289,17 @@ pub async fn decide(
     {
         return Ok(Route::Cloud);
     }
-    let Some(executor) = choose_executor(&candidates(state, installed).await) else {
+    let options = candidates(state, installed).await;
+    // Configurações → Modelos → Funções → Subagente, when it is installed and
+    // calls tools; otherwise the best one here.
+    let chosen_here = settings.role_models.subagent.as_deref().and_then(|s| {
+        let n = normalize_ollama_ref(s);
+        options
+            .iter()
+            .find(|c| c.installed && normalize_ollama_ref(&c.reference) == n)
+            .cloned()
+    });
+    let Some(executor) = chosen_here.or_else(|| choose_executor(&options)) else {
         return Ok(Route::Cloud);
     };
     let reviewer = display_name(state, &chosen.model.name);

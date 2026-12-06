@@ -26,6 +26,7 @@ const qwen: InstalledModelView = {
   quantization: 'Q4_K_M',
   parameterSize: '14B',
   curated: true,
+  linked: false,
 };
 
 describe('InstalledList', () => {

@@ -257,7 +257,7 @@ impl AppState {
     }
 
     pub async fn free_disk_for_models(&self) -> Option<u64> {
-        self.free_disk_at(self.llamacpp.root()).await
+        self.free_disk_at(&self.llamacpp.models_dir()).await
     }
 
     /// Installed models: chat models of BURO's engine (usable once the

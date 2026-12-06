@@ -455,6 +455,18 @@ pub async fn pick_tools_model(
         )?;
         return has_tools(chosen.model.name.clone()).await.then_some(chosen);
     }
+    // Configurações → Modelos → Funções → Agente, when it calls tools.
+    if let Some(agent) = settings.role_models.agent.as_deref() {
+        let n = buro_model_registry::normalize_ollama_ref(agent);
+        if let Some(m) = text
+            .iter()
+            .find(|m| buro_model_registry::normalize_ollama_ref(&m.model.name) == n)
+        {
+            if has_tools(m.model.name.clone()).await {
+                return Some(m.clone());
+            }
+        }
+    }
     if let Some(first) = resolve_model(
         state,
         buro_core::Capability::Chat,

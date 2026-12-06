@@ -18,7 +18,8 @@ import { HuggingFaceBrowser } from './HuggingFace';
 import { CloudSettings } from './CloudSettings';
 import { CloudOptions } from './ModelControls';
 import { UpdateSettings } from './Updates';
-import { EngineSettings } from './EngineSettings';
+import { EngineSettings, Packages } from './EngineSettings';
+import { ModelsFolder, RoleModelsSettings } from './ModelsFolder';
 
 const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'general', label: 'Geral' },
@@ -231,7 +232,11 @@ export function InstalledList() {
               {m.parameterSize ? ` · ${m.parameterSize}` : ''}
             </div>
           </div>
-          {confirm === `${m.runtime}:${m.name}` ? (
+          {m.linked ? (
+            <span className="muted small" title="Usado direto da sua pasta; o BURO não apaga esse arquivo">
+              Da sua pasta
+            </span>
+          ) : confirm === `${m.runtime}:${m.name}` ? (
             <div className="row-actions">
               <button
                 type="button"
@@ -334,8 +339,8 @@ function Discover() {
   );
 }
 
-function Models() {
-  const [tab, setTab] = useState<'installed' | 'discover' | 'presets'>('installed');
+function Models({ settings }: { settings: AppSettings }) {
+  const [tab, setTab] = useState<'installed' | 'discover' | 'roles' | 'presets'>('installed');
   return (
     <div className="settings-body">
       <h2>Modelos de IA</h2>
@@ -361,6 +366,15 @@ function Models() {
         <button
           type="button"
           role="tab"
+          aria-selected={tab === 'roles'}
+          className={tab === 'roles' ? 'active' : ''}
+          onClick={() => setTab('roles')}
+        >
+          Funções
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={tab === 'presets'}
           className={tab === 'presets' ? 'active' : ''}
           onClick={() => setTab('presets')}
@@ -368,7 +382,13 @@ function Models() {
           Ajustes
         </button>
       </div>
-      {tab === 'installed' && <InstalledList />}
+      {tab === 'installed' && (
+        <>
+          <ModelsFolder />
+          <InstalledList />
+        </>
+      )}
+      {tab === 'roles' && <RoleModelsSettings settings={settings} />}
       {tab === 'discover' && <Discover />}
       {tab === 'presets' && <ModelPresets />}
     </div>
@@ -526,6 +546,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
       {msg && <div className="notice-card">{msg}</div>}
       <h3 className="sub">Motor de IA</h3>
       <EngineSettings runtime={runtimes.data?.[0]} />
+      <Packages />
 
       <h3 className="sub">Modelos na memória</h3>
       {(loaded.data ?? []).length === 0 && <div className="muted small">Nenhum modelo carregado agora.</div>}
@@ -707,7 +728,7 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
             <Icon name="x" />
           </button>
           {section === 'general' && <General settings={settings} />}
-          {section === 'models' && <Models />}
+          {section === 'models' && <Models settings={settings} />}
           {section === 'cloud' && <CloudSettings settings={settings} />}
           {section === 'tasks' && <TasksSettings />}
           {section === 'skills' && <SkillsSettings />}

@@ -33,6 +33,7 @@ it('submits separate tasks with the branch models after the principal proposes t
       quantization: null,
       parameterSize: null,
       curated: false,
+      linked: false,
     })),
   );
   const cloud = vi.spyOn(api, 'listCloudModels').mockResolvedValue({ available: false, reason: null, models: [] });

@@ -40,6 +40,8 @@ import type {
   CodingTool,
   CodingToolView,
   EngineView,
+  ModelsFolderView,
+  PackageView,
   EngineUpdateView,
   RecommendationsView,
   RuntimeKind,
@@ -325,6 +327,12 @@ export const api = {
   previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
   listCodingTools: () => invoke<CodingToolView[]>('list_coding_tools'),
   engineStatus: () => invoke<EngineView>('engine_status'),
+  listPackages: () => invoke<PackageView[]>('list_packages'),
+  /** Reads the models folder again (new files join, missing ones leave). */
+  getModelsFolder: () => invoke<ModelsFolderView>('get_models_folder'),
+  /** Native folder dialog; null = cancelled. */
+  chooseModelsFolder: () => invoke<ModelsFolderView | null>('choose_models_folder'),
+  resetModelsFolder: () => invoke<ModelsFolderView>('reset_models_folder'),
   /** Asks GitHub for the newest llama.cpp release (only on this click). */
   checkEngineUpdate: () => invoke<EngineUpdateView>('check_engine_update'),
   /** Installs a variant of the newest release (`latest`) or of the pinned one and puts it in use. */

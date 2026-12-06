@@ -183,6 +183,39 @@ export interface InstalledModelView {
   quantization: string | null;
   parameterSize: string | null;
   curated: boolean;
+  /** The files belong to another program (the person's models folder): never deleted by BURO. */
+  linked: boolean;
+}
+
+/** Configurações → Modelos → Funções. */
+export interface RoleModels {
+  vision: string | null;
+  coding: string | null;
+  reasoning: string | null;
+  agent: string | null;
+  subagent: string | null;
+}
+
+/** Configurações → Modelos → "Pasta dos modelos". */
+export interface ModelsFolderView {
+  folder: string;
+  defaultFolder: string;
+  isDefault: boolean;
+  /** False when the disk is unplugged or the folder was moved. */
+  available: boolean;
+  freeBytes: number | null;
+  /** Models of other programs in use from the folder. */
+  found: number;
+  skipped: { file: string; reason: string }[];
+}
+
+/** An engine BURO uses ("Pacotes instalados"). */
+export interface PackageView {
+  name: string;
+  purpose: string;
+  version: string;
+  installed: boolean;
+  ownUpdate: boolean;
 }
 
 // ---------------------------------------------------------------- downloads
@@ -213,6 +246,8 @@ export interface AppSettings {
   onboardingCompleted: boolean;
   autoMode: boolean;
   chatModel: string | null;
+  /** A model for each kind of work; null = the main model or BURO's choice. */
+  roleModels: RoleModels;
   theme: Theme;
   showDetails: boolean;
   /** Tokens; 0 = "Automático" (BURO picks per model). */

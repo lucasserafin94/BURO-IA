@@ -380,7 +380,7 @@ pub fn markdown_to_html(md: &str) -> String {
                     if j % 2 == 1 && j < bolds.len() - 1 {
                         html.push_str(&format!("<b>{b}</b>"));
                     } else {
-                        if j > 0 && j == bolds.len() - 1 && bolds.len() % 2 == 0 {
+                        if j > 0 && j == bolds.len() - 1 && bolds.len().is_multiple_of(2) {
                             html.push_str("**");
                         }
                         html.push_str(b);

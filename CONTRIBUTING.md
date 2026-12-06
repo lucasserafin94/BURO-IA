@@ -38,7 +38,7 @@ BURO_OLLAMA_IT=1 BURO_OLLAMA_MODEL=qwen3:1.7b cargo test -p buro-runtime -- --ig
 ```
 
 > **OneDrive / Dropbox:** se o repositório estiver numa pasta sincronizada, defina
-> `CARGO_TARGET_DIR` para fora dela (ex.: `%LOCALAPPDATA%\buro-target`). Assim você evita
+> `CARGO_TARGET_DIR` para fora dela (ex.: `G:\dev\cargo-target\buro`). Assim você evita
 > sincronizar gigabytes de artefatos e erros de arquivo bloqueado.
 
 ## Regras

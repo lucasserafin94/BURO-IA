@@ -25,6 +25,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && carg
 npm run lint && npm run typecheck && npm test && npm run format:check
 ```
 Em pasta sincronizada (OneDrive), use `CARGO_TARGET_DIR` fora dela.
+Nesta máquina Windows, use o `target` do repositório no G: para builds normais.
+Se precisar de um build isolado, defina `CARGO_TARGET_DIR` em `G:\dev\cargo-target\buro-<tarefa>`.
 
 ## Git
 Branches por fase (`remote/protocol`, `remote/relay`, …), commits pequenos e lógicos.

@@ -99,6 +99,8 @@ pub struct Conversation {
     pub title: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 /// One model of a conversation's team (Guru): `` in a message sends
@@ -411,6 +413,7 @@ impl Store {
             title: title.to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            parent_id: None,
         };
         self.conn.execute(
             "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -430,13 +433,14 @@ impl Store {
             title: r.get(1)?,
             created_at: ts(r.get(2)?),
             updated_at: ts(r.get(3)?),
+            parent_id: r.get(4)?,
         })
     }
 
     pub fn get_conversation(&self, id: &str) -> StoreResult<Conversation> {
         self.conn
             .query_row(
-                "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?1",
+                "SELECT id, title, created_at, updated_at, parent_id FROM conversations WHERE id = ?1",
                 [id],
                 Self::row_conversation,
             )
@@ -446,7 +450,7 @@ impl Store {
 
     pub fn list_conversations(&self) -> StoreResult<Vec<Conversation>> {
         let mut st = self.conn.prepare(
-            "SELECT id, title, created_at, updated_at FROM conversations ORDER BY updated_at DESC",
+            "SELECT id, title, created_at, updated_at, parent_id FROM conversations ORDER BY updated_at DESC",
         )?;
         let rows = st.query_map([], Self::row_conversation)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -464,7 +468,7 @@ impl Store {
             .replace('_', "\\_");
         let pattern = format!("%{escaped}%");
         let mut st = self.conn.prepare(
-            "SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at
+            "SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at, c.parent_id
              FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
              WHERE c.title LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'
              ORDER BY c.updated_at DESC",

@@ -408,6 +408,7 @@ mod tests {
                     untrusted_input: false,
                     outside_orders: false,
                     native_calls: false,
+                    keep_working: false,
                 },
                 vec![buro_runtime::AgentMessage::new("user", "abra o spotify")],
                 tokio_util::sync::CancellationToken::new(),

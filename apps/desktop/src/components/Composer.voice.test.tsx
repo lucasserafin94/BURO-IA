@@ -68,7 +68,7 @@ describe('Composer voice', () => {
     await waitFor(() => expect(box).toHaveFocus());
     await userEvent.type(box, ' agora');
     await userEvent.click(screen.getByRole('button', { name: 'Enviar' }));
-    expect(onSend).toHaveBeenCalledWith('Abra o Claude Code agora', []);
+    expect(onSend).toHaveBeenCalledWith('Abra o Claude Code agora', [], false, 'auto');
     expect(mocked).toHaveBeenCalledWith('transcribe_audio', { wavBase64: 'UklGRg==', language: 'pt' });
     mocked.mockReset();
   });
@@ -83,7 +83,7 @@ describe('Composer voice', () => {
     await waitFor(() => expect(box).toHaveValue('Abra o Claude Code'));
     expect(onSend).not.toHaveBeenCalled();
     await userEvent.type(box, '{Enter}');
-    expect(onSend).toHaveBeenCalledWith('Abra o Claude Code', []);
+    expect(onSend).toHaveBeenCalledWith('Abra o Claude Code', [], false, 'auto');
     mocked.mockReset();
   });
 });

@@ -242,6 +242,12 @@ impl Tool for FsList {
         let p = ctx
             .readable(arg(args, "path")?)
             .map_err(|e| e.to_string())?;
+        if p.is_file() {
+            return Err(format!(
+                "{} é um arquivo, não uma pasta; use fs_read para ler o arquivo",
+                p.display()
+            ));
+        }
         Ok(Intent {
             permission: Permission::FilesystemRead,
             target: p.display().to_string(),
@@ -252,6 +258,12 @@ impl Tool for FsList {
         let Ok(p) = ctx.readable(arg(args, "path").unwrap_or("~")) else {
             return ToolOutput::err("caminho inválido");
         };
+        if p.is_file() {
+            return ToolOutput::err(format!(
+                "{} é um arquivo, não uma pasta; use fs_read para ler o arquivo",
+                p.display()
+            ));
+        }
         let rd = match std::fs::read_dir(&p) {
             Ok(r) => r,
             Err(e) => {
@@ -316,6 +328,12 @@ impl Tool for FsRead {
         let p = ctx
             .readable(arg(args, "path")?)
             .map_err(|e| e.to_string())?;
+        if p.is_dir() {
+            return Err(format!(
+                "{} é uma pasta, não um arquivo; use fs_list para ver o conteúdo",
+                p.display()
+            ));
+        }
         Ok(Intent {
             permission: Permission::FilesystemRead,
             target: p.display().to_string(),
@@ -327,6 +345,12 @@ impl Tool for FsRead {
         let Ok(p) = ctx.readable(raw) else {
             return ToolOutput::err("caminho inválido");
         };
+        if p.is_dir() {
+            return ToolOutput::err(format!(
+                "{} é uma pasta, não um arquivo; use fs_list para ver o conteúdo",
+                p.display()
+            ));
+        }
         // Whether the text is wrapped as untrusted is decided from the path
         // as written (`untrusted_origin`); a link or a spelling Windows
         // ignores ("a.pdf.") must not read a document unwrapped.

@@ -28,6 +28,18 @@ function upsertMessage(list: Message[] | undefined, m: Message): Message[] {
   return next;
 }
 
+function notifyFinished(conversationId: string, message: Message) {
+  const result =
+    message.status === 'cancelled'
+      ? 'cancelled'
+      : message.status === 'error'
+        ? 'error'
+        : message.meta?.type === 'agent' && message.meta.stoppedReason
+          ? 'pending'
+          : 'complete';
+  useUi.getState().notifyChatResult(conversationId, result);
+}
+
 /**
  * Applies an event produced outside `sendChat` (e.g. an image request that
  * resumed by itself after its model finished installing).
@@ -63,7 +75,9 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       break;
     case 'notice':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
-      if (e.data.message.meta?.type === 'browser') useUi.getState().setBrowserOpen(true);
+      if (e.data.message.meta?.type === 'browser' && useUi.getState().activeConversationId === conversationId) {
+        useUi.getState().setBrowserOpen(true);
+      }
       if (e.data.message.meta?.type === 'compaction' && e.data.message.meta.status !== 'running') {
         void qc.invalidateQueries({ queryKey: ['context'] });
       }
@@ -73,29 +87,37 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       break;
     case 'finished':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      notifyFinished(conversationId, e.data.message);
       void qc.invalidateQueries({ queryKey: ['outputs'] });
       break;
     case 'agent':
       chat.agent(conversationId, e.data.event);
       // Show the window the agent is driving.
-      if (e.data.event.kind === 'stepStarted' && e.data.event.tool.startsWith('browser_')) {
+      if (
+        e.data.event.kind === 'stepStarted' &&
+        e.data.event.tool.startsWith('browser_') &&
+        useUi.getState().activeConversationId === conversationId
+      ) {
         useUi.getState().setBrowserOpen(true);
       }
       break;
     case 'progress':
       chat.progress(conversationId, e.data.label, e.data.current, e.data.total);
       break;
-    case 'showPanel':
-      if (e.data.panel === 'browser') useUi.getState().setBrowserOpen(true);
-      // The panel follows the conversation that is working, even in the background.
-      if (e.data.panel === 'activity') useUi.getState().showActivity(conversationId);
+    case 'showPanel': {
+      const ui = useUi.getState();
+      if (ui.activeConversationId !== conversationId) break;
+      if (e.data.panel === 'browser') ui.setBrowserOpen(true);
+      if (e.data.panel === 'activity' && ui.activityAutoOpen) ui.showActivity(conversationId);
       break;
+    }
     case 'failed':
       if (e.data.message) {
         const m = e.data.message;
         qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, m));
       }
       chat.fail(conversationId, e.data.error);
+      useUi.getState().notifyChatResult(conversationId, 'error');
       break;
   }
 }
@@ -117,13 +139,18 @@ export async function sendChat(
   text: string,
   model: string | null,
   attachments: string[] = [],
+  keepWorking = false,
+  agentMode: 'auto' | 'computer' | 'code' = 'auto',
 ): Promise<void> {
   const chat = useChat.getState();
   chat.begin(conversationId, text || '📎');
   try {
-    await api.sendMessage(conversationId, text, model, attachments, (e) => applyChatEvent(qc, conversationId, e));
+    await api.sendMessage(conversationId, text, model, attachments, keepWorking, agentMode, (e) =>
+      applyChatEvent(qc, conversationId, e),
+    );
   } catch (err) {
     useChat.getState().fail(conversationId, errorMessage(err));
+    useUi.getState().notifyChatResult(conversationId, 'error');
   } finally {
     await afterTurn(qc, conversationId);
   }
@@ -182,6 +209,7 @@ async function redo(
     await call((e) => applyChatEvent(qc, conversationId, e));
   } catch (err) {
     useChat.getState().fail(conversationId, errorMessage(err));
+    useUi.getState().notifyChatResult(conversationId, 'error');
   } finally {
     await afterTurn(qc, conversationId);
   }
@@ -251,6 +279,7 @@ export function applyJobEvent(qc: QueryClient, conversationId: string, e: ChatEv
     case 'finished':
       qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
       jobs.end(e.data.message.id);
+      notifyFinished(conversationId, e.data.message);
       void qc.invalidateQueries({ queryKey: ['outputs'] });
       break;
     case 'failed':
@@ -260,6 +289,7 @@ export function applyJobEvent(qc: QueryClient, conversationId: string, e: ChatEv
         jobs.end(m.id);
       }
       void qc.invalidateQueries({ queryKey: key });
+      useUi.getState().notifyChatResult(conversationId, 'error');
       break;
     default:
       break;

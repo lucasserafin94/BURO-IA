@@ -37,15 +37,49 @@ pub struct CloudState {
     catalogs: RwLock<BTreeMap<CloudProvider, CatalogFile>>,
 }
 
+const FREE_ROUTER: &str = "cloud:openrouter/openrouter/free";
+
+fn free_router_card() -> CloudModelCard {
+    CloudModelCard {
+        reference: FREE_ROUTER.into(),
+        provider: CloudProvider::OpenRouter,
+        id: "openrouter/free".into(),
+        name: "OpenRouter · Roteador gratuito".into(),
+        description: Some("Escolhe entre os modelos gratuitos disponíveis que atendem ao pedido, inclusive ferramentas. Sujeito à cota do OpenRouter.".into()),
+        // This route serves different context sizes. Keep a conservative window.
+        context_length: Some(16_384),
+        max_output_tokens: None,
+        pricing: Some(buro_runtime::Pricing { input_per_million: 0.0, output_per_million: 0.0 }),
+        input: buro_runtime::Modalities { text: true, image: true, ..Default::default() },
+        tools: true,
+        reasoning: false,
+        parameters_b: None,
+        active_parameters_b: None,
+        open_weights: None,
+        curated: None,
+        effort: None,
+        fast_mode: false,
+    }
+}
+
 impl CloudState {
     pub fn new(dir: PathBuf) -> Self {
         let mut catalogs = BTreeMap::new();
         for p in CloudProvider::ALL {
             let path = dir.join(format!("{}.json", p.id()));
-            if let Some(c) = std::fs::read_to_string(&path)
+            if let Some(mut c) = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|t| serde_json::from_str::<CatalogFile>(&t).ok())
             {
+                // Older custom-provider catalogs were cached before model
+                // tool metadata was inferred for OpenAI-compatible APIs.
+                // Upgrade the in-memory cards on load so an existing NVIDIA
+                // catalog can use tools without requiring a manual refresh.
+                if p == CloudProvider::Custom {
+                    for model in &mut c.models {
+                        model.tools = true;
+                    }
+                }
                 catalogs.insert(p, c);
             }
         }
@@ -60,6 +94,9 @@ impl CloudState {
     }
 
     pub fn card(&self, reference: &str) -> Option<CloudModelCard> {
+        if reference == FREE_ROUTER {
+            return Some(free_router_card());
+        }
         let (p, _) = parse_cloud_ref(reference)?;
         self.catalogs
             .read()
@@ -184,11 +221,15 @@ pub fn picker_models(state: &AppState, settings: &AppSettings) -> Vec<CloudModel
         .filter(|p| provider_ready(*p, settings))
         .filter_map(|p| state.cloud.catalog(p))
         .flat_map(|c| c.models)
+        .filter(|m| m.reference != FREE_ROUTER)
         .filter(|m| m.curated.is_some() || settings.cloud.pinned.contains(&m.reference))
         // A per-token model with no known price could not be held to the
         // spending limit: it is not offered.
         .filter(|m| !m.provider.priced_per_token() || m.pricing.is_some())
         .collect();
+    if provider_ready(CloudProvider::OpenRouter, settings) {
+        out.push(free_router_card());
+    }
     let quality = |m: &CloudModelCard| match m.curated.as_ref().map(|c| c.quality) {
         Some(Tier::High) => 0,
         Some(Tier::Medium) => 1,
@@ -375,13 +416,36 @@ pub fn adapter_for(
     // Effort and fast mode chosen under the message box, for this model in
     // this conversation (agent steps included).
     let choice = crate::model_controls::cloud_choice(state, conversation_id, reference);
+    let free_fallbacks = if reference == FREE_ROUTER {
+        state
+            .cloud
+            .catalog(CloudProvider::OpenRouter)
+            .map_or_else(Vec::new, |catalog| {
+                let mut cards: Vec<_> = catalog
+                    .models
+                    .into_iter()
+                    .filter(|m| {
+                        m.id.ends_with(":free")
+                            && m.pricing.is_some_and(|p| p.is_free())
+                            && m.tools
+                            && m.input.text
+                            && m.context_length.is_some_and(|n| n >= 16_384)
+                    })
+                    .collect();
+                cards.sort_by_key(|m| std::cmp::Reverse(m.context_length.unwrap_or(0)));
+                cards.into_iter().map(|m| m.id).take(12).collect()
+            })
+    } else {
+        Vec::new()
+    };
     Ok(Arc::new(
         CloudAdapter::new(provider, base, key)
             .with_pricing(pricing)
             .with_budget(paid.then_some(left))
             .with_max_output(card.and_then(|c| c.max_output_tokens))
             .with_effort(choice.as_ref().and_then(|c| c.effort))
-            .with_fast(choice.is_some_and(|c| c.fast)),
+            .with_fast(choice.is_some_and(|c| c.fast))
+            .with_free_fallbacks(free_fallbacks),
     ))
 }
 
@@ -1029,12 +1093,17 @@ pub struct CloudModelsView {
 pub fn models_view(state: &AppState, settings: &AppSettings, all: bool) -> CloudModelsView {
     let reason = unavailable_reason(settings);
     let cards = if all {
-        CloudProvider::ALL
+        let mut cards: Vec<_> = CloudProvider::ALL
             .into_iter()
             .filter(|p| provider_ready(*p, settings))
             .filter_map(|p| state.cloud.catalog(p))
             .flat_map(|c| c.models)
-            .collect()
+            .filter(|m| m.reference != FREE_ROUTER)
+            .collect();
+        if provider_ready(CloudProvider::OpenRouter, settings) {
+            cards.insert(0, free_router_card());
+        }
+        cards
     } else {
         picker_models(state, settings)
     };
@@ -1060,6 +1129,18 @@ pub fn list_cloud_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_router_has_its_own_zero_price_and_agent_capability() {
+        let state = CloudState::new(PathBuf::new());
+        let card = state.card(FREE_ROUTER).unwrap();
+        assert_eq!(
+            parse_cloud_ref(&card.reference),
+            Some((CloudProvider::OpenRouter, "openrouter/free"))
+        );
+        assert!(card.pricing.unwrap().is_free());
+        assert!(capabilities(&card).contains(&Capability::Tools));
+    }
     use buro_runtime::{Modalities, Pricing};
 
     #[test]
@@ -1277,6 +1358,40 @@ mod tests {
             effort: None,
             fast_mode: false,
         }
+    }
+
+    #[test]
+    fn cached_custom_catalog_enables_tools_for_existing_models() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let mut old_custom = card("cloud:custom/nvidia/nemotron-3-ultra-550b-a55b", false);
+        old_custom.tools = false;
+        let mut old_openrouter = card("cloud:openrouter/test/model", false);
+        old_openrouter.tools = false;
+        for (provider, model) in [
+            (CloudProvider::Custom, old_custom),
+            (CloudProvider::OpenRouter, old_openrouter),
+        ] {
+            let file = CatalogFile {
+                fetched_at: Utc::now(),
+                base_url: "https://example.invalid/v1".into(),
+                models: vec![model],
+            };
+            std::fs::write(
+                dir.path().join(format!("{}.json", provider.id())),
+                serde_json::to_vec(&file).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let state = CloudState::new(dir.path().to_path_buf());
+        assert!(
+            state
+                .card("cloud:custom/nvidia/nemotron-3-ultra-550b-a55b")
+                .unwrap()
+                .tools
+        );
+        assert!(!state.card("cloud:openrouter/test/model").unwrap().tools);
     }
 
     #[test]

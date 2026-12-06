@@ -683,6 +683,7 @@ async fn window_list_is_asked_once_per_conversation() {
             untrusted_input: false,
             outside_orders: false,
             native_calls: false,
+            keep_working: false,
         },
         vec![buro_runtime::AgentMessage::new(
             "user",

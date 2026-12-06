@@ -136,7 +136,7 @@ interface Props {
   onInternetChange?: (v: InternetAccess) => void;
   disabled?: boolean;
   placeholder?: string;
-  onSend: (text: string, attachments: string[]) => void;
+  onSend: (text: string, attachments: string[], keepWorking: boolean, agentMode: AgentMode) => void;
   onStop: () => void;
   /** The conversation on screen: a queued message never goes to another one. */
   conversationKey?: string | null;
@@ -150,6 +150,16 @@ interface Props {
 const PASTE_AS_FILE_CHARS = 20_000;
 /** The computer refuses messages longer than this (MAX_INPUT_CHARS in Rust). */
 const MAX_MESSAGE_CHARS = 100_000;
+type AgentMode = 'auto' | 'computer' | 'code';
+const AGENT_MODES: { value: AgentMode; label: string; help: string }[] = [
+  { value: 'auto', label: 'Automático', help: 'O BURO escolhe entre responder e agir.' },
+  { value: 'computer', label: 'Agente do computador', help: 'Usa as ferramentas do BURO para agir no PC.' },
+  {
+    value: 'code',
+    label: 'Agente de código',
+    help: 'Lê e altera arquivos do projeto e usa o terminal para implementar e conferir.',
+  },
+];
 
 interface Queued {
   /** The conversation it was written for: it is sent only there. */
@@ -157,6 +167,8 @@ interface Queued {
   text: string;
   /** Whole attachments, so they can go back to the box. */
   files: StagedAttachment[];
+  keepWorking: boolean;
+  agentMode: AgentMode;
 }
 
 export function Composer({
@@ -182,6 +194,9 @@ export function Composer({
   const removeFile = useComposerFiles((st) => st.remove);
   const clearFiles = useComposerFiles((st) => st.clear);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [keepWorking, setKeepWorking] = useState(false);
+  const [agentMode, setAgentMode] = useState<AgentMode>('auto');
+  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
 
   const pickFiles = async () => {
     setFileError(null);
@@ -233,6 +248,8 @@ export function Composer({
     onSend(
       queued.text,
       queued.files.map((f) => f.id),
+      queued.keepWorking,
+      queued.agentMode,
     );
   }, [busy, queued, key, onSend]);
 
@@ -242,6 +259,8 @@ export function Composer({
     if (!queued || queued.key === key) return;
     setText((cur) => [queued.text, cur].filter(Boolean).join('\n\n'));
     addFiles(queued.files);
+    setKeepWorking(queued.keepWorking);
+    setAgentMode(queued.agentMode);
     setQueued(null);
   }, [key, queued, addFiles]);
 
@@ -286,6 +305,8 @@ export function Composer({
         key,
         text: q ? [q.text, t].filter(Boolean).join('\n\n') : t,
         files: [...(q?.files ?? []), ...files],
+        keepWorking,
+        agentMode,
       }));
       setText('');
       clearFiles();
@@ -296,6 +317,8 @@ export function Composer({
     onSend(
       t,
       files.map((f) => f.id),
+      keepWorking,
+      agentMode,
     );
     setText('');
     clearFiles();
@@ -356,6 +379,8 @@ export function Composer({
             onClick={() => {
               setText(queued.text);
               addFiles(queued.files);
+              setKeepWorking(queued.keepWorking);
+              setAgentMode(queued.agentMode);
               setQueued(null);
             }}
           >
@@ -388,6 +413,57 @@ export function Composer({
           {permissions && onPermissionsChange && (
             <PermissionsControl value={permissions} onChange={onPermissionsChange} />
           )}
+          <div className="menu-wrap">
+            <button
+              type="button"
+              className={`icon-btn internet-btn${agentMode !== 'auto' ? ' on' : ''}`}
+              onClick={() => setAgentMenuOpen((open) => !open)}
+              aria-haspopup="menu"
+              aria-expanded={agentMenuOpen}
+              aria-label={`Agente: ${AGENT_MODES.find((mode) => mode.value === agentMode)?.label}`}
+              title="Escolher quem executa esta mensagem"
+            >
+              <Icon name={agentMode === 'code' ? 'file' : agentMode === 'computer' ? 'bolt' : 'chip'} size={15} />
+              <span className="internet-label">
+                {agentMode === 'auto' ? 'Agente: Auto' : agentMode === 'code' ? 'Agente: Código' : 'Agente: PC'}
+              </span>
+            </button>
+            {agentMenuOpen && (
+              <div className="menu up" role="menu" onMouseLeave={() => setAgentMenuOpen(false)}>
+                <div className="menu-title">Agente desta mensagem</div>
+                {AGENT_MODES.map((mode) => (
+                  <button
+                    key={mode.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={mode.value === agentMode}
+                    className={mode.value === agentMode ? 'checked' : ''}
+                    onClick={() => {
+                      setAgentMode(mode.value);
+                      setAgentMenuOpen(false);
+                    }}
+                  >
+                    <span className="menu-check">{mode.value === agentMode && <Icon name="check" size={14} />}</span>
+                    <span>
+                      <strong>{mode.label}</strong>
+                      <small>{mode.help}</small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className={`icon-btn internet-btn${keepWorking ? ' on' : ''}`}
+            onClick={() => setKeepWorking((value) => !value)}
+            aria-pressed={keepWorking}
+            title="Continue usando ferramentas até concluir e verificar o objetivo (limite de 512 etapas; você pode parar a qualquer momento)"
+            aria-label={`Execução até concluir: ${keepWorking ? 'ligada' : 'desligada'}`}
+          >
+            <Icon name="bolt" size={15} />
+            <span className="internet-label">Até concluir</span>
+          </button>
           <button
             type="button"
             className="icon-btn"

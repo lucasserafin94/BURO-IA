@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
-import { editChat, forkChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter } from '../lib/chat';
+import { editChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { ModelSwitchBar } from './ModelSwitchBar';
@@ -17,6 +17,8 @@ import { ProjectMenu, useProject, useTerminal } from './ProjectMenu';
 import { ProjectTerminal } from './ProjectTerminal';
 import { useCanvas } from '../lib/canvas';
 import { Icon, Logo } from './Icon';
+import { FollowLatest } from './FollowLatest';
+import { BranchDialog, conversationFamily } from './BranchDialog';
 
 const SUGGESTIONS = [
   'Explique como funciona a IA local, em linguagem simples',
@@ -112,7 +114,6 @@ export function ChatView() {
   const infoShown = useUi((s) => s.panelOpen && !s.browserOpen && !s.activityOpen);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const toggleSidebar = useUi((s) => s.toggleSidebar);
-  const scroller = useRef<HTMLDivElement>(null);
 
   const { data: settings } = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const { data: conversations = [] } = useQuery({
@@ -140,7 +141,12 @@ export function ChatView() {
 
   const busy = !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
 
-  const send = async (text: string, attachments: string[] = []) => {
+  const send = async (
+    text: string,
+    attachments: string[] = [],
+    keepWorking = false,
+    agentMode: 'auto' | 'computer' | 'code' = 'auto',
+  ) => {
     let id = activeId;
     if (!id) {
       // Effort chosen before the conversation existed goes with it.
@@ -151,7 +157,7 @@ export function ChatView() {
       startConversation(id);
       qc.setQueryData<Message[]>(qk.messages(id), []);
     }
-    await sendChat(qc, id, text, modelOverride, attachments);
+    await sendChat(qc, id, text, modelOverride, attachments, keepWorking, agentMode);
   };
 
   const stop = () => {
@@ -159,9 +165,14 @@ export function ChatView() {
   };
 
   const rendered = messages;
+  const firstStreaming = rendered.findIndex(
+    (message) => message.status === 'streaming' || message.id === stream?.assistantId,
+  );
+  const branchEnd = firstStreaming < 0 ? rendered.length : firstStreaming;
   const lastAnswer = lastAnswerId(rendered);
   const addFiles = useComposerFiles((st) => st.add);
   const [dragging, setDragging] = useState(false);
+  const [branchFrom, setBranchFrom] = useState<{ conversationId: string; messageId: string | null } | null>(null);
 
   // Drag & drop files from the OS onto the chat. The webview event only
   // drives the hint; the backend records the dropped paths from the native
@@ -197,11 +208,6 @@ export function ChatView() {
     };
   }, [addFiles]);
 
-  useEffect(() => {
-    const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [rendered.length, stream?.text, stream?.pendingUserText]);
-
   const showDetails = settings?.showDetails ?? false;
   const cloudChosen = isCloudRef(modelOverride) || (!!settings && !settings.autoMode && isCloudRef(settings.chatModel));
   const empty = rendered.length === 0 && !stream?.pendingUserText;
@@ -221,6 +227,21 @@ export function ChatView() {
           >
             <Icon name="sidebar" />
           </button>
+          {activeId && (
+            <button
+              type="button"
+              className="icon-btn"
+              title="Mostrar atividade do agente"
+              aria-label="Mostrar atividade do agente"
+              onClick={() => {
+                useUi.getState().setBrowserOpen(false);
+                useCanvas.getState().close();
+                useUi.getState().showActivity(activeId);
+              }}
+            >
+              <Icon name="bolt" size={15} />
+            </button>
+          )}
           <div className="chat-title">{conversation?.title ?? 'Nova conversa'}</div>
         </div>
         <div className="chat-head-actions">
@@ -231,6 +252,17 @@ export function ChatView() {
             </span>
           )}
           {activeId && rendered.length > 0 && conversation && <ExportMenu conversationId={activeId} />}
+          {conversation && (
+            <button
+              type="button"
+              className="icon-btn"
+              title="Ramificações da conversa"
+              aria-label="Ramificações da conversa"
+              onClick={() => setBranchFrom({ conversationId: conversation.id, messageId: null })}
+            >
+              <Icon name="branch" size={16} />
+            </button>
+          )}
           {activeId && conversation && <ProjectMenu conversationId={activeId} />}
           {activeId && conversation && <TeamMenu conversationId={activeId} />}
           {activeId && conversation && <CanvasButton conversationId={activeId} />}
@@ -258,7 +290,11 @@ export function ChatView() {
         </div>
       </header>
 
-      <div className="chat-scroll" ref={scroller}>
+      <FollowLatest
+        key={activeId ?? 'draft'}
+        label="Mensagens da conversa"
+        latestLabel="Ir para a mensagem mais recente"
+      >
         {empty ? (
           <div className="chat-empty">
             <Logo size={52} />
@@ -274,7 +310,7 @@ export function ChatView() {
           </div>
         ) : (
           <div className="messages">
-            {rendered.map((m) => {
+            {rendered.map((m, index) => {
               const live = stream?.assistantId === m.id;
               const job = jobs[m.id];
               return (
@@ -298,7 +334,11 @@ export function ChatView() {
                       : undefined
                   }
                   editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
-                  onFork={activeId ? () => void forkChat(qc, activeId, m.id) : undefined}
+                  onFork={
+                    activeId && index < branchEnd
+                      ? () => setBranchFrom({ conversationId: activeId, messageId: m.id })
+                      : undefined
+                  }
                 />
               );
             })}
@@ -350,7 +390,7 @@ export function ChatView() {
             )}
           </div>
         )}
-      </div>
+      </FollowLatest>
 
       {dragging && <div className="drop-hint">Solte para anexar</div>}
       <div className="composer-wrap">
@@ -362,7 +402,7 @@ export function ChatView() {
         )}
         <Composer
           busy={busy}
-          onSend={(t, files) => void send(t, files)}
+          onSend={(t, files, keepWorking, agentMode) => void send(t, files, keepWorking, agentMode)}
           onStop={stop}
           conversationKey={activeId}
           controls={<ModelControlsBar conversationId={activeId} model={modelOverride} />}
@@ -388,6 +428,18 @@ export function ChatView() {
           O BURO pode errar; confira informações importantes.
         </div>
       </div>
+      {conversation && branchFrom?.conversationId === conversation.id && (
+        <BranchDialog
+          key={conversation.id}
+          conversation={conversation}
+          family={conversationFamily(conversation, conversations)}
+          anchor={branchFrom.messageId ?? rendered[branchEnd - 1]?.id ?? null}
+          model={modelOverride}
+          localOnly={team?.localOnly ?? false}
+          sourceBusy={busy}
+          onClose={() => setBranchFrom(null)}
+        />
+      )}
     </main>
   );
 }

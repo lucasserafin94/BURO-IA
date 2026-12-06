@@ -1455,8 +1455,9 @@ pub fn install_meta(
         meta,
         TurnOptions {
             chat_only,
-            // A voice-in turn stays spoken when it resumes.
-            spoken_reply: turn_options().spoken_reply,
+            // A voice-in turn stays spoken when it resumes, and the agent
+            // chosen for the message stays chosen.
+            ..turn_options()
         },
     )
 }
@@ -1471,6 +1472,12 @@ pub fn with_turn_options(mut meta: serde_json::Value, options: TurnOptions) -> s
     if options.spoken_reply {
         meta["spokenReply"] = serde_json::json!(true);
     }
+    if options.keep_working {
+        meta["keepWorking"] = serde_json::json!(true);
+    }
+    if let Some(agent) = options.agent {
+        meta["agentMode"] = serde_json::json!(agent.name());
+    }
     meta
 }
 
@@ -1480,6 +1487,9 @@ pub fn resume_options(meta: &serde_json::Value) -> TurnOptions {
     TurnOptions {
         chat_only: meta.get("chatOnly").and_then(serde_json::Value::as_bool) == Some(true),
         spoken_reply: meta.get("spokenReply").and_then(serde_json::Value::as_bool) == Some(true),
+        keep_working: meta.get("keepWorking").and_then(serde_json::Value::as_bool) == Some(true),
+        agent: AgentChoice::parse(meta.get("agentMode").and_then(serde_json::Value::as_str))
+            .unwrap_or_default(),
     }
 }
 
@@ -1583,6 +1593,7 @@ fn notice_for(plan: &ExecutionPlan) -> String {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -1590,6 +1601,8 @@ pub async fn send_message(
     text: String,
     model: Option<String>,
     attachments: Option<Vec<String>>,
+    keep_working: Option<bool>,
+    agent_mode: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> CmdResult<()> {
     let attachment_ids = attachments.unwrap_or_default();
@@ -1621,7 +1634,17 @@ pub async fn send_message(
         store.set_message_meta(&user_message.id, &meta)?;
         store.get_message(&conversation_id, &user_message.id)?
     };
-    answer_turn(&app, &state, conversation_id, user_message, model, &send).await
+    answer_turn(
+        &app,
+        &state,
+        conversation_id,
+        user_message,
+        model,
+        keep_working.unwrap_or(false),
+        agent_mode,
+        &send,
+    )
+    .await
 }
 
 /// The text of a message the person sends (or edits): trimmed, not empty
@@ -1643,31 +1666,38 @@ pub fn message_text(text: &str, has_files: bool) -> CmdResult<String> {
 /// Answers a stored user message: the conversation's team (Guru), unless a
 /// model was picked by hand, or the normal pipeline. Used by `send_message`
 /// and by "Regenerar" / "Editar" (`commands::history`).
+#[allow(clippy::too_many_arguments)]
 pub async fn answer_turn(
     app: &tauri::AppHandle,
     state: &AppState,
     conversation_id: String,
     user_message: Message,
     model: Option<String>,
+    keep_working: bool,
+    agent_mode: Option<String>,
     send: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
+    // The choices of the message box travel beside the message, never inside
+    // its text: the text is stored, shown on paired phones and may be pasted.
+    let options = TurnOptions {
+        keep_working,
+        agent: AgentChoice::parse(agent_mode.as_deref())?,
+        ..Default::default()
+    };
     // Typed in the desktop's box (also "Regenerar" / "Editar"): someone is
     // here to answer a card, in a team conversation too.
     if model.is_none() {
         // Boxed for the same reason as `orchestrate_turn` (stack size).
-        if let Some(done) = crate::delegate::desktop_turn(Box::pin(crate::guru::run_turn(
-            app,
-            state,
-            &conversation_id,
-            user_message.clone(),
-            send,
-        )))
-        .await
-        {
+        let team_turn = with_options(
+            options,
+            crate::guru::run_turn(app, state, &conversation_id, user_message.clone(), send),
+        );
+        if let Some(done) = crate::delegate::desktop_turn(Box::pin(team_turn)).await {
             return done;
         }
     }
-    crate::delegate::desktop_turn(orchestrate(
+    crate::delegate::desktop_turn(orchestrate_with(
+        options,
         app,
         state,
         conversation_id,
@@ -1726,9 +1756,34 @@ const INSTALLABLE: [Capability; 6] = [
     Capability::TextToSpeech,
 ];
 
-/// Routes and executes one user message. Used by `send_message` and by
-/// requests resumed after a model finished installing.
-/// How a turn runs when it is one step of a Guru turn (see `crate::guru`).
+/// Who executes a message, when the person chose in the message box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentChoice {
+    Computer,
+    Code,
+}
+
+impl AgentChoice {
+    /// `auto` (or nothing) leaves it to the router.
+    pub fn parse(mode: Option<&str>) -> CmdResult<Option<Self>> {
+        match mode {
+            None | Some("auto") => Ok(None),
+            Some("computer") => Ok(Some(Self::Computer)),
+            Some("code") => Ok(Some(Self::Code)),
+            Some(_) => Err(CommandError::invalid("Agente desconhecido.")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Computer => "computer",
+            Self::Code => "code",
+        }
+    }
+}
+
+/// How a turn runs: one step of a Guru turn (see `crate::guru`), a voice
+/// note, or the agent and the long mode chosen in the message box.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TurnOptions {
     /// A plain answer: no skills, images, actions, tasks or memory commands.
@@ -1736,6 +1791,10 @@ pub struct TurnOptions {
     /// The person sent a voice note (WhatsApp/Telegram) and hears the answer:
     /// the model is asked for a short, spoken-friendly reply.
     pub spoken_reply: bool,
+    /// "Até concluir" (see `buro_agent::AgentContext::keep_working`).
+    pub keep_working: bool,
+    /// The agent chosen for this message; `None`: the router decides.
+    pub agent: Option<AgentChoice>,
 }
 
 tokio::task_local! {
@@ -1770,6 +1829,8 @@ pub async fn with_options<F: std::future::Future>(options: TurnOptions, f: F) ->
     TURN_OPTIONS.scope(options, f).await
 }
 
+/// Routes and executes one user message. Used by `send_message` and by
+/// requests resumed after a model finished installing.
 pub async fn orchestrate(
     app: &tauri::AppHandle,
     state: &AppState,
@@ -1820,12 +1881,15 @@ async fn orchestrate_turn(
         emit(ev);
     };
     let send: &(dyn Fn(ChatEvent) + Send + Sync) = &send;
-    let text = user_message.content.clone();
-    // For the route record (`crate::route`): how long routing took.
-    let turn_clock = std::time::Instant::now();
     // A WhatsApp contact other than the owner: plain conversation only (no
     // agent, skills, tasks, memory, settings, internet or the owner's data).
     let guest = crate::whatsapp::is_guest(state, &conversation_id);
+    let text = user_message.content.clone();
+    let selected_agent = turn_options()
+        .agent
+        .filter(|_| !guest && !turn_options().chat_only);
+    // For the route record (`crate::route`): how long routing took.
+    let turn_clock = std::time::Instant::now();
     let mut history = state.store()?.list_messages(&conversation_id)?;
     // A Guru turn hands a model its part of the request: the model reads
     // that part in place of the person's message (which stays as written).
@@ -2061,13 +2125,18 @@ async fn orchestrate_turn(
     let mut exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
     // Skills are chosen by rules before anything else: they are the
     // reliable path, whatever model is installed.
-    let skill = if memory_cmd.is_some() || guest || turn_options().chat_only {
-        None
-    } else {
-        buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
-    };
+    let skill =
+        if memory_cmd.is_some() || guest || turn_options().chat_only || selected_agent.is_some() {
+            None
+        } else {
+            buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
+        };
     if memory_cmd.is_some() || skill.is_some() || guest {
         exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
+    } else if selected_agent.is_some() {
+        exec_plan = buro_capability_router::plan_intent(Intent::ComputerTask, &available);
+        scored.intent = Intent::ComputerTask;
+        scored.confidence = 1.0;
     } else if !turn_options().chat_only && buro_capability_router::needs_arbitration(&text, &kinds)
     {
         // The rules said "conversation" but the wording suggests an action:
@@ -2328,6 +2397,18 @@ async fn orchestrate_turn(
         let Some(chosen) =
             crate::agent::pick_tools_model(state, &settings, model.as_deref(), &installed).await
         else {
+            if let Some(selected) = model.as_deref() {
+                let m = state.store()?.add_message(
+                    &conversation_id,
+                    Role::Notice,
+                    &format!(
+                        "O modelo selecionado, **{selected}**, não está disponível para o agente com chamadas de ferramentas. Escolha um modelo que ofereça suporte a ferramentas (por exemplo, um modelo compatível da NVIDIA em Configurações → Nuvem) ou volte para Automático.",
+                    ),
+                    MessageStatus::Complete,
+                )?;
+                send(ChatEvent::Notice { message: m });
+                return Ok(());
+            }
             let has_text_model = installed.iter().any(|m| m.runtime == RuntimeKind::LlamaCpp);
             let notice = offer_install(
                 app,
@@ -4365,6 +4446,16 @@ mod tests {
         assert!(!resume_options(&install_meta(Capability::Chat, "p2", true, false)).chat_only);
         assert!(!resume_options(&serde_json::json!({"type": "installRequired"})).chat_only);
         assert!(!resume_options(&serde_json::json!({"chatOnly": "sim"})).chat_only);
+        // The agent and "Até concluir" chosen for a message survive an install.
+        let chosen = TurnOptions {
+            keep_working: true,
+            agent: Some(AgentChoice::Code),
+            ..Default::default()
+        };
+        let back = resume_options(&with_turn_options(serde_json::json!({}), chosen));
+        assert!(back.keep_working);
+        assert_eq!(back.agent, Some(AgentChoice::Code));
+        assert!(AgentChoice::parse(Some("root")).is_err());
     }
 
     #[test]
@@ -5008,7 +5099,7 @@ mod tests {
         let msg = |i: usize| Message {
             id: format!("m{i}"),
             conversation_id: "c".into(),
-            role: if i % 2 == 0 {
+            role: if i.is_multiple_of(2) {
                 Role::User
             } else {
                 Role::Assistant

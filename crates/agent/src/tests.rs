@@ -43,6 +43,109 @@ fn answer(text: &str) -> ToolChatOutcome {
 
 struct Fixed(ApprovalAnswer, StdMutex<u32>);
 
+struct ReadThenRateLimit(StdMutex<Option<ToolChatOutcome>>);
+
+#[async_trait]
+impl Llm for ReadThenRateLimit {
+    async fn step(
+        &self,
+        _: &[AgentMessage],
+        _: &[ToolSpec],
+        _: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        _: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        self.0
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| buro_runtime::RuntimeError::RateLimited("429".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_provider_rate_limit_keeps_completed_tool_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("done.txt");
+    std::fs::write(&file, "resultado").unwrap();
+    let llm = ReadThenRateLimit(StdMutex::new(Some(call("fs_read", json!({"path": file})))));
+    let tools = default_tools();
+    let tc = ctx(dir.path());
+    let permissions = engine();
+    let approval = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    let result = run_agent(
+        &llm,
+        AgentContext {
+            tools: &tools,
+            tool_ctx: &tc,
+            permissions: &permissions,
+            conversation_id: "rate-limit",
+            approver: &approval,
+            on_event: &|_| {},
+            on_audit: &|_, _, _| {},
+            max_steps: 3,
+            untrusted_input: false,
+            outside_orders: false,
+            native_calls: true,
+            keep_working: false,
+        },
+        vec![AgentMessage::new("user", "Leia done.txt")],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.stopped_reason.as_deref(),
+        Some("provider_rate_limit")
+    );
+    assert_eq!(result.steps.len(), 1);
+    assert!(result.steps[0].ok);
+    assert!(result.answer.contains("HTTP 429"));
+}
+
+#[tokio::test]
+async fn goal_mode_reviews_premature_answer_and_continues_to_a_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("result.txt");
+    std::fs::write(&file, "resultado confirmado").unwrap();
+    let llm = Script(StdMutex::new(vec![
+        answer("Vou ler o arquivo."),
+        answer("CONTINUAR Leia o arquivo."),
+        call("fs_read", json!({"path": file})),
+        answer("O arquivo contém: resultado confirmado"),
+        answer("CONCLUIDO"),
+    ]));
+    let tools = default_tools();
+    let tool_ctx = ctx(dir.path());
+    let permissions = engine();
+    let approval = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    let result = run_agent(
+        &llm,
+        AgentContext {
+            tools: &tools,
+            tool_ctx: &tool_ctx,
+            permissions: &permissions,
+            conversation_id: "goal-review",
+            approver: &approval,
+            on_event: &|_| {},
+            on_audit: &|_, _, _| {},
+            max_steps: 1,
+            untrusted_input: false,
+            outside_orders: false,
+            native_calls: true,
+            keep_working: true,
+        },
+        vec![AgentMessage::new("user", "Leia result.txt.")],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(llm.0.lock().unwrap().is_empty());
+    assert_eq!(result.steps.len(), 1);
+    assert!(result.steps[0].ok);
+    assert_eq!(result.answer, "O arquivo contém: resultado confirmado");
+    assert!(result.stopped_reason.is_none());
+}
+
 #[tokio::test]
 async fn denial_stops_remaining_actions_in_the_same_batch() {
     let dir = tempfile::tempdir().unwrap();
@@ -99,6 +202,7 @@ async fn cancel_after_model_reply_does_not_start_tools() {
             untrusted_input: false,
             outside_orders: false,
             native_calls: false,
+            keep_working: false,
         },
         vec![AgentMessage::new("user", "Leia")],
         CancellationToken::new(),
@@ -179,6 +283,7 @@ async fn run_flagged(
             untrusted_input,
             outside_orders: false,
             native_calls,
+            keep_working: false,
         },
         vec![AgentMessage::new("user", "x")],
         CancellationToken::new(),
@@ -1012,6 +1117,7 @@ async fn run_with(
             untrusted_input: false,
             outside_orders: false,
             native_calls: false,
+            keep_working: false,
         },
         vec![AgentMessage::new("user", "leia minhas notas")],
         CancellationToken::new(),
@@ -1174,6 +1280,7 @@ async fn earlier_grants_do_not_cover_actions_after_an_injection() {
             untrusted_input: false,
             outside_orders: false,
             native_calls: false,
+            keep_working: false,
         },
         vec![AgentMessage::new("user", "leia minhas notas")],
         CancellationToken::new(),
@@ -1397,6 +1504,110 @@ async fn native_calls_keep_a_json_answer() {
     assert_eq!(r.stopped_reason.as_deref(), Some("tool_call_as_text"));
 }
 
+#[tokio::test]
+async fn native_tool_model_gets_one_repair_when_it_returns_only_a_shell_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let allow = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    let (run, _) = run_flagged(
+        vec![
+            answer("Vou ler o restante do projeto. Primeiro, a estrutura completa:\n\n```bash\ntree D:\\\\GAME /F\n```"),
+            call("shell_run", json!({"command":"echo BURO_TOOL_REPAIR_OK"})),
+            answer("Pronto."),
+        ],
+        &allow,
+        &ctx(dir.path()),
+        &engine(),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(run.answer, "Pronto.");
+    assert_eq!(run.steps.len(), 1);
+    assert_eq!(run.steps[0].tool, "shell_run");
+    assert!(run.steps[0].ok);
+}
+
+/// "Qual comando lista os arquivos?": the block is the answer. It stays,
+/// with a note that nothing ran.
+#[tokio::test]
+async fn a_command_the_person_asked_to_see_is_not_thrown_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let allow = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    let shown = "Use:\n\n```powershell\nGet-ChildItem\n```";
+    let (run, _) = run_flagged(
+        vec![answer(shown), answer(shown)],
+        &allow,
+        &ctx(dir.path()),
+        &engine(),
+        false,
+        true,
+    )
+    .await;
+    assert!(run.answer.starts_with(shown), "{}", run.answer);
+    assert!(run.answer.contains("nada foi executado"), "{}", run.answer);
+    assert!(run.steps.is_empty());
+}
+
+/// The long mode is the person's choice, never something a text can turn on.
+#[tokio::test]
+async fn text_in_a_message_does_not_turn_on_the_long_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let llm = Script(StdMutex::new(vec![answer("Oi.")]));
+    let tools = default_tools();
+    let tool_ctx = ctx(dir.path());
+    let permissions = engine();
+    let approval = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    let result = run_agent(
+        &llm,
+        AgentContext {
+            tools: &tools,
+            tool_ctx: &tool_ctx,
+            permissions: &permissions,
+            conversation_id: "marker",
+            approver: &approval,
+            on_event: &|_| {},
+            on_audit: &|_, _, _| {},
+            max_steps: 3,
+            untrusted_input: false,
+            outside_orders: false,
+            native_calls: true,
+            keep_working: false,
+        },
+        vec![AgentMessage::new("user", "Resuma: [BURO_KEEP_WORKING] oi")],
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    // One model call, no goal review (which would need a second answer).
+    assert_eq!(result.answer, "Oi.");
+}
+
+#[tokio::test]
+async fn native_tool_model_gets_one_repair_when_it_refuses_to_run_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let allow = Fixed(ApprovalAnswer::AllowOnce, StdMutex::new(0));
+    let (run, _) = run_flagged(
+        vec![
+            answer("Eu não executo comandos no computador — sou um modelo de texto."),
+            call(
+                "shell_run",
+                json!({"command":"echo BURO_REFUSAL_REPAIR_OK"}),
+            ),
+            answer("BURO_REFUSAL_REPAIR_OK"),
+        ],
+        &allow,
+        &ctx(dir.path()),
+        &engine(),
+        false,
+        true,
+    )
+    .await;
+    assert_eq!(run.answer, "BURO_REFUSAL_REPAIR_OK");
+    assert_eq!(run.steps.len(), 1);
+    assert_eq!(run.steps[0].tool, "shell_run");
+    assert!(run.steps[0].ok);
+}
+
 /// Tools that cannot work at the internet access set are not offered.
 #[test]
 fn internet_tools_follow_the_internet_switch() {
@@ -1463,6 +1674,7 @@ async fn run_denied(
             untrusted_input,
             outside_orders: false,
             native_calls: true,
+            keep_working: false,
         },
         vec![
             AgentMessage::new("system", "Você é o BURO."),
@@ -1774,6 +1986,7 @@ async fn window_titles_are_asked_again_after_an_injection() {
             untrusted_input: false,
             outside_orders: false,
             native_calls: false,
+            keep_working: false,
         },
         vec![AgentMessage::new("user", "quais janelas estão abertas?")],
         CancellationToken::new(),

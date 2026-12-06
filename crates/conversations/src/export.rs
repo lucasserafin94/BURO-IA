@@ -136,6 +136,7 @@ mod tests {
             title: "Teste <x>".into(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            parent_id: None,
         };
         let mk = |role, content: &str| Message {
             id: content.into(),

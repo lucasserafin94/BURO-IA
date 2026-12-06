@@ -272,7 +272,6 @@ function HistoryActions({
         <button
           type="button"
           className="ghost-btn small"
-          disabled={busy}
           onClick={onFork}
           title="Cria uma nova conversa com as mensagens até aqui; esta fica como está"
         >
@@ -864,7 +863,15 @@ export function MessageItem({
       {answer && <Markdown text={answer} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
       {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
-      {!streaming && message.status === 'error' && <div className="msg-flag error">A resposta falhou</div>}
+      {!streaming && message.status === 'error' && (
+        <div className="msg-flag error">
+          {/rate limited by the provider|\b429\b/i.test(
+            message.execution?.error ?? (meta?.type === 'agent' ? (meta.error ?? '') : ''),
+          )
+            ? 'O provedor atingiu o limite de requisições (HTTP 429). Aguarde ou escolha outro modelo.'
+            : 'A resposta falhou'}
+        </div>
+      )}
       {meta?.type === 'answer' && meta.sources.length > 0 && !streaming && (
         <div className="sources">
           <div className="sources-title">

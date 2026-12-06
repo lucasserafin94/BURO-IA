@@ -178,6 +178,7 @@ pub fn run() {
             voice_keyboard::voice_keyboard_cancel,
             guru::get_team,
             guru::set_team,
+            guru::plan_branch_tasks,
             updates::install_update,
             updates::update_now,
             engine_builds::engine_status,

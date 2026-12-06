@@ -122,6 +122,13 @@ export const api = {
 
   // team (Guru)
   getTeam: (conversationId: string) => invoke<TeamView>('get_team', { conversationId }),
+  planBranchTasks: (
+    conversationId: string,
+    messageId: string,
+    model: string | null,
+    objective: string,
+    branchCount: number,
+  ) => invoke<string[]>('plan_branch_tasks', { conversationId, messageId, model, objective, branchCount }),
   setTeam: (conversationId: string, members: TeamMember[], localOnly: boolean) =>
     invoke<TeamView>('set_team', { conversationId, members, localOnly }),
   installUpdate: () => invoke<null>('install_update'),
@@ -191,11 +198,21 @@ export const api = {
     text: string,
     model: string | null,
     attachments: string[],
+    keepWorking: boolean,
+    agentMode: 'auto' | 'computer' | 'code',
     onEvent: (e: ChatEvent) => void,
   ) => {
     const channel = new Channel<ChatEvent>();
     channel.onmessage = onEvent;
-    return invoke<null>('send_message', { conversationId, text, model, attachments, onEvent: channel });
+    return invoke<null>('send_message', {
+      conversationId,
+      text,
+      model,
+      attachments,
+      keepWorking,
+      agentMode,
+      onEvent: channel,
+    });
   },
 
   // files
@@ -363,8 +380,8 @@ export const api = {
     return invoke<null>('edit_message', { conversationId, messageId, text, model, onEvent: channel });
   },
   /** A new conversation with the messages up to and including `messageId`. */
-  forkConversation: (conversationId: string, messageId: string) =>
-    invoke<Conversation>('fork_conversation', { conversationId, messageId }),
+  forkConversation: (conversationId: string, messageId: string, title?: string) =>
+    invoke<Conversation>('fork_conversation', { conversationId, messageId, title }),
   // Group B: local API server on the local network
   setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
   // Group D: per-model load settings ("Carregamento")

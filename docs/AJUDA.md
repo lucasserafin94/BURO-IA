@@ -63,7 +63,7 @@ Fica só neste computador.
 
 Agente no computador: o que o BURO pode fazer no PC (ler arquivos; criar ou alterar arquivos, usar
 sites, rodar comandos; instalar programas) e a Atividade recente, com cada ação e quem autorizou.
-Peça na conversa, por exemplo "liste os arquivos da pasta Downloads".
+Peça na conversa, por exemplo "liste os arquivos da pasta Downloads". Na caixa de mensagem, escolha **Agente do computador** ou **Agente de código** para definir quem executa aquele pedido com o modelo selecionado. Ative **Até concluir** para pedidos longos: o agente tenta e confere resultados por até 512 etapas; você pode parar a qualquer momento. As permissões e confirmações do agente continuam valendo.
 
 ## Configurações → Conexões
 
@@ -118,6 +118,12 @@ Barra lateral: Nova conversa, Buscar conversas, o histórico (renomear e excluir
 no rodapé, os botões Tarefas, Skills e Configurações. Painel à direita: Ambiente, Contexto (quanto
 da janela de contexto está em uso), memória de vídeo e RAM, e Saídas (código, arquivos, imagens,
 vídeos e áudios da conversa, com botão para baixar).
+
+## Rolagem, avisos e ramificações
+
+Você pode subir para ler mensagens ou ações antigas enquanto o modelo trabalha. A seta para baixo volta à mensagem ou ação mais recente. Se outra conversa terminar, um aviso permite abri-la e o resultado fica indicado na barra lateral até você entrar nela.
+
+Abra **Ramificações da conversa** no topo para copiar a conversa até aqui, ou clique em **Ramificar daqui** numa mensagem para escolher o ponto de origem. Adicione os ramos e defina um modelo, um agente e uma tarefa inicial opcional para cada um. **Dividir com o modelo principal** preenche sugestões de tarefas pelo modelo selecionado ou pelo coordenador do Guru. Revise as sugestões e clique em **Criar ramificações** para iniciar. Os ramos continuam separados e podem ser reabertos pelo mesmo menu. Diferentes modelos no motor local podem aguardar a vez.
 
 ## Controles da caixa de mensagem
 

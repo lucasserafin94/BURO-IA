@@ -3,7 +3,9 @@
 //! actions that need confirmation show an approval card and wait for the
 //! user's answer (denied on timeout).
 
-use crate::commands::chat::{build_history, resolve_model, ChatEvent, ANSWER_RESERVE};
+use crate::commands::chat::{
+    build_history, resolve_model, turn_options, AgentChoice, ChatEvent, TurnOptions, ANSWER_RESERVE,
+};
 use crate::error::{CmdResult, CommandError};
 use crate::settings::InternetAccess;
 use crate::state::{AppState, RuntimeModel};
@@ -84,10 +86,37 @@ impl RuntimeLlm {
             tools: tools.to_vec(),
             ..self.template.clone()
         };
-        let first = self
+        let emitted = std::sync::atomic::AtomicBool::new(false);
+        let track_delta = |delta: &str| {
+            emitted.store(true, Ordering::Relaxed);
+            on_delta(delta);
+        };
+        let mut first = self
             .adapter
-            .chat_tools(request.clone(), on_delta, cancel.clone())
+            .chat_tools(request.clone(), &track_delta, cancel.clone())
             .await;
+        // Retry the current model step only. The agent's tool history remains
+        // intact, and account-wide free-tier limits cannot be dodged by
+        // choosing another free model.
+        for attempt in 0..3 {
+            let Err(buro_runtime::RuntimeError::RateLimited(ref detail)) = first else {
+                break;
+            };
+            if emitted.load(Ordering::Relaxed)
+                || detail.contains("limit_source=openrouter_free_tier_daily")
+            {
+                break;
+            }
+            let delay = rate_limit_delay(detail, attempt, self.template.model.as_str());
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(ToolChatOutcome { cancelled: true, ..Default::default() }),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            first = self
+                .adapter
+                .chat_tools(request.clone(), &track_delta, cancel.clone())
+                .await;
+        }
         // The runtime went away mid-task: restart it once and retry the step.
         if matches!(first, Err(buro_runtime::RuntimeError::NotRunning)) {
             tracing::warn!("runtime not reachable during agent step; restarting");
@@ -121,6 +150,48 @@ impl RuntimeLlm {
         }
         first
     }
+}
+
+fn rate_limit_delay(detail: &str, attempt: usize, model: &str) -> Duration {
+    if model == "cloud:openrouter/openrouter/free"
+        && detail.contains("limit_source=openrouter_free_tier_per_minute")
+    {
+        if let Some(reset_ms) = detail
+            .split("[reset_ms=")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            return Duration::from_millis(
+                reset_ms
+                    .saturating_sub(now_ms)
+                    .saturating_add(1500)
+                    .clamp(1500, 90_000),
+            );
+        }
+        if let Some(seconds) = detail
+            .split("[retry_after_s=")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            return Duration::from_secs(seconds.clamp(1, 90));
+        }
+        return Duration::from_secs(65);
+    }
+    if let Some(seconds) = detail
+        .split("[retry_after_s=")
+        .nth(1)
+        .and_then(|s| s.split(']').next())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        return Duration::from_secs(seconds.clamp(1, 90));
+    }
+    Duration::from_secs([10, 25, 45][attempt])
 }
 
 /// llama-server's error when it cannot read the tool call the model wrote.
@@ -213,9 +284,14 @@ fn os_name() -> &'static str {
 fn system_prompt(home: &std::path::Path, internet: InternetAccess, app_open: bool) -> String {
     format!(
         "Você é o BURO agindo no computador do usuário, no {}. A pasta do usuário é {}. \
-         Use as ferramentas para cumprir o pedido, uma de cada vez quando o próximo passo \
-         depender do resultado. Só diga que fez algo quando uma ferramenta tiver feito: afirme \
-         só o que as ferramentas retornaram. {} {AGENT_APP_HANDLED}\n{}",
+         Em pedidos que exigem uma ação ou um resultado, trabalhe até concluir o objetivo: \
+         planeje o próximo passo, use as ferramentas, confira o resultado e corrija a abordagem \
+         se algo falhar. Não encerre só com um plano, uma sugestão ou o primeiro resultado \
+         parcial. Considere concluído apenas quando o resultado pedido estiver verificado; se \
+         faltar acesso, autorização ou informação, explique o bloqueio. Uma etapa repetida sem \
+         progresso não conta como tentativa nova. Use as ferramentas uma de cada vez quando o \
+         próximo passo depender do resultado. Só diga que fez algo quando uma ferramenta tiver \
+         feito: afirme só o que as ferramentas retornaram. {} {AGENT_APP_HANDLED}\n{}",
         os_name(),
         home.display(),
         tool_rules(internet, app_open),
@@ -251,7 +327,11 @@ pub fn chat_tools_section(
 ) -> String {
     format!(
         "\n\nFerramentas: nesta conversa você também pode agir no computador do usuário, no {}, \
-         com as ferramentas oferecidas. A pasta do usuário é {}. As ferramentas são \
+         com as ferramentas oferecidas. A pasta do usuário é {}. Quando o pedido exigir uma ação \
+         ou resultado, continue trabalhando até concluir e verificar o objetivo: use as \
+         ferramentas, confira cada resultado e tente uma abordagem diferente quando algo falhar. \
+         Não encerre só com um plano ou resultado parcial. Se faltar acesso, autorização ou \
+         informação, explique o bloqueio. As ferramentas são \
          opcionais: use-as só quando o pedido precisar de uma ação no computador (abrir um \
          programa, mexer em arquivos, rodar um comando, usar um site) ou de algo que só elas \
          mostram. Para conversa, explicações, textos, código ou perguntas, responda direto, sem \
@@ -293,7 +373,10 @@ fn tool_rules(internet: InternetAccess, app_open: bool) -> String {
         ""
     };
     format!(
-        "Caminhos relativos partem da pasta do usuário. \
+        "Caminhos relativos partem da pasta do usuário. Para localizar arquivos, liste a pasta \
+         com fs_list e use exatamente os nomes retornados; fs_read lê arquivos, não pastas. \
+         Não invente caminhos absolutos. Se um caminho falhar, liste a pasta pai e corrija-o \
+         usando o resultado real. \
          Ações que alteram algo (criar, apagar, executar comandos) pedem confirmação ao \
          usuário automaticamente: só chame a ferramenta, não peça permissão em texto. \
          Se uma ação for negada, não insista; explique e ofereça outro caminho. \
@@ -360,6 +443,18 @@ pub async fn pick_tools_model(
             .map(|c| c.iter().any(|x| x == "tools"))
             .unwrap_or(false)
     };
+    // A manually selected model belongs to this run. Never silently swap it
+    // for another model just because it lacks function calling.
+    if let Some(selected) = explicit.filter(|name| !name.is_empty()) {
+        let chosen = resolve_model(
+            state,
+            buro_core::Capability::Chat,
+            settings,
+            Some(selected),
+            &text,
+        )?;
+        return has_tools(chosen.model.name.clone()).await.then_some(chosen);
+    }
     if let Some(first) = resolve_model(
         state,
         buro_core::Capability::Chat,
@@ -458,6 +553,42 @@ async fn tool_registry(state: &AppState) -> (ToolRegistry, HashMap<String, Vec<S
         }
     }
     (registry, mcp_words)
+}
+
+/// What the prompt gains from the choices of the message box.
+fn mode_section(options: TurnOptions) -> String {
+    let mut s = String::new();
+    match options.agent {
+        Some(AgentChoice::Computer) => s.push_str(
+            "\n\nA pessoa escolheu o agente do computador: execute o pedido com as ferramentas, \
+             confira os resultados e relate qualquer bloqueio. Não responda apenas com instruções \
+             para ela executar.",
+        ),
+        Some(AgentChoice::Code) => s.push_str(
+            "\n\nA pessoa escolheu o agente de código: inspecione os arquivos e a estrutura antes \
+             de editar, implemente o pedido com as ferramentas de arquivos e terminal, rode as \
+             verificações que fizerem sentido, corrija os erros encontrados e informe os arquivos \
+             alterados e o resultado. Não se limite a mostrar código para copiar.",
+        ),
+        None => {}
+    }
+    if options.keep_working {
+        s.push_str(
+            "\n\nModo \"Até concluir\": continue usando as ferramentas até cumprir e verificar o \
+             objetivo. Se uma tentativa falhar, analise o resultado e tente outra abordagem. Se não \
+             puder continuar por falta de autorização, acesso ou informação, diga onde parou.",
+        );
+    }
+    s
+}
+
+/// Words that make a local model's few tools ([`select_tools`]) include what
+/// the chosen agent works with, whatever the request says.
+fn tool_words(agent: Option<AgentChoice>) -> &'static str {
+    match agent {
+        Some(AgentChoice::Code) => " arquivos pasta terminal comando",
+        _ => "",
+    }
 }
 
 /// Names of the tools offered to the model. A cloud model gets every tool
@@ -614,6 +745,7 @@ impl<'a> ToolChat<'a> {
             self.settings.internet,
             self.registry.get(APP_OPEN).is_some(),
         ) + &crate::mcp::prompt_section(self.state, &self.offered().infos())
+            + &mode_section(turn_options())
     }
 
     /// Answers `request` with tools on offer. `on_delta` gets the answer
@@ -738,6 +870,7 @@ impl<'a> ToolChat<'a> {
                 outside_orders: outside == buro_agent::OutsideInput::Orders,
                 // Function calling: a JSON answer is what the model wrote.
                 native_calls: true,
+                keep_working: turn_options().keep_working,
             },
             request.agent_messages(),
             token,
@@ -868,8 +1001,9 @@ impl Round<'_> {
         // A local model sees only the few tools that matter for this request,
         // so it picks the right one; a cloud model sees them all. The prompt
         // names only the MCP servers among them.
+        let wanted = format!("{}{}", self.request_text, tool_words(turn_options().agent));
         let offered = offered_tools(
-            self.request_text,
+            &wanted,
             &registry.infos(),
             &mcp_words,
             self.cloud.is_some(),
@@ -880,7 +1014,8 @@ impl Round<'_> {
         let system = system_prompt(&home, settings.internet, registry.get(APP_OPEN).is_some())
             + &crate::user_memory::prompt_section(state)
             + &crate::mcp::prompt_section(state, &tools.infos())
-            + &crate::projects::prompt_section(state, self.conversation_id);
+            + &crate::projects::prompt_section(state, self.conversation_id)
+            + &mode_section(turn_options());
         // As much of the conversation as this model's window holds.
         let compacted = crate::compaction::for_prompt(
             state,
@@ -1011,7 +1146,8 @@ impl Round<'_> {
                 max_steps: DEFAULT_MAX_STEPS,
                 untrusted_input: false,
                 outside_orders: false,
-                native_calls: false,
+                native_calls: self.cloud.is_some(),
+                keep_working: turn_options().keep_working,
             },
             messages,
             token,
@@ -1053,7 +1189,13 @@ pub async fn run(
     } else {
         None
     };
-    let history = state.store()?.list_messages(conversation_id)?;
+    let mut history = state.store()?.list_messages(conversation_id)?;
+    if let Some(stored) = history
+        .iter_mut()
+        .find(|message| message.id == user_message.id)
+    {
+        stored.content.clone_from(&request_text);
+    }
     let assistant = state.store()?.add_message_with_meta(
         conversation_id,
         Role::Assistant,
@@ -1475,7 +1617,13 @@ pub async fn run_delegated(
             "intent": crate::delegate::intent_name(plan.intent),
         })
     };
-    let history = state.store()?.list_messages(conversation_id)?;
+    let mut history = state.store()?.list_messages(conversation_id)?;
+    if let Some(stored) = history
+        .iter_mut()
+        .find(|message| message.id == user_message_id)
+    {
+        stored.content.clone_from(&request_text);
+    }
     let assistant = state.store()?.add_message_with_meta(
         conversation_id,
         Role::Assistant,
@@ -1820,6 +1968,94 @@ mod tests {
         ResponseTemplate::new(200)
             .insert_header("content-type", "text/event-stream")
             .set_body_string(s)
+    }
+
+    #[tokio::test]
+    async fn free_router_retries_the_same_step_after_a_minute_limit() {
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicU32::new(0));
+        let seen = calls.clone();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |_: &Request| {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(429)
+                        .insert_header("retry-after", "1")
+                        .set_body_string(r#"{"error":{"message":"minute cap","metadata":{"limit_source":"openrouter_free_tier_per_minute"}}}"#)
+                } else {
+                    sse(&[serde_json::json!({"choices":[{"delta":{"content":"Pronto"},"finish_reason":"stop"}]})])
+                }
+            })
+            .mount(&server)
+            .await;
+        let llm = RuntimeLlm {
+            adapter: cloud(&server),
+            template: ToolChatRequest {
+                model: "cloud:openrouter/openrouter/free".into(),
+                ..Default::default()
+            },
+            used: AtomicU64::new(0),
+        };
+        let outcome = llm
+            .step(
+                &[AgentMessage::new("user", "oi")],
+                &[],
+                &|_| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.content, "Pronto");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn free_daily_limit_does_not_burn_more_requests() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_string(
+                r#"{"error":{"message":"daily quota reached","metadata":{"limit_source":"openrouter_free_tier_daily"}}}"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let llm = RuntimeLlm {
+            adapter: cloud(&server),
+            template: ToolChatRequest {
+                model: "cloud:openrouter/openrouter/free".into(),
+                ..Default::default()
+            },
+            used: AtomicU64::new(0),
+        };
+        let error = llm
+            .step(
+                &[AgentMessage::new("user", "oi")],
+                &[],
+                &|_| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, buro_runtime::RuntimeError::RateLimited(s) if s.contains("limit_source=openrouter_free_tier_daily"))
+        );
+    }
+
+    #[test]
+    fn free_daily_limit_is_distinct_from_a_minute_reset() {
+        assert_eq!(
+            rate_limit_delay("[retry_after_s=3]", 0, "cloud:openrouter/openrouter/free"),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            rate_limit_delay(
+                "[limit_source=openrouter_free_tier_per_minute]",
+                0,
+                "cloud:openrouter/openrouter/free"
+            ),
+            Duration::from_secs(65)
+        );
     }
 
     fn chat_request() -> ChatRequest {

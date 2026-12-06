@@ -4,8 +4,8 @@
 //! "Ramificar daqui" (a new conversation with the messages up to one).
 //!
 //! The answer runs through the same path as a sent message
-//! ([`chat::answer_turn`]); nothing here talks to a model. Nothing changes
-//! while an answer of the conversation is still being written.
+//! ([`chat::answer_turn`]); nothing here talks to a model. Edits and retries
+//! wait for an idle conversation. Branches can copy a stable prefix at any time.
 
 use crate::commands::chat::{self, ChatEvent};
 use crate::error::{CmdResult, CommandError};
@@ -253,7 +253,17 @@ pub async fn regenerate_message(
         (user_message, model)
     };
     let send = channel_sender(&on_event);
-    chat::answer_turn(&app, &state, conversation_id, user_message, model, &send).await
+    chat::answer_turn(
+        &app,
+        &state,
+        conversation_id,
+        user_message,
+        model,
+        false,
+        None,
+        &send,
+    )
+    .await
 }
 
 /// "Editar": new text for a message you wrote (its files stay); every
@@ -292,7 +302,17 @@ pub async fn edit_message(
         edited
     };
     let send = channel_sender(&on_event);
-    chat::answer_turn(&app, &state, conversation_id, user_message, model, &send).await
+    chat::answer_turn(
+        &app,
+        &state,
+        conversation_id,
+        user_message,
+        model,
+        false,
+        None,
+        &send,
+    )
+    .await
 }
 
 /// Old path -> copy path.
@@ -365,15 +385,24 @@ pub async fn fork_conversation(
     state: State<'_, AppState>,
     conversation_id: String,
     message_id: String,
+    title: Option<String>,
 ) -> CmdResult<Conversation> {
-    ensure_idle(&state, &conversation_id)?;
+    let title = title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    if title.is_some_and(|t| t.chars().count() > MAX_TITLE_CHARS) {
+        return Err(CommandError::invalid("O nome do ramo é longo demais."));
+    }
     let (title, files) = {
         let store = state.store()?;
         let original = store.get_conversation(&conversation_id)?;
         let files = store
             .fork_files(&conversation_id, &message_id)
             .map_err(fork_store_error)?;
-        (branch_title(&original.title), files)
+        (
+            title
+                .map(str::to_owned)
+                .unwrap_or_else(|| branch_title(&original.title)),
+            files,
+        )
     };
     let branch_id = uuid::Uuid::new_v4().to_string();
     let data_dir = state.paths.data_dir.clone();

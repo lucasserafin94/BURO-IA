@@ -505,6 +505,7 @@ export interface Conversation {
   title: string;
   createdAt: string;
   updatedAt: string;
+  parentId?: string;
 }
 
 export interface Execution {
@@ -585,6 +586,7 @@ export type MessageMeta =
       steps: AgentStep[];
       durationMs?: number;
       error?: string;
+      stoppedReason?: string | null;
       /** The work was done by a local model and checked by a cloud one. */
       delegation?: AgentDelegation;
     }

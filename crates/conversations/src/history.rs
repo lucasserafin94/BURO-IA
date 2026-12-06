@@ -7,7 +7,9 @@
 //! the files left without a row are returned for the caller to delete.
 //! Cloud spending is never removed: the daily limit still counts it.
 
-use super::{new_id, now, Conversation, MessageStatus, Role, Store, StoreError, StoreResult};
+use super::{
+    new_id, now, Conversation, Message, MessageStatus, Role, Store, StoreError, StoreResult,
+};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -42,6 +44,23 @@ pub enum ForkFile<'a> {
 pub struct ForkFiles {
     pub attachments: Vec<String>,
     pub assets: Vec<String>,
+}
+
+fn fork_prefix<'a>(messages: &'a [Message], through: &str) -> StoreResult<&'a [Message]> {
+    let at = messages
+        .iter()
+        .position(|message| message.id == through)
+        .ok_or_else(|| StoreError::NotFound(format!("message {through}")))?;
+    let prefix = &messages[..=at];
+    if prefix
+        .iter()
+        .any(|message| message.status == MessageStatus::Streaming)
+    {
+        return Err(StoreError::Invalid(
+            "Escolha um ponto do histórico anterior à resposta em andamento.".into(),
+        ));
+    }
+    Ok(prefix)
 }
 
 /// A request card ("usar RAM também?", "instalar e continuar") whose
@@ -213,15 +232,15 @@ impl Store {
         conversation_id: &str,
         through_message_id: &str,
     ) -> StoreResult<ForkFiles> {
-        let ids = ordered_ids(self, conversation_id)?;
-        let at = position(&ids, through_message_id)?;
-        let copied: HashSet<&str> = ids[..=at].iter().map(String::as_str).collect();
+        let messages = self.list_messages(conversation_id)?;
+        let prefix = fork_prefix(&messages, through_message_id)?;
+        let copied: HashSet<&str> = prefix.iter().map(|message| message.id.as_str()).collect();
         let mut out = ForkFiles::default();
-        for id in &ids[..=at] {
+        for message in prefix {
             let mut st = self
                 .conn
                 .prepare("SELECT path FROM attachments WHERE message_id = ?1 ORDER BY rowid")?;
-            let rows = st.query_map([id], |r| r.get::<_, String>(0))?;
+            let rows = st.query_map([&message.id], |r| r.get::<_, String>(0))?;
             for p in rows {
                 let p = p?;
                 if !out.attachments.contains(&p) {
@@ -263,10 +282,7 @@ impl Store {
     ) -> StoreResult<Conversation> {
         self.get_conversation(conversation_id)?;
         let messages = self.list_messages(conversation_id)?;
-        let at = messages
-            .iter()
-            .position(|m| m.id == through_message_id)
-            .ok_or_else(|| StoreError::NotFound(format!("message {through_message_id}")))?;
+        let copied = fork_prefix(&messages, through_message_id)?;
         let team = self.team(conversation_id)?;
         let local_only = self.local_only(conversation_id)?;
         let compactions = self.list_compactions(conversation_id)?;
@@ -278,10 +294,11 @@ impl Store {
             title: title.to_string(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            parent_id: Some(conversation_id.to_string()),
         };
         tx.execute(
-            "INSERT INTO conversations (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-            params![new.id, new.title, stamp],
+            "INSERT INTO conversations (id, title, created_at, updated_at, parent_id) VALUES (?1, ?2, ?3, ?3, ?4)",
+            params![new.id, new.title, stamp, new.parent_id],
         )?;
         for (i, m) in team.iter().enumerate() {
             tx.execute(
@@ -297,7 +314,6 @@ impl Store {
             )?;
         }
 
-        let copied = &messages[..=at];
         let mut ids: HashMap<String, String> = HashMap::new();
         for m in copied {
             ids.insert(m.id.clone(), new_id());
@@ -642,6 +658,8 @@ mod tests {
             })
             .unwrap();
         assert_ne!(f.id, c.id);
+        assert_eq!(f.parent_id.as_deref(), Some(c.id.as_str()));
+        assert_eq!(s.get_conversation(&f.id).unwrap().parent_id, f.parent_id);
         assert_eq!(f.title, "Viagem (ramo)");
         assert_eq!(seen.len(), 2);
         assert_eq!(contents(&s, &f.id), vec!["1", "2"]);
@@ -670,6 +688,7 @@ mod tests {
 
         // Deleting the original leaves the branch whole.
         s.delete_conversation(&c.id).unwrap();
+        assert!(s.get_conversation(&f.id).unwrap().parent_id.is_none());
         assert_eq!(contents(&s, &f.id), vec!["1", "2"]);
         assert!(s.get_asset(new_asset).is_ok());
         assert!(matches!(
@@ -697,6 +716,36 @@ mod tests {
         assert!(s.conversation_asset_paths(&c.id).unwrap().is_empty());
         let removed = s.delete_messages_after(&c.id, &u.id).unwrap();
         assert!(removed.attachments.is_empty(), "the branch still uses it");
+    }
+
+    #[test]
+    fn fork_uses_saved_history_while_the_next_reply_is_streaming() {
+        let store = Store::open_in_memory().unwrap();
+        let main = store.create_conversation("Principal").unwrap();
+        let anchor = store
+            .add_message(&main.id, Role::User, "pedido", MessageStatus::Complete)
+            .unwrap();
+        let live = store
+            .add_message(
+                &main.id,
+                Role::Assistant,
+                "parcial",
+                MessageStatus::Streaming,
+            )
+            .unwrap();
+        store.fork_files(&main.id, &anchor.id).unwrap();
+        let branch = store
+            .fork_conversation(&main.id, &anchor.id, &new_id(), "Ramo", &mut |_| None)
+            .unwrap();
+        assert_eq!(contents(&store, &branch.id), vec!["pedido"]);
+        assert!(matches!(
+            store.fork_files(&main.id, &live.id),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(
+            store.get_message(&main.id, &live.id).unwrap().status,
+            MessageStatus::Streaming
+        );
     }
 
     #[test]

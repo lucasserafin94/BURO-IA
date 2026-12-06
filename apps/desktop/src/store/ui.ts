@@ -32,8 +32,46 @@ export type SettingsSection =
   | 'updates'
   | 'advanced';
 
+export type ChatResult = 'complete' | 'error' | 'cancelled' | 'pending';
+
+export const chatResultLabel: Record<ChatResult, string> = {
+  complete: 'Resposta concluída',
+  error: 'A resposta falhou',
+  cancelled: 'Resposta interrompida',
+  pending: 'Tarefa ficou pendente',
+};
+
+interface ChatNotice {
+  conversationId: string;
+  result: ChatResult;
+}
+
 const PANEL_KEY = 'buro.panelOpen';
 const SIDEBAR_KEY = 'buro.sidebarOpen';
+const MODELS_KEY = 'buro.conversationModels';
+export const ACTIVITY_MIN_WIDTH = 280;
+export const ACTIVITY_MAX_WIDTH = 760;
+export const ACTIVITY_DEFAULT_WIDTH = 460;
+
+function readConversationModels(): Record<string, string | null> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(MODELS_KEY) ?? '{}');
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+    return Object.fromEntries(Object.entries(saved).filter(([id, model]) => id && typeof model === 'string'));
+  } catch {
+    return {};
+  }
+}
+
+function saveConversationModel(models: Record<string, string | null>, id: string, model: string | null) {
+  const next = model ? { ...models, [id]: model } : without(models, id);
+  try {
+    localStorage.setItem(MODELS_KEY, JSON.stringify(without(next, '')));
+  } catch {
+    // If storage is unavailable, the choice still works for this session.
+  }
+  return next;
+}
 
 function readOpenPref(key: string): boolean {
   try {
@@ -65,12 +103,16 @@ interface UiState {
   setBrowserOpen: (open: boolean) => void;
   /** The agent's live activity; the browser panel covers it when both are open. */
   activityOpen: boolean;
+  activityAutoOpen: boolean;
+  activityWidth: number;
+  setActivityWidth: (width: number) => void;
   setActivityOpen: (open: boolean) => void;
   /** Conversation whose work the activity panel shows (null = the active one). */
   activityConversationId: string | null;
   /** Opens the activity panel on that conversation's work, even one in the background. */
   showActivity: (conversationId: string | null) => void;
   setModelOverride: (model: string | null) => void;
+  rememberConversationModel: (id: string, model: string | null) => void;
   /** The model-switch bar closed ("Manter tudo" or ×), per conversation: the switch it was about. */
   switchDismissed: Record<string, string>;
   dismissSwitch: (conversationId: string, key: string) => void;
@@ -85,6 +127,11 @@ interface UiState {
   setActiveConversation: (id: string | null) => void;
   /** The conversation just created from the new-chat screen: keeps the model picked there. */
   startConversation: (id: string) => void;
+  unreadChatResults: Record<string, ChatResult>;
+  chatNotice: ChatNotice | null;
+  notifyChatResult: (id: string, result: ChatResult) => void;
+  dismissChatNotice: (notice: ChatNotice) => void;
+  clearChatResult: (id: string) => void;
   openSettings: (section?: SettingsSection) => void;
   closeSettings: () => void;
 }
@@ -92,19 +139,40 @@ interface UiState {
 export const useUi = create<UiState>((set) => ({
   activeConversationId: null,
   modelOverride: null,
-  modelOverrides: {},
+  modelOverrides: readConversationModels(),
   panelOpen: readOpenPref(PANEL_KEY),
   sidebarOpen: readOpenPref(SIDEBAR_KEY),
   browserOpen: false,
   setBrowserOpen: (open) => set({ browserOpen: open }),
   activityOpen: false,
-  setActivityOpen: (open) => set(open ? { activityOpen: true } : { activityOpen: false, activityConversationId: null }),
+  activityAutoOpen: true,
+  activityWidth: ACTIVITY_DEFAULT_WIDTH,
+  setActivityWidth: (width) =>
+    set({ activityWidth: Math.max(ACTIVITY_MIN_WIDTH, Math.min(ACTIVITY_MAX_WIDTH, width)) }),
+  setActivityOpen: (open) =>
+    set(
+      open
+        ? { activityOpen: true }
+        : {
+            activityOpen: false,
+            activityAutoOpen: false,
+            activityConversationId: null,
+            panelOpen: false,
+          },
+    ),
   activityConversationId: null,
   showActivity: (conversationId) => set({ activityOpen: true, activityConversationId: conversationId || null }),
   setModelOverride: (model) =>
     set((s) => ({
       modelOverride: model,
-      modelOverrides: { ...s.modelOverrides, [s.activeConversationId ?? '']: model },
+      modelOverrides: s.activeConversationId
+        ? saveConversationModel(s.modelOverrides, s.activeConversationId, model)
+        : { ...s.modelOverrides, '': model },
+    })),
+  rememberConversationModel: (id, model) =>
+    set((s) => ({
+      modelOverrides: saveConversationModel(s.modelOverrides, id, model),
+      modelOverride: id === s.activeConversationId ? model : s.modelOverride,
     })),
   switchDismissed: {},
   dismissSwitch: (conversationId, key) =>
@@ -123,7 +191,13 @@ export const useUi = create<UiState>((set) => ({
       const panelOpen = covered ? true : !s.panelOpen;
       writeOpenPref(PANEL_KEY, panelOpen);
       return covered
-        ? { panelOpen, browserOpen: false, activityOpen: false, activityConversationId: null }
+        ? {
+            panelOpen,
+            browserOpen: false,
+            activityOpen: false,
+            activityAutoOpen: !s.activityOpen && s.activityAutoOpen,
+            activityConversationId: null,
+          }
         : { panelOpen };
     }),
   toggleSidebar: () =>
@@ -139,6 +213,8 @@ export const useUi = create<UiState>((set) => ({
       modelOverride: s.modelOverrides[id ?? ''] ?? null,
       controlsDraft: null,
       activityConversationId: null,
+      unreadChatResults: id ? without(s.unreadChatResults, id) : s.unreadChatResults,
+      chatNotice: s.chatNotice?.conversationId === id ? null : s.chatNotice,
     })),
   startConversation: (id) =>
     set((s) => {
@@ -147,10 +223,26 @@ export const useUi = create<UiState>((set) => ({
       return {
         activeConversationId: id,
         modelOverride: draft,
-        modelOverrides: { ...rest, [id]: draft },
+        modelOverrides: saveConversationModel(rest, id, draft),
         controlsDraft: null,
       };
     }),
+  unreadChatResults: {},
+  chatNotice: null,
+  notifyChatResult: (id, result) =>
+    set((s) => {
+      if (s.activeConversationId === id && !s.settingsOpen) return s;
+      return {
+        unreadChatResults: { ...s.unreadChatResults, [id]: result },
+        chatNotice: { conversationId: id, result },
+      };
+    }),
+  dismissChatNotice: (notice) => set((s) => (s.chatNotice === notice ? { chatNotice: null } : s)),
+  clearChatResult: (id) =>
+    set((s) => ({
+      unreadChatResults: without(s.unreadChatResults, id),
+      chatNotice: s.chatNotice?.conversationId === id ? null : s.chatNotice,
+    })),
   openSettings: (section) => set((s) => ({ settingsOpen: true, settingsSection: section ?? s.settingsSection })),
   closeSettings: () => set({ settingsOpen: false }),
 }));

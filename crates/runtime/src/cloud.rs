@@ -294,6 +294,8 @@ pub struct CloudAdapter {
     pub(crate) max_output: Option<u32>,
     pub(crate) effort: Option<Effort>,
     pub(crate) fast: bool,
+    /// Free OpenRouter alternatives for the free router; never include paid models.
+    free_fallbacks: Vec<String>,
     meter: Arc<Mutex<Meter>>,
     /// Gemini's thought signatures of past tool calls (name + arguments →
     /// `extra_content`), echoed back on the next steps of an agent run.
@@ -329,6 +331,7 @@ impl CloudAdapter {
             max_output: None,
             effort: None,
             fast: false,
+            free_fallbacks: Vec::new(),
             meter: Default::default(),
             signatures: Default::default(),
         }
@@ -358,6 +361,17 @@ impl CloudAdapter {
     /// throughput (which may cost more). No effect elsewhere.
     pub fn with_fast(mut self, fast: bool) -> Self {
         self.fast = fast;
+        self
+    }
+
+    pub fn with_free_fallbacks(mut self, models: Vec<String>) -> Self {
+        if self.provider == CloudProvider::OpenRouter {
+            self.free_fallbacks = models
+                .into_iter()
+                .filter(|m| m.ends_with(":free"))
+                .take(12)
+                .collect();
+        }
         self
     }
 
@@ -542,6 +556,16 @@ impl CloudAdapter {
         if self.provider == CloudProvider::OpenRouter {
             // The exact charge comes back in the last chunk.
             body["usage"] = json!({ "include": true });
+            if api_model(model) == "openrouter/free" && !self.free_fallbacks.is_empty() {
+                // OpenRouter attempts these in order if its free router cannot
+                // serve the request. An account-wide free quota still applies.
+                let mut models = vec!["openrouter/free".to_string()];
+                models.extend(self.free_fallbacks.iter().cloned());
+                if let Some(fields) = body.as_object_mut() {
+                    fields.remove("model");
+                }
+                body["models"] = json!(models);
+            }
             if self.fast {
                 body["provider"] = json!({ "sort": "throughput" });
             }
@@ -575,8 +599,50 @@ impl CloudAdapter {
         if status.is_success() {
             return Ok(resp);
         }
+        let reset = resp
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
         let text = resp.text().await.unwrap_or_default();
-        Err(status_error(status, &text, model))
+        let source = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v["error"]["metadata"]["limit_source"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        let mut error = if self.provider == CloudProvider::OpenRouter
+            && status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            && source
+                .as_deref()
+                .is_some_and(|s| s.starts_with("openrouter_free_tier_"))
+        {
+            RuntimeError::RateLimited(
+                error_message(&text).unwrap_or_else(|| "Free tier rate limit".into()),
+            )
+        } else {
+            status_error(status, &text, model)
+        };
+        if self.provider == CloudProvider::OpenRouter {
+            if let RuntimeError::RateLimited(ref mut message) = error {
+                if let Some(source) = source {
+                    message.push_str(&format!(" [limit_source={source}]"));
+                }
+                if let Some(ms) = reset {
+                    message.push_str(&format!(" [reset_ms={ms}]"));
+                }
+                if let Some(seconds) = retry_after {
+                    message.push_str(&format!(" [retry_after_s={seconds}]"));
+                }
+            }
+        }
+        Err(error)
     }
 
     /// Streams a chat answer (see [`RuntimeAdapter::chat_stream`]). When the

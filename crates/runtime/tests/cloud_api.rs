@@ -64,6 +64,44 @@ fn collector() -> (Arc<Mutex<String>>, impl Fn(&str) + Send + Sync) {
 }
 
 #[tokio::test]
+async fn free_router_offers_only_free_fallbacks_and_keeps_rate_limit_metadata() {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|req: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(body.get("model").is_none());
+            assert_eq!(body["models"], serde_json::json!([
+                "openrouter/free", "nvidia/nemotron:free", "other/assistant:free"
+            ]));
+            ResponseTemplate::new(429)
+                .insert_header("x-ratelimit-reset", "1795824000000")
+                .set_body_string(r#"{"error":{"message":"Free tier quota reached","metadata":{"limit_source":"openrouter_free_tier_per_minute"}}}"#)
+        })
+        .expect(1)
+        .mount(&s)
+        .await;
+    let error = adapter(&s)
+        .with_free_fallbacks(vec![
+            "nvidia/nemotron:free".into(),
+            "paid/model".into(),
+            "other/assistant:free".into(),
+        ])
+        .chat_tools(
+            tool_request("cloud:openrouter/openrouter/free", serde_json::json!({})),
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    let RuntimeError::RateLimited(message) = error else {
+        panic!("{error:?}")
+    };
+    assert!(message.contains("limit_source=openrouter_free_tier_per_minute"));
+    assert!(message.contains("reset_ms=1795824000000"));
+}
+
+#[tokio::test]
 async fn streams_text_reasoning_and_cost() {
     let s = MockServer::start().await;
     Mock::given(method("POST"))

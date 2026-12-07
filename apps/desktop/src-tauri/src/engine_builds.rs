@@ -6,7 +6,7 @@
 
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
-use buro_llama::builds::{build_from_release, tag_number, Build};
+use buro_llama::builds::{tag_number, Build};
 use buro_llama::release::{Package, PACKAGES};
 use buro_llama::LLAMA_CPP_TAG;
 use serde::Serialize;
@@ -61,6 +61,18 @@ pub struct EngineUpdateView {
 pub struct EngineProgress {
     pub done: u64,
     pub total: u64,
+}
+
+/// The engine's own sentence, without the technical prefix of the error type.
+fn plain(e: buro_runtime::RuntimeError) -> CommandError {
+    match e {
+        buro_runtime::RuntimeError::Remote(m) => {
+            let mut c = m.chars();
+            let first = c.next().map(|f| f.to_uppercase().to_string());
+            CommandError::invalid(format!("{}{}.", first.unwrap_or_default(), c.as_str()))
+        }
+        other => other.into(),
+    }
 }
 
 fn label(p: &Package) -> String {
@@ -138,17 +150,13 @@ pub async fn check_engine_update(state: State<'_, AppState>) -> CmdResult<Engine
     let package = engine
         .installed_package()
         .ok_or_else(|| CommandError::invalid("O motor ainda não está instalado."))?;
-    let (tag, assets) = engine.latest_release().await?;
+    let build = engine.newest_build(package).await.map_err(plain)?;
     let current = engine.official_tag();
-    let newer = tag_number(&tag) > tag_number(&current);
-    let size = build_from_release(package, &tag, &assets)
-        .map(|b| b.download_size())
-        .unwrap_or(0);
     Ok(EngineUpdateView {
+        newer: tag_number(&build.tag) > tag_number(&current),
         current,
-        latest: tag,
-        newer,
-        size,
+        size: build.download_size(),
+        latest: build.tag,
     })
 }
 
@@ -165,8 +173,7 @@ pub async fn install_engine(
     let package = variant(&variant_id)?;
     let engine = state.llamacpp.clone();
     let build = if latest {
-        let (tag, assets) = engine.latest_release().await?;
-        build_from_release(package, &tag, &assets).map_err(CommandError::invalid)?
+        engine.newest_build(package).await.map_err(plain)?
     } else {
         Build::pinned(package)
     };
@@ -175,7 +182,8 @@ pub async fn install_engine(
     };
     engine
         .install_build(&build, &emit, &CancellationToken::new())
-        .await?;
+        .await
+        .map_err(plain)?;
     let _ = state.store()?.audit(
         "user",
         "engine.install",
@@ -240,7 +248,7 @@ pub fn list_packages(state: State<'_, AppState>) -> Vec<PackageView> {
 /// "Voltar para a versão anterior".
 #[tauri::command]
 pub async fn rollback_engine(state: State<'_, AppState>) -> CmdResult<EngineView> {
-    let sel = state.llamacpp.rollback_engine().await?;
+    let sel = state.llamacpp.rollback_engine().await.map_err(plain)?;
     let _ = state.store()?.audit(
         "user",
         "engine.rollback",
@@ -263,5 +271,7 @@ mod tests {
         }
         assert!(here().iter().all(|p| p.os == std::env::consts::OS));
         assert!(variant("nao-existe").is_err());
+        let e = plain(buro_runtime::RuntimeError::Remote("o GitHub limita".into()));
+        assert_eq!(e.message, "O GitHub limita.");
     }
 }

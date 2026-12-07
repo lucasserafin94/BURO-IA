@@ -2,7 +2,7 @@
 //! BURO's own directory and runs one supervised `llama-server` process,
 //! bound to 127.0.0.1 with a per-process API key, for the active model.
 
-use crate::builds::{Build, ReleaseAsset, Selection};
+use crate::builds::{Build, ReleaseAsset, ReleaseCache, Selection};
 use crate::gguf::{flavor_for_tensor_types, read_info, GgufInfo};
 use crate::release::{
     package_by_id, Flavor, Package, GITHUB_DOWNLOAD, LLAMA_CPP_TAG, PRISM_DOWNLOAD,
@@ -32,11 +32,14 @@ pub const DEFAULT_CONTEXT: u32 = 8192;
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const HF_BASE: &str = "https://huggingface.co";
 /// The newest llama.cpp releases (tag, files and their sha256): see
-/// [`crate::builds::parse_latest`].
+/// [`crate::builds::parse_releases`].
 const LLAMA_RELEASE_API: &str =
     "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10";
 /// Which engine build runs, under `runtime/` (see [`Selection`]).
 const SELECTION_FILE: &str = "official.json";
+/// GitHub's last answer about engine releases, under `runtime/`.
+const RELEASES_FILE: &str = "latest-releases.json";
+const RELEASES_FRESH_SECS: u64 = 3600;
 /// Longest a new engine may take to answer `--version` before it is refused.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 const MANIFEST: &str = ".verified";
@@ -778,23 +781,77 @@ impl LlamaEngine {
         })
     }
 
-    /// The newest llama.cpp release on GitHub: its tag and files (with the
-    /// sha256 GitHub publishes). Only when the person asks.
-    pub async fn latest_release(&self) -> RuntimeResult<(String, Vec<ReleaseAsset>)> {
+    /// The newest llama.cpp releases on GitHub, newest first (with the sha256
+    /// GitHub publishes). Only when the person asks. GitHub answers 60
+    /// questions an hour per internet connection, shared with every other
+    /// program on it: the answer is kept for an hour, and used for longer
+    /// when that limit is reached.
+    pub async fn releases(&self) -> RuntimeResult<Vec<(String, Vec<ReleaseAsset>)>> {
+        let file = self.root.join("runtime").join(RELEASES_FILE);
+        let kept: Option<ReleaseCache> = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .filter(|c: &ReleaseCache| !c.releases.is_empty());
+        let now = unix_now();
+        if let Some(c) = &kept {
+            if now.saturating_sub(c.fetched_at) < RELEASES_FRESH_SECS && c.fetched_at <= now {
+                return Ok(c.releases.clone());
+            }
+        }
         let resp = self
             .client
             .get(&self.release_api)
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "BURO")
             .send()
             .await
-            .map_err(|e| err(format!("não consegui falar com o GitHub: {e}")))?;
+            .map_err(|e| {
+                tracing::info!(error = %e, "engine releases");
+                err("não consegui falar com o GitHub; confira a internet")
+            })?;
+        let status = resp.status().as_u16();
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        if matches!(status, 403 | 429) {
+            let wait = header("retry-after")
+                .or_else(|| header("x-ratelimit-reset").map(|t| t.saturating_sub(now)))
+                .unwrap_or(3600);
+            return match kept {
+                Some(c) => Ok(c.releases),
+                None => Err(err(format!(
+                    "o GitHub limita as consultas por hora de cada internet, e a sua chegou ao \
+                     limite agora. Tente de novo em {} min",
+                    wait.div_ceil(60).clamp(1, 60)
+                ))),
+            };
+        }
         if !resp.status().is_success() {
             return Err(err(format!("o GitHub respondeu {}", resp.status())));
         }
         let v: serde_json::Value = resp.json().await.map_err(err)?;
-        crate::builds::parse_latest(&v)
-            .ok_or_else(|| err("o GitHub não mostrou nenhuma versão do motor com arquivos"))
+        let releases = crate::builds::parse_releases(&v);
+        if releases.is_empty() {
+            return Err(err(
+                "o GitHub não mostrou nenhuma versão do motor com arquivos",
+            ));
+        }
+        let cache = ReleaseCache {
+            fetched_at: now,
+            releases,
+        };
+        if let Ok(text) = serde_json::to_vec(&cache) {
+            let _ = std::fs::create_dir_all(self.root.join("runtime"));
+            let _ = std::fs::write(&file, text);
+        }
+        Ok(cache.releases)
+    }
+
+    /// The newest build of a variant whose files are all published.
+    pub async fn newest_build(&self, package: &'static Package) -> RuntimeResult<Build> {
+        crate::builds::newest_build(package, &self.releases().await?).map_err(err)
     }
 
     /// Installs an engine build (a newer release or another variant), checks
@@ -2433,6 +2490,12 @@ fn hidden(cmd: &mut tokio::process::Command, bin: &Path) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A new engine must answer `--version` before it is used: an archive that

@@ -63,7 +63,7 @@ impl Build {
 }
 
 /// A file of a GitHub release.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
     pub size: u64,
@@ -77,13 +77,45 @@ pub struct ReleaseAsset {
 /// the first `bNNNNN` release with files wins. A single release object is
 /// read too.
 pub fn parse_latest(v: &serde_json::Value) -> Option<(String, Vec<ReleaseAsset>)> {
-    match v {
-        serde_json::Value::Array(list) => list
-            .iter()
-            .filter_map(parse_release)
-            .find(|(tag, assets)| valid_tag(tag) && !assets.is_empty()),
-        _ => parse_release(v).filter(|(tag, _)| valid_tag(tag)),
+    parse_releases(v).into_iter().next()
+}
+
+/// Every engine release with files in a GitHub answer, newest first.
+pub fn parse_releases(v: &serde_json::Value) -> Vec<(String, Vec<ReleaseAsset>)> {
+    let one = std::slice::from_ref(v);
+    v.as_array()
+        .map_or(one, Vec::as_slice)
+        .iter()
+        .filter_map(parse_release)
+        .filter(|(tag, assets)| valid_tag(tag) && !assets.is_empty())
+        .collect()
+}
+
+/// The newest release that already has every file of `package`: the files
+/// of a release go up one by one, so the very newest may still miss some.
+pub fn newest_build(
+    package: &'static Package,
+    releases: &[(String, Vec<ReleaseAsset>)],
+) -> Result<Build, String> {
+    let mut first_problem = None;
+    for (tag, assets) in releases {
+        match build_from_release(package, tag, assets) {
+            Ok(b) => return Ok(b),
+            Err(e) => {
+                first_problem.get_or_insert(e);
+            }
+        }
     }
+    Err(first_problem.unwrap_or_else(|| "nenhuma versão do motor com arquivos".into()))
+}
+
+/// The last answer of GitHub, kept in `runtime/` (see
+/// `LlamaEngine::releases`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseCache {
+    /// Seconds since 1970.
+    pub fetched_at: u64,
+    pub releases: Vec<(String, Vec<ReleaseAsset>)>,
 }
 
 /// `tag_name` and assets of one GitHub release.
@@ -272,6 +304,23 @@ mod tests {
         assert_eq!(assets[0].sha256.as_deref(), Some("ab".repeat(32).as_str()));
         assert_eq!(assets[1].sha256, None);
         assert_eq!(tag_number("b12345"), Some(12345));
+        // The newest release is still uploading: the one before is offered.
+        let vulkan = package_by_id("win-vulkan").expect("pinned");
+        let releases = vec![
+            (
+                "b13043".to_string(),
+                vec![asset("llama-b13043-bin-win-cpu-x64.zip", true)],
+            ),
+            (
+                "b13042".to_string(),
+                vec![asset("llama-b13042-bin-win-vulkan-x64.zip", true)],
+            ),
+        ];
+        assert_eq!(
+            newest_build(vulkan, &releases).map(|b| b.tag),
+            Ok("b13042".into())
+        );
+        assert!(newest_build(vulkan, &releases[..1]).is_err());
         // The list as llama.cpp publishes it now: a "v1.0.0" marker without
         // engine files, then the builds.
         let list = serde_json::json!([

@@ -4,6 +4,12 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-07
+
+### Corrigido
+- "Procurar versão nova do motor" falhava com "403 Forbidden" quando a internet chegava ao limite de consultas por hora do GitHub. Agora a resposta fica guardada por uma hora, serve também para instalar, e sem ela o BURO diz em quantos minutos tentar de novo.
+- Uma versão do motor com arquivos ainda subindo não é mais oferecida: entra a anterior, completa.
+
 ## [0.5.0] — 2026-12-06
 
 ### Adicionado

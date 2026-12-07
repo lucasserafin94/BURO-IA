@@ -1,7 +1,7 @@
 {
   "name": "@buro/remote-client",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "types": "./src/index.ts",
   "exports": {
@@ -12,7 +12,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@buro/protocol": "0.5.0",
+    "@buro/protocol": "0.5.1",
     "@noble/ciphers": "^2.0.0",
     "@noble/curves": "^2.0.0",
     "@noble/hashes": "^2.0.0"

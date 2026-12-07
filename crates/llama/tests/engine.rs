@@ -1,4 +1,4 @@
-use buro_llama::builds::{build_from_release, Build, BuildArchive};
+use buro_llama::builds::{Build, BuildArchive};
 use buro_llama::release::{Archive, LlamaBackend, Package};
 use buro_llama::{LlamaEngine, LlamaPuller};
 use buro_model_manager::Puller;
@@ -451,9 +451,8 @@ async fn a_newer_engine_release_is_verified_switched_to_and_rolled_back() {
         .unwrap();
     assert_eq!(engine.official_tag(), "b12007");
 
-    let (tag, assets) = engine.latest_release().await.unwrap();
-    assert_eq!(tag, "b99999");
-    let newer = build_from_release(vulkan, &tag, &assets).unwrap();
+    let newer = engine.newest_build(vulkan).await.unwrap();
+    assert_eq!(newer.tag, "b99999");
 
     // A build that does not run is refused and nothing changes.
     let checked = make(true);
@@ -500,12 +499,11 @@ async fn a_newer_engine_release_is_verified_switched_to_and_rolled_back() {
 async fn newest_real_release_has_every_variant_with_digests() {
     let dir = tempfile::tempdir().unwrap();
     let engine = LlamaEngine::new(dir.path().to_path_buf(), registry(b"a", b"b"));
-    let (tag, assets) = engine.latest_release().await.unwrap();
-    assert!(buro_llama::builds::valid_tag(&tag), "{tag}");
     for p in buro_llama::release::PACKAGES {
-        let b = build_from_release(p, &tag, &assets).unwrap_or_else(|e| panic!("{}: {e}", p.id));
+        let b = engine.newest_build(p).await.unwrap();
         println!(
-            "{tag} {}: {:?}",
+            "{} {}: {:?}",
+            b.tag,
             p.id,
             b.archives.iter().map(|a| &a.name).collect::<Vec<_>>()
         );
@@ -567,4 +565,106 @@ async fn a_chosen_folder_and_models_of_other_programs() {
     // A model BURO installed is never "unlinked".
     engine.unlink_model("llamacpp:antigo/gguf").unwrap();
     assert!(engine.model_installed("llamacpp:antigo/gguf"));
+}
+
+/// GitHub's hourly limit: one question serves the check and the install, an
+/// old answer is better than none, and without one the person knows when to
+/// try again.
+#[tokio::test]
+async fn githubs_hourly_limit_is_respected_and_explained() {
+    let s = MockServer::start().await;
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 29 * 60;
+    Mock::given(method("GET"))
+        .and(path("/releases"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                "tag_name": "b99999",
+                "assets": [{ "name": "llama-b99999-bin-win-vulkan-x64.zip", "size": 5,
+                             "digest": format!("sha256:{}", "a".repeat(64)) }]
+            }])),
+        )
+        .up_to_n_times(1)
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/releases"))
+        .respond_with(
+            ResponseTemplate::new(403).insert_header("x-ratelimit-reset", reset.to_string()),
+        )
+        .mount(&s)
+        .await;
+    let vulkan = buro_llama::release::package_by_id("win-vulkan").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let make = |d: &std::path::Path| {
+        LlamaEngine::new(d.to_path_buf(), registry(b"a", b"b"))
+            .with_release_api(format!("{}/releases", s.uri()))
+    };
+    let engine = make(dir.path());
+    assert_eq!(engine.newest_build(vulkan).await.unwrap().tag, "b99999");
+    assert_eq!(engine.newest_build(vulkan).await.unwrap().tag, "b99999");
+    assert_eq!(s.received_requests().await.unwrap().len(), 1);
+
+    // An hour later, over the limit: the kept answer still serves.
+    let file = dir.path().join("runtime").join("latest-releases.json");
+    let mut kept: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    kept["fetched_at"] = serde_json::json!(1);
+    std::fs::write(&file, kept.to_string()).unwrap();
+    assert_eq!(engine.newest_build(vulkan).await.unwrap().tag, "b99999");
+
+    let fresh = tempfile::tempdir().unwrap();
+    let e = make(fresh.path()).newest_build(vulkan).await.unwrap_err();
+    assert!(e.to_string().contains("em 29 min"), "{e}");
+}
+
+/// The whole update for real: downloads the newest engine into `BURO_ROOT`,
+/// checks it, and answers with the GGUF in `BURO_GGUF`.
+#[tokio::test]
+#[ignore = "downloads hundreds of MB and loads a model"]
+async fn real_engine_update_answers_with_a_model() {
+    let root = std::path::PathBuf::from(std::env::var("BURO_ROOT").unwrap());
+    let gguf = std::path::PathBuf::from(std::env::var("BURO_GGUF").unwrap());
+    let id = std::env::var("BURO_VARIANT").unwrap_or_else(|_| "win-cuda13".into());
+    let engine = LlamaEngine::new(root, registry(b"a", b"b"));
+    let package = buro_llama::release::package_by_id(&id).unwrap();
+    let build = engine.newest_build(package).await.unwrap();
+    println!("{} {} bytes", build.dir_name(), build.download_size());
+    if engine.official_tag() != build.tag {
+        engine
+            .install_build(&build, &|_, _| {}, &CancellationToken::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(engine.official_tag(), build.tag);
+    let size = std::fs::metadata(&gguf).unwrap().len();
+    let model = "llamacpp:real/gguf";
+    engine.link_model(model, &gguf, None, size).unwrap();
+    let out = engine
+        .chat_stream(
+            ChatRequest {
+                model: model.into(),
+                messages: vec![ChatMessage {
+                    role: ChatRole::User,
+                    content: "Responda só com uma palavra: qual a capital do Brasil?".into(),
+                }],
+                temperature: Some(0.2),
+                num_ctx: Some(4096),
+                think: Some(false),
+                images: Vec::new(),
+                num_gpu: None,
+                effort: None,
+                sampling: Default::default(),
+            },
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await;
+    engine.shutdown().await;
+    let out = out.unwrap();
+    println!("resposta: {}", out.content.trim());
+    assert!(out.content.contains("Bras"), "{}", out.content);
 }

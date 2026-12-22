@@ -2,8 +2,9 @@
 //!
 //! A call whose JSON is cut or broken used to be handed on with `{}`: the
 //! agent then told the model a parameter was missing, which was not true, and
-//! a tool that needs no parameter ran. Now it is reported apart
-//! ([`ToolChatOutcome::call_errors`](crate::ToolChatOutcome)) and never runs.
+//! a tool that needs no parameter ran. Now it carries `null` and is reported
+//! apart ([`ToolChatOutcome::call_errors`](crate::ToolChatOutcome)); what to do
+//! with it is the agent loop's decision.
 
 use crate::adapter::ToolCall;
 use serde_json::{json, Value};

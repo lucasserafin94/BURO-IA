@@ -69,7 +69,7 @@ impl Tool for FsWrite {
         let (bytes, before) = new_content(&p, args.get("content")?.as_str()?, append).ok()?;
         match before {
             Before::Text(before, _) => shown_diff(ctx, &p, &before, &decode(&bytes)?.text),
-            Before::NotText => None,
+            Before::NotText | Before::Unread => None,
         }
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
@@ -84,7 +84,12 @@ impl Tool for FsWrite {
             return ToolOutput::err("conteúdo grande demais");
         }
         let append = args.get("append").and_then(|v| v.as_bool()) == Some(true);
-        let (bytes, before) = match new_content(&p, content, append) {
+        let new = if !append && !ctx.in_project(&p) && on_the_cloud(&p) {
+            Ok((content.as_bytes().to_vec(), Before::Unread))
+        } else {
+            new_content(&p, content, append)
+        };
+        let (bytes, before) = match new {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(e),
         };
@@ -95,14 +100,10 @@ impl Tool for FsWrite {
         }
         // Kept first in the answer's checkpoint, or in the history of files
         // outside a project.
-        let mut note = match ctx.save_before(&p) {
-            Ok(n) => n.unwrap_or_default(),
+        let mut note = match ctx.save(&p, &bytes, || crate::atomic::replace(&p, &bytes)) {
+            Ok(n) => n,
             Err(e) => return ToolOutput::err(e),
         };
-        if let Err(e) = crate::atomic::replace(&p, &bytes) {
-            return ToolOutput::err(format!("não foi possível salvar: {e}"));
-        }
-        ctx.wrote(&p, &bytes);
         let mut diff = None;
         match before {
             Before::Text(before, encoding) => {
@@ -119,6 +120,8 @@ impl Tool for FsWrite {
                 " (o original era binário, grande demais ou de outra codificação: não dá para mostrar o \
                  que mudou)",
             ),
+            // The note about the copy already says why.
+            Before::Unread => {}
         }
         let mut out = ToolOutput::ok(
             format!("Salvou {}{note}", shown(ctx, &p)),
@@ -137,6 +140,8 @@ enum Before {
     /// Empty when it did not exist.
     Text(String, Encoding),
     NotText,
+    /// Only in the cloud: reading it would download it.
+    Unread,
 }
 
 /// The bytes to save, and what is there now. Text is added to an existing
@@ -334,14 +339,12 @@ impl Tool for FsEdit {
             Ok(b) => b,
             Err(e) => return ToolOutput::err(e),
         };
-        let mut note = match ctx.save_before(&p) {
-            Ok(n) => n.unwrap_or_default(),
+        let mut note = match ctx.save(&p, &bytes, || {
+            crate::atomic::replace_unchanged(&p, &old.bytes, &bytes)
+        }) {
+            Ok(n) => n,
             Err(e) => return ToolOutput::err(e),
         };
-        if let Err(e) = crate::atomic::replace_unchanged(&p, &old.bytes, &bytes) {
-            return ToolOutput::err(format!("não foi possível salvar: {e}"));
-        }
-        ctx.wrote(&p, &bytes);
         if reindented {
             note.push_str(REINDENTED);
         }

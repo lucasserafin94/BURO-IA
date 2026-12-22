@@ -5,7 +5,7 @@ members = ["crates/*", "apps/desktop/src-tauri", "apps/relay"]
 [workspace.package]
 version = "0.5.1"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.89"
 publish = false
 license = "MIT"
 authors = ["BURO AI"]

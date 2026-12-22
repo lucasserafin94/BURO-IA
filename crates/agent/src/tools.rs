@@ -103,6 +103,8 @@ pub struct ToolOutput {
     pub images: Vec<PathBuf>,
     /// Line-by-line changes to a project file (unified diff), for the card.
     pub diff: Option<String>,
+    /// The program ran to its end and returned this code.
+    pub exit_code: Option<i32>,
 }
 
 impl ToolOutput {
@@ -113,6 +115,7 @@ impl ToolOutput {
             content: truncate(content.into(), MAX_TOOL_OUTPUT),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
     fn err(summary: impl Into<String>) -> Self {
@@ -123,6 +126,7 @@ impl ToolOutput {
             summary: s,
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
 }
@@ -1835,6 +1839,7 @@ impl Tool for ShellRun {
                     content: truncate(format!("código de saída: {code}\n{text}"), MAX_TOOL_OUTPUT),
                     images: Vec::new(),
                     diff: None,
+                    exit_code: None,
                 }
             }
         }

@@ -90,6 +90,7 @@ impl Tool for Page {
             content: self.1.into(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
 }
@@ -226,6 +227,7 @@ impl Tool for Shot {
             content: String::new(),
             images: vec![self.0.clone()],
             diff: None,
+            exit_code: None,
         }
     }
 }

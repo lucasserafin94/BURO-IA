@@ -723,7 +723,7 @@ pub fn to_rgb_scaled(img: &Bgra, max_edge: u32) -> Result<(u32, u32, Vec<u8>), S
             let (mut r, mut g, mut b, mut n) = (0u64, 0u64, 0u64, 0u64);
             for y in y0..y1 {
                 let row = &img.pixels[(y * w + x0) * 4..(y * w + x1) * 4];
-                for p in row.chunks_exact(4) {
+                for p in row.as_chunks::<4>().0 {
                     b += u64::from(p[0]);
                     g += u64::from(p[1]);
                     r += u64::from(p[2]);
@@ -765,6 +765,7 @@ fn out(ok: bool, summary: impl Into<String>, content: impl Into<String>) -> Tool
         content: content.into(),
         images: Vec::new(),
         diff: None,
+        exit_code: None,
     }
 }
 

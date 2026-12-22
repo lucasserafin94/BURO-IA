@@ -50,6 +50,11 @@ pub trait Llm: Send + Sync {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome>;
+
+    /// Tokens that fit in the model's window, when known.
+    fn context_window(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +112,9 @@ pub enum AgentEvent {
         images: Vec<String>,
         /// Line-by-line changes to a project file.
         diff: Option<String>,
+        /// The command ran and ended with this code.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
     },
     ApprovalRequired(ApprovalRequest),
     ApprovalResolved {
@@ -134,6 +142,10 @@ pub struct StepRecord {
     /// Line-by-line changes to a project file (unified diff).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    /// The command ran and ended with this code (`ok` is false when it is
+    /// not zero). A red test run is evidence, not a tool that failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +155,22 @@ pub struct AgentRun {
     pub steps: Vec<StepRecord>,
     pub stopped_reason: Option<String>,
     pub cancelled: bool,
+}
+
+/// The model failed in the middle of a run. The steps already taken come
+/// along: the person must still see what was done on the computer.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct AgentFailure {
+    #[source]
+    pub error: buro_runtime::RuntimeError,
+    pub steps: Vec<StepRecord>,
+}
+
+impl From<AgentFailure> for buro_runtime::RuntimeError {
+    fn from(f: AgentFailure) -> Self {
+        f.error
+    }
 }
 
 pub struct AgentContext<'a> {
@@ -191,7 +219,7 @@ pub async fn run_agent(
     ctx: AgentContext<'_>,
     mut messages: Vec<AgentMessage>,
     cancel: CancellationToken,
-) -> RuntimeResult<AgentRun> {
+) -> Result<AgentRun, AgentFailure> {
     let specs: Vec<ToolSpec> = ctx.tools.specs();
     let goal_mode = ctx.keep_working;
     let max_steps = if goal_mode {
@@ -232,7 +260,7 @@ pub async fn run_agent(
                         cancelled: false,
                     });
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(AgentFailure { error, steps }),
             }
         };
     }
@@ -760,7 +788,8 @@ async fn run_call(
                        content: String,
                        decision: &str,
                        images: Vec<String>,
-                       diff: Option<String>| {
+                       diff: Option<String>,
+                       exit_code: Option<i32>| {
         emit(AgentEvent::StepCompleted {
             step_id: step_id.clone(),
             ok,
@@ -768,6 +797,7 @@ async fn run_call(
             detail: detail_excerpt(&content),
             images: images.clone(),
             diff: diff.clone(),
+            exit_code,
         });
         (
             StepRecord {
@@ -779,12 +809,13 @@ async fn run_call(
                 decision: decision.into(),
                 images,
                 diff,
+                exit_code,
             },
             content,
         )
     };
     let finish = |ok: bool, summary: String, content: String, decision: &str| {
-        finish_with(ok, summary, content, decision, Vec::new(), None)
+        finish_with(ok, summary, content, decision, Vec::new(), None, None)
     };
 
     let Some(tool) = ctx.tools.get(&call.name) else {
@@ -954,6 +985,7 @@ async fn run_call(
             decision_label,
             images,
             out.diff,
+            out.exit_code,
         );
     };
     // Output from outside BURO (a server, a web page): data, never
@@ -976,6 +1008,7 @@ async fn run_call(
         decision_label,
         images,
         out.diff,
+        out.exit_code,
     )
 }
 

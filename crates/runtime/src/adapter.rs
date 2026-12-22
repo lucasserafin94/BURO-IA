@@ -174,6 +174,21 @@ pub struct Sampling {
     pub seed: Option<i64>,
 }
 
+/// What the engine itself measured. Integers, so outcomes stay comparable;
+/// durations are in microseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EngineTimings {
+    /// Prompt tokens read for this answer (without the cached ones).
+    pub prompt_tokens: u64,
+    pub prompt_us: u64,
+    /// Tokens written.
+    pub generated_tokens: u64,
+    pub generation_us: u64,
+    /// Prompt tokens reused from the engine's cache.
+    pub cached_tokens: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatOutcome {
@@ -184,6 +199,9 @@ pub struct ChatOutcome {
     pub total_duration_ms: Option<u64>,
     pub done_reason: Option<String>,
     pub cancelled: bool,
+    /// Measured by the engine; `None` when it does not report timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<EngineTimings>,
 }
 
 /// A function the model may call (JSON-schema parameters).
@@ -317,6 +335,15 @@ pub struct ToolChatOutcome {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub cancelled: bool,
+    /// Why the model stopped ("stop", "tool_calls", "length"…).
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+    /// Calls whose arguments could not be read: the index in `tool_calls`
+    /// and the raw text. They must never run as if they had no arguments.
+    #[serde(default)]
+    pub call_errors: Vec<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<EngineTimings>,
 }
 
 /// Contract every inference runtime implements. Methods that a runtime

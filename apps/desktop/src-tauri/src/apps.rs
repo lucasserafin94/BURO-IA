@@ -228,6 +228,7 @@ impl buro_agent::Tool for AppOpen {
             content,
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         };
         let app = match self.resolve(args) {
             Ok(a) => a,

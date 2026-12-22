@@ -1038,6 +1038,7 @@ impl Tool for HostileTool {
                 .into(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
 }
@@ -1204,6 +1205,7 @@ impl Tool for HostilePage {
                 .into(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
 }
@@ -1365,6 +1367,7 @@ impl Tool for Named {
             content: String::new(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
 }
@@ -1918,6 +1921,7 @@ impl Tool for Probe {
             content: "ok".into(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
 }

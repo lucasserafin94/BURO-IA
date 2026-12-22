@@ -1703,6 +1703,7 @@ mod tests {
             decision: "allowed".into(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         }
     }
 

@@ -71,6 +71,10 @@ impl Llm for RuntimeLlm {
         }
         out
     }
+
+    fn context_window(&self) -> Option<u32> {
+        self.template.num_ctx
+    }
 }
 
 impl RuntimeLlm {
@@ -826,6 +830,7 @@ impl<'a> ToolChat<'a> {
                 detail,
                 images,
                 diff,
+                exit_code,
             } => send(ChatEvent::Agent {
                 message_id: message_id.clone(),
                 event: AgentEvent::StepCompleted {
@@ -841,6 +846,7 @@ impl<'a> ToolChat<'a> {
                         &images,
                     ),
                     diff,
+                    exit_code,
                 },
             }),
             other => {
@@ -887,7 +893,8 @@ impl<'a> ToolChat<'a> {
             request.agent_messages(),
             token,
         )
-        .await;
+        .await
+        .map_err(buro_runtime::RuntimeError::from);
         // The conversation's grants (the internet switch, "sim para esta
         // conversa") end with the turn, as after an agent run.
         if let Ok(mut p) = state.permissions.lock() {
@@ -1107,6 +1114,7 @@ impl Round<'_> {
                 detail,
                 images,
                 diff,
+                exit_code,
             } => send(ChatEvent::Agent {
                 message_id: message_id.clone(),
                 event: AgentEvent::StepCompleted {
@@ -1116,6 +1124,7 @@ impl Round<'_> {
                     detail,
                     images: register(&images),
                     diff,
+                    exit_code,
                 },
             }),
             other => send(ChatEvent::Agent {
@@ -1164,7 +1173,8 @@ impl Round<'_> {
             messages,
             token,
         )
-        .await;
+        .await
+        .map_err(buro_runtime::RuntimeError::from);
         Ok((result, llm.used.load(Ordering::Relaxed)))
     }
 }
@@ -1427,6 +1437,7 @@ impl Delegation<'_> {
             decision: String::new(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         });
         t.len() - 1
     }
@@ -1449,6 +1460,7 @@ impl Delegation<'_> {
             detail: String::new(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
         });
     }
 

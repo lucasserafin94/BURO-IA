@@ -394,6 +394,7 @@ export const useChat = create<ChatStore>((set) => ({
                     detail: e.detail,
                     images: e.images,
                     diff: e.diff ?? null,
+                    exitCode: e.exitCode ?? null,
                     ms: st.startedAt ? Date.now() - st.startedAt : undefined,
                   }
                 : st,

@@ -1108,6 +1108,8 @@ export type AgentEvent =
       images: string[];
       /** Line-by-line changes to a project file (unified diff). */
       diff?: string | null;
+      /** The command ran and ended with this code. */
+      exitCode?: number | null;
     }
   | ({ kind: 'approvalRequired' } & ApprovalRequest)
   | { kind: 'approvalResolved'; approvalId: string; allowed: boolean }
@@ -1124,6 +1126,8 @@ export interface AgentStep {
   images?: string[];
   /** Line-by-line changes to a project file (unified diff). */
   diff?: string | null;
+  /** The command ran and ended with this code. */
+  exitCode?: number | null;
   /** When it started on this screen (live view only). */
   startedAt?: number;
   /** How long it took (live view only). */

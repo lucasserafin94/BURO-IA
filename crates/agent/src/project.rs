@@ -99,10 +99,13 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Goes on from what `dir` already keeps, when the same answer runs
+    /// tools again.
     pub fn new(dir: PathBuf) -> Self {
+        let saved = saved_files(&dir).unwrap_or_default();
         Self {
             dir,
-            saved: Mutex::new(Vec::new()),
+            saved: Mutex::new(saved),
         }
     }
 
@@ -168,6 +171,12 @@ impl Checkpoint {
     }
 }
 
+/// The files kept in a checkpoint folder.
+pub fn saved_files(checkpoint_dir: &Path) -> std::io::Result<Vec<SavedFile>> {
+    let text = std::fs::read(checkpoint_dir.join(MANIFEST))?;
+    serde_json::from_slice(&text).map_err(std::io::Error::other)
+}
+
 /// What [`restore`] did.
 #[derive(Debug, Default)]
 pub struct Restored {
@@ -182,8 +191,7 @@ pub struct Restored {
 /// cannot be put back does not stop the others; the error names it, and
 /// running it again is safe.
 pub fn restore(checkpoint_dir: &Path) -> std::io::Result<Restored> {
-    let text = std::fs::read(checkpoint_dir.join(MANIFEST))?;
-    let saved: Vec<SavedFile> = serde_json::from_slice(&text).map_err(std::io::Error::other)?;
+    let saved = saved_files(checkpoint_dir)?;
     let mut out = Restored::default();
     let mut failed = Vec::new();
     for s in saved.iter().rev() {

@@ -1398,11 +1398,13 @@ export interface ProjectView {
   name: string;
 }
 
-/** Files one answer changed in the project, and whether they were put back. */
+/** Files one answer changed, in the project or outside it, and whether they were put back. */
 export interface AnswerChanges {
   messageId: string;
   files: string[];
   undone: boolean;
+  /** Left as they are by "Desfazer": someone changed them after the answer. */
+  kept: string[];
 }
 
 /** Output of a command typed in the project terminal. */

@@ -13,6 +13,7 @@ mod grep;
 pub mod history;
 mod matching;
 pub mod paths;
+mod process;
 pub mod project;
 mod read;
 mod shell;

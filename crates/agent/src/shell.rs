@@ -1,8 +1,9 @@
 //! The terminal tool (`shell_run`) and what a command's text tells about
 //! the permission it needs.
 
+use crate::process::{End, Finished};
 use crate::tools::{
-    arg, default_root, spec, truncate, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
+    arg, default_root, int_arg, spec, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
 };
 use async_trait::async_trait;
 use buro_permissions::Permission;
@@ -12,6 +13,46 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Most a command may ask for (`timeout_s`): long builds and test suites.
+const MAX_SHELL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// UTF-8 for PowerShell and for the programs it starts; older ones
+/// (ipconfig) still write the OEM code page: see [`decode_output`].
+const PS_BEFORE: &str =
+    "chcp 65001 > $null; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ";
+/// `powershell -Command` reduces the code of the last program to 0 or 1;
+/// this returns the real one. Same outcome as without it otherwise: 0 when
+/// the last command worked, 1 when a PowerShell command failed. Two cases
+/// are told apart: a command that does not exist (127, as in `sh`), and a
+/// program that worked but wrote to stderr with `2>&1`, which PowerShell 5
+/// takes for a failure. It starts on its own line, after a `;`, so a comment
+/// or an unfinished line at the end of the command does not join it, and has
+/// no quotes that could close one left open there.
+const PS_AFTER: &str = "\n;if ($?) { exit 0 }; \
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }; \
+    if ($Error.Count) { \
+    if ($Error[0].Exception -is [System.Management.Automation.CommandNotFoundException]) { exit 127 }; \
+    if ($LASTEXITCODE -eq 0 -and $Error[0].Exception -is [System.Management.Automation.RemoteException]) { exit 0 } \
+    }; exit 1";
+/// The code of a command that does not exist.
+const NOT_FOUND: i32 = 127;
+
+fn timeout_of(args: &Value) -> Duration {
+    int_arg(args, &["timeout_s"])
+        .filter(|s| *s > 0)
+        .map_or(SHELL_TIMEOUT, |s| Duration::from_secs(s as u64))
+        .min(MAX_SHELL_TIMEOUT)
+}
+
+/// `90` → "90 segundos", `120` → "2 minutos".
+fn in_words(d: Duration) -> String {
+    match d.as_secs() {
+        1 => "1 segundo".into(),
+        60 => "1 minuto".into(),
+        s if s % 60 == 0 => format!("{} minutos", s / 60),
+        s => format!("{s} segundos"),
+    }
+}
 
 pub struct ShellRun;
 #[async_trait]
@@ -27,8 +68,8 @@ impl Tool for ShellRun {
         };
         spec(
             "shell_run",
-            &format!("Executa um comando no terminal ({shell}) na pasta do usuário. {asks} Limite de 2 minutos."),
-            json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}),
+            &format!("Executa um comando no terminal ({shell}) na pasta do usuário. {asks} Limite de 2 minutos; para compilar, testar ou instalar dependências, aumente com timeout_s. Saída longa vem com o começo e o fim."),
+            json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout_s":{"type":"integer","description":"Tempo máximo em segundos (padrão: 120; máximo: 1800)"}},"required":["command"]}),
         )
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
@@ -66,7 +107,16 @@ impl Tool for ShellRun {
         Ok(Intent {
             permission,
             target: cmd.to_string(),
-            summary: format!("{what} (em {}): {cmd}", dir.display()),
+            summary: match timeout_of(args) {
+                t if t > SHELL_TIMEOUT => {
+                    format!(
+                        "{what} (em {}, por até {}): {cmd}",
+                        dir.display(),
+                        in_words(t)
+                    )
+                }
+                _ => format!("{what} (em {}): {cmd}", dir.display()),
+            },
         })
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
@@ -82,10 +132,7 @@ impl Tool for ShellRun {
         });
         let mut c = if cfg!(windows) {
             let mut c = tokio::process::Command::new("powershell.exe");
-            // UTF-8 for PowerShell and for the programs it starts; older
-            // ones (ipconfig) still write the OEM code page: see
-            // [`decode_output`].
-            let wrapped = format!("chcp 65001 > $null; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {cmd}");
+            let wrapped = format!("{PS_BEFORE}{cmd}{PS_AFTER}");
             c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
             c
         } else {
@@ -93,9 +140,7 @@ impl Tool for ShellRun {
             c.args(["-c", &cmd]);
             c
         };
-        c.current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
+        c.current_dir(&dir);
         // A read-only command ran without a card: a repository's own config
         // cannot make git start a program.
         if crate::shell_read::is_read_only(&cmd, &dir, &ctx.home) {
@@ -106,37 +151,77 @@ impl Tool for ShellRun {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             c.creation_flags(CREATE_NO_WINDOW);
         }
-        let out = tokio::select! {
-            _ = cancel.cancelled() => return ToolOutput::err("cancelado"),
-            r = tokio::time::timeout(SHELL_TIMEOUT, c.output()) => r,
-        };
-        match out {
-            Err(_) => ToolOutput::err("o comando passou de 2 minutos e foi interrompido"),
-            Ok(Err(e)) => ToolOutput::err(format!("não foi possível executar: {e}")),
-            Ok(Ok(o)) => {
-                let mut text = decode_output(&o.stdout);
-                let err = decode_output(&o.stderr);
-                if !err.trim().is_empty() {
-                    text.push_str("\n[stderr]\n");
-                    text.push_str(&err);
-                }
-                let code = o.status.code().unwrap_or(-1);
-                let summary = if o.status.success() {
-                    "Comando concluído".to_string()
-                } else {
-                    format!("Comando terminou com código {code}")
-                };
-                ToolOutput {
-                    ok: o.status.success(),
-                    summary,
-                    content: truncate(format!("código de saída: {code}\n{text}"), MAX_TOOL_OUTPUT),
-                    images: Vec::new(),
-                    diff: None,
-                    exit_code: None,
-                }
-            }
+        let limit = timeout_of(args);
+        match crate::process::run(c, limit, cancel).await {
+            Ok(f) => report(&f, limit),
+            Err(e) => ToolOutput::err(format!("não foi possível executar: {e}")),
         }
     }
+}
+
+/// What the model and the card get. Only a program that ran to its end has
+/// an exit code; one that does not exist, was stopped or ran out of time is
+/// a failed step.
+fn report(f: &Finished, limit: Duration) -> ToolOutput {
+    let failed = |why: String, output: String| {
+        let mut out = ToolOutput::err(why);
+        if !output.is_empty() {
+            out.content.push('\n');
+            out.content.push_str(&output);
+        }
+        out
+    };
+    let code = match f.end {
+        End::Cancelled => return ToolOutput::err("cancelado"),
+        End::TimedOut => {
+            let output = both(f);
+            return failed(
+                format!(
+                    "o comando passou de {} e foi interrompido, com os programas que ele abriu",
+                    in_words(limit)
+                ),
+                if output.is_empty() {
+                    "Ele não tinha escrito nada.".into()
+                } else {
+                    format!("Saída até ali:\n{output}")
+                },
+            );
+        }
+        End::Exited(None) => return failed("o comando foi encerrado pelo sistema".into(), both(f)),
+        End::Exited(Some(code)) => code,
+    };
+    if code == NOT_FOUND || f.stderr.contains("CommandNotFoundException") {
+        return failed("comando não encontrado".into(), both(f));
+    }
+    let mut out = ToolOutput::ok_limited(
+        if code == 0 {
+            "Comando concluído".to_string()
+        } else {
+            format!("Comando terminou com código {code}")
+        },
+        format!("código de saída: {code}\n{}", both(f)),
+    );
+    out.ok = code == 0;
+    out.exit_code = Some(code);
+    out
+}
+
+/// The output and, after it, the errors, within the tool's limit. When they
+/// do not fit, the errors keep at least 40% of it.
+fn both(f: &Finished) -> String {
+    const ROOM: usize = MAX_TOOL_OUTPUT - 300;
+    if f.stderr.is_blank() {
+        return f.stdout.fit(ROOM);
+    }
+    let errors = f
+        .stderr
+        .chars()
+        .min((ROOM * 2 / 5).max(ROOM.saturating_sub(f.stdout.chars())));
+    format!(
+        "{}\n[stderr]\n{}",
+        f.stdout.fit(ROOM - errors),
+        f.stderr.fit(errors)
+    )
 }
 
 /// Upper half of code page 850, the Windows console's default in Portuguese
@@ -692,4 +777,196 @@ fn program_name(word: &str) -> &str {
         .iter()
         .find_map(|ext| name.strip_suffix(ext))
         .unwrap_or(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InternetLevel;
+    use std::path::Path;
+    use std::time::Instant;
+
+    fn ctx(home: &Path) -> ToolContext {
+        ToolContext {
+            home: home.to_path_buf(),
+            internet: InternetLevel::Off,
+            search: Vec::new(),
+            use_trash: false,
+            artifacts_dir: home.join("a"),
+            vision: false,
+            browser: None,
+            project: None,
+            files: Default::default(),
+        }
+    }
+
+    async fn run(home: &Path, args: Value) -> ToolOutput {
+        ShellRun
+            .run(&args, &ctx(home), &CancellationToken::new())
+            .await
+    }
+
+    async fn sh(windows: &str, unix: &str) -> ToolOutput {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) { windows } else { unix };
+        run(dir.path(), json!({ "command": cmd })).await
+    }
+
+    #[tokio::test]
+    async fn the_real_exit_code_comes_back() {
+        let out = sh("cmd /c exit 7", "exit 7").await;
+        assert_eq!((out.ok, out.exit_code), (false, Some(7)));
+        assert!(out.summary.contains("código 7"), "{}", out.summary);
+        let out = sh("echo oi # fim", "echo oi # fim").await;
+        assert_eq!((out.ok, out.exit_code), (true, Some(0)));
+        assert_eq!(out.content, "código de saída: 0\noi");
+    }
+
+    /// Cases where the text added after the command could change what it
+    /// means or what it returns.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn powershell_outcomes_stay_as_they_were() {
+        for (cmd, code) in [
+            ("cmd /c exit 7; echo ok", 0),
+            ("Get-Item nao-existe", 1),
+            ("cmd /c exit 0; Get-Item nao-existe", 1),
+            ("exit 3", 3),
+            ("throw 'x'", 1),
+            (
+                "cmd /c 'echo x 1>&2 & exit 5' 2>&1 | Select-Object -Last 3",
+                5,
+            ),
+            // It worked, and only wrote to stderr.
+            ("cmd /c 'echo x 1>&2' 2>&1", 0),
+            // Left open: still an error, never joined to what comes after.
+            ("echo 'abc", 1),
+            ("echo \"abc", 1),
+            ("$x =", 1),
+            ("echo a |", 1),
+            ("if (0) {", 1),
+        ] {
+            assert_eq!(sh(cmd, "").await.exit_code, Some(code), "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_that_does_not_exist_has_no_exit_code() {
+        for cmd in ["nao-existe-xyz", "nao-existe-xyz 2>&1"] {
+            let out = sh(cmd, cmd).await;
+            assert_eq!((out.ok, out.exit_code), (false, None), "{cmd}");
+            assert_eq!(out.summary, "comando não encontrado");
+            assert!(out.content.contains("nao-existe-xyz"), "{}", out.content);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_line_and_the_errors_survive_a_long_output() {
+        let out = sh(
+            "[Console]::Out.WriteLine((1..50000 -replace '^', 'linha numero ') -join [char]10); \
+             [Console]::Error.WriteLine('erro: faltou ;'); cmd /c exit 2",
+            "seq 1 50000 | sed 's/^/linha numero /'; echo 'erro: faltou ;' >&2; exit 2",
+        )
+        .await;
+        assert_eq!(out.exit_code, Some(2));
+        let c = &out.content;
+        assert!(c.starts_with("código de saída: 2\nlinha numero 1\n"));
+        assert!(c.contains("linha numero 50000\n"), "{c}");
+        assert!(c.contains("[stderr]\nerro: faltou ;"), "{c}");
+        assert!(c.contains("omitida(s)"));
+        assert!(c.chars().count() <= MAX_TOOL_OUTPUT);
+    }
+
+    #[tokio::test]
+    async fn out_of_time_returns_what_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) {
+            "echo comecou; Start-Sleep 60"
+        } else {
+            "echo comecou; sleep 60"
+        };
+        let started = Instant::now();
+        let out = run(dir.path(), json!({"command": cmd, "timeout_s": 5})).await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!((out.ok, out.exit_code), (false, None));
+        assert!(
+            out.summary.contains("passou de 5 segundos"),
+            "{}",
+            out.summary
+        );
+        assert!(
+            out.content.contains("Saída até ali:\ncomecou"),
+            "{}",
+            out.content
+        );
+    }
+
+    #[test]
+    fn the_time_limit_is_shown_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let summary = |args: Value| ShellRun.intent(&args, &c).unwrap().summary;
+        assert!(!summary(json!({"command": "make"})).contains("por até"));
+        assert!(
+            summary(json!({"command": "make", "timeout_s": 600})).contains("por até 10 minutos")
+        );
+        assert!(
+            summary(json!({"command": "make", "timeout_s": 99999})).contains("por até 30 minutos")
+        );
+        assert_eq!(timeout_of(&json!({"timeout_s": 0})), SHELL_TIMEOUT);
+    }
+
+    /// "Parar" ends what the command started, not only the shell.
+    #[tokio::test]
+    async fn stopping_ends_the_programs_the_command_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let tick = dir.path().join("tick.txt");
+        // Bounded, in case the test fails.
+        let cmd = if cfg!(windows) {
+            "powershell -NoProfile -Command \"1..200 | % { Add-Content tick.txt x; Start-Sleep -Milliseconds 100 }\"; echo fim"
+        } else {
+            "(i=0; while [ $i -lt 200 ]; do echo x >> tick.txt; sleep 0.1; i=$((i+1)); done) & wait"
+        };
+        let (cancel, args) = (CancellationToken::new(), json!({ "command": cmd }));
+        let c = ctx(dir.path());
+        let size = || std::fs::metadata(&tick).map_or(0, |m| m.len());
+        let stop = async {
+            for _ in 0..300 {
+                if size() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            cancel.cancel();
+        };
+        let (out, ()) = tokio::join!(ShellRun.run(&args, &c, &cancel), stop);
+        assert_eq!((out.ok, out.exit_code), (false, None));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let then = size();
+        assert!(then > 0, "it had started");
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        assert_eq!(size(), then, "the grandchild is still writing");
+    }
+
+    /// A program opened by a command that ended normally stays open.
+    #[tokio::test]
+    async fn what_a_finished_command_opened_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = if cfg!(windows) {
+            "Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 2; Set-Content depois.txt x'"
+        } else {
+            "(sleep 2; echo x > depois.txt) > /dev/null 2>&1 &"
+        };
+        let out = run(dir.path(), json!({ "command": cmd })).await;
+        assert!(out.ok, "{}", out.content);
+        let file = dir.path().join("depois.txt");
+        assert!(!file.exists());
+        for _ in 0..200 {
+            if file.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the program was ended with the command");
+    }
 }

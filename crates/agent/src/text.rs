@@ -12,6 +12,10 @@ pub(crate) enum Encoding {
     Utf16Le,
     Utf16Be,
     Windows1252,
+    /// UTF-8 with some bytes that are not (a log cut in the middle of a
+    /// character). They are shown as `�`, so it cannot be saved from its
+    /// text.
+    BrokenUtf8,
 }
 
 /// A text file: its text (without the BOM) and how it is stored.
@@ -47,9 +51,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
         return None;
     }
     if let Some(rest) = bytes.strip_prefix(BOM) {
-        return std::str::from_utf8(rest).ok().map(|t| Decoded {
-            text: t.to_string(),
-            encoding: Encoding::Utf8Bom,
+        return Some(match std::str::from_utf8(rest) {
+            Ok(t) => Decoded {
+                text: t.to_string(),
+                encoding: Encoding::Utf8Bom,
+            },
+            Err(_) => broken(rest),
         });
     }
     match std::str::from_utf8(bytes) {
@@ -57,6 +64,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
             text: t.to_string(),
             encoding: Encoding::Utf8,
         }),
+        Err(_) if mostly_utf8(bytes) => Some(broken(bytes)),
         // Every byte has a character here, and the same byte comes back.
         Err(_) => Some(Decoded {
             text: WINDOWS_1252
@@ -66,6 +74,24 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Decoded> {
             encoding: Encoding::Windows1252,
         }),
     }
+}
+
+fn broken(bytes: &[u8]) -> Decoded {
+    Decoded {
+        text: String::from_utf8_lossy(bytes).into_owned(),
+        encoding: Encoding::BrokenUtf8,
+    }
+}
+
+/// Whether bytes that are not all UTF-8 have more characters written in it
+/// than broken ones. In Windows-1252 an accent alone is never one.
+fn mostly_utf8(bytes: &[u8]) -> bool {
+    let (mut good, mut bad) = (0, 0);
+    for c in bytes.utf8_chunks() {
+        good += c.valid().chars().filter(|c| !c.is_ascii()).count();
+        bad += usize::from(!c.invalid().is_empty());
+    }
+    good > bad
 }
 
 impl Encoding {
@@ -93,13 +119,14 @@ impl Encoding {
                 (Cow::Borrowed(b), ..) => b.to_vec(),
                 (Cow::Owned(b), ..) => b,
             },
+            Encoding::BrokenUtf8 => return None,
         })
     }
 
     /// How the encoding is named to the model, when it is not plain UTF-8.
     pub(crate) fn label(self) -> Option<&'static str> {
         match self {
-            Encoding::Utf8 | Encoding::Utf8Bom => None,
+            Encoding::Utf8 | Encoding::Utf8Bom | Encoding::BrokenUtf8 => None,
             Encoding::Utf16Le | Encoding::Utf16Be => Some("UTF-16"),
             Encoding::Windows1252 => Some("Windows-1252"),
         }

@@ -1,6 +1,6 @@
 //! Writing and changing text files: `fs_write` and `fs_edit`.
 
-use crate::matching::{apply, Edit, Found};
+use crate::matching::{after_move, apply, apply_at, Edit, Found, Moved};
 use crate::text::{decode, Encoding};
 use crate::tools::{
     arg, int_arg, spec, truncate, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
@@ -174,7 +174,11 @@ fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before
     let Some(d) = decoded else {
         return Err("o arquivo é binário: não dá para acrescentar texto".into());
     };
-    let bytes = encode(d.encoding, &format!("{}{content}", d.text))?;
+    let bytes = if d.encoding == Encoding::BrokenUtf8 {
+        [&old[..], content.as_bytes()].concat()
+    } else {
+        encode(d.encoding, &format!("{}{content}", d.text))?
+    };
     Ok((bytes, Before::Text(d.text, d.encoding)))
 }
 
@@ -390,8 +394,16 @@ fn edit_all(text: &str, edits: &[Edit], strict: bool) -> Result<(String, bool), 
     let mut now = text.to_string();
     let mut reindented = false;
     for (i, e) in edits.iter().enumerate() {
-        let (next, found) = apply(&now, e, strict).map_err(|m| {
+        let e = Edit {
+            near_line: e
+                .near_line
+                .map(|n| moved.iter().fold(n, |n, places| after_move(n, places))),
+            ..e.clone()
+        };
+        let (next, found, places) = apply_at(&now, &e, strict).map_err(|m| {
             if edits.len() == 1 {
+    // Lines each edit so far added (or took), and from which line on.
+    let mut moved: Vec<Moved> = Vec::new();
                 m
             } else {
                 format!(
@@ -405,6 +417,7 @@ fn edit_all(text: &str, edits: &[Edit], strict: bool) -> Result<(String, bool), 
         reindented |= found == Found::Indentation;
     }
     Ok((now, reindented))
+        moved.push(places);
 }
 
 /// Languages where the indentation is part of the program.
@@ -435,6 +448,13 @@ fn read_text(p: &Path) -> Result<TextFile, String> {
     Ok(TextFile {
         bytes,
         text: d.text,
+    if d.encoding == Encoding::BrokenUtf8 {
+        return Err(
+            "o arquivo tem caracteres danificados, que se perderiam na edição; nada foi alterado: \
+             altere-o por um comando no terminal ou reescreva-o inteiro com fs_write"
+                .into(),
+        );
+    }
         encoding: d.encoding,
     })
 }

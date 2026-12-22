@@ -27,12 +27,35 @@ pub(crate) enum Found {
     Indentation,
 }
 
+/// Where an edit changed the number of lines: the line (of the text before
+/// it) of each place, and how many lines more or fewer it has.
+pub(crate) type Moved = Vec<(usize, isize)>;
+
+/// Where line `n` is after an edit that moved lines at `places`.
+pub(crate) fn after_move(n: usize, places: &[(usize, isize)]) -> usize {
+    let by: isize = places
+        .iter()
+        .filter(|(line, _)| *line < n)
+        .map(|(_, by)| by)
+        .sum();
+    n.saturating_add_signed(by)
+}
+
 /// `text` with the edit made.
 pub(crate) fn apply(
     text: &str,
     edit: &Edit,
     strict_indent: bool,
 ) -> Result<(String, Found), String> {
+    apply_at(text, edit, strict_indent).map(|(text, found, _)| (text, found))
+}
+
+/// [`apply`], and the lines it moved.
+pub(crate) fn apply_at(
+    text: &str,
+    edit: &Edit,
+    strict_indent: bool,
+) -> Result<(String, Found, Moved), String> {
     let doc = Doc::new(text);
     let old = edit.old.replace("\r\n", "\n");
     let new = edit.new.replace("\r\n", "\n");
@@ -147,7 +170,20 @@ impl<'a> Doc<'a> {
         new: &str,
         edit: &Edit,
         strict_indent: bool,
-    ) -> Result<Option<(String, Found)>, String> {
+    ) -> Result<Option<(String, Found, Moved)>, String> {
+        let done = |places: &[(Range<usize>, String)], found| {
+            let moved = places
+                .iter()
+                .map(|(r, new)| {
+                    let breaks = |s: &str| s.matches('\n').count() as isize;
+                    (
+                        self.line_at(r.start),
+                        breaks(new) - breaks(&self.text[r.clone()]),
+                    )
+                })
+                .collect();
+            Ok(Some((self.replace(places), found, moved)))
+        };
         let exact: Vec<_> = self
             .text
             .match_indices(old)
@@ -159,7 +195,7 @@ impl<'a> Doc<'a> {
             } else {
                 vec![self.only_one(exact, edit)?]
             };
-            return Ok(Some((self.replace(&places), Found::Exact)));
+            return done(&places, Found::Exact);
         }
         let wanted = Wanted::new(old);
         let Some(wanted) = wanted else {
@@ -173,7 +209,7 @@ impl<'a> Doc<'a> {
         });
         if !trailing.is_empty() {
             let place = self.only_one(trailing, edit)?;
-            return Ok(Some((self.replace(&[place]), Found::TrailingSpace)));
+            return done(&[place], Found::TrailingSpace);
         }
         let shifted = self.windows(&wanted, |file, old| {
             Shift::between(old, file, strict_indent).map(|s| s.apply(new))
@@ -186,7 +222,7 @@ impl<'a> Doc<'a> {
             "o trecho existe com outra indentação, e new_text não acompanha a do arquivo: copie \
              old_text e new_text com a indentação exata do arquivo",
         )?;
-        Ok(Some((self.replace(&[(place, new)]), Found::Indentation)))
+        done(&[(place, new)], Found::Indentation)
     }
 
     /// Places where as many whole lines as `wanted` has pass `check`.
@@ -232,12 +268,17 @@ impl<'a> Doc<'a> {
             }
             let shown: Vec<String> = at.iter().take(20).map(usize::to_string).collect();
             return Err(format!(
-                "old_text aparece {} vezes (linhas {}{}); nada foi alterado: inclua mais linhas \
-                 ao redor para ficar único, indique a certa com near_line, ou use replace_all \
-                 para trocar todas",
+                "old_text aparece {} vezes (linhas {}{}); nada foi alterado: {}",
                 at.len(),
                 shown.join(", "),
-                if at.len() > shown.len() { "…" } else { "" }
+                if at.len() > shown.len() { "…" } else { "" },
+                if edit.all {
+                    "para trocar todas, copie old_text exatamente como está no arquivo, com os \
+                     mesmos espaços"
+                } else {
+                    "inclua mais linhas ao redor para ficar único, indique a certa com near_line, \
+                     ou use replace_all para trocar todas"
+                }
             ));
         }
         places
@@ -693,6 +734,17 @@ mod tests {
             ..edit("a", "X")
         };
         assert_eq!(apply(file, &all, false).unwrap().0, "X\nb\nX\nb\nX\n");
+        // All of them, but none is written like that: the way out is not the
+        // one already taken.
+        let all = Edit {
+            all: true,
+            ..edit("a\nb", "X")
+        };
+        let e = apply("a \nb\na \nb\n", &all, false).unwrap_err();
+        assert!(
+            e.contains("2 vezes") && !e.contains("use replace_all"),
+            "{e}"
+        );
     }
 
     #[test]

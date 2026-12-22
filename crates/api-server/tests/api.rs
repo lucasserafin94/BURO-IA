@@ -19,6 +19,33 @@ struct Fake {
     contexts: Mutex<Vec<Option<u32>>>,
     /// Freeing a model takes this long (stopping llama-server).
     unload_delay: Mutex<std::time::Duration>,
+    /// The audit log: route and whether it went well.
+    records: Mutex<Vec<(String, bool)>>,
+}
+
+impl Fake {
+    fn new(upstream: String) -> Arc<Self> {
+        Arc::new(Self {
+            upstream,
+            loaded: Mutex::default(),
+            unloaded: Mutex::default(),
+            contexts: Mutex::default(),
+            unload_delay: Mutex::default(),
+            records: Mutex::default(),
+        })
+    }
+
+    /// The audit records, once there are `n` (they are written after the
+    /// client got the end of the answer).
+    async fn records(&self, n: usize) -> Vec<(String, bool)> {
+        for _ in 0..100 {
+            if self.records.lock().unwrap().len() >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.records.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
@@ -35,6 +62,9 @@ impl Backend for Fake {
                 vision: true,
                 tools: false,
                 embedding: false,
+                thinking: true,
+                insert: true,
+                architecture: Some("gemma3_text".into()),
                 modified_at: None,
             },
             ModelInfo {
@@ -47,6 +77,9 @@ impl Backend for Fake {
                 vision: false,
                 tools: false,
                 embedding: true,
+                thinking: false,
+                insert: false,
+                architecture: None,
                 modified_at: None,
             },
         ]
@@ -69,6 +102,9 @@ impl Backend for Fake {
         tokio::time::sleep(delay).await;
         self.unloaded.lock().unwrap().push(id.to_string());
         Ok(())
+    }
+    fn record(&self, route: &str, _model: &str, ok: bool) {
+        self.records.lock().unwrap().push((route.into(), ok));
     }
     async fn loaded(&self) -> Vec<LoadedModel> {
         vec![
@@ -97,13 +133,13 @@ impl Backend for Fake {
 
 async fn start(cfg: Config) -> (String, MockServer, Arc<Fake>, CancellationToken) {
     let mock = MockServer::start().await;
-    let fake = Arc::new(Fake {
-        upstream: mock.uri(),
-        loaded: Mutex::new(Vec::new()),
-        unloaded: Mutex::new(Vec::new()),
-        contexts: Mutex::new(Vec::new()),
-        unload_delay: Mutex::new(std::time::Duration::ZERO),
-    });
+    let (base, fake, stop) = start_on(mock.uri(), cfg).await;
+    (base, mock, fake, stop)
+}
+
+/// The API over the engine at `upstream`.
+async fn start_on(upstream: String, cfg: Config) -> (String, Arc<Fake>, CancellationToken) {
+    let fake = Fake::new(upstream);
     let listener = buro_api_server::bind(0).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let stop = CancellationToken::new();
@@ -113,7 +149,7 @@ async fn start(cfg: Config) -> (String, MockServer, Arc<Fake>, CancellationToken
         cfg,
         stop.clone(),
     ));
-    (format!("http://{addr}"), mock, fake, stop)
+    (format!("http://{addr}"), fake, stop)
 }
 
 const SSE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Ol\"}}]}\n\n\
@@ -186,11 +222,58 @@ async fn ollama_clients_list_and_chat() {
         .json()
         .await
         .unwrap();
-    assert_eq!(show["model_info"]["gemma3.context_length"], 131_072);
-    assert!(show["capabilities"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("vision")));
+    // The key clients build from the architecture, not from the family.
+    assert_eq!(show["model_info"]["general.architecture"], "gemma3_text");
+    assert_eq!(show["model_info"]["gemma3_text.context_length"], 131_072);
+    let caps = json!(["completion", "insert", "vision", "thinking"]);
+    assert_eq!(show["capabilities"], caps);
+    assert_eq!(tags["models"][0]["capabilities"], caps);
+    assert_eq!(tags["models"][1]["capabilities"], json!(["embedding"]));
+}
+
+#[tokio::test]
+async fn one_model_and_unknown_routes_answer_in_json() {
+    let cfg = Config {
+        api_key: Some("segredo".into()),
+        ..Config::default()
+    };
+    let (base, _mock, fake, _stop) = start(cfg).await;
+    let http = reqwest::Client::new();
+    let ask = |method: reqwest::Method, path: &str, key: &str| {
+        let req = http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(key);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap())
+        }
+    };
+    use reqwest::Method;
+    for id in ["gemma3-12b/q4_k_m", "gemma3-12b%2Fq4_k_m", "gemma3-12b"] {
+        let (s, v) = ask(Method::GET, &format!("/v1/models/{id}"), "segredo").await;
+        assert_eq!((s, &v["id"]), (200, &json!("gemma3-12b/q4_k_m")), "{id}");
+        assert_eq!(v["object"], "model");
+    }
+    let (s, v) = ask(Method::GET, "/v1/models/gpt-9", "segredo").await;
+    assert_eq!((s, &v["error"]["code"]), (404, &json!("model_not_found")));
+    assert!(fake.loaded.lock().unwrap().is_empty());
+
+    let (s, v) = ask(Method::POST, "/v1/audio/speech", "segredo").await;
+    assert_eq!((s, &v["error"]["code"]), (404, &json!("unknown_url")));
+    let (s, v) = ask(Method::POST, "/v1/messages/batches", "segredo").await;
+    assert_eq!((s, &v["error"]["type"]), (404, &json!("not_found_error")));
+    let (s, v) = ask(Method::GET, "/api/blobs/x", "segredo").await;
+    assert_eq!(s, 404);
+    assert!(v["error"].as_str().unwrap().contains("/api/blobs/x"));
+    let (s, v) = ask(Method::GET, "/v1/chat/completions", "segredo").await;
+    assert_eq!(s, 405);
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    // Without the key, nothing about the routes is told.
+    for path in ["/v1/models/gemma3-12b", "/v1/nada", "/v1/chat/completions"] {
+        let (s, _) = ask(Method::GET, path, "errada").await;
+        assert_eq!(s, 401, "{path}");
+    }
 }
 
 #[tokio::test]
@@ -382,6 +465,68 @@ async fn embeddings_in_both_formats_and_wrong_kinds_explained() {
             "nomic-embed-text/f16",
             "nomic-embed-text/f16"
         ]
+    );
+}
+
+/// The OpenAI Python SDK asks for base64 when nobody chose a format.
+#[tokio::test]
+async fn base64_embeddings_reach_openai_clients_only() {
+    use base64::Engine;
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    let numbers = [0.25f32, -1.5, 3.0];
+    let bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let answer = |embedding: Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "object": "embedding", "index": 0, "embedding": embedding }],
+            "usage": { "prompt_tokens": 1, "total_tokens": 1 }
+        }))
+    };
+    // As llama-server: floats unless base64 was asked for.
+    Mock::given(path("/v1/embeddings"))
+        .and(body_partial_json(json!({ "encoding_format": "base64" })))
+        .respond_with(answer(json!(base64.encode(&bytes))))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(path("/v1/embeddings"))
+        .respond_with(answer(json!(numbers)))
+        .mount(&mock)
+        .await;
+    let post = |route: &str, body: Value| {
+        let url = format!("{base}{route}");
+        async move {
+            let http = reqwest::Client::new();
+            let r = http.post(url).json(&body).send().await.unwrap();
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let ask = json!({ "model": "nomic-embed-text", "input": "a", "prompt": "a", "encoding_format": "base64" });
+    let v = post("/v1/embeddings", ask.clone()).await;
+    let got = base64
+        .decode(v["data"][0]["embedding"].as_str().unwrap())
+        .unwrap();
+    let got: Vec<f32> = got
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(got, numbers);
+    let v = post(
+        "/v1/embeddings",
+        json!({ "model": "nomic-embed-text", "input": "a" }),
+    )
+    .await;
+    assert_eq!(v["data"][0]["embedding"], json!(numbers));
+    // Ollama's routes keep lists of numbers whatever the client sends.
+    assert_eq!(
+        post("/api/embed", ask.clone()).await["embeddings"],
+        json!([numbers])
+    );
+    assert_eq!(
+        post("/api/embeddings", ask).await["embedding"],
+        json!(numbers)
     );
 }
 
@@ -912,13 +1057,7 @@ async fn num_ctx_reaches_the_load_and_keep_alive_zero_frees_after_the_answer() {
 async fn lan_mode_needs_a_key_and_accepts_lan_hosts() {
     // No key: the server does not start.
     let listener = buro_api_server::bind(0).await.unwrap();
-    let fake = Arc::new(Fake {
-        upstream: "http://127.0.0.1:9".into(),
-        loaded: Mutex::new(Vec::new()),
-        unloaded: Mutex::new(Vec::new()),
-        contexts: Mutex::new(Vec::new()),
-        unload_delay: Mutex::new(std::time::Duration::ZERO),
-    });
+    let fake = Fake::new("http://127.0.0.1:9".into());
     let res = buro_api_server::serve(
         listener,
         fake,
@@ -1016,25 +1155,10 @@ async fn endless_reasoning() -> (String, Arc<std::sync::atomic::AtomicBool>) {
 #[tokio::test]
 async fn a_client_that_leaves_while_the_model_reasons_stops_the_generation() {
     let (upstream, closed) = endless_reasoning().await;
-    let fake = Arc::new(Fake {
-        upstream,
-        loaded: Mutex::new(Vec::new()),
-        unloaded: Mutex::new(Vec::new()),
-        contexts: Mutex::new(Vec::new()),
-        unload_delay: Mutex::new(std::time::Duration::ZERO),
-    });
-    let listener = buro_api_server::bind(0).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let stop = CancellationToken::new();
-    tokio::spawn(buro_api_server::serve(
-        listener,
-        fake,
-        Config::default(),
-        stop.clone(),
-    ));
+    let (base, fake, stop) = start_on(upstream, Config::default()).await;
     // Streamed, without `thinking`: the reasoning sends nothing.
     let mut r = reqwest::Client::new()
-        .post(format!("http://{addr}/v1/messages"))
+        .post(format!("{base}/v1/messages"))
         .json(&json!({
             "model": "gemma3-12b", "max_tokens": 64, "stream": true,
             "messages": [{ "role": "user", "content": "oi" }]
@@ -1056,7 +1180,179 @@ async fn a_client_that_leaves_while_the_model_reasons_stops_the_generation() {
         closed.load(std::sync::atomic::Ordering::SeqCst),
         "llama-server kept generating for a client that left"
     );
+    // The client's choice, not a failure.
+    assert_eq!(fake.records(1).await, [("/v1/messages".into(), true)]);
     stop.cancel();
+}
+
+/// An engine that sends `sse` to every request and then closes the
+/// connection: in the middle of the HTTP answer (`clean: false`), or after
+/// a proper end of it.
+async fn engine_that_stops(sse: &'static str, clean: bool) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65_536];
+            let _ = sock.read(&mut buf).await;
+            let end = if clean { "0\r\n\r\n" } else { "" };
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\
+                 transfer-encoding: chunked\r\n\r\n{:x}\r\n{sse}\r\n{end}",
+                sse.len()
+            );
+            let _ = sock.write_all(answer.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+const STREAMED: [(&str, &str); 4] = [
+    (
+        "/api/chat",
+        r#"{"model":"gemma3-12b","keep_alive":0,"messages":[{"role":"user","content":"oi"}]}"#,
+    ),
+    (
+        "/v1/chat/completions",
+        r#"{"model":"gemma3-12b","stream":true,"messages":[{"role":"user","content":"oi"}]}"#,
+    ),
+    (
+        "/v1/messages",
+        r#"{"model":"gemma3-12b","stream":true,"max_tokens":9,"messages":[{"role":"user","content":"oi"}]}"#,
+    ),
+    (
+        "/v1/responses",
+        r#"{"model":"gemma3-12b","stream":true,"input":"oi"}"#,
+    ),
+];
+
+/// What each API sends only when the answer is complete.
+const ENDINGS: [&str; 4] = [
+    "\"done\":true",
+    "[DONE]",
+    "message_stop",
+    "response.completed",
+];
+
+async fn ask(base: &str, route: &str, body: &str) -> String {
+    reqwest::Client::new()
+        .post(format!("{base}{route}"))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_answer_the_engine_did_not_finish_never_looks_complete() {
+    const CUT: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"apague \"}}]}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a pas\"}}]}\n\n";
+    for clean in [false, true] {
+        let upstream = engine_that_stops(CUT, clean).await;
+        let (base, fake, stop) = start_on(upstream, Config::default()).await;
+        for (i, (route, body)) in STREAMED.into_iter().enumerate() {
+            let text = ask(&base, route, body).await;
+            assert!(text.contains("a pas"), "{route}: {text}");
+            for ending in ENDINGS {
+                assert!(!text.contains(ending), "{route} looks complete: {text}");
+            }
+            assert!(text.contains("\"error\""), "{route}: {text}");
+            assert_eq!(fake.records(i + 1).await[i], (route.to_string(), false));
+        }
+        // `keep_alive: 0` frees the model after a failure too.
+        for _ in 0..100 {
+            if !fake.unloaded.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(fake.unloaded.lock().unwrap().len(), 1);
+        stop.cancel();
+    }
+}
+
+#[tokio::test]
+async fn a_finished_answer_without_done_is_complete() {
+    const FINISHED: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Olá\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let upstream = engine_that_stops(FINISHED, false).await;
+    let (base, fake, stop) = start_on(upstream, Config::default()).await;
+    for (i, (route, body)) in STREAMED.into_iter().enumerate() {
+        let text = ask(&base, route, body).await;
+        assert!(text.contains(ENDINGS[i]), "{route}: {text}");
+        assert_eq!(fake.records(i + 1).await[i], (route.to_string(), true));
+    }
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn a_tool_call_with_broken_arguments_is_an_error() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    let call = json!({ "index": 0, "id": "c1", "type": "function",
+        "function": { "name": "apagar", "arguments": "{\"pasta\":" } });
+    let sse = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [call] }, "finish_reason": "tool_calls" }] })
+    );
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({ "stream": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({ "stream": false })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "choices": [{
+            "message": { "content": null, "tool_calls": [call] }, "finish_reason": "tool_calls" }] })))
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    for route in ["/api/chat", "/v1/messages"] {
+        let mut body = json!({ "model": "gemma3-12b", "max_tokens": 9, "stream": true,
+            "messages": [{ "role": "user", "content": "oi" }] });
+        let text = ask(&base, route, &body.to_string()).await;
+        assert!(
+            text.contains("apagar") && text.contains("\"error\""),
+            "{text}"
+        );
+        for ending in ENDINGS {
+            assert!(!text.contains(ending), "{route}: {text}");
+        }
+        body["stream"] = json!(false);
+        let r = http
+            .post(format!("{base}{route}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502, "{route}");
+    }
+    assert!(fake.records(4).await.iter().all(|(_, ok)| !ok));
+}
+
+#[tokio::test]
+async fn stored_responses_are_refused_not_ignored() {
+    let (base, _mock, fake, _stop) = start(Config::default()).await;
+    let http = reqwest::Client::new();
+    for field in ["previous_response_id", "conversation"] {
+        let mut body = json!({ "model": "gemma3-12b", "input": "e o segundo?" });
+        body[field] = json!("resp_1");
+        let r = http
+            .post(format!("{base}/v1/responses"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        let e: Value = r.json().await.unwrap();
+        assert_eq!(e["error"]["code"], "unsupported_parameter");
+        assert_eq!(e["error"]["param"], field);
+    }
+    assert!(fake.loaded.lock().unwrap().is_empty());
 }
 
 /// What Claude Code does: tools in the request, a `tool_use` back, then the
@@ -1130,6 +1426,193 @@ async fn anthropic_tools_round_trip_like_claude_code() {
     let m: Value = r.json().await.unwrap();
     assert_eq!(m["stop_reason"], "end_turn");
     assert_eq!(m["content"][0]["text"], "Diz: olá mundo");
+}
+
+/// A two-turn tool conversation through `/api/chat`: the ids the engine
+/// gave come back to it, and a client that drops them still gets each
+/// result tied to its call.
+#[tokio::test]
+async fn ollama_tool_conversations_keep_their_ids() {
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    let call = |i: u64, id: &str, city: &str| {
+        json!({ "index": i, "id": id, "type": "function",
+            "function": { "name": "clima", "arguments": json!({ "cidade": city }).to_string() } })
+    };
+    Mock::given(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "choices": [{
+            "finish_reason": "tool_calls", "message": { "content": null,
+                "tool_calls": [call(0, "xA1", "Recife"), call(1, "xB2", "Natal")] } }] })),
+        )
+        .mount(&mock)
+        .await;
+    let ask = |messages: Value| {
+        let body = json!({ "model": "gemma3-12b", "stream": false, "messages": messages });
+        let base = base.clone();
+        async move {
+            let text = ask(&base, "/api/chat", &body.to_string()).await;
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let user = json!({ "role": "user", "content": "clima?" });
+    let first = ask(json!([user])).await["message"].clone();
+    assert_eq!(first["tool_calls"][0]["id"], "xA1");
+    assert_eq!(first["tool_calls"][1]["id"], "xB2");
+    assert_eq!(first["tool_calls"][1]["function"]["index"], 1);
+
+    let answer = |id: &str, text: &str| json!({ "role": "tool", "tool_name": "clima", "tool_call_id": id, "content": text });
+    ask(json!([
+        user,
+        first,
+        answer("xB2", "sol"),
+        answer("xA1", "chuva")
+    ]))
+    .await;
+    // The same turn from a client that knows no ids.
+    let mut bare = first.clone();
+    for c in bare["tool_calls"].as_array_mut().unwrap() {
+        c.as_object_mut().unwrap().remove("id");
+    }
+    let by_name = |text: &str| json!({ "role": "tool", "tool_name": "clima", "content": text });
+    ask(json!([user, bare, by_name("chuva"), by_name("sol")])).await;
+
+    let sent: Vec<Value> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["messages"].clone())
+        .collect();
+    assert_eq!(sent[1][1]["tool_calls"][0]["id"], "xA1");
+    assert_eq!(sent[1][2]["tool_call_id"], "xB2");
+    assert_eq!(sent[1][3]["tool_call_id"], "xA1");
+    let ids = [
+        &sent[2][1]["tool_calls"][0]["id"],
+        &sent[2][1]["tool_calls"][1]["id"],
+    ];
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(&sent[2][2]["tool_call_id"], ids[0]);
+    assert_eq!(&sent[2][3]["tool_call_id"], ids[1]);
+}
+
+/// llama-server's refusal of a prompt longer than the context: a plain
+/// 400, also for streams. A character counts as a token here.
+struct SmallContext(usize);
+
+impl wiremock::Respond for SmallContext {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let n: usize = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"].as_str().unwrap_or("").chars().count())
+            .sum();
+        if n >= self.0 {
+            return ResponseTemplate::new(400).set_body_json(json!({ "error": {
+                "code": 400, "type": "exceed_context_size_error", "message": "exceeds",
+                "n_prompt_tokens": n, "n_ctx": self.0 } }));
+        }
+        ResponseTemplate::new(200).set_body_raw(SSE, "text/event-stream")
+    }
+}
+
+#[tokio::test]
+async fn a_context_overflow_is_told_the_way_each_client_expects() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    Mock::given(path("/v1/chat/completions"))
+        .respond_with(SmallContext(100))
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    let long = "a".repeat(150);
+    let message = json!([{ "role": "user", "content": long }]);
+    let ask = |route: &str, body: Value| {
+        let req = http.post(format!("{base}{route}")).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let m = "gemma3-12b";
+    let (s, text) = ask(
+        "/v1/chat/completions",
+        json!({ "model": m, "stream": true, "messages": message }),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(
+        text.contains("\"code\":\"context_length_exceeded\""),
+        "{text}"
+    );
+    let (s, text) = ask(
+        "/v1/messages",
+        json!({ "model": m, "stream": true, "max_tokens": 9, "messages": message }),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(text.contains("prompt is too long: 150 tokens > 100 maximum"));
+    // Codex reads the code from the event, not from a 400.
+    let (s, text) = ask(
+        "/v1/responses",
+        json!({ "model": m, "stream": true, "input": long }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(text.starts_with("event: response.created"), "{text}");
+    assert!(text.contains("event: response.failed"));
+    assert!(text.contains("\"code\":\"context_length_exceeded\""));
+    assert!(!text.contains("response.completed"));
+    let (s, text) = ask("/v1/responses", json!({ "model": m, "input": long })).await;
+    assert_eq!(s, 400);
+    assert!(text.contains("context_length_exceeded"));
+    // One message that alone does not fit: nothing to drop.
+    let (s, text) = ask("/api/chat", json!({ "model": m, "messages": message })).await;
+    assert_eq!(s, 400);
+    assert!(text.contains("maximum context length is 100 tokens"));
+    assert!(fake.records(5).await.iter().all(|(_, ok)| !ok));
+}
+
+#[tokio::test]
+async fn ollama_chats_drop_their_oldest_turns_to_fit() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    Mock::given(path("/v1/chat/completions"))
+        .respond_with(SmallContext(1000))
+        .mount(&mock)
+        .await;
+    let filler = "x".repeat(200);
+    let call = json!([{ "id": "c1", "function": { "name": "ler", "arguments": {} } }]);
+    let mut messages = vec![json!({ "role": "system", "content": "regras" })];
+    for _ in 0..6 {
+        messages.push(json!({ "role": "user", "content": filler }));
+        messages.push(json!({ "role": "assistant", "content": filler }));
+    }
+    messages.push(json!({ "role": "user", "content": "leia" }));
+    messages.push(json!({ "role": "assistant", "content": "", "tool_calls": call }));
+    messages.push(
+        json!({ "role": "tool", "tool_name": "ler", "tool_call_id": "c1", "content": filler }),
+    );
+    let mut body = json!({ "model": "gemma3-12b", "messages": messages });
+    let text = ask(&base, "/api/chat", &body.to_string()).await;
+    assert!(text.contains("\"done\":true"), "{text}");
+    assert!(!text.contains("error"), "{text}");
+    let requests = mock.received_requests().await.unwrap();
+    assert!((2..=5).contains(&requests.len()));
+    let last: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+    let sent = last["messages"].as_array().unwrap();
+    let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles[..2], ["system", "user"]);
+    // Something recent was kept, and the call with its result.
+    assert!(sent.len() > 4 && sent.len() < messages.len(), "{roles:?}");
+    assert_eq!(roles[roles.len() - 3..], ["user", "assistant", "tool"]);
+    assert_eq!(sent[sent.len() - 2]["tool_calls"][0]["id"], "c1");
+    assert_eq!(sent[sent.len() - 1]["tool_call_id"], "c1");
+    assert_eq!(fake.records(1).await, [("/api/chat".into(), true)]);
+
+    // `truncate: false`: the client wants the error.
+    body["truncate"] = json!(false);
+    let text = ask(&base, "/api/chat", &body.to_string()).await;
+    assert!(text.contains("maximum context length is 1000 tokens"));
 }
 
 /// The real Codex CLI against BURO's `/v1/responses`, with a fake engine: a

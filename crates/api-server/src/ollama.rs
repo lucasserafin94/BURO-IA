@@ -164,8 +164,8 @@ fn mime_of(b64: &str) -> &'static str {
     }
 }
 
-/// `options` and `format` of an Ollama request, as OpenAI fields.
-fn apply_options(req: &Value, body: &mut Map<String, Value>) {
+/// `options`, `format` and `think` of an Ollama request, as OpenAI fields.
+fn apply_options(req: &Value, body: &mut Map<String, Value>) -> Result<(), String> {
     if let Some(opts) = req.get("options").and_then(Value::as_object) {
         for (from, to) in [
             ("temperature", "temperature"),
@@ -200,12 +200,39 @@ fn apply_options(req: &Value, body: &mut Map<String, Value>) {
         }
         _ => {}
     }
-    if let Some(think) = req.get("think").and_then(Value::as_bool) {
-        body.insert(
-            "chat_template_kwargs".into(),
-            json!({ "enable_thinking": think }),
-        );
+    match req.get("think") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(think)) => {
+            body.insert(
+                "chat_template_kwargs".into(),
+                json!({ "enable_thinking": think }),
+            );
+        }
+        Some(level) => {
+            let level = level.as_str().and_then(effort).ok_or(
+                "\"think\" deve ser true, false, \"low\", \"medium\", \"high\" ou \"max\"",
+            )?;
+            body.insert("chat_template_kwargs".into(), thinking_kwargs(level));
+        }
     }
+    Ok(())
+}
+
+/// A level of effort as the chat templates name it. They know three (the
+/// ones above `high` are other vendors'). `None`: not a level.
+pub(crate) fn effort(level: &str) -> Option<&'static str> {
+    match level {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" | "max" => Some("high"),
+        _ => None,
+    }
+}
+
+/// Thinking on, at a level: templates read one switch or the other
+/// (`enable_thinking` in Qwen3's, `reasoning_effort` in gpt-oss's).
+pub(crate) fn thinking_kwargs(effort: &str) -> Value {
+    json!({ "enable_thinking": true, "reasoning_effort": effort })
 }
 
 fn model_of(req: &Value) -> Result<String, String> {
@@ -216,27 +243,78 @@ fn model_of(req: &Value) -> Result<String, String> {
         .ok_or_else(|| "o campo \"model\" é obrigatório".to_string())
 }
 
-/// Tool calls from Ollama (arguments as an object) to OpenAI (a string).
-fn tool_calls_to_openai(calls: &Value) -> Value {
-    let list = calls.as_array().cloned().unwrap_or_default();
-    Value::Array(
-        list.iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let f = c.get("function").cloned().unwrap_or_default();
-                let args = match f.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(v) => v.to_string(),
-                    None => "{}".into(),
-                };
-                json!({
-                    "id": format!("call_{i}"),
-                    "type": "function",
-                    "function": { "name": f.get("name").cloned().unwrap_or_default(), "arguments": args },
-                })
-            })
-            .collect(),
-    )
+/// The tool calls of a conversation and the ids they go to the engine
+/// with. Ollama's `id` is optional: chat templates that tie a result to its
+/// call need one that no other call of the conversation has.
+#[derive(Default)]
+struct CallIds {
+    calls: Vec<Call>,
+}
+
+struct Call {
+    /// The client's id, if it sent one.
+    given: Option<String>,
+    /// The id sent to the engine.
+    id: String,
+    name: String,
+    answered: bool,
+}
+
+impl CallIds {
+    /// An assistant's calls, from Ollama's form (arguments as an object) to
+    /// OpenAI's (a string).
+    fn asked(&mut self, calls: &Value) -> Value {
+        let list = calls.as_array().map(Vec::as_slice).unwrap_or_default();
+        let given: Vec<Option<&str>> = list
+            .iter()
+            .map(|c| str_field(c, "id").filter(|id| !id.is_empty()))
+            .collect();
+        let calls = list.iter().zip(&given).map(|(c, given_id)| {
+            let f = c.get("function").cloned().unwrap_or_default();
+            let args = match f.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => "{}".into(),
+            };
+            let taken = |id: &str| self.calls.iter().any(|c| c.id == id);
+            let id = match given_id {
+                Some(id) if !taken(id) => (*id).to_string(),
+                _ => (self.calls.len()..)
+                    .map(|n| format!("call_{n}"))
+                    .find(|id| !taken(id) && !given.contains(&Some(id.as_str())))
+                    .unwrap_or_default(),
+            };
+            let name = str_field(&f, "name").unwrap_or("");
+            self.calls.push(Call {
+                given: given_id.map(str::to_string),
+                id: id.clone(),
+                name: name.to_string(),
+                answered: false,
+            });
+            json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } })
+        });
+        calls.collect()
+    }
+
+    /// The call a `tool` message answers: by its id, else by the tool's
+    /// name, else the first one still without an answer.
+    fn answered(&mut self, id: Option<&str>, name: Option<&str>) -> Option<&Call> {
+        let by_id = self
+            .calls
+            .iter()
+            .rposition(|c| id.is_some() && c.given.as_deref() == id);
+        let open = |name: Option<&str>| {
+            self.calls
+                .iter()
+                .position(|c| !c.answered && name.is_none_or(|n| n == c.name))
+        };
+        let found = by_id
+            .or_else(|| name.and_then(|n| open(Some(n))))
+            .or_else(|| open(None))?;
+        let call = self.calls.get_mut(found)?;
+        call.answered = true;
+        Some(call)
+    }
 }
 
 pub fn chat_request(req: &Value) -> Result<Translated, String> {
@@ -246,6 +324,7 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut ids = CallIds::default();
     let messages: Vec<Value> = messages
         .iter()
         .map(|m| {
@@ -255,10 +334,16 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
                 "content": content(str_field(m, "content").unwrap_or(""), m.get("images")),
             });
             if let Some(calls) = m.get("tool_calls") {
-                out["tool_calls"] = tool_calls_to_openai(calls);
+                out["tool_calls"] = ids.asked(calls);
             }
             if role == "tool" {
-                if let Some(name) = str_field(m, "tool_name").or_else(|| str_field(m, "name")) {
+                let given = str_field(m, "tool_call_id").filter(|id| !id.is_empty());
+                let name = str_field(m, "tool_name").or_else(|| str_field(m, "name"));
+                let call = ids.answered(given, name);
+                if let Some(id) = call.map(|c| c.id.as_str()).or(given) {
+                    out["tool_call_id"] = json!(id);
+                }
+                if let Some(name) = name.or(call.map(|c| c.name.as_str())) {
                     out["name"] = json!(name);
                 }
             }
@@ -276,7 +361,7 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
     if let Some(tools) = req.get("tools").filter(|t| t.is_array()) {
         body.insert("tools".into(), tools.clone());
     }
-    apply_options(req, &mut body);
+    apply_options(req, &mut body)?;
     let keep_alive = KeepAlive::parse(req.get("keep_alive"));
     Ok(Translated {
         load_only: body["messages"].as_array().is_some_and(Vec::is_empty),
@@ -327,7 +412,7 @@ pub fn generate_request(req: &Value) -> Result<Translated, String> {
     if stream && target != Target::Infill {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    apply_options(req, &mut body);
+    apply_options(req, &mut body)?;
     if target != Target::Chat {
         // Without a chat template there is no thinking to turn on or off.
         body.remove("chat_template_kwargs");
@@ -349,13 +434,20 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+#[derive(Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 /// Builds Ollama's answer lines from OpenAI's streamed chunks.
 pub struct StreamTranslator {
     kind: Kind,
     model: String,
     started: Instant,
     /// Tool calls arrive in pieces; Ollama sends them whole.
-    calls: Vec<(String, String)>,
+    calls: Vec<PartialCall>,
     done_reason: String,
     prompt_tokens: u64,
     completion_tokens: u64,
@@ -476,14 +568,17 @@ impl StreamTranslator {
             {
                 let i = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 while self.calls.len() <= i {
-                    self.calls.push((String::new(), String::new()));
+                    self.calls.push(PartialCall::default());
+                }
+                if let Some(id) = str_field(&tc, "id").filter(|id| !id.is_empty()) {
+                    self.calls[i].id = id.to_string();
                 }
                 if let Some(f) = tc.get("function") {
                     if let Some(n) = str_field(f, "name") {
-                        self.calls[i].0.push_str(n);
+                        self.calls[i].name.push_str(n);
                     }
                     if let Some(a) = str_field(f, "arguments") {
-                        self.calls[i].1.push_str(a);
+                        self.calls[i].arguments.push_str(a);
                     }
                 }
             }
@@ -497,22 +592,52 @@ impl StreamTranslator {
         out
     }
 
-    /// The last line (`done: true`) with the counters Ollama clients show.
-    pub fn finish(&mut self) -> Vec<Value> {
+    /// The tool calls (Ollama sends them whole, near the end) and the last
+    /// line. `Err` when a call's arguments are not a JSON object: sent as
+    /// `{}` they would run a tool the model did not ask for.
+    pub fn finish(&mut self) -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
         if !self.calls.is_empty() && self.kind == Kind::Chat {
-            let calls: Vec<Value> = self
-                .calls
-                .iter()
-                .map(|(name, args)| {
-                    let arguments = serde_json::from_str::<Value>(args).unwrap_or(json!({}));
-                    json!({ "function": { "name": name, "arguments": arguments } })
-                })
-                .collect();
-            let mut l = self.line("", "");
-            l["message"]["tool_calls"] = Value::Array(calls);
-            out.push(l);
+            let mut calls = Vec::new();
+            for (i, c) in self.calls.iter().enumerate() {
+                let cut = self.done_reason == "length";
+                match call_arguments(&c.arguments) {
+                    // Cut before its first argument, it reads as a call
+                    // without any.
+                    Some(_) if cut && c.arguments.trim().is_empty() => {}
+                    Some(a) => {
+                        let id = if c.id.is_empty() {
+                            crate::unique_id("call")
+                        } else {
+                            c.id.clone()
+                        };
+                        calls.push(json!({ "id": id,
+                            "function": { "index": i, "name": c.name, "arguments": a } }));
+                    }
+                    // Cut by the token limit, and `done_reason` says so.
+                    None if cut => {}
+                    None => return Err(bad_arguments(&c.name)),
+                }
+            }
+            if !calls.is_empty() {
+                let mut l = self.line("", "");
+                l["message"]["tool_calls"] = Value::Array(calls);
+                out.push(l);
+            }
         }
+        out.push(self.last());
+        Ok(out)
+    }
+
+    /// The only line of a request that just loads or unloads the model.
+    pub fn nothing_said(&self, done_reason: &str) -> Value {
+        let mut last = self.last();
+        last["done_reason"] = json!(done_reason);
+        last
+    }
+
+    /// The last line (`done: true`) with the counters Ollama clients show.
+    fn last(&self) -> Value {
         let mut last = self.line("", "");
         last["done"] = json!(true);
         last["done_reason"] = json!(self.done_reason);
@@ -531,26 +656,45 @@ impl StreamTranslator {
         if self.kind == Kind::Generate {
             last["context"] = json!([]);
         }
-        out.push(last);
-        out
+        last
     }
 }
 
+/// A call's `arguments` (a JSON text) as an object. `None` when it is not
+/// one; an empty text means no arguments.
+pub(crate) fn call_arguments(text: &str) -> Option<Value> {
+    if text.trim().is_empty() {
+        return Some(json!({}));
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(v @ Value::Object(_)) => Some(v),
+        Ok(Value::Null) => Some(json!({})),
+        _ => None,
+    }
+}
+
+/// What the client reads when a call cannot be delivered.
+pub(crate) fn bad_arguments(name: &str) -> String {
+    format!(
+        "o modelo chamou a ferramenta \"{name}\" com argumentos que não são um JSON válido; tente de novo"
+    )
+}
+
 /// A whole (non-streamed) llama-server answer as one Ollama answer.
-pub fn whole_response(kind: Kind, model: &str, resp: &Value) -> Value {
+pub fn whole_response(kind: Kind, model: &str, resp: &Value) -> Result<Value, String> {
     whole_with(StreamTranslator::new(kind, model), resp)
 }
 
 /// [`whole_response`] with a translator that already knows the timings.
-pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Value {
+pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Result<Value, String> {
     let kind = t.kind;
     if resp.get("choices").is_none() {
         // `/infill` answers in its streamed form, all at once.
         let text = str_field(resp, "content").unwrap_or("").to_string();
         t.chunk(resp);
-        let mut last = t.finish().pop().unwrap_or_default();
+        let mut last = t.last();
         last["response"] = json!(text);
-        return last;
+        return Ok(last);
     }
     let choice = resp.pointer("/choices/0").cloned().unwrap_or_default();
     let msg = choice.get("message").cloned().unwrap_or_default();
@@ -587,7 +731,7 @@ pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Value {
         })
         .collect();
     let thinking = str_field(&msg, "reasoning_content").unwrap_or("");
-    let mut fin = t.finish();
+    let mut fin = t.finish()?;
     let mut last = fin.pop().unwrap_or_default();
     match kind {
         Kind::Chat => {
@@ -606,7 +750,7 @@ pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Value {
             }
         }
     }
-    last
+    Ok(last)
 }
 
 #[cfg(test)]
@@ -751,7 +895,7 @@ mod tests {
         let l = s.chunk(&json!({ "content": "", "stop": true, "stop_type": "limit",
             "tokens_predicted": 4, "tokens_evaluated": 9 }));
         assert!(l.is_empty());
-        let last = s.finish().pop().unwrap();
+        let last = s.finish().unwrap().pop().unwrap();
         assert_eq!(last["done_reason"], "length");
         assert_eq!(last["eval_count"], 4);
         assert_eq!(last["prompt_eval_count"], 9);
@@ -760,13 +904,15 @@ mod tests {
             Kind::Generate,
             "m",
             &json!({ "choices": [{ "text": "391", "finish_reason": "stop" }] }),
-        );
+        )
+        .unwrap();
         assert_eq!(g["response"], "391");
         let g = whole_response(
             Kind::Generate,
             "m",
             &json!({ "content": "a + b", "stop": true, "tokens_predicted": 3 }),
-        );
+        )
+        .unwrap();
         assert_eq!(g["response"], "a + b");
         assert_eq!(g["eval_count"], 3);
     }
@@ -777,7 +923,7 @@ mod tests {
             .timed(Instant::now(), Duration::from_millis(1500));
         s.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }],
             "timings": { "prompt_n": 12, "prompt_ms": 40.5, "predicted_n": 5, "predicted_ms": 100.0 } }));
-        let last = s.finish().pop().unwrap();
+        let last = s.finish().unwrap().pop().unwrap();
         assert_eq!(last["prompt_eval_duration"], 40_500_000);
         assert_eq!(last["eval_duration"], 100_000_000);
         assert_eq!(last["load_duration"], 1_500_000_000u64);
@@ -790,7 +936,7 @@ mod tests {
             "usage": { "prompt_tokens": 3, "completion_tokens": 1 },
             "timings": { "prompt_ms": 2.0, "predicted_ms": 8.0 }
         });
-        let v = whole_response(Kind::Generate, "m", &resp);
+        let v = whole_response(Kind::Generate, "m", &resp).unwrap();
         assert_eq!(v["eval_duration"], 8_000_000);
         assert_eq!(v["prompt_eval_duration"], 2_000_000);
         assert_eq!(v["eval_count"], 1);
@@ -809,7 +955,7 @@ mod tests {
         s.chunk(
             &json!({ "choices": [], "usage": { "prompt_tokens": 12, "completion_tokens": 5 } }),
         );
-        let end = s.finish();
+        let end = s.finish().unwrap();
         assert_eq!(
             end[0]["message"]["tool_calls"][0]["function"]["arguments"]["tz"],
             "BRT"
@@ -828,14 +974,142 @@ mod tests {
                 "finish_reason": "stop" }],
             "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
         });
-        let v = whole_response(Kind::Chat, "m", &resp);
+        let v = whole_response(Kind::Chat, "m", &resp).unwrap();
         assert_eq!(v["message"]["content"], "391");
         assert_eq!(
             v["message"]["tool_calls"][0]["function"]["arguments"]["a"],
             1
         );
         assert_eq!(v["done"], true);
-        let g = whole_response(Kind::Generate, "m", &resp);
+        let g = whole_response(Kind::Generate, "m", &resp).unwrap();
         assert_eq!(g["response"], "391");
+    }
+
+    #[test]
+    fn a_call_with_broken_arguments_is_an_error_not_an_empty_call() {
+        let part = |args: &str, finish: &str| {
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0,
+                "function": { "name": "apagar", "arguments": args } }] }, "finish_reason": finish }] })
+        };
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("{\"pasta\":", "tool_calls"));
+        assert!(s.finish().unwrap_err().contains("apagar"));
+        // Cut by the limit: the call is left out and the reason says why.
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("{\"pasta\":", "length"));
+        let end = s.finish().unwrap();
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["done_reason"], "length");
+        // Also when nothing of the arguments was written yet.
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("", "length"));
+        let end = s.finish().unwrap();
+        assert_eq!(end.len(), 1, "{end:?}");
+        // No arguments at all is a valid call.
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("", "tool_calls"));
+        let end = s.finish().unwrap();
+        assert_eq!(
+            end[0]["message"]["tool_calls"][0]["function"]["arguments"],
+            json!({})
+        );
+        let whole = json!({ "choices": [{ "finish_reason": "tool_calls", "message": { "content": null,
+            "tool_calls": [{ "function": { "name": "apagar", "arguments": "[1]" } }] } }] });
+        assert!(whole_response(Kind::Chat, "m", &whole).is_err());
+    }
+
+    #[test]
+    fn think_takes_levels_and_refuses_what_it_does_not_know() {
+        let kwargs = |think: Value| {
+            let req = json!({ "model": "m", "think": think,
+                "messages": [{ "role": "user", "content": "oi" }] });
+            chat_request(&req).map(|t| t.body["chat_template_kwargs"].clone())
+        };
+        assert_eq!(
+            kwargs(json!(true)).unwrap(),
+            json!({ "enable_thinking": true })
+        );
+        assert_eq!(kwargs(Value::Null).unwrap(), Value::Null);
+        for (level, sent) in [("low", "low"), ("medium", "medium"), ("max", "high")] {
+            assert_eq!(
+                kwargs(json!(level)).unwrap(),
+                json!({ "enable_thinking": true, "reasoning_effort": sent })
+            );
+        }
+        assert!(kwargs(json!("muito")).is_err());
+        assert!(kwargs(json!(3)).is_err());
+    }
+
+    /// Two turns with tools: what each call was, and which one a result
+    /// answers, survives with and without ids from the client.
+    #[test]
+    fn every_call_of_a_conversation_has_its_own_id() {
+        let call = |id: Option<&str>, name: &str| {
+            let mut c = json!({ "function": { "name": name, "arguments": {} } });
+            if let Some(id) = id {
+                c["id"] = json!(id);
+            }
+            c
+        };
+        let ids = |messages: Value| -> Vec<Vec<String>> {
+            let t = chat_request(&json!({ "model": "m", "messages": messages })).unwrap();
+            t.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| match m["tool_calls"].as_array() {
+                    Some(calls) => calls
+                        .iter()
+                        .map(|c| c["id"].as_str().unwrap().to_string())
+                        .collect(),
+                    None => m["tool_call_id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .into_iter()
+                        .collect(),
+                })
+                .collect()
+        };
+        // Older clients: no ids. Results come out of order, by name.
+        assert_eq!(
+            ids(json!([
+                { "role": "assistant", "tool_calls": [call(None, "hora"), call(None, "clima")] },
+                { "role": "tool", "tool_name": "clima", "content": "sol" },
+                { "role": "tool", "tool_name": "hora", "content": "10h" },
+                { "role": "assistant", "tool_calls": [call(None, "hora")] },
+                { "role": "tool", "content": "11h" },
+            ])),
+            [
+                vec!["call_0", "call_1"],
+                vec!["call_1"],
+                vec!["call_0"],
+                vec!["call_2"],
+                vec!["call_2"]
+            ]
+        );
+        // The client's ids are kept, and never reused for a call without one.
+        assert_eq!(
+            ids(json!([
+                { "role": "assistant", "tool_calls": [call(None, "hora"), call(Some("call_0"), "hora")] },
+                { "role": "tool", "tool_call_id": "call_0", "tool_name": "hora", "content": "b" },
+                { "role": "tool", "tool_name": "hora", "content": "a" },
+            ])),
+            [vec!["call_1", "call_0"], vec!["call_0"], vec!["call_1"]]
+        );
+        // Ids that restart every turn (BURO's did) are told apart.
+        assert_eq!(
+            ids(json!([
+                { "role": "assistant", "tool_calls": [call(Some("call_0"), "hora")] },
+                { "role": "tool", "tool_call_id": "call_0", "content": "a" },
+                { "role": "assistant", "tool_calls": [call(Some("call_0"), "hora")] },
+                { "role": "tool", "tool_call_id": "call_0", "content": "b" },
+            ])),
+            [
+                vec!["call_0"],
+                vec!["call_0"],
+                vec!["call_1"],
+                vec!["call_1"]
+            ]
+        );
     }
 }

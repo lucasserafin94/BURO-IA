@@ -11,6 +11,7 @@
 //! `response_format`. Answers come back as a `response` object, or as the
 //! Responses API's SSE events with `stream: true`.
 
+use crate::ollama::{effort, thinking_kwargs};
 use serde_json::{json, Map, Value};
 
 /// A Responses request turned into a llama-server chat request.
@@ -256,15 +257,21 @@ pub fn request(req: &Value) -> Result<Translated, String> {
         }
         _ => {}
     }
-    // "Raciocínio mínimo": the model's thinking switch off, where it has one.
-    if matches!(
-        req.pointer("/reasoning/effort").and_then(Value::as_str),
-        Some("none" | "minimal")
-    ) {
-        body.insert(
-            "chat_template_kwargs".into(),
-            json!({ "enable_thinking": false }),
-        );
+    // "Raciocínio mínimo": the model's thinking switch off, where it has
+    // one. The other levels go to the template as it names them.
+    match req.pointer("/reasoning/effort").and_then(Value::as_str) {
+        Some("none" | "minimal") => {
+            body.insert(
+                "chat_template_kwargs".into(),
+                json!({ "enable_thinking": false }),
+            );
+        }
+        Some(level) => {
+            if let Some(level) = effort(level) {
+                body.insert("chat_template_kwargs".into(), thinking_kwargs(level));
+            }
+        }
+        None => {}
     }
     Ok(Translated {
         model,
@@ -277,23 +284,68 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Token counts from `usage`, or from llama-server's `timings`.
-fn usage(v: &Value) -> (u64, u64) {
-    let u = |p: &str| v.pointer(p).and_then(Value::as_u64);
-    (
-        u("/usage/prompt_tokens")
-            .or_else(|| u("/timings/prompt_n"))
-            .unwrap_or(0),
-        u("/usage/completion_tokens")
-            .or_else(|| u("/timings/predicted_n"))
-            .unwrap_or(0),
-    )
+/// Token counts, from `usage` or from llama-server's `timings`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Usage {
+    input: u64,
+    /// Part of `input` the engine still had from the last request.
+    cached: u64,
+    output: u64,
+    /// Part of `output` spent thinking.
+    reasoning: u64,
 }
 
-fn usage_json(input: u64, output: u64) -> Value {
-    json!({ "input_tokens": input, "output_tokens": output, "total_tokens": input + output,
-        "input_tokens_details": { "cached_tokens": 0 },
-        "output_tokens_details": { "reasoning_tokens": 0 } })
+impl Usage {
+    /// Keeps what a chunk says and what earlier ones said.
+    fn read(&mut self, v: &Value) {
+        let any = |paths: &[&str]| {
+            let n = paths.iter().find_map(|p| v.pointer(p)?.as_u64());
+            n.filter(|n| *n > 0)
+        };
+        for (field, paths) in [
+            (
+                &mut self.input,
+                ["/usage/prompt_tokens", "/timings/prompt_n"].as_slice(),
+            ),
+            (
+                &mut self.output,
+                &["/usage/completion_tokens", "/timings/predicted_n"],
+            ),
+            (
+                &mut self.cached,
+                &["/usage/prompt_tokens_details/cached_tokens"],
+            ),
+            (
+                &mut self.reasoning,
+                &["/usage/completion_tokens_details/reasoning_tokens"],
+            ),
+        ] {
+            if let Some(n) = any(paths) {
+                *field = n;
+            }
+        }
+    }
+
+    fn json(self) -> Value {
+        json!({ "input_tokens": self.input, "output_tokens": self.output,
+            "total_tokens": self.input + self.output,
+            "input_tokens_details": { "cached_tokens": self.cached },
+            "output_tokens_details": { "reasoning_tokens": self.reasoning } })
+    }
+}
+
+/// The model's reasoning as it is (`summary` is for hosted models, which
+/// hide it).
+fn reasoning_item(id: &str, text: &str) -> Value {
+    json!({ "type": "reasoning", "id": id, "summary": [],
+        "content": [{ "type": "reasoning_text", "text": text }] })
+}
+
+/// The reasoning in a message or a delta.
+fn reasoning_of(v: &Value) -> &str {
+    str_field(v, "reasoning_content")
+        .or_else(|| str_field(v, "reasoning"))
+        .unwrap_or("")
 }
 
 fn message_item(id: &str, text: &str, status: &str) -> Value {
@@ -328,6 +380,15 @@ pub fn whole(model: &str, id: &str, resp: &Value) -> Value {
     let choice = resp.pointer("/choices/0").cloned().unwrap_or_default();
     let msg = choice.get("message").cloned().unwrap_or_default();
     let mut output = Vec::new();
+    let reasoning = reasoning_of(&msg);
+    if !reasoning.is_empty() {
+        output.push(reasoning_item(&format!("rs_{id}"), reasoning));
+    }
+    let status = if str_field(&choice, "finish_reason") == Some("length") {
+        "incomplete"
+    } else {
+        "completed"
+    };
     let text = str_field(&msg, "content").unwrap_or("");
     let calls = msg
         .get("tool_calls")
@@ -353,18 +414,18 @@ pub fn whole(model: &str, id: &str, resp: &Value) -> Value {
             "completed",
         ));
     }
-    let status = if str_field(&choice, "finish_reason") == Some("length") {
-        "incomplete"
-    } else {
-        "completed"
-    };
-    let (i, o) = usage(resp);
+    // The limit cuts the last item (reasoning has no status).
+    if let Some(last) = output.last_mut().filter(|i| i["type"] != "reasoning") {
+        last["status"] = json!(status);
+    }
+    let mut usage = Usage::default();
+    usage.read(resp);
     response(
         &format!("resp_{id}"),
         model,
         status,
         output,
-        Some(usage_json(i, o)),
+        Some(usage.json()),
     )
 }
 
@@ -379,6 +440,10 @@ pub fn sse(event: &Event) -> String {
 /// What is being streamed right now.
 #[derive(Debug, Clone, PartialEq)]
 enum Open {
+    Reasoning {
+        item: String,
+        text: String,
+    },
     Text {
         item: String,
         text: String,
@@ -401,8 +466,7 @@ pub struct StreamTranslator {
     done: Vec<Value>,
     calls: usize,
     status: &'static str,
-    input_tokens: u64,
-    output_tokens: u64,
+    usage: Usage,
 }
 
 impl StreamTranslator {
@@ -415,8 +479,7 @@ impl StreamTranslator {
             done: Vec::new(),
             calls: 0,
             status: "completed",
-            input_tokens: 0,
-            output_tokens: 0,
+            usage: Usage::default(),
         }
     }
 
@@ -436,13 +499,44 @@ impl StreamTranslator {
         let r = response(&self.resp_id(), &self.model, "in_progress", vec![], None);
         vec![
             self.event("response.created", json!({ "response": r })),
-            self.event("response.in_progress", json!({ "response": r })),
+            self.in_progress(),
         ]
     }
 
+    /// `response.in_progress`: also what keeps the connection alive, as
+    /// Codex measures silence between events and does not count comments.
+    pub fn in_progress(&mut self) -> Event {
+        let r = response(&self.resp_id(), &self.model, "in_progress", vec![], None);
+        self.event("response.in_progress", json!({ "response": r }))
+    }
+
+    /// Ends the open item. The token limit cuts the last one: it is then
+    /// `incomplete`, as a client must not run half a call.
     fn close(&mut self, out: &mut Vec<Event>) {
         let index = self.done.len();
         match self.open.take() {
+            Some(Open::Reasoning { item, text }) => {
+                let e = self.event(
+                    "response.reasoning_text.done",
+                    json!({ "item_id": item,
+                    "output_index": index, "content_index": 0, "text": text }),
+                );
+                out.push(e);
+                let part = json!({ "type": "reasoning_text", "text": text });
+                let e = self.event(
+                    "response.content_part.done",
+                    json!({ "item_id": item,
+                    "output_index": index, "content_index": 0, "part": part }),
+                );
+                out.push(e);
+                let full = reasoning_item(&item, &text);
+                let e = self.event(
+                    "response.output_item.done",
+                    json!({ "output_index": index, "item": full }),
+                );
+                out.push(e);
+                self.done.push(full);
+            }
             Some(Open::Text { item, text }) => {
                 let part = json!({ "type": "output_text", "text": text, "annotations": [] });
                 let e = self.event(
@@ -457,7 +551,7 @@ impl StreamTranslator {
                     "output_index": index, "content_index": 0, "part": part }),
                 );
                 out.push(e);
-                let full = message_item(&item, &text, "completed");
+                let full = message_item(&item, &text, self.status);
                 let e = self.event(
                     "response.output_item.done",
                     json!({ "output_index": index, "item": full }),
@@ -478,7 +572,7 @@ impl StreamTranslator {
                     "output_index": index, "arguments": args }),
                 );
                 out.push(e);
-                let full = call_item(&item, &call_id, &name, &args, "completed");
+                let full = call_item(&item, &call_id, &name, &args, self.status);
                 let e = self.event(
                     "response.output_item.done",
                     json!({ "output_index": index, "item": full }),
@@ -487,6 +581,44 @@ impl StreamTranslator {
                 self.done.push(full);
             }
             None => {}
+        }
+    }
+
+    fn reasoning(&mut self, delta: &str, out: &mut Vec<Event>) {
+        if !matches!(self.open, Some(Open::Reasoning { .. })) {
+            self.close(out);
+            let index = self.done.len();
+            let item = format!("rs_{}_{index}", self.id);
+            let e = self.event(
+                "response.output_item.added",
+                json!({ "output_index": index,
+                "item": { "type": "reasoning", "id": item, "summary": [], "content": [] } }),
+            );
+            out.push(e);
+            // OpenAI's JS SDK adds the text to this part, and throws when
+            // it was not announced.
+            let e = self.event(
+                "response.content_part.added",
+                json!({ "item_id": item,
+                "output_index": index, "content_index": 0,
+                "part": { "type": "reasoning_text", "text": "" } }),
+            );
+            out.push(e);
+            self.open = Some(Open::Reasoning {
+                item,
+                text: String::new(),
+            });
+        }
+        let index = self.done.len();
+        if let Some(Open::Reasoning { item, text }) = &mut self.open {
+            text.push_str(delta);
+            let item = item.clone();
+            let e = self.event(
+                "response.reasoning_text.delta",
+                json!({ "item_id": item,
+                "output_index": index, "content_index": 0, "delta": delta }),
+            );
+            out.push(e);
         }
     }
 
@@ -577,13 +709,7 @@ impl StreamTranslator {
 
     /// Events for one llama-server chunk.
     pub fn chunk(&mut self, chunk: &Value) -> Vec<Event> {
-        let (i, o) = usage(chunk);
-        if i > 0 {
-            self.input_tokens = i;
-        }
-        if o > 0 {
-            self.output_tokens = o;
-        }
+        self.usage.read(chunk);
         let mut out = Vec::new();
         let choices = chunk
             .get("choices")
@@ -592,6 +718,10 @@ impl StreamTranslator {
             .unwrap_or_default();
         for c in &choices {
             let delta = c.get("delta").cloned().unwrap_or_default();
+            let thought = reasoning_of(&delta);
+            if !thought.is_empty() {
+                self.reasoning(thought, &mut out);
+            }
             if let Some(t) = str_field(&delta, "content").filter(|t| !t.is_empty()) {
                 self.text(t, &mut out);
             }
@@ -613,7 +743,9 @@ impl StreamTranslator {
     /// Closes the open item, then `response.completed` (or `.incomplete`).
     pub fn finish(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
-        if self.open.is_none() && self.done.is_empty() {
+        let said = matches!(self.open, Some(Open::Text { .. } | Open::Call { .. }))
+            || self.done.iter().any(|i| i["type"] != "reasoning");
+        if !said {
             // An empty answer still has one (empty) message.
             self.text("", &mut out);
         }
@@ -623,7 +755,7 @@ impl StreamTranslator {
             &self.model,
             self.status,
             self.done.clone(),
-            Some(usage_json(self.input_tokens, self.output_tokens)),
+            Some(self.usage.json()),
         );
         let name = if self.status == "incomplete" {
             "response.incomplete"
@@ -635,8 +767,8 @@ impl StreamTranslator {
         out
     }
 
-    /// `response.failed` with the engine's message.
-    pub fn failed(&mut self, message: &str) -> Event {
+    /// `response.failed` with an error code clients know and the message.
+    pub fn failed(&mut self, code: &str, message: &str) -> Event {
         let mut r = response(
             &self.resp_id(),
             &self.model,
@@ -644,7 +776,7 @@ impl StreamTranslator {
             self.done.clone(),
             None,
         );
-        r["error"] = json!({ "code": "server_error", "message": message });
+        r["error"] = json!({ "code": code, "message": message });
         self.event("response.failed", json!({ "response": r }))
     }
 }
@@ -768,6 +900,35 @@ mod tests {
         );
         assert_eq!(cut["status"], "incomplete");
         assert_eq!(cut["incomplete_details"]["reason"], "max_output_tokens");
+        assert_eq!(cut["output"][0]["status"], "incomplete");
+    }
+
+    #[test]
+    fn a_call_the_limit_cut_is_incomplete() {
+        let call = |i: u64, args: &str| {
+            json!({ "index": i, "id": format!("c{i}"),
+                "function": { "name": "exec_command", "arguments": args } })
+        };
+        let calls = [call(0, "{\"cmd\":\"ls\"}"), call(1, "{\"cmd\":\"rm ")];
+        let mut s = StreamTranslator::new("m", "abc");
+        let mut ev = s.chunk(&json!({ "choices": [{ "delta": { "tool_calls": calls } }] }));
+        ev.extend(s.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] })));
+        ev.extend(s.finish());
+        let done: Vec<&Value> = ev
+            .iter()
+            .filter(|e| e.0 == "response.output_item.done")
+            .map(|e| &e.1["item"]["status"])
+            .collect();
+        assert_eq!(done, ["completed", "incomplete"]);
+        assert_eq!(ev.last().unwrap().0, "response.incomplete");
+        let r = whole(
+            "m",
+            "x",
+            &json!({ "choices": [{ "finish_reason": "length",
+            "message": { "content": null, "tool_calls": calls } }] }),
+        );
+        assert_eq!(r["output"][0]["status"], "completed");
+        assert_eq!(r["output"][1]["status"], "incomplete");
     }
 
     #[test]
@@ -829,5 +990,76 @@ mod tests {
         let names: Vec<&str> = s.finish().iter().map(|e| e.0).collect();
         assert_eq!(names.last(), Some(&"response.completed"));
         assert!(names.contains(&"response.output_item.done"));
+    }
+
+    #[test]
+    fn reasoning_is_an_item_of_its_own() {
+        let delta = |d: Value| json!({ "choices": [{ "delta": d }] });
+        let mut s = StreamTranslator::new("m", "abc");
+        let mut ev = s.chunk(&delta(json!({ "reasoning_content": "Hmm, " })));
+        ev.extend(s.chunk(&delta(json!({ "reasoning_content": "17*23." }))));
+        ev.extend(s.chunk(&delta(json!({ "content": "391" }))));
+        ev.extend(
+            s.chunk(&json!({ "choices": [], "usage": { "prompt_tokens": 9,
+            "completion_tokens": 8, "prompt_tokens_details": { "cached_tokens": 6 } } })),
+        );
+        ev.extend(s.finish());
+        let names: Vec<&str> = ev.iter().map(|e| e.0).collect();
+        assert_eq!(
+            names[..8],
+            [
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.reasoning_text.delta",
+                "response.reasoning_text.delta",
+                "response.reasoning_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.output_item.added",
+            ]
+        );
+        assert_eq!(ev[0].1["item"]["type"], "reasoning");
+        assert_eq!(ev[1].1["content_index"], 0);
+        assert_eq!(
+            ev[1].1["part"],
+            json!({ "type": "reasoning_text", "text": "" })
+        );
+        assert_eq!(ev[7].1["output_index"], 1);
+        let done = &ev.last().unwrap().1["response"];
+        assert_eq!(done["output"][0]["content"][0]["text"], "Hmm, 17*23.");
+        assert_eq!(done["output"][1]["content"][0]["text"], "391");
+        assert_eq!(done["usage"]["input_tokens_details"]["cached_tokens"], 6);
+
+        // Only reasoning (cut by the limit): the message is there, empty.
+        let mut s = StreamTranslator::new("m", "abc");
+        s.chunk(&delta(json!({ "reasoning_content": "Hmm" })));
+        let end = s.finish();
+        let output = &end.last().unwrap().1["response"]["output"];
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[1]["type"], "message");
+
+        let r = whole(
+            "m",
+            "x",
+            &json!({ "choices": [{ "finish_reason": "stop",
+            "message": { "content": "391", "reasoning_content": "17*23" } }] }),
+        );
+        assert_eq!(r["output"][0]["content"][0]["text"], "17*23");
+        assert_eq!(r["output"][1]["type"], "message");
+    }
+
+    #[test]
+    fn effort_reaches_the_template() {
+        let kwargs = |level: &str| {
+            let req = json!({ "model": "m", "input": "oi", "reasoning": { "effort": level } });
+            request(&req).unwrap().body["chat_template_kwargs"].clone()
+        };
+        assert_eq!(kwargs("minimal"), json!({ "enable_thinking": false }));
+        for (level, sent) in [("low", "low"), ("xhigh", "high")] {
+            assert_eq!(
+                kwargs(level),
+                json!({ "enable_thinking": true, "reasoning_effort": sent })
+            );
+        }
     }
 }

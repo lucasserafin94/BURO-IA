@@ -115,6 +115,12 @@ fn model_arg(model: &str) -> Option<String> {
     ok.then_some(m)
 }
 
+/// How long the tools wait for a local model, in milliseconds (30 min).
+/// Their own limits (5 to 10 min) are for cloud models: reading a long
+/// conversation on this computer can take longer than that before the
+/// first word, and each retry would start over.
+const PATIENCE_MS: u32 = 1_800_000;
+
 /// What the terminal runs: arguments and environment.
 #[derive(Debug, PartialEq)]
 struct Launch {
@@ -129,6 +135,10 @@ fn opencode_config(base: &str, model: &str, with_key: bool) -> serde_json::Value
     let mut options = serde_json::json!({ "baseURL": format!("{base}/v1") });
     if with_key {
         options["apiKey"] = serde_json::json!("{env:BURO_API_KEY}");
+    }
+    // Its limits on the whole answer, the headers and each silence.
+    for limit in ["timeout", "headerTimeout", "chunkTimeout"] {
+        options[limit] = serde_json::json!(PATIENCE_MS);
     }
     serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
@@ -170,6 +180,13 @@ fn launch_plan(
             ] {
                 env.push((var.into(), model.to_string()));
             }
+            // Silence in a stream, wait for headers and whole answers.
+            env.push((
+                "CLAUDE_STREAM_IDLE_TIMEOUT_MS".into(),
+                PATIENCE_MS.to_string(),
+            ));
+            env.push(("API_TIMEOUT_MS".into(), PATIENCE_MS.to_string()));
+            env.push(("API_FORCE_IDLE_TIMEOUT".into(), "0".into()));
             // Local-first: no telemetry, error reports or update checks.
             env.push((
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
@@ -185,6 +202,7 @@ fn launch_plan(
                 "model_providers.buro.name=BURO".to_string(),
                 format!("model_providers.buro.base_url={base}/v1"),
                 "model_providers.buro.wire_api=responses".to_string(),
+                format!("model_providers.buro.stream_idle_timeout_ms={PATIENCE_MS}"),
             ] {
                 args.push("-c".into());
                 args.push(c);
@@ -365,6 +383,27 @@ mod tests {
         );
         assert!(cfg["provider"]["buro"]["options"].get("apiKey").is_none());
         assert_eq!(cfg["model"], "buro/qwen3:q4");
+    }
+
+    #[test]
+    fn the_tools_wait_for_a_slow_local_model() {
+        let file = Path::new("C:/BURO/opencode-buro.json");
+        let base = "http://127.0.0.1:11434";
+        let c = launch_plan(CodingTool::ClaudeCode, base, None, "qwen3:q4", file);
+        for (name, value) in [
+            ("CLAUDE_STREAM_IDLE_TIMEOUT_MS", "1800000"),
+            ("API_TIMEOUT_MS", "1800000"),
+            ("API_FORCE_IDLE_TIMEOUT", "0"),
+        ] {
+            assert!(c.env.contains(&(name.into(), value.into())), "{name}");
+        }
+        let x = launch_plan(CodingTool::Codex, base, None, "qwen3:q4", file);
+        let limit = "model_providers.buro.stream_idle_timeout_ms=1800000";
+        assert!(x.args.contains(&limit.to_string()));
+        let o = opencode_config(base, "qwen3:q4", true);
+        for limit in ["timeout", "headerTimeout", "chunkTimeout"] {
+            assert_eq!(o["provider"]["buro"]["options"][limit], 1_800_000);
+        }
     }
 
     #[test]

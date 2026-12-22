@@ -45,6 +45,10 @@ a conta". Crie aqui (Nova tarefa) ou direto no chat; cada tarefa pode ser ativad
 resposta chega na conversa e numa notificação do computador. O BURO precisa estar aberto (pode
 ficar minimizado). Também abre pelo botão Tarefas no rodapé da barra lateral.
 
+Se a conversa da tarefa estiver ocupada, a tarefa espera até 30 minutos e depois roda numa conversa
+nova chamada Tarefas. Se o BURO fechar no meio, a tarefa aparece como interrompida: clique em Rodar
+agora para repetir. Desativar ou excluir a tarefa interrompe o que ela estiver fazendo.
+
 ## Configurações → Skills
 
 Skills são caminhos prontos para tipos de pedido (resumir vídeo do YouTube, ler uma página, etc.).
@@ -101,6 +105,11 @@ escolha da voz e da velocidade.
 Acesso à internet (Desligada, Limitada ou Total), SearXNG opcional, Buscador da web (Brave Search,
 com chave grátis de api.search.brave.com, para notícias e preços do dia) e onde ficam o banco de
 dados, os modelos e os registros (logs).
+
+O BURO faz uma cópia do banco de dados por dia, na pasta backups ao lado dele, e guarda as 5 mais
+novas; também faz uma antes de uma atualização que muda o banco. Se o banco estragar, o BURO avisa ao
+abrir e pergunta antes de restaurar uma cópia. Uma conversa excluída continua nessas cópias até elas
+serem trocadas pelas mais novas.
 
 ## Configurações → Atualizações
 

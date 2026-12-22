@@ -5,6 +5,7 @@
 //! settings, hardware profiles and the audit log. Secrets never go here;
 //! they belong in the OS credential store.
 
+pub mod backup;
 mod compaction;
 mod export;
 mod history;
@@ -31,6 +32,31 @@ pub enum StoreError {
     FutureSchema(i64),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// The file is not a sound database (see [`StoreError::is_damaged`]).
+    #[error("the database file is damaged: {0}")]
+    Damaged(String),
+    /// Nothing was changed: the copy made before an update comes first.
+    #[error("could not copy the database before updating it: {0}")]
+    BackupFailed(Box<StoreError>),
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl StoreError {
+    /// The file itself is broken, so opening it again will not help: only a
+    /// copy will. False for a full disk, a locked file or a newer schema.
+    pub fn is_damaged(&self) -> bool {
+        use rusqlite::ErrorCode;
+        match self {
+            StoreError::Damaged(_) => true,
+            StoreError::BackupFailed(e) => e.is_damaged(),
+            StoreError::Sqlite(e) => matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -212,6 +238,19 @@ pub struct Task {
     pub run_count: i64,
 }
 
+/// `last_status` of a task: booked, waiting for its turn. Nothing was done
+/// yet, so it can safely start over after a restart.
+pub const TASK_QUEUED: &str = "na fila";
+/// The work started and may already have changed something.
+pub const TASK_RUNNING: &str = "executando";
+/// BURO closed during the run. Never repeated on its own.
+pub const TASK_INTERRUPTED: &str = "interrompida";
+/// Paused or deleted by the person during the run.
+pub const TASK_CANCELLED: &str = "cancelada";
+
+/// Audit rows stay in the database this long; see [`Store::archive_audit`].
+pub const AUDIT_KEPT_DAYS: i64 = 180;
+
 /// Longest memory kept, in characters.
 pub const MEMORY_MAX_CHARS: usize = 500;
 
@@ -343,6 +382,14 @@ pub struct Store {
     conn: Connection,
 }
 
+/// The schema this build writes.
+const LATEST_SCHEMA: i64 = migrations::MIGRATIONS.len() as i64;
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn schema_version(conn: &Connection) -> StoreResult<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 fn ts(s: String) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(&s)
         .map(|d| d.with_timezone(&Utc))
@@ -358,11 +405,49 @@ fn new_id() -> String {
 }
 
 impl Store {
+    /// Opens (or creates) the database. A file from an older version is
+    /// copied to [`backup::dir`] before it is updated; one from a newer
+    /// version is refused without being written to.
     pub fn open(path: &Path) -> StoreResult<Self> {
+        Self::open_file(path, false)
+    }
+
+    /// [`Store::open`] for a damaged file the person chose to open anyway.
+    /// No copy of it can pass the check, so before a schema update the file
+    /// is kept as it is in [`backup::damaged_dir`] instead: otherwise the
+    /// next update would lock the person out of what can still be read.
+    pub fn open_damaged(path: &Path) -> StoreResult<Self> {
+        Self::open_file(path, true)
+    }
+
+    fn open_file(path: &Path, damage_accepted: bool) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
+        backup::finish_restore(path)?;
+        if backup::was_emptied(path) {
+            // SQLite would take a 0-byte file (a power cut, a full disk) for
+            // a new database, and the person would find an empty BURO.
+            return Err(StoreError::Damaged("the file is empty".into()));
+        }
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let version = schema_version(&conn)?;
+        if version > LATEST_SCHEMA {
+            return Err(StoreError::FutureSchema(version));
+        }
+        if version > 0 && version < LATEST_SCHEMA {
+            match backup::create(&conn, path, backup::Kind::BeforeUpdate) {
+                Ok(_) => {}
+                Err(e) if damage_accepted && e.is_damaged() => {
+                    // Closed first: that also brings the -wal into the file.
+                    drop(conn);
+                    backup::keep_as_is(path).map_err(|e| StoreError::BackupFailed(Box::new(e)))?;
+                    conn = Connection::open(path)?;
+                }
+                Err(e) => return Err(StoreError::BackupFailed(Box::new(e))),
+            }
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
@@ -373,22 +458,19 @@ impl Store {
 
     fn init(conn: Connection) -> StoreResult<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let mut store = Self { conn };
         store.migrate()?;
         Ok(store)
     }
 
     pub fn schema_version(&self) -> StoreResult<i64> {
-        Ok(self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+        schema_version(&self.conn)
     }
 
     fn migrate(&mut self) -> StoreResult<()> {
         let current = self.schema_version()?;
-        let target = migrations::MIGRATIONS.len() as i64;
-        if current > target {
+        if current > LATEST_SCHEMA {
             return Err(StoreError::FutureSchema(current));
         }
         for (i, sql) in migrations::MIGRATIONS
@@ -1379,28 +1461,65 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Records a run and sets the next one (`None` disables the task).
-    pub fn finish_task_run(
-        &self,
-        id: &str,
-        status: &str,
-        next_run: Option<DateTime<Utc>>,
-    ) -> StoreResult<()> {
-        self.conn.execute(
+    /// Books a run of `task` ([`TASK_QUEUED`]) and sets the next one. False
+    /// when the task was deleted, paused or booked since it was read: then it
+    /// must not run. A one-time task (`next_run` = `None`) stays enabled
+    /// until the run ends, so it can still be paused.
+    pub fn book_task_run(&self, task: &Task, next_run: Option<DateTime<Utc>>) -> StoreResult<bool> {
+        Ok(self.conn.execute(
             "UPDATE tasks SET last_run = ?2, last_status = ?3, next_run = ?4,
-               enabled = CASE WHEN ?4 IS NULL THEN 0 ELSE enabled END, run_count = run_count + 1
-             WHERE id = ?1",
-            params![id, now(), status, next_run.map(|t| t.to_rfc3339())],
+               run_count = run_count + 1
+             WHERE id = ?1 AND next_run IS ?5 AND enabled = ?6",
+            params![
+                task.id,
+                now(),
+                TASK_QUEUED,
+                next_run.map(|t| t.to_rfc3339()),
+                task.next_run.map(|t| t.to_rfc3339()),
+                i64::from(task.enabled)
+            ],
+        )? > 0)
+    }
+
+    /// The booked run starts working now.
+    pub fn start_task_run(&self, id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET last_status = ?2 WHERE id = ?1",
+            params![id, TASK_RUNNING],
         )?;
         Ok(())
     }
 
+    /// The run ended; a task with no next run is done.
     pub fn finish_task_status(&self, id: &str, status: &str) -> StoreResult<()> {
         self.conn.execute(
-            "UPDATE tasks SET last_status = ?2 WHERE id = ?1",
+            "UPDATE tasks SET last_status = ?2,
+               enabled = CASE WHEN next_run IS NULL THEN 0 ELSE enabled END
+             WHERE id = ?1",
             params![id, status],
         )?;
         Ok(())
+    }
+
+    /// Runs cut by a close or a crash, at startup. One still waiting for its
+    /// turn is due again right away. One that had started may already have
+    /// written files or sent messages, so it only becomes
+    /// [`TASK_INTERRUPTED`] and the person decides. Returns (due again,
+    /// interrupted).
+    pub fn recover_tasks(&self) -> StoreResult<(usize, usize)> {
+        let queued = self.conn.execute(
+            "UPDATE tasks SET next_run = ?1, last_status = NULL,
+               run_count = MAX(run_count - 1, 0)
+             WHERE last_status = ?2 AND enabled = 1",
+            params![now(), TASK_QUEUED],
+        )?;
+        let interrupted = self.conn.execute(
+            "UPDATE tasks SET last_status = ?1,
+               enabled = CASE WHEN next_run IS NULL THEN 0 ELSE enabled END
+             WHERE last_status IN (?2, ?3)",
+            params![TASK_INTERRUPTED, TASK_RUNNING, TASK_QUEUED],
+        )?;
+        Ok((queued, interrupted))
     }
 
     pub fn set_task_enabled(
@@ -1476,21 +1595,66 @@ impl Store {
         Ok(())
     }
 
+    /// Moves the audit rows from before `before` to one JSON-lines file per
+    /// year in `folder`. The log is append-only: a row leaves the database
+    /// only after it is safely in the file (a crash in between can repeat a
+    /// row there, with the same `id`, but never lose it).
+    pub fn archive_audit(&self, before: DateTime<Utc>, folder: &Path) -> StoreResult<usize> {
+        use std::io::Write;
+        const BATCH: u32 = 2000;
+        let before = before.to_rfc3339();
+        let mut moved = 0;
+        loop {
+            let rows: Vec<AuditEntry> = {
+                let mut st = self.conn.prepare(
+                    "SELECT id, at, actor, action, target, decision, details FROM audit_log
+                     WHERE at < ?1 ORDER BY id LIMIT ?2",
+                )?;
+                let rows = st.query_map(params![before, BATCH], Self::row_audit)?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let Some(last) = rows.last().map(|r| r.id) else {
+                return Ok(moved);
+            };
+            std::fs::create_dir_all(folder)?;
+            let mut years: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+            for r in &rows {
+                let lines = years.entry(r.at.format("%Y").to_string()).or_default();
+                serde_json::to_writer(&mut *lines, r)?;
+                lines.push(b'\n');
+            }
+            for (year, lines) in years {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(folder.join(format!("auditoria-{year}.jsonl")))?;
+                file.write_all(&lines)?;
+                file.sync_all()?;
+            }
+            moved += self.conn.execute(
+                "DELETE FROM audit_log WHERE at < ?1 AND id <= ?2",
+                params![before, last],
+            )?;
+        }
+    }
+
+    fn row_audit(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
+        Ok(AuditEntry {
+            id: r.get(0)?,
+            at: ts(r.get(1)?),
+            actor: r.get(2)?,
+            action: r.get(3)?,
+            target: r.get(4)?,
+            decision: r.get(5)?,
+            details: r.get(6)?,
+        })
+    }
+
     pub fn list_audit(&self, limit: u32) -> StoreResult<Vec<AuditEntry>> {
         let mut st = self.conn.prepare(
             "SELECT id, at, actor, action, target, decision, details FROM audit_log ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = st.query_map([limit], |r| {
-            Ok(AuditEntry {
-                id: r.get(0)?,
-                at: ts(r.get(1)?),
-                actor: r.get(2)?,
-                action: r.get(3)?,
-                target: r.get(4)?,
-                decision: r.get(5)?,
-                details: r.get(6)?,
-            })
-        })?;
+        let rows = st.query_map([limit], Self::row_audit)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
@@ -1918,6 +2082,51 @@ mod tests {
     }
 
     #[test]
+    fn old_audit_rows_move_to_a_file_and_are_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("auditoria");
+        let s = Store::open_in_memory().unwrap();
+        let old = |at: &str| {
+            s.conn
+                .execute(
+                    "INSERT INTO audit_log (at, actor, action, target, decision)
+                     VALUES (?1, 'agent', 'shell.execute', 'ls', 'allowed')",
+                    [at],
+                )
+                .unwrap();
+        };
+        old("2025-12-30T10:00:00+00:00");
+        old("2026-01-02T10:00:00+00:00");
+        s.audit("user", "task.create", Some("nova"), "allowed", None)
+            .unwrap();
+        let limit = Utc::now() - chrono::Duration::days(AUDIT_KEPT_DAYS);
+
+        // The file cannot be written: nothing leaves the database.
+        std::fs::write(&folder, "not a folder").unwrap();
+        assert!(s.archive_audit(limit, &folder).is_err());
+        assert_eq!(s.list_audit(10).unwrap().len(), 3);
+        std::fs::remove_file(&folder).unwrap();
+
+        // Fixed dates: count from a day that is always after them.
+        let limit = limit.max("2026-02-01T00:00:00Z".parse().unwrap());
+        assert_eq!(s.archive_audit(limit, &folder).unwrap(), 2);
+        let left = s.list_audit(10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].target.as_deref(), Some("nova"));
+        let read =
+            |y: &str| std::fs::read_to_string(folder.join(format!("auditoria-{y}.jsonl"))).unwrap();
+        let row: AuditEntry = serde_json::from_str(read("2025").trim()).unwrap();
+        assert_eq!(row.action, "shell.execute");
+        assert_eq!(read("2026").lines().count(), 1);
+
+        // Later rows are added to the same file.
+        old("2026-01-03T10:00:00+00:00");
+        assert_eq!(s.archive_audit(limit, &folder).unwrap(), 1);
+        assert_eq!(read("2026").lines().count(), 2);
+        assert_eq!(s.archive_audit(limit, &folder).unwrap(), 0);
+    }
+
+    #[test]
     fn memories_dedupe_cap_and_forget() {
         let s = Store::open_in_memory().unwrap();
         let a = s.add_memory("  Meu nome é Lucas  ", None).unwrap();
@@ -2053,18 +2262,84 @@ mod tests {
             .unwrap();
         assert_eq!(s.due_tasks(Utc::now()).unwrap().len(), 1);
         let next = Utc::now() + chrono::Duration::hours(1);
-        s.finish_task_run(&t.id, "ok", Some(next)).unwrap();
+        assert!(s.book_task_run(&t, Some(next)).unwrap());
+        assert!(
+            !s.book_task_run(&t, Some(next)).unwrap(),
+            "one due time is booked once"
+        );
         assert!(s.due_tasks(Utc::now()).unwrap().is_empty());
         let got = s.get_task(&t.id).unwrap();
         assert_eq!(got.run_count, 1);
-        assert!(got.enabled);
-        s.finish_task_run(&t.id, "ok", None).unwrap();
+        assert_eq!(got.last_status.as_deref(), Some(TASK_QUEUED));
+        s.start_task_run(&t.id).unwrap();
+        s.finish_task_status(&t.id, "ok").unwrap();
+        let got = s.get_task(&t.id).unwrap();
+        assert!(got.enabled, "there is a next run");
+        assert!(s.book_task_run(&got, None).unwrap());
+        assert!(
+            s.get_task(&t.id).unwrap().enabled,
+            "a one-shot can be paused while it runs"
+        );
+        s.finish_task_status(&t.id, "ok").unwrap();
         assert!(
             !s.get_task(&t.id).unwrap().enabled,
             "one-shot disables itself"
         );
         assert!(s.delete_task(&t.id).unwrap());
         assert!(s.list_tasks().unwrap().is_empty());
+        assert!(!s.book_task_run(&got, None).unwrap(), "deleted meanwhile");
+    }
+
+    #[test]
+    fn a_restart_requeues_waiting_tasks_and_flags_started_ones() {
+        let s = Store::open_in_memory().unwrap();
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        let tomorrow = Utc::now() + chrono::Duration::days(1);
+        let task = |title: &str| {
+            s.add_task(
+                title,
+                "resuma as notícias",
+                "prompt",
+                &serde_json::json!({"kind": "once"}),
+                Some(past),
+                None,
+            )
+            .unwrap()
+        };
+        let waiting = task("na fila");
+        s.book_task_run(&waiting, None).unwrap();
+        let started = task("começou");
+        s.book_task_run(&started, None).unwrap();
+        s.start_task_run(&started.id).unwrap();
+        let daily = task("todo dia");
+        s.book_task_run(&daily, Some(tomorrow)).unwrap();
+        s.start_task_run(&daily.id).unwrap();
+        let paused = task("pausada na fila");
+        s.book_task_run(&paused, None).unwrap();
+        s.set_task_enabled(&paused.id, false, None).unwrap();
+        let done = task("feita");
+        s.book_task_run(&done, None).unwrap();
+        s.finish_task_status(&done.id, "ok").unwrap();
+
+        assert_eq!(s.recover_tasks().unwrap(), (1, 3));
+        let due = s.due_tasks(Utc::now()).unwrap();
+        assert_eq!(due.len(), 1, "only the run that had not started");
+        assert_eq!(due[0].id, waiting.id);
+        assert_eq!(due[0].run_count, 0, "the cut booking does not count");
+        let status = |t: &Task| s.get_task(&t.id).unwrap();
+        assert_eq!(
+            status(&started).last_status.as_deref(),
+            Some(TASK_INTERRUPTED)
+        );
+        assert!(!status(&started).enabled);
+        assert!(status(&daily).enabled, "tomorrow's run stays");
+        assert_eq!(status(&daily).next_run, Some(tomorrow));
+        assert!(!status(&paused).enabled);
+        assert_eq!(status(&done).last_status.as_deref(), Some("ok"));
+
+        // Closing again before it runs changes nothing.
+        assert_eq!(s.recover_tasks().unwrap(), (0, 0));
+        assert_eq!(s.due_tasks(Utc::now()).unwrap().len(), 1);
     }
 
     #[test]

@@ -266,11 +266,13 @@ impl Store {
 
     /// A new conversation with copies of the messages of `conversation_id`
     /// up to and including `through_message_id`, in the same order, with
-    /// their details, attachments, generated files, team, "só local" flag
-    /// and the compactions that only cover copied messages. The original is
-    /// not touched. `copy_file` copies each file; `None` shares it. The
-    /// branch gets the id `new_conversation_id` (a fresh uuid from the
-    /// caller, who may have copied files into its folder already).
+    /// their details, attachments, generated files, team, "só local" flag,
+    /// project folder and the compactions that only cover copied messages.
+    /// The original is not touched. The changes made in the project are not
+    /// copied: their "Desfazer" belongs to the original's answers.
+    /// `copy_file` copies each file; `None` shares it. The branch gets the
+    /// id `new_conversation_id` (a fresh uuid from the caller, who may have
+    /// copied files into its folder already).
     /// Request cards still waiting in the original become history only.
     pub fn fork_conversation(
         &self,
@@ -284,7 +286,6 @@ impl Store {
         let messages = self.list_messages(conversation_id)?;
         let copied = fork_prefix(&messages, through_message_id)?;
         let team = self.team(conversation_id)?;
-        let local_only = self.local_only(conversation_id)?;
         let compactions = self.list_compactions(conversation_id)?;
 
         let tx = self.conn.unchecked_transaction()?;
@@ -307,12 +308,13 @@ impl Store {
                 params![new.id, m.alias, m.model, m.role, i as i64],
             )?;
         }
-        if local_only {
-            tx.execute(
-                "INSERT INTO conversation_flags (conversation_id, local_only) VALUES (?1, 1)",
-                [&new.id],
-            )?;
-        }
+        // "Só local" and the project folder live in the same row.
+        tx.execute(
+            "INSERT INTO conversation_flags (conversation_id, local_only, project_folder)
+             SELECT ?1, local_only, project_folder FROM conversation_flags
+             WHERE conversation_id = ?2",
+            params![new.id, conversation_id],
+        )?;
 
         let mut ids: HashMap<String, String> = HashMap::new();
         for m in copied {
@@ -695,6 +697,40 @@ mod tests {
             s.fork_conversation(&f.id, "nada", &new_id(), "x", &mut |_| None),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn a_branch_keeps_the_project_folder() {
+        let s = Store::open_in_memory().unwrap();
+        for local_only in [false, true] {
+            let c = s.create_conversation("código").unwrap();
+            let m = add(&s, &c.id, Role::User, "1");
+            s.set_project_folder(&c.id, Some("G:/projeto")).unwrap();
+            if local_only {
+                s.set_local_only(&c.id, true).unwrap();
+            }
+            let f = s
+                .fork_conversation(&c.id, &m.id, &new_id(), "ramo", &mut |_| None)
+                .unwrap();
+            assert_eq!(
+                s.project_folder(&f.id).unwrap().as_deref(),
+                Some("G:/projeto")
+            );
+            assert_eq!(s.local_only(&f.id).unwrap(), local_only);
+            // Each conversation keeps its own folder from here on.
+            s.set_project_folder(&f.id, Some("G:/outro")).unwrap();
+            assert_eq!(
+                s.project_folder(&c.id).unwrap().as_deref(),
+                Some("G:/projeto")
+            );
+        }
+        let plain = s.create_conversation("sem projeto").unwrap();
+        let m = add(&s, &plain.id, Role::User, "1");
+        let f = s
+            .fork_conversation(&plain.id, &m.id, &new_id(), "ramo", &mut |_| None)
+            .unwrap();
+        assert_eq!(s.project_folder(&f.id).unwrap(), None);
+        assert!(!s.local_only(&f.id).unwrap());
     }
 
     #[test]

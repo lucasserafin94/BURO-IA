@@ -600,6 +600,64 @@ mod tests {
     }
 
     #[test]
+    fn a_patch_changes_only_what_it_names() {
+        let patch = |s: &AppSettings, v: serde_json::Value| s.patched(v.as_object().unwrap());
+        let mut now = AppSettings {
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        now.cloud.enabled = true;
+        now.role_models.vision = Some("ve".into());
+        now.model_gpu_percent.insert("a".into(), 50);
+        let new = patch(
+            &now,
+            serde_json::json!({
+                "internet": "limited",
+                "cloud": { "delegateAgents": "off" },
+                "roleModels": { "coding": "codigo" },
+            }),
+        )
+        .unwrap();
+        let mut expected = now.clone();
+        expected.internet = InternetAccess::Limited;
+        expected.cloud.delegate_agents = DelegateAgents::Off;
+        expected.role_models.coding = Some("codigo".into());
+        assert_eq!(new, expected);
+        // A choice can be cleared.
+        let new = patch(
+            &now,
+            serde_json::json!({ "roleModels": { "vision": null } }),
+        )
+        .unwrap();
+        assert_eq!(new.role_models.vision, None);
+
+        for (bad, why) in [
+            (
+                serde_json::json!({ "agentPermission": "ask" }),
+                SettingsPatchError::UnknownKey("agentPermission".into()),
+            ),
+            (
+                serde_json::json!({ "cloud": { "apiKey": "x" } }),
+                SettingsPatchError::UnknownKey("cloud.apiKey".into()),
+            ),
+            (
+                serde_json::json!({ "internet": "tudo" }),
+                SettingsPatchError::WrongType,
+            ),
+            (
+                serde_json::json!({ "cloud": null }),
+                SettingsPatchError::WrongType,
+            ),
+        ] {
+            assert_eq!(patch(&now, bad), Err(why));
+        }
+        assert!(matches!(
+            patch(&now, serde_json::json!({ "chatModel": "../x" })),
+            Err(SettingsPatchError::Invalid(_))
+        ));
+    }
+
+    #[test]
     fn legacy_registry_url_is_ignored() {
         // 0.2.0 let the UI pick the catalog URL; that field is now ignored
         // (updates only come from the signed official catalog).

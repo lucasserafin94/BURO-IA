@@ -9,11 +9,12 @@ use crate::commands::chat::{
 use crate::error::{CmdResult, CommandError};
 use crate::settings::InternetAccess;
 use crate::state::{AppState, RuntimeModel};
+use crate::turn::TurnGuard;
 use async_trait::async_trait;
 use buro_agent::{
-    default_tools, run_agent, usable_at, AgentContext, AgentEvent, AgentRun, ApprovalAnswer,
-    ApprovalRequest, Approver, InternetLevel, Llm, StepRecord, ToolContext, ToolInfo, ToolRegistry,
-    DEFAULT_MAX_STEPS,
+    default_tools, run_agent, usable_at, AgentContext, AgentEvent, AgentFailure, AgentRun,
+    ApprovalAnswer, ApprovalRequest, Approver, InternetLevel, Llm, StepRecord, ToolContext,
+    ToolInfo, ToolRegistry, DEFAULT_MAX_STEPS,
 };
 use buro_capability_router::tools::{select_tools_for, ToolCandidate, ToolProfile, MAX_TOOLS};
 use buro_capability_router::ExecutionPlan;
@@ -542,28 +543,6 @@ fn register_images(
         .collect()
 }
 
-/// The turn's "Parar" token; it replaces (and stops) the previous one.
-fn start_generation(state: &AppState, conversation_id: &str) -> CancellationToken {
-    let token = CancellationToken::new();
-    if let Ok(mut g) = state.generations.lock() {
-        if let Some(prev) = g.insert(conversation_id.to_string(), token.clone()) {
-            prev.cancel();
-        }
-    }
-    token
-}
-
-/// Ends the turn: "Parar" has nothing left to stop, and the conversation's
-/// grants end with it.
-fn end_turn(state: &AppState, conversation_id: &str) {
-    if let Ok(mut g) = state.generations.lock() {
-        g.remove(conversation_id);
-    }
-    if let Ok(mut p) = state.permissions.lock() {
-        p.end_conversation(conversation_id);
-    }
-}
-
 /// The tool that opens installed programs (see [`crate::apps::AppOpen`]).
 const APP_OPEN: &str = "app_open";
 
@@ -736,7 +715,14 @@ pub struct ToolChat<'a> {
     registry: ToolRegistry,
     mcp_words: HashMap<String, Vec<String>>,
     assets: Mutex<HashMap<String, String>>,
-    run: Mutex<Option<AgentRun>>,
+    run: Mutex<Option<ToolRun>>,
+}
+
+/// What a chat answer did on the computer, kept even when the model failed
+/// in the middle.
+struct ToolRun {
+    run: AgentRun,
+    error: Option<String>,
 }
 
 impl<'a> ToolChat<'a> {
@@ -809,6 +795,8 @@ impl<'a> ToolChat<'a> {
             .cloud
             .card(&request.model)
             .is_some_and(|c| c.input.image);
+        // What an earlier turn, stopped by this one, was allowed to do.
+        crate::turn::end_grants_of(state, conversation_id, &token);
         let tool_ctx = prepare_tools(
             state,
             self.settings,
@@ -915,18 +903,15 @@ impl<'a> ToolChat<'a> {
                 keep_working: turn_options().keep_working,
             },
             request.agent_messages(),
-            token,
+            token.clone(),
         )
-        .await
-        .map_err(buro_runtime::RuntimeError::from);
+        .await;
         // The conversation's grants (the internet switch, "sim para esta
         // conversa") end with the turn, as after an agent run.
-        if let Ok(mut p) = state.permissions.lock() {
-            p.end_conversation(conversation_id);
-        }
+        crate::turn::end_grants_of(state, conversation_id, &token);
         // The spending limit cut an answer that called no tool: as plain
         // chat, the text so far with the limit's note.
-        if matches!(result, Err(buro_runtime::RuntimeError::SpendLimit))
+        if matches!(&result, Err(f) if matches!(f.error, buro_runtime::RuntimeError::SpendLimit))
             && !shown_panel.load(Ordering::Relaxed)
         {
             let text = partial.lock().map(|p| p.clone()).unwrap_or_default();
@@ -938,36 +923,51 @@ impl<'a> ToolChat<'a> {
                 });
             }
         }
-        let run = result?;
-        let outcome = buro_runtime::ChatOutcome {
-            content: run.answer.clone(),
-            cancelled: run.cancelled,
-            ..Default::default()
+        let keep = |run: AgentRun, error: Option<String>| {
+            if let Ok(mut r) = self.run.lock() {
+                *r = Some(ToolRun { run, error });
+            }
         };
-        if let Ok(mut r) = self.run.lock() {
-            *r = Some(run);
+        match result {
+            Ok(run) => {
+                let outcome = buro_runtime::ChatOutcome {
+                    content: run.answer.clone(),
+                    cancelled: run.cancelled,
+                    ..Default::default()
+                };
+                keep(run, None);
+                Ok(outcome)
+            }
+            // The steps were taken all the same: `finish` puts them on the
+            // failed answer.
+            Err(AgentFailure { error, steps }) => {
+                keep(
+                    AgentRun {
+                        answer: String::new(),
+                        steps,
+                        stopped_reason: None,
+                        cancelled: false,
+                    },
+                    Some(error.to_string()),
+                );
+                Err(error)
+            }
         }
-        Ok(outcome)
     }
 
     /// For a turn that called tools: the agent card's meta (steps with
     /// their images) and the files the steps wrote go to "Saídas". `None`
     /// when no tool was called: the answer is stored as a plain one.
     pub fn finish(&self, duration_ms: i64) -> Option<serde_json::Value> {
-        let run = self.run.lock().ok()?.take()?;
+        let ToolRun { run, error } = self.run.lock().ok()?.take()?;
         if run.steps.is_empty() {
             return None;
         }
-        let written = crate::code_outputs::written_files(
-            run.steps
-                .iter()
-                .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
-        );
-        crate::code_outputs::save_written(
+        save_written(
             self.state,
             self.conversation_id,
             self.message_id,
-            &written,
+            &run.steps,
         );
         let steps: Vec<StepRecord> = run
             .steps
@@ -988,24 +988,61 @@ impl<'a> ToolChat<'a> {
             run.cancelled,
             run.stopped_reason.as_deref(),
             duration_ms,
+            error.as_deref(),
         ))
     }
 }
 
-/// The agent card's meta of a finished turn.
+/// The agent card's meta of a finished turn; `error`: the model failed in
+/// the middle, and the steps are what was done until then.
 fn agent_meta(
     steps: &[StepRecord],
     cancelled: bool,
     stopped_reason: Option<&str>,
     duration_ms: i64,
+    error: Option<&str>,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut meta = serde_json::json!({
         "type": "agent",
-        "status": if cancelled { "cancelled" } else { "done" },
+        "status": if error.is_some() {
+            "failed"
+        } else if cancelled {
+            "cancelled"
+        } else {
+            "done"
+        },
         "steps": steps,
         "stoppedReason": stopped_reason,
         "durationMs": duration_ms,
-    })
+    });
+    if let Some(e) = error {
+        meta["error"] = serde_json::json!(e);
+    }
+    meta
+}
+
+/// A run that stopped with an error, and the steps it had already taken.
+struct FailedRun {
+    error: String,
+    steps: Vec<StepRecord>,
+}
+
+impl From<AgentFailure> for FailedRun {
+    fn from(f: AgentFailure) -> Self {
+        Self {
+            error: f.error.to_string(),
+            steps: f.steps,
+        }
+    }
+}
+
+impl From<CommandError> for FailedRun {
+    fn from(e: CommandError) -> Self {
+        Self {
+            error: e.message,
+            steps: Vec::new(),
+        }
+    }
 }
 
 /// One agent run on `chosen`, streaming its steps on `message_id`.
@@ -1025,13 +1062,14 @@ struct Round<'a> {
 
 impl Round<'_> {
     /// Runs the agent through the PermissionsEngine and the approval cards.
-    /// `extra` is one more user turn (the reviewer's redo request). Also
-    /// returns the tokens the model reported.
+    /// `extra` is one more user turn (the reviewer's redo request). The
+    /// tokens the model reports are added to `used`.
     async fn execute(
         &self,
         extra: Option<String>,
         token: CancellationToken,
-    ) -> CmdResult<(RuntimeResult<AgentRun>, u64)> {
+        used: &AtomicU64,
+    ) -> Result<AgentRun, FailedRun> {
         let (state, settings, conversation_id) = (self.state, self.settings, self.conversation_id);
         let chosen = self.chosen;
         let send = self.send;
@@ -1203,9 +1241,9 @@ impl Round<'_> {
             messages,
             token,
         )
-        .await
-        .map_err(buro_runtime::RuntimeError::from);
-        Ok((result, llm.used.load(Ordering::Relaxed)))
+        .await;
+        used.fetch_add(llm.used.load(Ordering::Relaxed), Ordering::Relaxed);
+        Ok(result?)
     }
 }
 
@@ -1281,6 +1319,7 @@ pub async fn run(
     {
         stored.content.clone_from(&request_text);
     }
+    let mut turn = TurnGuard::start(state, conversation_id);
     let assistant = state.store()?.add_message_with_meta(
         conversation_id,
         Role::Assistant,
@@ -1288,7 +1327,7 @@ pub async fn run(
         MessageStatus::Streaming,
         Some(serde_json::json!({ "type": "agent", "status": "running", "steps": [] })),
     )?;
-    let token = start_generation(state, conversation_id);
+    turn.writes(&assistant.id);
     send(ChatEvent::Started {
         user_message,
         assistant_message_id: assistant.id.clone(),
@@ -1316,11 +1355,21 @@ pub async fn run(
         send,
     };
     let started = Instant::now();
-    let executed = round.execute(None, token.clone()).await;
-    end_turn(state, conversation_id);
-    let (result, _) = executed?;
-    let register =
-        |paths: &[String]| register_images(state, conversation_id, &assistant.id, &assets, paths);
+    let result = round
+        .execute(None, turn.token().clone(), &AtomicU64::new(0))
+        .await;
+    turn.end();
+    let shown = |steps: &[StepRecord]| -> Vec<StepRecord> {
+        steps
+            .iter()
+            .map(|s| {
+                let mut s = s.clone();
+                s.images =
+                    register_images(state, conversation_id, &assistant.id, &assets, &s.images);
+                s
+            })
+            .collect()
+    };
     let latency_ms = started.elapsed().as_millis() as i64;
     let meter = cloud.as_ref().map(|c| c.meter());
     if let Some(m) = &meter {
@@ -1336,41 +1385,36 @@ pub async fn run(
             } else {
                 MessageStatus::Complete
             },
-            serde_json::json!({
-                "type": "agent",
-                "status": if run.cancelled { "cancelled" } else { "done" },
-                "steps": run
-                    .steps
-                    .iter()
-                    .map(|s| {
-                        let mut s = s.clone();
-                        s.images = register(&s.images);
-                        s
-                    })
-                    .collect::<Vec<_>>(),
-                "stoppedReason": run.stopped_reason,
-                "durationMs": latency_ms,
-            }),
+            agent_meta(
+                &shown(&run.steps),
+                run.cancelled,
+                run.stopped_reason.as_deref(),
+                latency_ms,
+                None,
+            ),
             None,
         ),
-        Err(e) => (
+        Err(f) => (
             String::new(),
             MessageStatus::Error,
-            serde_json::json!({ "type": "agent", "status": "failed", "steps": [], "error": e.to_string() }),
-            Some(e.to_string()),
+            agent_meta(&shown(&f.steps), false, None, latency_ms, Some(&f.error)),
+            Some(f.error.clone()),
         ),
     };
-    // Files the agent wrote, and code in its answer, go to "Saídas".
-    if let Ok(run) = &result {
-        save_outputs(
-            state,
-            conversation_id,
-            &assistant.id,
-            &[run],
-            &content,
-            status,
-        );
-    }
+    // Files the agent wrote (also in a run that failed later), and code in
+    // its answer, go to "Saídas".
+    let steps = match &result {
+        Ok(run) => &run.steps,
+        Err(f) => &f.steps,
+    };
+    save_outputs(
+        state,
+        conversation_id,
+        &assistant.id,
+        steps,
+        &content,
+        status,
+    );
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -1392,12 +1436,13 @@ pub async fn run(
         })?;
         store.get_message(conversation_id, &assistant.id)?
     };
+    turn.answered();
     match result {
         Ok(_) => send(ChatEvent::Finished {
             message: final_message,
         }),
-        Err(e) => {
-            tracing::error!(error = %e, "agent run failed");
+        Err(FailedRun { error: e, steps }) => {
+            tracing::error!(error = %e, steps = steps.len(), "agent run failed");
             let (code, error) = if limited {
                 (
                     "spend_limit".to_string(),
@@ -1427,19 +1472,24 @@ fn save_outputs(
     state: &AppState,
     conversation_id: &str,
     message_id: &str,
-    runs: &[&AgentRun],
+    steps: &[StepRecord],
     content: &str,
     status: MessageStatus,
 ) {
-    let written = crate::code_outputs::written_files(
-        runs.iter()
-            .flat_map(|r| r.steps.iter())
-            .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
-    );
-    crate::code_outputs::save_written(state, conversation_id, message_id, &written);
+    save_written(state, conversation_id, message_id, steps);
     if status == MessageStatus::Complete {
         crate::code_outputs::save_code(state, conversation_id, message_id, content);
     }
+}
+
+/// The files the steps wrote go to "Saídas".
+fn save_written(state: &AppState, conversation_id: &str, message_id: &str, steps: &[StepRecord]) {
+    let written = crate::code_outputs::written_files(
+        steps
+            .iter()
+            .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
+    );
+    crate::code_outputs::save_written(state, conversation_id, message_id, &written);
 }
 
 // ----------------------------------------------- delegated to a local model
@@ -1617,32 +1667,28 @@ impl crate::delegate::Ops for Delegation<'_> {
             format!("{verb} no modelo local ({})", self.executor_name),
         );
         self.emit(AgentEvent::TextReset);
-        let res = self.round.execute(redo, self.token.clone()).await;
-        let res = match res {
-            Ok((r, used)) => {
-                self.local_tokens.fetch_add(used, Ordering::Relaxed);
-                r.map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e.message),
-        };
-        match &res {
-            Ok(run) => {
-                self.phase_end(
-                    at,
-                    true,
-                    format!("Feito no modelo local ({})", self.executor_name),
-                );
-                if let Ok(mut t) = self.timeline.lock() {
-                    t.extend(run.steps.iter().cloned());
-                }
-            }
-            Err(_) => self.phase_end(
-                at,
+        let res = self
+            .round
+            .execute(redo, self.token.clone(), &self.local_tokens)
+            .await;
+        // The steps of a run that failed were taken all the same.
+        let (ok, summary, steps) = match &res {
+            Ok(run) => (
+                true,
+                format!("Feito no modelo local ({})", self.executor_name),
+                &run.steps,
+            ),
+            Err(f) => (
                 false,
                 format!("O modelo local ({}) parou com um erro", self.executor_name),
+                &f.steps,
             ),
+        };
+        self.phase_end(at, ok, summary);
+        if let Ok(mut t) = self.timeline.lock() {
+            t.extend(steps.iter().cloned());
         }
-        res
+        res.map_err(|f| f.error)
     }
 
     fn written(&self, runs: &[&AgentRun]) -> Vec<crate::delegate::WrittenFile> {
@@ -1711,6 +1757,7 @@ pub async fn run_delegated(
     {
         stored.content.clone_from(&request_text);
     }
+    let mut turn = TurnGuard::start(state, conversation_id);
     let assistant = state.store()?.add_message_with_meta(
         conversation_id,
         Role::Assistant,
@@ -1723,7 +1770,7 @@ pub async fn run_delegated(
             "delegation": info("running"),
         })),
     )?;
-    let token = start_generation(state, conversation_id);
+    turn.writes(&assistant.id);
     send(ChatEvent::Started {
         user_message,
         assistant_message_id: assistant.id.clone(),
@@ -1752,7 +1799,7 @@ pub async fn run_delegated(
         reviewer: &reviewer.model.name,
         reviewer_name: reviewer_name.clone(),
         executor_name: executor_name.clone(),
-        token: token.clone(),
+        token: turn.token().clone(),
         timeline: Mutex::new(Vec::new()),
         runs: AtomicU32::new(0),
         local_tokens: AtomicU64::new(0),
@@ -1762,7 +1809,7 @@ pub async fn run_delegated(
     let context = crate::delegate::conversation_excerpt(&history, &user_message_id);
     let started = Instant::now();
     let done = crate::delegate::rounds(&ops, &request_text, &context, &reviewer_name).await;
-    end_turn(state, conversation_id);
+    turn.end();
     let latency_ms = started.elapsed().as_millis() as i64;
     let register =
         |paths: &[String]| register_images(state, conversation_id, &assistant.id, &assets, paths);
@@ -1804,12 +1851,11 @@ pub async fn run_delegated(
         "durationMs": latency_ms,
         "delegation": delegation,
     });
-    let runs: Vec<&AgentRun> = done.runs.iter().collect();
     save_outputs(
         state,
         conversation_id,
         &assistant.id,
-        &runs,
+        &steps,
         &content,
         status,
     );
@@ -1843,6 +1889,7 @@ pub async fn run_delegated(
         })?;
         store.get_message(conversation_id, &assistant.id)?
     };
+    turn.answered();
     send(ChatEvent::Finished {
         message: final_message,
     });
@@ -2569,6 +2616,133 @@ mod tests {
         };
         assert_eq!(choice(0), serde_json::Value::Null);
         assert_eq!(choice(1), "required");
+    }
+
+    /// Reads `file`, then the provider breaks.
+    async fn reads_then_breaks(file: &std::path::Path) -> MockServer {
+        let s = MockServer::start().await;
+        let args = serde_json::json!({ "path": file }).to_string();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let b: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let read = b["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["role"] == "tool");
+                if read {
+                    ResponseTemplate::new(500).set_body_string("boom")
+                } else {
+                    sse(&[serde_json::json!({"choices":[{"delta":{"tool_calls":[
+                        {"index":0,"id":"x","function":{"name":"fs_read","arguments": args}}
+                    ]},"finish_reason":"tool_calls"}]})])
+                }
+            })
+            .mount(&s)
+            .await;
+        s
+    }
+
+    fn chosen(name: &str) -> RuntimeModel {
+        RuntimeModel {
+            runtime: RuntimeKind::Cloud,
+            model: buro_runtime::InstalledModel {
+                name: name.into(),
+                size: 0,
+                digest: None,
+                family: None,
+                parameter_size: None,
+                quantization: None,
+                modified_at: None,
+            },
+        }
+    }
+
+    /// The model broke after a step: the answer fails, and the step stays on
+    /// its card.
+    #[tokio::test]
+    async fn a_chat_answer_that_fails_midway_keeps_its_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let settings = st.settings().unwrap();
+        let file = dir.path().join("notas.txt");
+        std::fs::write(&file, "conteudo").unwrap();
+        let s = reads_then_breaks(&file).await;
+        let cloud = cloud(&s);
+        let send = |_: ChatEvent| {};
+        let tc = ToolChat::new(&st, &settings, "c1", "m1", &cloud, &send).await;
+        let failed = tc
+            .answer(
+                chat_request(),
+                buro_agent::OutsideInput::None,
+                &|_| {},
+                &|| {},
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(failed.is_err());
+        let meta = tc.finish(5).unwrap();
+        assert_eq!(meta["status"], "failed");
+        assert!(!meta["error"].as_str().unwrap().is_empty());
+        assert_eq!(meta["steps"][0]["tool"], "fs_read");
+        assert_eq!(meta["steps"][0]["ok"], true);
+    }
+
+    /// The same for an agent run, and for one delegated to a local model.
+    #[tokio::test]
+    async fn an_agent_run_that_fails_midway_keeps_its_steps() {
+        use crate::delegate::Ops;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let settings = st.settings().unwrap();
+        let file = dir.path().join("notas.txt");
+        std::fs::write(&file, "conteudo").unwrap();
+        let s = reads_then_breaks(&file).await;
+        let cloud = cloud(&s);
+        let chosen = chosen("cloud:openrouter/m");
+        let assets = Mutex::new(HashMap::new());
+        let round = || Round {
+            state: &st,
+            settings: &settings,
+            conversation_id: "c1",
+            message_id: "m1",
+            request_text: "leia notas.txt",
+            history: &[],
+            chosen: &chosen,
+            num_gpu: None,
+            cloud: Some(&cloud),
+            assets: &assets,
+            send: &|_| {},
+        };
+        let failed = round()
+            .execute(
+                Some("leia notas.txt".into()),
+                CancellationToken::new(),
+                &AtomicU64::new(0),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(failed.steps.len(), 1);
+        assert!(failed.steps[0].ok && failed.steps[0].tool == "fs_read");
+
+        let work = Delegation {
+            round: round(),
+            reviewer: "cloud:openrouter/r",
+            reviewer_name: "R".into(),
+            executor_name: "E".into(),
+            token: CancellationToken::new(),
+            timeline: Mutex::new(Vec::new()),
+            runs: AtomicU32::new(0),
+            local_tokens: AtomicU64::new(0),
+            cloud_tokens: AtomicU64::new(0),
+            review_meter: Mutex::new(buro_runtime::Meter::default()),
+        };
+        assert!(work.execute(Some("leia notas.txt".into())).await.is_err());
+        let timeline = work.timeline.lock().unwrap();
+        let steps: Vec<(&str, bool)> = timeline.iter().map(|s| (s.tool.as_str(), s.ok)).collect();
+        assert_eq!(steps, [("delegate_local", false), ("fs_read", true)]);
     }
 
     #[test]

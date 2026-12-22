@@ -999,6 +999,14 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 .map(|s| s.set_pending_status(&p.id, PendingStatus::Done));
             continue;
         };
+        // The person may have kept chatting during the download: the answer
+        // being written ends first (one that takes too long is stopped).
+        crate::delegate::wait_until(
+            || !crate::delegate::busy(&state, &cid),
+            crate::delegate::IDLE_POLL,
+            crate::delegate::IDLE_WAIT,
+        )
+        .await;
         // Tell the user in the conversation before starting.
         if let Ok(store) = state.store() {
             if let Ok(m) = store.add_message(
@@ -1025,10 +1033,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             .find(|f| f.kind == crate::attachments::FileKind::Image)
             .map(|f| f.path.clone());
         let media = confirmed_media;
-        let token = CancellationToken::new();
-        if let Ok(mut g) = state.generations.lock() {
-            g.insert(cid.clone(), token.clone());
-        }
+        let mut turn = crate::turn::TurnGuard::start(&state, &cid);
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| emit_everywhere(&app_for_emit, &cid_for_emit, ev);
@@ -1041,12 +1046,10 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             prompt,
             &plan,
             &emit,
-            token,
+            turn.token().clone(),
         )
         .await;
-        if let Ok(mut g) = state.generations.lock() {
-            g.remove(&cid);
-        }
+        turn.end();
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {

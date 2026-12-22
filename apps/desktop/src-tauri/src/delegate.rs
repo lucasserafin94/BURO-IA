@@ -1078,7 +1078,7 @@ pub fn review_usage(m: &buro_runtime::Meter) -> ReviewUsage {
 
 // ------------------------------------------------------------- commands
 
-fn busy(state: &AppState, conversation_id: &str) -> bool {
+pub(crate) fn busy(state: &AppState, conversation_id: &str) -> bool {
     state
         .generations
         .lock()
@@ -1089,10 +1089,10 @@ fn busy(state: &AppState, conversation_id: &str) -> bool {
 const BUSY: &str = "Espere a resposta atual terminar (ou clique em Parar) e tente de novo.";
 
 /// How often a resumed request checks whether the conversation is free.
-const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+pub(crate) const IDLE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long a resumed request waits for the answer streaming in its
 /// conversation; after that the card shows its buttons again.
-const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+pub(crate) const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 
 /// Waits until `idle()` holds, checking every `poll`, for at most `limit`.
 pub async fn wait_until(

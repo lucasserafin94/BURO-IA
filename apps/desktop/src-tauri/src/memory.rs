@@ -109,6 +109,14 @@ pub fn engine_gpu_name(state: &AppState) -> Option<String> {
     engine_gpu(&hw, runs_on_cuda(state)).map(|g| g.model.clone())
 }
 
+/// Whether [`engine_gpu`] has no memory of its own (Apple Silicon, a PC with
+/// only an integrated GPU): what a model takes there is RAM.
+fn gpu_shares_ram(state: &AppState) -> bool {
+    state
+        .cached_hardware()
+        .is_some_and(|h| engine_gpu(&h, runs_on_cuda(state)).is_some_and(|g| g.unified_memory))
+}
+
 /// VRAM models may use on [`engine_gpu`]; 0 without one.
 fn static_budget_of(gpu: Option<&buro_hardware::GpuInfo>) -> u64 {
     let total = gpu.and_then(|g| g.vram_total).unwrap_or(0);
@@ -431,7 +439,8 @@ pub fn plan_memory_with(
 
 /// RAM llama-server may keep prompts in with this plan: sized from what stays
 /// free once the part of the model outside the GPU is loaded, so the two
-/// together never pass `free_ram`. `gpu_layers`: the person's own split.
+/// together never pass `free_ram`. `gpu_layers`: the person's own split;
+/// `budget` and `free_ram`: see [`ram_side`].
 pub fn prompt_cache_for(
     plan: &MemoryPlan,
     budget: u64,
@@ -451,6 +460,18 @@ pub fn prompt_cache_for(
         free_ram.saturating_sub(in_ram),
         checkpoint_bytes(kv, num_ctx),
     )
+}
+
+/// What [`prompt_cache_for`] counts with: the VRAM that spares RAM, and the
+/// RAM free once the loaded models go. On a GPU that shares the RAM
+/// ([`gpu_shares_ram`]) a model takes all of its size from it.
+fn ram_side(shared: bool, budget: u64, ram_available: u64, loaded: &[LoadedModel]) -> (u64, u64) {
+    if shared {
+        let held: u64 = loaded.iter().map(|m| m.size).sum();
+        (0, ram_available + held)
+    } else {
+        (budget, ram_free(ram_available, loaded))
+    }
 }
 
 /// GPU memory a load with `forced_layers` of `total_layers` on the GPU
@@ -643,12 +664,18 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
         state.llamacpp.projector_bytes(name),
         load.planned_cache(),
     );
+    let (own_vram, free_ram) = ram_side(
+        gpu_shares_ram(state),
+        budget,
+        buro_hardware::live_ram().1,
+        &loaded,
+    );
     plan.tuning.prompt_cache = Some(prompt_cache_for(
         &plan,
-        budget,
+        own_vram,
         forced.or_else(|| Some(layers_for(chosen?, layers?))),
         layers,
-        ram_free(buro_hardware::live_ram().1, &loaded),
+        free_ram,
         kv,
         num_ctx,
     ));
@@ -772,12 +799,18 @@ async fn measure_and_plan(
         state.llamacpp.projector_bytes(name),
         load.planned_cache(),
     );
+    let (own_vram, free_ram) = ram_side(
+        gpu_shares_ram(state),
+        budget,
+        buro_hardware::live_ram().1,
+        &loaded,
+    );
     plan.tuning.prompt_cache = Some(prompt_cache_for(
         &plan,
-        budget,
+        own_vram,
         forced_layers.or_else(|| Some(layers_for(chosen?, layers?))),
         layers,
-        ram_free(buro_hardware::live_ram().1, &loaded),
+        free_ram,
         kv,
         num_ctx,
     ));
@@ -1648,6 +1681,32 @@ mod tests {
         // Not even room for the model: nothing on top of it.
         let none = of(&moe, 20 * GB, None, GIB);
         assert_eq!((none.ram_mib, none.checkpoints), (0, 0));
+    }
+
+    #[test]
+    fn a_gpu_that_shares_the_ram_leaves_less_for_the_prompt_cache() {
+        const GIB: u64 = 1 << 30;
+        // A Mac with 14 GiB free, a model of about 10 GB whole on its GPU.
+        let budget = 11 * GIB;
+        let plan = plan_memory(9 * GB, Some(KV_8B), 8192, budget, &[], 0);
+        assert!(plan.vram <= budget);
+        let of = |shared, available, loaded: &[LoadedModel]| {
+            let (own, free) = ram_side(shared, budget, available, loaded);
+            let c = prompt_cache_for(&plan, own, None, Some(40), free, Some(KV_8B), 8192);
+            (c, free)
+        };
+        let ck = checkpoint_bytes(Some(KV_8B), 8192);
+        let (dedicated, _) = of(false, 14 * GIB, &[]);
+        let (shared, free) = of(true, 14 * GIB, &[]);
+        assert!(plan.total + dedicated.bytes(ck) > free);
+        assert!(plan.total + shared.bytes(ck) <= free, "{shared:?}");
+        assert!(shared.ram_mib < dedicated.ram_mib);
+        // The model it replaces gives its memory back.
+        assert_eq!(of(true, 4 * GIB, &[loaded(10 * GIB, 10 * GIB)]).0, shared);
+        assert_eq!(
+            ram_side(false, budget, 4 * GIB, &[loaded(10 * GIB, 7 * GIB)]),
+            (budget, 7 * GIB)
+        );
     }
 
     #[test]

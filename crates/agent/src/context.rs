@@ -225,14 +225,8 @@ impl ContextKeeper {
         if size(messages) > limits.stop {
             self.drop_steps(messages, KEEP_RESULTS);
         }
-        // The call that carries the list can hold a whole file.
-        if self.listed && size(messages) > limits.start {
-            if let Some(m) = messages[self.head..]
-                .iter_mut()
-                .find(|m| !m.tool_calls.is_empty())
-            {
-                m.tool_calls.iter_mut().for_each(without_long_arguments);
-            }
+        if size(messages) > limits.start {
+            self.shorten_carrier(messages);
         }
         // 3. The oldest turns of the conversation, before the newest
         //    results. With no result yet, only when it would not fit at all.
@@ -248,6 +242,9 @@ impl ContextKeeper {
                 break;
             }
             self.drop_steps(messages, keep);
+            if size(messages) > limits.hard {
+                self.shorten_carrier(messages);
+            }
         }
         // 5. What is left is one step that alone is too much: its results
         //    lose their middle, and its call the text it already delivered.
@@ -364,6 +361,20 @@ impl ContextKeeper {
             },
         );
         self.listed = true;
+    }
+
+    /// The call that carries the list can hold a whole file.
+    fn shorten_carrier(&self, messages: &mut [AgentMessage]) {
+        if !self.listed {
+            return;
+        }
+        if let Some(m) = messages
+            .iter_mut()
+            .skip(self.head)
+            .find(|m| !m.tool_calls.is_empty())
+        {
+            m.tool_calls.iter_mut().for_each(without_long_arguments);
+        }
     }
 
     /// What the steps taken out did, from BURO's records. Still data: names
@@ -783,6 +794,24 @@ mod tests {
         );
         let list = &t.messages[3].content;
         assert!(list.contains("fs_write a.txt → feito"), "{list}");
+    }
+
+    /// With no room for it, the file inside that call goes before the result
+    /// the model has just asked for.
+    #[test]
+    fn a_long_old_call_goes_before_the_newest_result() {
+        let mut t = Talk::new(8192, 0);
+        let long = json!({"path": "a.txt", "content": "z".repeat(12_000)});
+        t.step(call("fs_write", long), &record(true, None, ""), "ok");
+        t.step(
+            call("fs_read", json!({"path": "b"})),
+            &record(true, None, ""),
+            &"y".repeat(16_000),
+        );
+        t.keeper.fit(&mut t.messages, &[], 0.0);
+        t.check();
+        assert_eq!(t.messages.last().unwrap().content.len(), 16_000);
+        assert!(estimate(&t.messages) <= 8192.0 * 0.875);
     }
 
     /// A conversation that fills the window gives up its oldest turns, not

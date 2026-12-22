@@ -5,6 +5,7 @@
 //! settings, hardware profiles and the audit log. Secrets never go here;
 //! they belong in the OS credential store.
 
+pub mod backup;
 mod compaction;
 mod export;
 mod history;
@@ -31,6 +32,31 @@ pub enum StoreError {
     FutureSchema(i64),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// The file is not a sound database (see [`StoreError::is_damaged`]).
+    #[error("the database file is damaged: {0}")]
+    Damaged(String),
+    /// Nothing was changed: the copy made before an update comes first.
+    #[error("could not copy the database before updating it: {0}")]
+    BackupFailed(Box<StoreError>),
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl StoreError {
+    /// The file itself is broken, so opening it again will not help: only a
+    /// copy will. False for a full disk, a locked file or a newer schema.
+    pub fn is_damaged(&self) -> bool {
+        use rusqlite::ErrorCode;
+        match self {
+            StoreError::Damaged(_) => true,
+            StoreError::BackupFailed(e) => e.is_damaged(),
+            StoreError::Sqlite(e) => matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -343,6 +369,14 @@ pub struct Store {
     conn: Connection,
 }
 
+/// The schema this build writes.
+const LATEST_SCHEMA: i64 = migrations::MIGRATIONS.len() as i64;
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn schema_version(conn: &Connection) -> StoreResult<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 fn ts(s: String) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(&s)
         .map(|d| d.with_timezone(&Utc))
@@ -358,11 +392,29 @@ fn new_id() -> String {
 }
 
 impl Store {
+    /// Opens (or creates) the database. A file from an older version is
+    /// copied to [`backup::dir`] before it is updated; one from a newer
+    /// version is refused without being written to.
     pub fn open(path: &Path) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        backup::finish_restore(path)?;
+        if backup::was_emptied(path) {
+            // SQLite would take a 0-byte file (a power cut, a full disk) for
+            // a new database, and the person would find an empty BURO.
+            return Err(StoreError::Damaged("the file is empty".into()));
+        }
         let conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let version = schema_version(&conn)?;
+        if version > LATEST_SCHEMA {
+            return Err(StoreError::FutureSchema(version));
+        }
+        if version > 0 && version < LATEST_SCHEMA {
+            backup::create(&conn, path, backup::Kind::BeforeUpdate)
+                .map_err(|e| StoreError::BackupFailed(Box::new(e)))?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
@@ -373,22 +425,19 @@ impl Store {
 
     fn init(conn: Connection) -> StoreResult<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let mut store = Self { conn };
         store.migrate()?;
         Ok(store)
     }
 
     pub fn schema_version(&self) -> StoreResult<i64> {
-        Ok(self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+        schema_version(&self.conn)
     }
 
     fn migrate(&mut self) -> StoreResult<()> {
         let current = self.schema_version()?;
-        let target = migrations::MIGRATIONS.len() as i64;
-        if current > target {
+        if current > LATEST_SCHEMA {
             return Err(StoreError::FutureSchema(current));
         }
         for (i, sql) in migrations::MIGRATIONS

@@ -1593,6 +1593,87 @@ async fn undo_brings_back_files_outside_a_project() {
     assert!(!h.join("novo.txt").exists());
 }
 
+/// A change that was not made has nothing to undo: "Desfazer" must not take
+/// the file back over what the person writes in it later.
+#[tokio::test]
+async fn a_failed_write_leaves_nothing_to_undo() {
+    let (_h, h) = home();
+    let (_s, store) = home();
+    let project = h.join("projeto");
+    std::fs::create_dir(&project).unwrap();
+    let mut c = history_ctx(&h, &store);
+    c.project = project_ctx(&h, &project, &store.join("projeto")).project;
+    for (p, dir) in [
+        (h.join("a.txt"), store.join("conversa").join("resposta")),
+        (project.join("a.txt"), store.join("projeto")),
+    ] {
+        std::fs::write(&p, "um").unwrap();
+        let args = json!({"path": s(&p), "content": "dois"});
+        let normal = std::fs::metadata(&p).unwrap().permissions();
+        let mut read_only = normal.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&p, read_only).unwrap();
+        let out = run(&tools::FsWrite, args.clone(), &c).await;
+        assert!(
+            !out.ok && out.content.contains("somente leitura"),
+            "{}",
+            out.content
+        );
+        std::fs::set_permissions(&p, normal).unwrap();
+        // Refused by the system, at the last moment.
+        let e = c.save(&p, b"dois", || Err(crate::atomic::SaveError::Changed));
+        assert!(e.is_err());
+        let left = crate::project::saved_files(&dir).unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        // The next one that works keeps the file as it is then.
+        std::fs::write(&p, "da pessoa").unwrap();
+        assert!(run(&tools::FsWrite, args, &c).await.ok);
+        let e = c.save(&p, b"x", || Err(crate::atomic::SaveError::Changed));
+        assert!(e.is_err());
+        crate::project::restore(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "da pessoa");
+    }
+}
+
+/// Undoing again after a stop midway does not need to write the files that
+/// are already back.
+#[test]
+fn undo_leaves_a_file_that_is_already_back() {
+    let (_h, h) = home();
+    let p = h.join("a.txt");
+    std::fs::write(&p, "um").unwrap();
+    let dir = h.join("c");
+    crate::project::Checkpoint::new(dir.clone())
+        .save_before(&p)
+        .unwrap();
+    let normal = std::fs::metadata(&p).unwrap().permissions();
+    let mut read_only = normal.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&p, read_only).unwrap();
+    let r = crate::project::restore(&dir);
+    std::fs::set_permissions(&p, normal).unwrap();
+    assert_eq!(r.unwrap().files, [p]);
+}
+
+/// Replacing a file that is only in the cloud does not download it first.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_only_in_the_cloud_is_replaced_without_reading_it() {
+    let (_h, h) = home();
+    let (_s, store) = home();
+    let c = history_ctx(&h, &store);
+    let p = h.join("a.txt");
+    std::fs::write(&p, b"ol\xE1").unwrap();
+    mark_cloud_only(&p);
+    let args = json!({"path": "a.txt", "content": "novo"});
+    let out = run(&tools::FsWrite, args, &c).await;
+    assert!(out.ok, "{}", out.content);
+    assert!(out.summary.contains("só na nuvem"), "{}", out.summary);
+    // Its encoding could only come from reading it.
+    assert!(!out.summary.contains("1252"), "{}", out.summary);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "novo");
+}
+
 #[tokio::test]
 async fn undo_never_takes_what_the_person_wrote_later() {
     let (_h, h) = home();

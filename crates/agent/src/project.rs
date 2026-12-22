@@ -151,6 +151,27 @@ impl Checkpoint {
             .is_ok_and(|s| s.iter().any(|s| s.path == path))
     }
 
+    /// Takes back [`Self::save_before`]: the change was not made.
+    pub(crate) fn forget(&self, path: &Path) {
+        let Ok(mut saved) = self.saved.lock() else {
+            return;
+        };
+        // Only the last one, so the names of the copies stay in order.
+        let Some(s) = saved.pop_if(|s| s.path == path) else {
+            return;
+        };
+        if let Some(b) = &s.backup {
+            let _ = std::fs::remove_file(b);
+        }
+        if saved.is_empty() {
+            let _ = std::fs::remove_file(self.dir.join(MANIFEST));
+            // Only goes when nothing else is in it.
+            let _ = std::fs::remove_dir(&self.dir);
+        } else if let Err(e) = self.write_manifest(&saved) {
+            tracing::warn!(error = %e, "checkpoint not updated");
+        }
+    }
+
     /// Records what the answer left in `path`, when it was saved before.
     pub(crate) fn record_after(&self, path: &Path, fingerprint: &str) {
         let Ok(mut saved) = self.saved.lock() else {
@@ -213,6 +234,7 @@ pub fn restore(checkpoint_dir: &Path) -> std::io::Result<Restored> {
 
 fn put_back(s: &SavedFile) -> std::io::Result<()> {
     match &s.backup {
+        Some(b) if same_content(&s.path, b) => {}
         Some(b) => {
             if let Some(parent) = s.path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -223,6 +245,14 @@ fn put_back(s: &SavedFile) -> std::io::Result<()> {
         None => {}
     }
     Ok(())
+}
+
+/// Whether two files have the same bytes, read only when they may.
+fn same_content(a: &Path, b: &Path) -> bool {
+    let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+    len(a).is_some()
+        && len(a) == len(b)
+        && matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Whether a file with a recorded result is no longer that result, nor

@@ -45,7 +45,21 @@ pub struct FileHistory {
     skipped: Mutex<HashSet<PathBuf>>,
 }
 
+/// Held while a copy is made or old ones are removed, so an answer in one
+/// conversation never removes a copy another is still making.
+static CHANGING: Mutex<()> = Mutex::new(());
+
 impl FileHistory {
+    /// Removes the copies past the age limit, for when no answer does it.
+    pub fn remove_expired(root: &Path) {
+        let _changing = CHANGING.lock();
+        let limits = HistoryLimits {
+            total_bytes: u64::MAX,
+            ..HISTORY_LIMITS
+        };
+        make_room(root, Path::new(""), limits, SystemTime::now());
+    }
+
     pub fn new(root: PathBuf, conversation_id: &str, message_id: &str) -> Self {
         let dir = root.join(conversation_id).join(message_id);
         Self {
@@ -81,7 +95,21 @@ impl FileHistory {
         why
     }
 
+    /// Whether `path` was already changed in this answer.
+    fn knows(&self, path: &Path) -> bool {
+        self.checkpoint.has(path) || self.skipped.lock().is_ok_and(|s| s.contains(path))
+    }
+
+    /// Takes back [`Self::save_before`]: the change was not made.
+    fn forget(&self, path: &Path) {
+        if let Ok(mut s) = self.skipped.lock() {
+            s.remove(path);
+        }
+        self.checkpoint.forget(path);
+    }
+
     fn keep(&self, path: &Path) -> Option<String> {
+        let _changing = CHANGING.lock();
         let size = match std::fs::metadata(path) {
             Ok(m) if crate::paths::is_cloud_only(&m) => {
                 return Some("o arquivo está só na nuvem".into())
@@ -205,6 +233,17 @@ impl TurnFiles {
         self.history.as_ref()?.save_before(path)
     }
 
+    pub(crate) fn knows(&self, path: &Path) -> bool {
+        self.history.as_ref().is_some_and(|h| h.knows(path))
+    }
+
+    /// Takes back [`Self::save_before`]: the change was not made.
+    pub(crate) fn forget(&self, path: &Path) {
+        if let Some(h) = &self.history {
+            h.forget(path);
+        }
+    }
+
     /// Records what the answer left in a file outside a project.
     pub(crate) fn wrote(&self, path: &Path, bytes: &[u8]) {
         self.saw(path, bytes);
@@ -279,6 +318,10 @@ mod tests {
         let used = make_room(root, &current, limits(10, 1_000), now);
         assert_eq!(used, 300);
         assert!(!root.join("c1").exists());
+        // At the start of the app: by age alone.
+        answer(root, "c3", "velha", 10, 31 * DAY);
+        FileHistory::remove_expired(root);
+        assert!(!root.join("c3").exists() && root.join("c2").join("m3").exists());
         // Full: from the oldest, never the answer being written.
         let used = make_room(root, &current, limits(50, 320), now);
         assert_eq!(used, 100);

@@ -94,7 +94,7 @@ impl ToolContext {
     /// Saves `path` before its text is replaced: in the project's
     /// checkpoint, or in the history of files outside one. `Some(note)`:
     /// a file outside a project changes without a copy of how it was.
-    pub(crate) fn save_before(&self, path: &Path) -> Result<Option<String>, String> {
+    fn save_before(&self, path: &Path) -> Result<Option<String>, String> {
         if self.in_project(path) {
             return self.checkpoint(path).map(|()| None);
         }
@@ -106,8 +106,40 @@ impl ToolContext {
             .map(|why| format!(" (sem cópia da versão anterior: {why}; não dá para desfazer)")))
     }
 
+    /// Puts `bytes` in `path` with `write`, after keeping how it was. The
+    /// note says when no copy was kept. A write that fails leaves no trace:
+    /// there is nothing to undo.
+    pub(crate) fn save(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        write: impl FnOnce() -> Result<(), crate::atomic::SaveError>,
+    ) -> Result<String, String> {
+        let failed = |e| format!("não foi possível salvar: {e}");
+        if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(failed(crate::atomic::SaveError::ReadOnly));
+        }
+        let project = self.project.as_ref().filter(|_| self.in_project(path));
+        let known = match project {
+            Some(p) => p.checkpoint.has(path),
+            None => self.files.knows(path),
+        };
+        let note = self.save_before(path)?.unwrap_or_default();
+        if let Err(e) = write() {
+            if !known {
+                match project {
+                    Some(p) => p.checkpoint.forget(path),
+                    None => self.files.forget(path),
+                }
+            }
+            return Err(failed(e));
+        }
+        self.wrote(path, bytes);
+        Ok(note)
+    }
+
     /// Records what the answer left in `path`.
-    pub(crate) fn wrote(&self, path: &Path, bytes: &[u8]) {
+    fn wrote(&self, path: &Path, bytes: &[u8]) {
         if self.in_project(path) {
             self.files.saw(path, bytes);
         } else {
@@ -1955,19 +1987,12 @@ impl Tool for FsDocument {
                 return ToolOutput::err(format!("não foi possível criar a pasta: {e}"));
             }
         }
-        let note = match ctx.save_before(&p) {
-            Ok(n) => n.unwrap_or_default(),
-            Err(e) => return ToolOutput::err(e),
-        };
-        match crate::atomic::replace(&p, &bytes) {
-            Ok(()) => {
-                ctx.wrote(&p, &bytes);
-                ToolOutput::ok(
-                    format!("Criou {} {}{note}", kind.label(), shown(ctx, &p)),
-                    format!("ok: {} bytes em {}{note}", bytes.len(), p.display()),
-                )
-            }
-            Err(e) => ToolOutput::err(format!("não foi possível salvar: {e}")),
+        match ctx.save(&p, &bytes, || crate::atomic::replace(&p, &bytes)) {
+            Ok(note) => ToolOutput::ok(
+                format!("Criou {} {}{note}", kind.label(), shown(ctx, &p)),
+                format!("ok: {} bytes em {}{note}", bytes.len(), p.display()),
+            ),
+            Err(e) => ToolOutput::err(e),
         }
     }
 }

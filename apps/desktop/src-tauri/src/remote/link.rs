@@ -120,15 +120,19 @@ pub(super) async fn run<E: Endpoint>(
 }
 
 /// Sends one frame. A dead line with full buffers would block here, out of
-/// reach of the silence check in the loop.
-async fn send<S>(sink: &mut S, m: Ws, t: &Timing) -> Result<(), String>
+/// reach of the silence check in the loop. A cancel gives up on the frame;
+/// the loop sees it next.
+async fn send<S>(sink: &mut S, m: Ws, cancel: &CancellationToken, t: &Timing) -> Result<(), String>
 where
     S: Sink<Ws, Error = WsError> + Unpin,
 {
-    timeout(t.silence, sink.send(m))
-        .await
-        .map_err(|_| SILENT.to_string())?
-        .map_err(|e| e.to_string())
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Ok(()),
+        r = timeout(t.silence, sink.send(m)) => r
+            .map_err(|_| SILENT.to_string())?
+            .map_err(|e| e.to_string()),
+    }
 }
 
 fn frame_text(f: &RelayFrame) -> Ws {
@@ -139,6 +143,7 @@ fn frame_text(f: &RelayFrame) -> Ws {
 async fn open<E: Endpoint>(
     ep: &E,
     relay_url: &str,
+    cancel: &CancellationToken,
     t: &Timing,
 ) -> Result<
     (
@@ -170,7 +175,7 @@ async fn open<E: Endpoint>(
         signature: id.sign_b64(&relay_auth_payload(PeerRole::Host, &nonce)),
         host_id: None,
     };
-    send(&mut sink, frame_text(&auth), t).await?;
+    send(&mut sink, frame_text(&auth), cancel, t).await?;
     Ok((sink, stream))
 }
 
@@ -185,12 +190,13 @@ async fn connection<E: Endpoint>(
 ) -> Result<(), String> {
     let (mut sink, mut stream) = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        r = open(ep, relay_url, t) => r?,
+        r = open(ep, relay_url, cancel, t) => r?,
     };
     let mut ping = tokio::time::interval(t.ping);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = Instant::now();
     loop {
+        let mut ping_due = false;
         tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = timeout(Duration::from_secs(2), sink.close()).await;
@@ -228,12 +234,19 @@ async fn connection<E: Endpoint>(
                 let Some(cmd) = cmd else { return Ok(()) };
                 ep.on_cmd(cmd);
             }
-            _ = ping.tick() => send(&mut sink, Ws::Ping(Vec::new()), t).await?,
+            _ = ping.tick() => ping_due = true,
             _ = tokio::time::sleep_until(last_rx + t.silence) => return Err(SILENT.into()),
         }
-        for f in ep.take_out() {
-            send(&mut sink, frame_text(&f), t).await?;
+        let sending = Instant::now();
+        if ping_due {
+            send(&mut sink, Ws::Ping(Vec::new()), cancel, t).await?;
         }
+        for f in ep.take_out() {
+            send(&mut sink, frame_text(&f), cancel, t).await?;
+        }
+        // Nothing is read while a long reply goes out on a slow line: that
+        // time is not the relay's silence.
+        last_rx += sending.elapsed();
     }
 }
 
@@ -254,7 +267,8 @@ mod tests {
     }
 
     /// Any frame from a phone is a whole voice message, whose "conversion"
-    /// waits for `convert`; any `SendTo` becomes a frame to that phone.
+    /// waits for `convert`; any `SendTo` becomes a frame to that phone, or
+    /// a big answer when it names a conversation.
     struct Fake {
         id: Identity,
         host_id: String,
@@ -302,15 +316,37 @@ mod tests {
                 .unwrap();
         }
         fn on_cmd(&mut self, cmd: HostCmd) {
-            if let HostCmd::SendTo { peer, .. } = cmd {
-                self.out.push(RelayFrame::Send {
-                    peer: Some(peer),
-                    data: "answer".into(),
-                });
+            if let HostCmd::SendTo {
+                peer,
+                conversation_id,
+                ..
+            } = cmd
+            {
+                let (frames, data) = match conversation_id {
+                    Some(_) => (BIG_FRAMES, "x".repeat(4 << 20)),
+                    None => (1, "answer".into()),
+                };
+                for _ in 0..frames {
+                    self.out.push(RelayFrame::Send {
+                        peer: Some(peer.clone()),
+                        data: data.clone(),
+                    });
+                }
             }
         }
         fn take_out(&mut self) -> Vec<RelayFrame> {
             std::mem::take(&mut self.out)
+        }
+    }
+
+    /// Frames of 4 MB in a big answer, sent in one go.
+    const BIG_FRAMES: usize = 6;
+
+    fn big_answer() -> HostCmd {
+        HostCmd::SendTo {
+            peer: "d_x".into(),
+            conversation_id: Some("c".into()),
+            message: Message::Pong,
         }
     }
 
@@ -401,6 +437,65 @@ mod tests {
         assert_eq!(lost, Some(Seen::Lost(Some(SILENT.into()))));
         let _again = soon("never dialled again", greet(&listener, &host.host_id)).await;
         assert_eq!(host.seen.recv().await, Some(Seen::Ready));
+    }
+
+    #[tokio::test]
+    async fn a_line_that_takes_no_more_bytes_is_dropped() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = Identity::generate().unwrap();
+        let mut host = start(listener.local_addr().unwrap(), id, fast());
+        let _held = soon("no connection", greet(&listener, &host.host_id)).await;
+        assert_eq!(host.seen.recv().await, Some(Seen::Ready));
+        // More than the socket buffers hold: the send itself blocks.
+        for _ in 0..2 {
+            assert!(host.cmd.send(big_answer()).is_ok());
+        }
+        let lost = soon("stuck sending", host.seen.recv()).await;
+        assert_eq!(lost, Some(Seen::Lost(Some(SILENT.into()))));
+    }
+
+    #[tokio::test]
+    async fn turning_it_off_does_not_wait_for_a_blocked_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = Identity::generate().unwrap();
+        let t = Timing {
+            silence: Duration::from_secs(60),
+            ..fast()
+        };
+        let mut host = start(listener.local_addr().unwrap(), id, t);
+        let _held = soon("no connection", greet(&listener, &host.host_id)).await;
+        assert_eq!(host.seen.recv().await, Some(Seen::Ready));
+        for _ in 0..2 {
+            assert!(host.cmd.send(big_answer()).is_ok());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        host.cancel.cancel();
+        let lost = soon("did not stop", host.seen.recv()).await;
+        assert_eq!(lost, Some(Seen::Lost(None)));
+    }
+
+    #[tokio::test]
+    async fn a_long_reply_on_a_slow_line_is_not_silence() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let id = Identity::generate().unwrap();
+        let mut host = start(listener.local_addr().unwrap(), id, fast());
+        let mut ws = soon("no connection", greet(&listener, &host.host_id)).await;
+        assert_eq!(host.seen.recv().await, Some(Seen::Ready));
+        // The relay talks all the time but takes each answer slowly, so the
+        // host is sending for longer than the silence limit.
+        for _ in 0..6 {
+            assert!(host.cmd.send(big_answer()).is_ok());
+            for _ in 0..BIG_FRAMES {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                ws.send(Ws::Ping(Vec::new())).await.unwrap();
+                while let Some(Ok(m)) = soon("nothing sent", ws.next()).await {
+                    if matches!(m, Ws::Text(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(host.seen.try_recv().is_err(), "dropped a working line");
     }
 
     #[tokio::test]

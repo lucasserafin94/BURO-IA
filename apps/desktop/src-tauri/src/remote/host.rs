@@ -47,6 +47,7 @@ struct Worker {
     out: Vec<RelayFrame>,
     /// `client_turn_id`s being started (their files may still be converting).
     starting: Arc<Mutex<HashSet<String>>>,
+    cancel: CancellationToken,
 }
 
 /// Marks a turn as being started until dropped.
@@ -82,6 +83,7 @@ pub async fn run(
         peers: HashMap::new(),
         out: Vec::new(),
         starting: Arc::default(),
+        cancel: cancel.clone(),
     };
     link::run(
         &mut w,
@@ -109,7 +111,9 @@ impl Endpoint for Worker {
     }
 
     fn on_lost(&mut self, error: Option<&str>) {
-        {
+        // Turned off: `stop_worker` already cleared this, and by now it may
+        // describe the worker that replaced this one.
+        if !self.cancel.is_cancelled() {
             let rt = &self.state().remote;
             rt.connected.store(false, Ordering::Relaxed);
             lock(&rt.online).clear();
@@ -636,6 +640,10 @@ impl Worker {
                         };
                         staged.push(id);
                     }
+                    // Removed, or remote access turned off, during that wait.
+                    if !config(&app.state::<AppState>()).is_ok_and(|c| may_start_turn(&c, &peer)) {
+                        return;
+                    }
                     remote_turn(
                         app,
                         peer,
@@ -1023,6 +1031,11 @@ fn answer_approval(
     }
 }
 
+/// Whether this phone is still paired and remote access is on.
+fn may_start_turn(c: &super::RemoteConfig, peer: &str) -> bool {
+    c.enabled && c.devices.iter().any(|d| d.device_id == peer)
+}
+
 /// A chat turn requested by a phone: the same path as the desktop window.
 async fn remote_turn(
     app: AppHandle,
@@ -1175,6 +1188,22 @@ async fn remote_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_removed_while_its_file_converts_starts_nothing() {
+        let mut c = super::super::RemoteConfig {
+            enabled: true,
+            devices: vec![PairedDevice {
+                device_id: "d_a".into(),
+                ..PairedDevice::default()
+            }],
+            ..Default::default()
+        };
+        assert!(may_start_turn(&c, "d_a"));
+        assert!(!may_start_turn(&c, "d_b"));
+        c.enabled = false;
+        assert!(!may_start_turn(&c, "d_a"));
+    }
 
     #[test]
     fn a_turn_waiting_for_its_files_is_started_once() {

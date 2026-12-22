@@ -624,6 +624,7 @@ mod tests {
             images: Vec::new(),
             diff: None,
             exit_code,
+            file: None,
         }
     }
 

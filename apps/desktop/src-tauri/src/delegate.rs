@@ -17,7 +17,7 @@ use crate::error::{CmdResult, CommandError};
 use crate::settings::{AppSettings, DelegateAgents};
 use crate::state::{AppState, RuntimeModel};
 use async_trait::async_trait;
-use buro_agent::AgentRun;
+use buro_agent::{AgentRun, StepRecord};
 use buro_capability_router::Intent;
 use buro_conversations::{Message, MessageStatus, PendingStatus, Role};
 use buro_core::{Capability, RuntimeKind};
@@ -422,27 +422,14 @@ pub struct WrittenFile {
 /// The files the runs wrote, in order, and whether all of each one's text
 /// came from the agent (created or replaced in these runs, not only
 /// appended to an existing file).
-pub fn review_files<'a>(
-    steps: impl IntoIterator<Item = (&'a str, bool, &'a str)>,
-) -> Vec<(String, bool)> {
+pub fn review_files<'a>(steps: impl IntoIterator<Item = &'a StepRecord>) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
-    for (tool, ok, summary) in steps {
-        if tool != "fs_write" || !ok {
-            continue;
-        }
-        let (path, whole) = if let Some(p) = summary.strip_prefix("Criar ") {
-            (p, true)
-        } else if let Some(p) = summary.strip_prefix("Substituir ") {
-            (p, true)
-        } else if let Some(p) = summary.strip_prefix("Acrescentar texto em ") {
-            (p, false)
-        } else {
-            continue;
-        };
-        match out.iter_mut().find(|(p, _)| p == path) {
+    for f in steps.into_iter().filter_map(|s| s.file.as_ref()) {
+        let path = f.path.display().to_string();
+        match out.iter_mut().find(|(p, _)| *p == path) {
             // Written whole before: an append adds the agent's own text.
-            Some((_, owned)) => *owned = *owned || whole,
-            None => out.push((path.to_string(), whole)),
+            Some((_, owned)) => *owned = *owned || f.whole,
+            None => out.push((path, f.whole)),
         }
     }
     out
@@ -1628,7 +1615,6 @@ pub async fn redo_agent_in_cloud(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buro_agent::StepRecord;
     use std::sync::Mutex;
 
     fn cand(
@@ -1704,6 +1690,7 @@ mod tests {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         }
     }
 
@@ -2056,17 +2043,21 @@ mod tests {
         std::fs::write(&new, "criado pelo agente").unwrap();
         let d = diary.to_string_lossy().to_string();
         let n = new.to_string_lossy().to_string();
-        let append = format!("Acrescentar texto em {d}");
-        let create = format!("Criar {n}");
-        let append_new = format!("Acrescentar texto em {n}");
-        let steps = vec![
-            ("fs_write", true, append.as_str()),
-            ("fs_write", true, create.as_str()),
-            ("fs_write", true, append_new.as_str()),
-            ("fs_write", false, "Criar C:/falhou.txt"),
-            ("fs_list", true, "Listar"),
+        let wrote = |path: &std::path::Path, whole: bool| StepRecord {
+            file: Some(buro_agent::FileWritten {
+                path: path.to_path_buf(),
+                whole,
+            }),
+            ..step("fs_write", true, "ok")
+        };
+        let steps = [
+            wrote(&diary, false),
+            wrote(&new, true),
+            wrote(&new, false),
+            step("fs_write", false, "ERRO"),
+            step("fs_list", true, "a.txt"),
         ];
-        let files = review_files(steps);
+        let files = review_files(&steps);
         assert_eq!(files, vec![(d.clone(), false), (n.clone(), true)]);
         let read = read_written(&files);
         assert_eq!(read.len(), 2);
@@ -2079,12 +2070,8 @@ mod tests {
         assert!(p.contains("texto acrescentado a um arquivo que já existia"));
         assert!(p.contains("criado pelo agente"));
         // A file created then appended to in the same work is all the agent's.
-        let c = format!("Criar {d}");
-        let steps = vec![
-            ("fs_write", true, c.as_str()),
-            ("fs_write", true, append.as_str()),
-        ];
-        assert_eq!(review_files(steps), vec![(d, true)]);
+        let steps = [wrote(&diary, true), wrote(&diary, false)];
+        assert_eq!(review_files(&steps), vec![(d, true)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

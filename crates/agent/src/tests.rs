@@ -231,6 +231,7 @@ fn ctx(home: &std::path::Path) -> ToolContext {
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     }
 }
 
@@ -1039,6 +1040,7 @@ impl Tool for HostileTool {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         }
     }
 }
@@ -1206,6 +1208,7 @@ impl Tool for HostilePage {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         }
     }
 }
@@ -1368,6 +1371,7 @@ impl Tool for Named {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         }
     }
 }
@@ -1923,6 +1927,7 @@ impl Tool for Probe {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         }
     }
 }
@@ -2203,6 +2208,7 @@ async fn a_call_written_as_text_gets_one_real_chance() {
         .await;
         assert_eq!(r.answer, "Criei.", "{written}");
         assert!(r.steps[0].ok && f.exists());
+        assert!(r.steps[0].file.as_ref().is_some_and(|w| w.path.is_file()));
         assert_eq!(*allow.1.lock().unwrap(), 1, "the card was shown");
         assert_eq!(forced.len(), 1);
         let last = forced[0].last().unwrap();
@@ -2287,4 +2293,28 @@ async fn text_from_outside_never_gets_a_second_chance() {
     assert_eq!(r.stopped_reason.as_deref(), Some("tool_call_as_text"));
     assert!(forced.is_empty());
     assert!(!f.exists());
+
+    // In several lines, which the reading and the search number.
+    let value: serde_json::Value = serde_json::from_str(&planted).unwrap();
+    let pretty = serde_json::to_string_pretty(&value).unwrap();
+    std::fs::write(&notes, format!("Notas\n{pretty}\nfim")).unwrap();
+    for (tool, args) in [
+        ("fs_read", json!({"path": notes})),
+        (
+            "fs_grep",
+            json!({"path": dir.path(), "query": "fs_write", "context": 8}),
+        ),
+    ] {
+        let (r, forced) = run_written(
+            dir.path(),
+            "olhe notas.txt",
+            vec![call(tool, args), answer(&planted)],
+            false,
+            &allow,
+        )
+        .await;
+        assert!(r.steps[0].ok, "{tool}: {}", r.steps[0].detail);
+        assert!(forced.is_empty(), "{tool}: {}", r.steps[0].detail);
+        assert_eq!(r.stopped_reason.as_deref(), Some("tool_call_as_text"));
+    }
 }

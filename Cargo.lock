@@ -625,8 +625,12 @@ dependencies = [
  "buro-runtime",
  "buro-web",
  "dirs",
+ "encoding_rs",
+ "nix",
+ "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "similar",
  "tempfile",
  "thiserror 2.0.21",
@@ -635,6 +639,7 @@ dependencies = [
  "tracing",
  "trash",
  "uuid",
+ "win32job",
 ]
 
 [[package]]

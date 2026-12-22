@@ -102,7 +102,12 @@ export function ProjectMenu({ conversationId }: { conversationId: string }) {
   );
 }
 
-/** Under an answer that changed project files: which, and "Desfazer". */
+/** The first names, and how many more. */
+function some(files: string[]): string {
+  return files.slice(0, 6).join(', ') + (files.length > 6 ? ` e mais ${files.length - 6}` : '');
+}
+
+/** Under an answer that changed files, in a project or not: which, and "Desfazer". */
 export function ProjectChanges({ conversationId, messageId }: { conversationId: string; messageId: string }) {
   const qc = useQueryClient();
   const { data } = useQuery({
@@ -118,13 +123,18 @@ export function ProjectChanges({ conversationId, messageId }: { conversationId: 
   });
   const mine: AnswerChanges | undefined = data?.find((c) => c.messageId === messageId);
   if (!mine || mine.files.length === 0) return null;
+  const back = mine.files.filter((f) => !mine.kept.includes(f));
   return (
     <div className="project-changes">
-      <span className="muted small">
-        {mine.undone ? 'Mudanças desfeitas: ' : `${mine.files.length} arquivo(s) alterado(s): `}
-        {mine.files.slice(0, 6).join(', ')}
-        {mine.files.length > 6 ? ` e mais ${mine.files.length - 6}` : ''}
-      </span>
+      {back.length > 0 && (
+        <span className="muted small">
+          {mine.undone ? 'Mudanças desfeitas: ' : `${mine.files.length} arquivo(s) alterado(s): `}
+          {some(back)}
+        </span>
+      )}
+      {mine.kept.length > 0 && (
+        <span className="muted small">Não desfeito, porque mudou depois da resposta: {some(mine.kept)}</span>
+      )}
       {!mine.undone && (
         <button
           type="button"

@@ -522,6 +522,7 @@ function ApprovalCard({ req }: { req: ApprovalRequest }) {
       <div>{req.summary}</div>
       {req.origin && req.origin !== 'BURO' && <div className="approval-origin">Ferramenta de: {req.origin}</div>}
       <code className="approval-target">{req.target}</code>
+      {req.diff && <DiffView diff={req.diff} />}
       <div className="approval-actions">
         <button type="button" className="primary-btn small" disabled={busy || !armed} onClick={() => answer('once')}>
           Autorizar

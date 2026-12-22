@@ -91,6 +91,7 @@ impl Tool for Page {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         }
     }
 }
@@ -132,6 +133,7 @@ async fn read_two_pages(
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     };
     let deny = Deny(StdMutex::new(0));
     let llm = Script(StdMutex::new(vec![
@@ -228,6 +230,7 @@ impl Tool for Shot {
             images: vec![self.0.clone()],
             diff: None,
             exit_code: None,
+            file: None,
         }
     }
 }
@@ -267,6 +270,7 @@ async fn an_image_shown_to_the_model_counts_as_orders() {
             vision,
             browser: None,
             project: None,
+            files: Default::default(),
         };
         let deny = Deny(StdMutex::new(0));
         let llm = Script(StdMutex::new(vec![
@@ -333,6 +337,7 @@ fn only_page_reads_on_full_internet_count() {
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     };
     let intent = |permission| Intent {
         permission,

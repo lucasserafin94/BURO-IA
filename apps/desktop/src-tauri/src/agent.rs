@@ -695,6 +695,7 @@ fn prepare_tools(
         vision,
         browser: Some(state.browser.clone()),
         project: crate::projects::for_turn(state, conversation_id, message_id),
+        files: crate::projects::turn_files(state, conversation_id, message_id),
     })
 }
 
@@ -1484,11 +1485,7 @@ fn save_outputs(
 
 /// The files the steps wrote go to "Saídas".
 fn save_written(state: &AppState, conversation_id: &str, message_id: &str, steps: &[StepRecord]) {
-    let written = crate::code_outputs::written_files(
-        steps
-            .iter()
-            .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
-    );
+    let written = crate::code_outputs::written_files(steps);
     crate::code_outputs::save_written(state, conversation_id, message_id, &written);
 }
 
@@ -1551,6 +1548,7 @@ impl Delegation<'_> {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         });
         t.len() - 1
     }
@@ -1693,9 +1691,7 @@ impl crate::delegate::Ops for Delegation<'_> {
 
     fn written(&self, runs: &[&AgentRun]) -> Vec<crate::delegate::WrittenFile> {
         crate::delegate::read_written(&crate::delegate::review_files(
-            runs.iter()
-                .flat_map(|r| r.steps.iter())
-                .map(|s| (s.tool.as_str(), s.ok, s.summary.as_str())),
+            runs.iter().flat_map(|r| r.steps.iter()),
         ))
     }
 

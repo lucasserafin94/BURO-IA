@@ -1095,6 +1095,8 @@ export interface ApprovalRequest {
   origin: string;
   /** A tool result earlier in this request tried to give the assistant orders. */
   afterInjection: boolean;
+  /** What it would change in a file, line by line (unified diff). */
+  diff?: string | null;
 }
 
 export type AgentEvent =
@@ -1398,11 +1400,13 @@ export interface ProjectView {
   name: string;
 }
 
-/** Files one answer changed in the project, and whether they were put back. */
+/** Files one answer changed, in the project or outside it, and whether they were put back. */
 export interface AnswerChanges {
   messageId: string;
   files: string[];
   undone: boolean;
+  /** Left as they are by "Desfazer": someone changed them after the answer. */
+  kept: string[];
 }
 
 /** Output of a command typed in the project terminal. */

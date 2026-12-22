@@ -63,6 +63,7 @@ pub fn delete_conversation(state: State<'_, AppState>, id: String) -> CmdResult<
             &attachments,
             &assets,
         );
+        crate::projects::forget_conversation(&state.paths.data_dir, &id);
     }
     state.llamacpp.forget_conversation(&id);
     store.audit("user", "conversation.delete", Some(&id), "allowed", None)?;

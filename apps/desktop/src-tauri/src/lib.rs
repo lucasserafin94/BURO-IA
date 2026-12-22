@@ -160,6 +160,7 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
         asked = true;
         startup::ask(&handle, &paths.db_path, damage)
     })?;
+    projects::remove_expired_copies(paths.data_dir.clone());
     let mut registry = ModelRegistry::load(Some(paths.registry_cache.clone())).map_err(other)?;
     registry.set_custom(custom_models::load(&paths.data_dir));
     let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();

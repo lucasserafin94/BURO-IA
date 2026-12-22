@@ -156,6 +156,7 @@ impl Tool for Fake {
             images: Vec::new(),
             diff: None,
             exit_code: *code,
+            file: None,
         }
     }
 }
@@ -220,6 +221,7 @@ async fn run_in(
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     };
     let yes = Yes(StdMutex::new(Vec::new()));
     let result = run_agent(
@@ -262,7 +264,8 @@ async fn a_file_read_again_after_an_edit_shows_the_new_text() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "antes").unwrap();
     let read = || call("fs_read", json!({"path": "a.txt"}));
-    let edit = json!({"path": "a.txt", "old_text": "antes", "new_text": "depois"});
+    // All the changes in the list: nothing is missing in the call.
+    let edit = json!({"path": "a.txt", "edits": [{"old_text": "antes", "new_text": "depois"}]});
     let llm = Model::new(vec![
         read(),
         call("fs_edit", edit),

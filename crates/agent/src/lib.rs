@@ -6,13 +6,23 @@
 //! reasoning is never exposed — only operational activity (which tool,
 //! what it is doing, the result).
 
+pub mod atomic;
 pub mod context;
 pub mod documents;
+mod edit;
+mod globs;
+mod grep;
+pub mod history;
 pub mod loop_guard;
+mod matching;
 pub mod paths;
+mod process;
 pub mod project;
+mod read;
 pub mod repair;
+mod shell;
 pub mod shell_read;
+mod text;
 pub mod tools;
 pub mod untrusted;
 
@@ -26,8 +36,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 pub use tools::{
-    default_tools, usable_at, Intent, InternetLevel, Tool, ToolContext, ToolInfo, ToolOutput,
-    ToolRegistry, ToolSource,
+    default_tools, usable_at, FileWritten, Intent, InternetLevel, Tool, ToolContext, ToolInfo,
+    ToolOutput, ToolRegistry, ToolSource,
 };
 
 /// A bounded run leaves room for long tasks while keeping a hard stop and
@@ -95,6 +105,10 @@ pub struct ApprovalRequest {
     /// assistant orders. The card warns, and the permission mode does not
     /// approve on its own: the user decides.
     pub after_injection: bool,
+    /// What the call would change in a file, line by line (unified diff).
+    /// Only for the card on this computer: never logged nor sent to the phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +181,9 @@ pub struct StepRecord {
     /// not zero). A red test run is evidence, not a tool that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// The file the step saved, for "Saídas" and for who checks the work.
+    #[serde(skip)]
+    pub file: Option<FileWritten>,
 }
 
 impl StepRecord {
@@ -871,10 +888,30 @@ async fn real_call(
 fn quotes_the_conversation(content: &str, messages: &[AgentMessage]) -> bool {
     let squeeze = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
     let call = squeeze(bare_call(content));
-    messages
-        .iter()
-        .filter(|m| m.role != "assistant")
-        .any(|m| squeeze(&m.content).contains(&call))
+    messages.iter().filter(|m| m.role != "assistant").any(|m| {
+        squeeze(&m.content).contains(&call)
+            || squeeze(&without_line_marks(&m.content)).contains(&call)
+    })
+}
+
+/// The text of a file without what `fs_read` (`12<tab>text`) and `fs_grep`
+/// (`file:12: text`, `file-13- text`) put before each line: a call planted
+/// in several lines has to be found too.
+fn without_line_marks(text: &str) -> String {
+    let found = |l: &str| -> Option<usize> {
+        [": ", "- "].iter().find_map(|mark| {
+            let at = l.find(mark)?;
+            let digits = l[..at].trim_end_matches(|c: char| c.is_ascii_digit());
+            (digits.len() < at && digits.ends_with(&mark[..1])).then_some(at + mark.len())
+        })
+    };
+    text.lines()
+        .map(|l| match matching::numbered(l) {
+            Some((_, t)) => t,
+            None => found(l).map_or(l, |at| &l[at..]),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A call without the wrapping models put around it: a code fence, or the
@@ -1223,6 +1260,7 @@ fn refuse_call(ctx: &AgentContext<'_>, call: &ToolCall, problem: CallProblem) ->
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            file: None,
         },
         content,
         changed: false,
@@ -1267,6 +1305,7 @@ async fn run_call(
                 images,
                 diff,
                 exit_code,
+                file: None,
             },
             content,
             changed: false,
@@ -1352,6 +1391,7 @@ async fn run_call(
                 can_allow_conversation: risk < RiskLevel::Destructive,
                 origin: tool.source().label(),
                 after_injection: *tainted,
+                diff: tool.preview(&call.arguments, ctx.tool_ctx),
             };
             let id = approval.approval_id.clone();
             emit(AgentEvent::ApprovalRequired(approval.clone()));
@@ -1428,8 +1468,9 @@ async fn run_call(
         *tainted = true;
         *orders = true;
     }
+    let file = out.file;
     let Some(origin) = tool.untrusted_origin(&call.arguments) else {
-        let done = finish_with(
+        let mut done = finish_with(
             out.ok,
             out.summary,
             out.content,
@@ -1438,6 +1479,7 @@ async fn run_call(
             out.diff,
             out.exit_code,
         );
+        done.record.file = file;
         return CallDone { changed, ..done };
     };
     // Output from outside BURO (a server, a web page): data, never
@@ -1454,7 +1496,7 @@ async fn run_call(
     } else {
         out.summary
     };
-    let done = finish_with(
+    let mut done = finish_with(
         out.ok,
         summary,
         wrapped.content,
@@ -1463,6 +1505,7 @@ async fn run_call(
         out.diff,
         out.exit_code,
     );
+    done.record.file = file;
     CallDone { changed, ..done }
 }
 

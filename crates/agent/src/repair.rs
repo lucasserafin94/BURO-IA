@@ -111,15 +111,20 @@ pub fn arguments(
     Ok(Value::Object(args))
 }
 
-/// `fs_write recebe path (texto, obrigatório), content (…)`.
+/// `fs_write recebe path (texto, obrigatório), content (…)`: what a call must
+/// have comes first.
 pub fn signature(spec: &ToolSpec) -> String {
     let required = spec.parameters.get("required").and_then(Value::as_array);
+    let must = |name: &str| required.is_some_and(|r| r.iter().any(|x| x == name));
     let fields: Vec<String> = spec
         .parameters
         .get("properties")
         .and_then(Value::as_object)
         .map(|p| {
-            p.iter()
+            let mut fields: Vec<_> = p.iter().collect();
+            fields.sort_by_key(|(name, _)| !must(name));
+            fields
+                .into_iter()
                 .map(|(name, schema)| {
                     let kind = match types(schema).next() {
                         Some("string") => "texto",
@@ -129,8 +134,10 @@ pub fn signature(spec: &ToolSpec) -> String {
                         Some("object") => "objeto",
                         _ => "valor",
                     };
-                    let must = required.is_some_and(|r| r.iter().any(|x| x == name));
-                    format!("{name} ({kind}{})", if must { ", obrigatório" } else { "" })
+                    format!(
+                        "{name} ({kind}{})",
+                        if must(name) { ", obrigatório" } else { "" }
+                    )
                 })
                 .collect()
         })

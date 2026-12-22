@@ -371,8 +371,9 @@ struct Server {
     api: LlamaCppAdapter,
     weights: u64,
     started: Instant,
-    /// Started with `--slot-save-path` (text models).
-    slots: bool,
+    /// Started with `--slot-save-path`: what a saved conversation needs to
+    /// be read back (see [`LlamaEngine::slot_build`]).
+    slots: Option<String>,
 }
 
 impl Server {
@@ -1902,9 +1903,11 @@ impl LlamaEngine {
             settings,
             device.as_deref(),
         );
-        // Saved conversations ("já lido"): text models only, like cache reuse.
-        let slots = man.mmproj.is_none() && std::fs::create_dir_all(self.slot_dir()).is_ok();
-        if slots {
+        // Saved conversations ("já lido").
+        let slots = self
+            .slot_build(flavor, man.mmproj.as_ref().map(|m| dir.join(m)).as_deref())
+            .filter(|_| std::fs::create_dir_all(self.slot_dir()).is_ok());
+        if slots.is_some() {
             remove_partial_slot_files(&self.slot_dir());
             args.push("--slot-save-path".into());
             args.push(self.slot_dir().display().to_string());
@@ -2025,14 +2028,38 @@ impl LlamaEngine {
         self.root.join("slots")
     }
 
+    /// The llama.cpp release and the vision projector a saved conversation
+    /// belongs to. The cache of a conversation with pictures has what this
+    /// very projector made of them. `None` when such conversations cannot be
+    /// saved: llama-server writes the pictures' place in the cache only since
+    /// a recent build, and the fork was not checked.
+    fn slot_build(&self, flavor: Flavor, projector: Option<&Path>) -> Option<String> {
+        let tag = self.build_tag(flavor);
+        let Some(projector) = projector else {
+            return Some(tag);
+        };
+        if flavor != Flavor::Official || !is_checked_build(&tag) {
+            return None;
+        }
+        let meta = std::fs::metadata(projector).ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let name = projector.file_name()?.to_string_lossy();
+        Some(format!("{tag}|{name}:{}:{modified}", meta.len()))
+    }
+
     /// File of a conversation's saved KV cache for the running server: the
-    /// model, build and cache settings are in the name, so a file is only
-    /// ever restored into a server that can read it.
+    /// model, `build` ([`Self::slot_build`]) and cache settings are in the
+    /// name, so a file is only ever restored into a server that can read it.
     fn slot_file_name(
         conversation: &str,
         model: &str,
         settings: &LaunchSettings,
-        tag: &str,
+        build: &str,
     ) -> Option<String> {
         if conversation.is_empty()
             || !conversation
@@ -2043,7 +2070,7 @@ impl LlamaEngine {
         }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in format!(
-            "{model}|{tag}|{}|{:?}{}",
+            "{model}|{build}|{}|{:?}{}",
             settings.context,
             settings.tuning.cache,
             settings
@@ -2070,11 +2097,11 @@ impl LlamaEngine {
         let (api, file, settings) = {
             let guard = self.server.try_lock().ok()?;
             let s = guard.as_ref()?;
-            if s.model != reference || !s.slots {
+            if s.model != reference {
                 return None;
             }
-            let tag = self.flavor_for(reference).unwrap_or(Flavor::Official).tag();
-            let file = Self::slot_file_name(conversation, &s.model, &s.settings, tag)?;
+            let build = s.slots.as_deref()?;
+            let file = Self::slot_file_name(conversation, &s.model, &s.settings, build)?;
             (s.api.clone(), file, s.settings)
         };
         let previous = self.slot_owner.lock().ok()?.clone();
@@ -2204,7 +2231,7 @@ impl LlamaEngine {
                 return false;
             };
             match guard.as_ref() {
-                Some(s) if s.slots => s.api.clone(),
+                Some(s) if s.slots.is_some() => s.api.clone(),
                 _ => return false,
             }
         };
@@ -2512,7 +2539,7 @@ impl LlamaEngine {
     /// caller holds the lock: no request can start in between.
     async fn stop_held(&self, server: &mut Option<Server>, save: Duration) {
         if let Some(s) = server.as_mut() {
-            if s.slots && s.alive() {
+            if s.slots.is_some() && s.alive() {
                 self.save_conversation(&s.api, save).await;
             }
         }
@@ -3105,6 +3132,47 @@ mod tests {
     }
 
     #[test]
+    fn conversations_with_pictures_are_tied_to_the_projector_that_read_them() {
+        let (dir, engine) = engine();
+        let text = engine.slot_build(Flavor::Official, None).unwrap();
+        assert_eq!(text, LLAMA_CPP_TAG);
+        let projector = dir.path().join("mmproj.gguf");
+        std::fs::write(&projector, b"one").unwrap();
+        let first = engine
+            .slot_build(Flavor::Official, Some(&projector))
+            .unwrap();
+        let s = LaunchSettings::basic(None, 8192);
+        let file = |build: &str| LlamaEngine::slot_file_name("c", M, &s, build).unwrap();
+        assert_ne!(file(&first), file(&text));
+        assert_eq!(
+            engine.slot_build(Flavor::Official, Some(&projector)),
+            Some(first.clone())
+        );
+        // Another projector for the same model: the old file is not read.
+        std::fs::write(&projector, b"another").unwrap();
+        let second = engine
+            .slot_build(Flavor::Official, Some(&projector))
+            .unwrap();
+        assert_ne!(file(&first), file(&second));
+        // Not on the fork, nor without the file.
+        assert_eq!(engine.slot_build(Flavor::Prism, Some(&projector)), None);
+        assert!(engine.slot_build(Flavor::Prism, None).is_some());
+        let gone = dir.path().join("gone.gguf");
+        assert_eq!(engine.slot_build(Flavor::Official, Some(&gone)), None);
+        // Nor on a build from before it could.
+        select_build(&engine, "b12006");
+        assert_eq!(engine.slot_build(Flavor::Official, Some(&projector)), None);
+        // A newer build: its own files, not the pinned one's.
+        select_build(&engine, "b12100");
+        assert_eq!(
+            engine.slot_build(Flavor::Official, None).as_deref(),
+            Some("b12100")
+        );
+        let newer = engine.slot_build(Flavor::Official, Some(&projector));
+        assert!(newer.is_some_and(|n| n.starts_with("b12100|mmproj.gguf:7:")));
+    }
+
+    #[test]
     fn saved_conversations_keep_the_newest_within_the_budget() {
         let t = std::time::SystemTime::UNIX_EPOCH;
         let gb = 1024 * 1024 * 1024;
@@ -3287,6 +3355,16 @@ mod tests {
         assert!(!running.serves(None, Some(8192), q8, LoadOverrides::default()));
     }
 
+    /// Makes `tag` the installed engine build in use.
+    fn select_build(engine: &LlamaEngine, tag: &str) {
+        let runtime = engine.root.join("runtime");
+        std::fs::create_dir_all(runtime.join(tag)).unwrap();
+        std::fs::write(runtime.join(tag).join(server_name()), b"x").unwrap();
+        let selection = serde_json::json!({ "tag": tag, "package": "win-cpu", "dir": tag });
+        std::fs::write(runtime.join(SELECTION_FILE), selection.to_string()).unwrap();
+        assert_eq!(engine.official_tag(), tag);
+    }
+
     #[test]
     fn a_start_without_a_plan_still_sizes_the_prompt_cache() {
         let (_dir, engine) = engine();
@@ -3300,15 +3378,7 @@ mod tests {
             planned.tuning.prompt_cache
         );
         // A build from before the options were checked gets none of them.
-        let runtime = engine.root.join("runtime");
-        std::fs::create_dir_all(runtime.join("b6000")).unwrap();
-        std::fs::write(runtime.join("b6000").join(server_name()), b"x").unwrap();
-        std::fs::write(
-            runtime.join(SELECTION_FILE),
-            r#"{"tag":"b6000","package":"win-cpu","dir":"b6000"}"#,
-        )
-        .unwrap();
-        assert_eq!(engine.official_tag(), "b6000");
+        select_build(&engine, "b6000");
         assert_eq!(engine.prompt_cache_for(r, &planned), None);
     }
 
@@ -3645,7 +3715,7 @@ mod tests {
             api: LlamaCppAdapter::new(mock.uri()),
             weights: 1,
             started: Instant::now(),
-            slots: true,
+            slots: Some(LLAMA_CPP_TAG.into()),
         });
     }
 

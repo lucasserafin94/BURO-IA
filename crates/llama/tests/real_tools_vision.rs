@@ -254,3 +254,79 @@ async fn real_vision_sees_the_colour() {
     );
     engine.stop_server().await;
 }
+
+/// A conversation with a picture is saved when the server stops and goes on
+/// after a restart. `BURO_LLAMA_IT_SLOT_MODEL` picks another vision model.
+#[tokio::test]
+#[ignore = "downloads llama.cpp and a vision model (~3.4 GB)"]
+async fn real_conversation_with_a_picture_survives_a_restart() {
+    if std::env::var("BURO_LLAMA_IT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let model = std::env::var("BURO_LLAMA_IT_SLOT_MODEL")
+        .unwrap_or_else(|_| "llamacpp:gemma3-4b/q4_k_m".into());
+    let engine = engine_with(&[&model]).await;
+    let png = solid_png(128, [220, 20, 20]).unwrap_or_else(|e| panic!("png: {e}"));
+    // Long enough to be worth a file (1500 tokens).
+    let notes: String = (1..=200)
+        .map(|n| format!("Anotação {n}: o item {n} foi conferido hoje.\n"))
+        .collect();
+    let mut first = AgentMessage::new(
+        "user",
+        format!("{notes}\nQual é a cor desta imagem? Responda com uma palavra."),
+    );
+    first.images = vec![base64::engine::general_purpose::STANDARD.encode(png)];
+    let mut messages = vec![first];
+    let request = |messages: Vec<AgentMessage>| ToolChatRequest {
+        model: model.clone(),
+        messages,
+        tools: Vec::new(),
+        num_ctx: Some(8192),
+        num_gpu: None,
+        ..Default::default()
+    };
+    let load = || async {
+        engine
+            .load_model_with(&model, None, Some(8192))
+            .await
+            .unwrap_or_else(|e| panic!("load: {e}"));
+    };
+    load().await;
+    assert_eq!(engine.switch_conversation(&model, "c-picture").await, None);
+    let out = engine
+        .chat_tools(request(messages.clone()), &|_| {}, CancellationToken::new())
+        .await
+        .unwrap_or_else(|e| panic!("first turn: {e}"));
+    engine.note_conversation_tokens(
+        out.prompt_tokens.unwrap_or(0) + out.completion_tokens.unwrap_or(0),
+    );
+    engine.stop_server().await;
+
+    load().await;
+    let restored = engine.switch_conversation(&model, "c-picture").await;
+    println!("restored {restored:?} tokens");
+    assert!(restored.is_some_and(|n| n > 1500), "{restored:?}");
+    messages.push(AgentMessage::new("assistant", out.content));
+    messages.push(AgentMessage::new(
+        "user",
+        "Repita só a cor da imagem que mandei antes.",
+    ));
+    let started = std::time::Instant::now();
+    let answer = engine
+        .chat_tools(request(messages), &|_| {}, CancellationToken::new())
+        .await
+        .unwrap_or_else(|e| panic!("follow-up: {e}"));
+    println!(
+        "follow-up in {:.1}s: {} (timings {:?})",
+        started.elapsed().as_secs_f32(),
+        answer.content,
+        answer.timings
+    );
+    let text = answer.content.to_lowercase();
+    assert!(
+        text.contains("vermelh") || text.contains("red"),
+        "{}",
+        answer.content
+    );
+    engine.stop_server().await;
+}

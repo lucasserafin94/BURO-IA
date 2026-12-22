@@ -64,6 +64,32 @@ describe('settings', () => {
     await waitFor(() => expect(client.getQueryData(qk.settings)).toEqual({ chatModel: null }));
   });
 
+  it('an answer that arrives after a newer change does not bring the old value back', async () => {
+    const { client, wrapper } = setup();
+    client.setQueryData(qk.settings, { internet: 'off', agentPermissions: 'allowAll' });
+    let answer: (v: unknown) => void = () => {};
+    const now = { internet: 'full', agentPermissions: 'ask' };
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === 'patch_settings' ? new Promise((resolve) => (answer = resolve)) : Promise.resolve(now),
+    );
+    const { result } = renderHook(
+      () => {
+        useSettingsEvents();
+        return useSettingsPatch();
+      },
+      { wrapper },
+    );
+    await waitFor(() => expect(events.has('buro://settings-changed')).toBe(true));
+    act(() => result.current.mutate({ internet: 'full' }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('patch_settings', { patch: { internet: 'full' } }));
+    // The phone tightened the agent right after this change was saved.
+    act(() => events.get('buro://settings-changed')?.({ payload: now }));
+    await act(async () => answer({ internet: 'full', agentPermissions: 'allowAll' }));
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(client.getQueryData(qk.settings)).toEqual(now);
+    vi.mocked(invoke).mockReset();
+  });
+
   it('works without internet: the other side is this computer', async () => {
     const { wrapper } = setup();
     vi.mocked(invoke).mockResolvedValue({ internet: 'off' });

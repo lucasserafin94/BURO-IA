@@ -5,6 +5,9 @@ import type { AppSettings } from '@buro/shared-types';
 import { api, SETTINGS_EVENT } from './ipc';
 import { qk } from './chat';
 
+/** How many changes the computer announced since this window opened. */
+let announced = 0;
+
 /**
  * Saves a change to the settings, naming only what changed. What is on screen
  * changes only after the computer confirms it, so a permission or the internet
@@ -16,8 +19,12 @@ export function useSettingsPatch(onSaved?: () => void) {
     mutationFn: api.patchSettings,
     // One at a time: the answers arrive in the order of the clicks.
     scope: { id: 'settings' },
-    onSuccess: (s) => {
-      qc.setQueryData<AppSettings>(qk.settings, s);
+    onMutate: () => announced,
+    onSuccess: (s, _patch, before) => {
+      // An announcement may already have brought something newer than this
+      // answer (a change from the phone right after it): ask instead.
+      if (announced === before) qc.setQueryData<AppSettings>(qk.settings, s);
+      else void qc.invalidateQueries({ queryKey: qk.settings });
       onSaved?.();
     },
     // Whatever was refused, show what is really saved.
@@ -32,6 +39,7 @@ export function useSettingsEvents() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<AppSettings>(SETTINGS_EVENT, (e) => {
+      announced += 1;
       // A read that started before this change would bring the old value back.
       void qc.cancelQueries({ queryKey: qk.settings });
       qc.setQueryData<AppSettings>(qk.settings, e.payload);

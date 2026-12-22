@@ -64,6 +64,7 @@ import type {
   BrowserFrame,
   SkillDraft,
   SkillView,
+  SettingsPatch,
   TaskView,
   McpManualServer,
   McpOverview,
@@ -138,7 +139,10 @@ export const api = {
   updateNow: () => invoke<UpdateInfo>('update_now'),
   updateRegistry: () => invoke<boolean>('update_registry'),
   getSettings: () => invoke<AppSettings>('get_settings'),
+  /** Saves everything, undoing changes made elsewhere: being retired, use `patchSettings`. */
   updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
+  /** Saves only the settings named in `patch`; returns all of them. */
+  patchSettings: (patch: SettingsPatch) => invoke<AppSettings>('patch_settings', { patch }),
 
   // models
   listInstalledModels: () => invoke<InstalledModelView[]>('list_installed_models'),
@@ -422,3 +426,5 @@ export const UPDATE_AVAILABLE_EVENT = 'buro://update-available';
 export const JOB_EVENT = 'buro://job-event';
 export const VOICE_EVENT = 'buro://voice-keyboard';
 export const CHAT_EVENT = 'buro://chat-event';
+/** The settings changed, here or on a paired phone: carries all of them. */
+export const SETTINGS_EVENT = 'buro://settings-changed';

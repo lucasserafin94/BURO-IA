@@ -3,10 +3,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AppSettings, Capability, InstalledModelView, Theme } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { CAPABILITY_LABEL, formatBytes, formatMemory } from '../lib/format';
 import { useUi, type SettingsSection } from '../store/ui';
 import { HardwareCard, ModelCard } from './models';
 import { Icon } from './Icon';
+import { ErrorBoundary, LoadError } from './ErrorBoundary';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
 import { ApiServerSettings } from './ApiServer';
@@ -51,23 +53,16 @@ const CATEGORIES: { cap: Capability; label: string }[] = [
   { cap: 'EMBEDDINGS', label: 'Embeddings (API)' },
 ];
 
-function useSettingsMutation() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: api.updateSettings,
-    onSuccess: (s) => qc.setQueryData(qk.settings, s),
-  });
-}
-
 function General({ settings }: { settings: AppSettings }) {
-  const save = useSettingsMutation();
+  const save = useSettingsPatch();
   const hw = useQuery({ queryKey: qk.hardware, queryFn: () => api.getHardwareProfile(false) });
   const { data: installed = [] } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
   const chatModels = installed.filter((m) => m.capabilities.includes('CHAT'));
-  const set = (patch: Partial<AppSettings>) => save.mutate({ ...settings, ...patch });
+  const set = save.mutate;
   return (
     <div className="settings-body">
       <h2>Geral</h2>
+      {save.error && <SaveError error={save.error} />}
       <div className="field">
         <div>
           <div className="field-label">Modo automático</div>
@@ -200,10 +195,25 @@ function General({ settings }: { settings: AppSettings }) {
   );
 }
 
+/** Why the last change was not saved, where it is seen without scrolling. */
+function SaveError({ error }: { error: Error }) {
+  return (
+    <div className="error-text save-error" role="alert">
+      Não consegui salvar: {errorMessage(error)}
+    </div>
+  );
+}
+
 /** Every installed model (llama.cpp, image, speech, voice) can be removed from here. */
 export function InstalledList() {
   const qc = useQueryClient();
-  const { data: models = [], isLoading } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
+  const {
+    data: models = [],
+    isLoading,
+    error: loadError,
+    isFetching,
+    refetch,
+  } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
   const [confirm, setConfirm] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const remove = useMutation({
@@ -212,10 +222,21 @@ export function InstalledList() {
       setConfirm(null);
       void qc.invalidateQueries({ queryKey: qk.installed });
       void qc.invalidateQueries({ queryKey: ['recommendations'] });
+      // A removed model stops being the chosen one.
+      void qc.invalidateQueries({ queryKey: qk.settings });
     },
     onError: (e) => setError(errorMessage(e)),
   });
   if (isLoading) return <div className="loading-card">Carregando…</div>;
+  if (loadError && models.length === 0)
+    return (
+      <LoadError
+        text="Não consegui listar os modelos instalados."
+        error={loadError}
+        retrying={isFetching}
+        onRetry={() => void refetch()}
+      />
+    );
   if (models.length === 0) return <div className="empty-card">Nenhum modelo instalado. Veja a aba Descobrir.</div>;
   return (
     <div className="installed-list">
@@ -397,11 +418,12 @@ function Models({ settings }: { settings: AppSettings }) {
 
 function Privacy({ settings }: { settings: AppSettings }) {
   const { data: info } = useQuery({ queryKey: qk.appInfo, queryFn: api.getAppInfo });
-  const save = useSettingsMutation();
+  const save = useSettingsPatch();
   const [searx, setSearx] = useState(settings.searxngUrl ?? '');
   return (
     <div className="settings-body">
       <h2>Privacidade</h2>
+      {save.error && <SaveError error={save.error} />}
       <div className="privacy-card">
         <span className="badge local">
           <Icon name="lock" size={12} /> LOCAL
@@ -423,7 +445,7 @@ function Privacy({ settings }: { settings: AppSettings }) {
         </div>
         <select
           value={settings.internet}
-          onChange={(e) => save.mutate({ ...settings, internet: e.target.value as AppSettings['internet'] })}
+          onChange={(e) => save.mutate({ internet: e.target.value as AppSettings['internet'] })}
           aria-label="Acesso à internet"
         >
           <option value="off">Desligada</option>
@@ -443,12 +465,11 @@ function Privacy({ settings }: { settings: AppSettings }) {
           placeholder="http://localhost:8888"
           value={searx}
           onChange={(e) => setSearx(e.target.value)}
-          onBlur={() => save.mutate({ ...settings, searxngUrl: searx.trim() || null })}
+          onBlur={() => save.mutate({ searxngUrl: searx.trim() || null })}
           aria-label="Endereço do SearXNG"
         />
       </div>
       <SearchEngine />
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
       {info && (
         <dl className="kv">
           <dt>Banco de dados</dt>
@@ -519,7 +540,8 @@ function SearchEngine() {
 
 function Advanced({ settings }: { settings: AppSettings }) {
   const qc = useQueryClient();
-  const save = useSettingsMutation();
+  // The window size changes how full each conversation is.
+  const save = useSettingsPatch(() => void qc.invalidateQueries({ queryKey: ['context'] }));
   const runtimes = useQuery({ queryKey: qk.runtimes, queryFn: api.getRuntimeStatus });
   const loaded = useQuery({ queryKey: qk.loaded, queryFn: api.getLoadedModels, refetchInterval: 5000 });
   const info = useQuery({ queryKey: qk.appInfo, queryFn: api.getAppInfo });
@@ -543,6 +565,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
   return (
     <div className="settings-body">
       <h2>Avançado</h2>
+      {save.error && <SaveError error={save.error} />}
       {msg && <div className="notice-card">{msg}</div>}
       <h3 className="sub">Motor de IA</h3>
       <EngineSettings runtime={runtimes.data?.[0]} />
@@ -604,7 +627,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
         </div>
         <select
           value={settings.memoryMode}
-          onChange={(e) => save.mutate({ ...settings, memoryMode: e.target.value as AppSettings['memoryMode'] })}
+          onChange={(e) => save.mutate({ memoryMode: e.target.value as AppSettings['memoryMode'] })}
           aria-label="Uso da memória RAM"
         >
           <option value="ask">Perguntar antes de usar a RAM</option>
@@ -625,10 +648,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
         </div>
         <select
           value={settings.contextWindow}
-          onChange={(e) => {
-            save.mutate({ ...settings, contextWindow: Number(e.target.value) });
-            void qc.invalidateQueries({ queryKey: ['context'] });
-          }}
+          onChange={(e) => save.mutate({ contextWindow: Number(e.target.value) })}
           aria-label="Janela de contexto"
         >
           <option value={0}>Automático (recomendado)</option>
@@ -647,7 +667,7 @@ function Advanced({ settings }: { settings: AppSettings }) {
           type="checkbox"
           className="switch"
           checked={settings.showDetails}
-          onChange={(e) => save.mutate({ ...settings, showDetails: e.target.checked })}
+          onChange={(e) => save.mutate({ showDetails: e.target.checked })}
           aria-label="Detalhes técnicos"
         />
       </div>
@@ -727,20 +747,22 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
           <button type="button" className="icon-btn modal-close" onClick={close} aria-label="Fechar">
             <Icon name="x" />
           </button>
-          {section === 'general' && <General settings={settings} />}
-          {section === 'models' && <Models settings={settings} />}
-          {section === 'cloud' && <CloudSettings settings={settings} />}
-          {section === 'tasks' && <TasksSettings />}
-          {section === 'skills' && <SkillsSettings />}
-          {section === 'tools' && <McpSettings />}
-          {section === 'memory' && <MemorySettings />}
-          {section === 'agents' && <AgentSettings />}
-          {section === 'connections' && <ConnectionsSettings />}
-          {section === 'api' && <ApiServerSettings />}
-          {section === 'audio' && <AudioSettings />}
-          {section === 'privacy' && <Privacy settings={settings} />}
-          {section === 'updates' && <UpdateSettings settings={settings} />}
-          {section === 'advanced' && <Advanced settings={settings} />}
+          <ErrorBoundary key={section} name={`Settings:${section}`}>
+            {section === 'general' && <General settings={settings} />}
+            {section === 'models' && <Models settings={settings} />}
+            {section === 'cloud' && <CloudSettings settings={settings} />}
+            {section === 'tasks' && <TasksSettings />}
+            {section === 'skills' && <SkillsSettings />}
+            {section === 'tools' && <McpSettings />}
+            {section === 'memory' && <MemorySettings />}
+            {section === 'agents' && <AgentSettings />}
+            {section === 'connections' && <ConnectionsSettings />}
+            {section === 'api' && <ApiServerSettings />}
+            {section === 'audio' && <AudioSettings />}
+            {section === 'privacy' && <Privacy settings={settings} />}
+            {section === 'updates' && <UpdateSettings settings={settings} />}
+            {section === 'advanced' && <Advanced settings={settings} />}
+          </ErrorBoundary>
         </div>
       </div>
     </div>

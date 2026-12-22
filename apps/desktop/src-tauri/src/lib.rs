@@ -143,6 +143,7 @@ pub fn run() {
             let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
             let state = AppState::new(paths, store, registry, installed_tx);
             models_folder::apply(&state);
+            commands::system::announce_settings(app.handle(), &state);
             app.manage(state);
             models_folder::at_launch(app.handle());
             tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
@@ -196,6 +197,7 @@ pub fn run() {
             commands::system::update_registry,
             commands::system::get_settings,
             commands::system::update_settings,
+            commands::system::patch_settings,
             commands::models::list_installed_models,
             commands::models::get_recommendations,
             commands::models::start_model_download,

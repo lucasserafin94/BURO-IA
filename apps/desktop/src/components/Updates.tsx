@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import type { AppSettings, UpdateInfo, UpdateProgress } from '@buro/shared-types';
 import { api, errorMessage, UPDATE_AVAILABLE_EVENT, UPDATE_EVENT } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
-import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { Icon } from './Icon';
 
 /** Download progress of an update the person started. */
@@ -51,14 +51,10 @@ function InstallButton({ version }: { version: string }) {
 
 /** Configurações → Atualizações: the version, "Atualizar agora" and the automatic options. */
 export function UpdateSettings({ settings }: { settings: AppSettings }) {
-  const qc = useQueryClient();
   const info = useQuery({ queryKey: ['app-info'], queryFn: api.getAppInfo });
   const progress = useUpdateProgress();
   const now = useMutation({ mutationFn: api.updateNow });
-  const save = useMutation({
-    mutationFn: (patch: Partial<AppSettings>) => api.updateSettings({ ...settings, ...patch }),
-    onSuccess: (s) => qc.setQueryData(qk.settings, s),
-  });
+  const save = useSettingsPatch();
   const installing = now.isPending && !!progress && progress.status !== 'failed';
   const latest = now.data && !now.data.version;
   return (

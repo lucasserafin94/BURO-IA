@@ -13,6 +13,7 @@ import type {
 } from '@buro/shared-types';
 import { api, errorMessage, isCommandError } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { contextLabel, formatUsd, sizeLabel } from '../lib/cloud';
 
 const CLOUD_STATUS = ['cloud-status'] as const;
@@ -61,18 +62,11 @@ function useCloudInvalidate() {
 }
 
 export function CloudSettings({ settings }: { settings: AppSettings }) {
-  const qc = useQueryClient();
   const invalidate = useCloudInvalidate();
   const status = useQuery({ queryKey: CLOUD_STATUS, queryFn: () => api.cloudStatus() });
-  const save = useMutation({
-    mutationFn: api.updateSettings,
-    onSuccess: (s) => {
-      qc.setQueryData(qk.settings, s);
-      invalidate();
-    },
-  });
+  const save = useSettingsPatch(invalidate);
   const cloud = settings.cloud;
-  const set = (patch: Partial<AppSettings['cloud']>) => save.mutate({ ...settings, cloud: { ...cloud, ...patch } });
+  const set = (patch: Partial<AppSettings['cloud']>) => save.mutate({ cloud: patch });
   const [confirming, setConfirming] = useState(false);
   const [imageModel, setImageModel] = useState(cloud.imageModel ?? '');
 

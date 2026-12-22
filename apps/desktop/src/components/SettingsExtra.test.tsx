@@ -123,8 +123,8 @@ describe('AudioSettings', () => {
     let saved: Record<string, unknown> = { speakMode: 'system', speechLanguage: 'pt', speechFixNames: false };
     mocked.mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === 'get_settings') return saved;
-      if (cmd === 'update_settings') {
-        saved = (args as { settings: Record<string, unknown> }).settings;
+      if (cmd === 'patch_settings') {
+        saved = { ...saved, ...(args as { patch: Record<string, unknown> }).patch };
         return saved;
       }
       return null;

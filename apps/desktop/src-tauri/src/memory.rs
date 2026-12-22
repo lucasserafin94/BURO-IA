@@ -1042,16 +1042,12 @@ pub async fn set_model_gpu_split(
             ));
         }
     }
-    let mut s = state.settings()?;
-    match percent {
-        Some(p) => {
-            s.model_gpu_percent.insert(model.clone(), p);
-        }
-        None => {
-            s.model_gpu_percent.remove(&model);
-        }
-    }
-    state.save_settings(&s)?;
+    state.update_settings(|s| {
+        match percent {
+            Some(p) => s.model_gpu_percent.insert(model.clone(), p),
+            None => s.model_gpu_percent.remove(&model),
+        };
+    })?;
     // Apply now if loaded: unload, then load with the new split. An answer
     // in progress (the chat, another app) ends first instead of being cut.
     let loaded = crate::commands::models::loaded_text_models(&state).await;
@@ -1116,9 +1112,7 @@ pub async fn decline_memory_split(
     gpu_only_always: bool,
 ) -> CmdResult<()> {
     if gpu_only_always {
-        let mut s = state.settings()?;
-        s.memory_mode = MemoryMode::GpuOnly;
-        state.save_settings(&s)?;
+        state.update_settings(|s| s.memory_mode = MemoryMode::GpuOnly)?;
     }
     let p = state
         .store()?
@@ -1169,9 +1163,7 @@ fn format_gb(bytes: u64) -> String {
 /// Sets the memory mode from the side panel's connector switch.
 #[tauri::command]
 pub fn set_memory_mode(state: State<'_, AppState>, mode: MemoryMode) -> CmdResult<()> {
-    let mut s = state.settings()?;
-    s.memory_mode = mode;
-    state.save_settings(&s)?;
+    state.update_settings(|s| s.memory_mode = mode)?;
     Ok(())
 }
 
@@ -1209,12 +1201,12 @@ pub async fn resolve_memory_split(
         .and_then(|n| n.meta.as_ref())
         .map(crate::commands::chat::resume_options)
         .unwrap_or_default();
-    let mut s = state.settings()?;
-    s.model_gpu_percent.insert(model.clone(), percent);
-    if never_ask {
-        s.memory_mode = MemoryMode::AllowRam;
-    }
-    state.save_settings(&s)?;
+    state.update_settings(|s| {
+        s.model_gpu_percent.insert(model.clone(), percent);
+        if never_ask {
+            s.memory_mode = MemoryMode::AllowRam;
+        }
+    })?;
     if let Some(notice_id) = &p.notice_message_id {
         let store = state.store()?;
         if let Some(mut n) = notice {

@@ -1419,13 +1419,13 @@ pub async fn resolve_delegate_local(
         ));
     }
     if remember {
-        let mut s = state.settings()?;
-        s.cloud.delegate_agents = if local {
-            DelegateAgents::Local
-        } else {
-            DelegateAgents::Off
-        };
-        state.save_settings(&s)?;
+        state.update_settings(|s| {
+            s.cloud.delegate_agents = if local {
+                DelegateAgents::Local
+            } else {
+                DelegateAgents::Off
+            };
+        })?;
     }
     let user_message = state.store()?.get_message(&cid, &p.user_message_id)?;
     let notice_id = p.notice_message_id.clone().unwrap_or_default();

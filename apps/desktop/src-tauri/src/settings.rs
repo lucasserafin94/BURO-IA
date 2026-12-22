@@ -317,7 +317,63 @@ impl Default for AppSettings {
     }
 }
 
+/// Why a change to the settings was refused. Never carries the values.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsPatchError {
+    #[error("Configuração desconhecida: {0}")]
+    UnknownKey(String),
+    /// A value of the wrong type.
+    #[error("Configurações inválidas.")]
+    WrongType,
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Settings that are groups: a patch changes only the fields it names.
+const GROUPS: [&str; 2] = ["roleModels", "cloud"];
+
 impl AppSettings {
+    /// These settings with only the keys of `patch` changed, validated.
+    pub fn patched(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, SettingsPatchError> {
+        use serde_json::Value;
+        let mut doc = serde_json::to_value(self).map_err(|_| SettingsPatchError::WrongType)?;
+        for (key, value) in patch {
+            let slot = doc
+                .get_mut(key)
+                .ok_or_else(|| SettingsPatchError::UnknownKey(key.clone()))?;
+            match (slot, value) {
+                (Value::Object(group), Value::Object(fields)) if GROUPS.contains(&key.as_str()) => {
+                    for (field, value) in fields {
+                        *group.get_mut(field).ok_or_else(|| {
+                            SettingsPatchError::UnknownKey(format!("{key}.{field}"))
+                        })? = value.clone();
+                    }
+                }
+                (slot, value) => *slot = value.clone(),
+            }
+        }
+        let new: Self = serde_json::from_value(doc).map_err(|_| SettingsPatchError::WrongType)?;
+        new.validate().map_err(SettingsPatchError::Invalid)?;
+        Ok(new)
+    }
+
+    /// A removed model is not chosen for anything any more.
+    pub fn forget_model(&mut self, name: &str) {
+        self.role_models.forget(name);
+        for m in [
+            &mut self.chat_model,
+            &mut self.speech_model,
+            &mut self.image_model,
+        ] {
+            if m.as_deref() == Some(name) {
+                *m = None;
+            }
+        }
+    }
+
     /// Whether the context window is "Automático".
     pub fn context_auto(&self) -> bool {
         self.context_window == CONTEXT_AUTO

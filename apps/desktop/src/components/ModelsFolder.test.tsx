@@ -71,7 +71,7 @@ describe('RoleModelsSettings', () => {
           { name: 'llamacpp:v/gguf', displayName: 'Vê', runtime: 'llamaCpp', capabilities: ['CHAT', 'VISION'] },
           { name: 'llamacpp:t/gguf', displayName: 'Só texto', runtime: 'llamaCpp', capabilities: ['CHAT'] },
         ];
-      if (cmd === 'update_settings') return (args as { settings: AppSettings }).settings;
+      if (cmd === 'patch_settings') return { ...settings, ...(args as { patch: object }).patch };
       return null;
     });
     show(<RoleModelsSettings settings={settings} />);
@@ -80,8 +80,8 @@ describe('RoleModelsSettings', () => {
     expect(vision).toHaveTextContent('Vê');
     expect(vision).not.toHaveTextContent('Só texto');
     await userEvent.selectOptions(vision, 'llamacpp:v/gguf');
-    expect(invoke).toHaveBeenCalledWith('update_settings', {
-      settings: { ...settings, roleModels: { ...settings.roleModels, vision: 'llamacpp:v/gguf' } },
+    expect(invoke).toHaveBeenCalledWith('patch_settings', {
+      patch: { roleModels: { vision: 'llamacpp:v/gguf' } },
     });
   });
 });

@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AppSettings, Capability, ModelsFolderView, RoleModels } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { formatBytes } from '../lib/format';
 import { CloudOptions } from './ModelControls';
 
@@ -90,13 +91,9 @@ const ROLES: { key: keyof RoleModels; label: string; help: string; needs?: Capab
 
 /** Configurações → Modelos → Funções: one model for each kind of work. */
 export function RoleModelsSettings({ settings }: { settings: AppSettings }) {
-  const qc = useQueryClient();
   const { data: installed = [] } = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels });
-  const save = useMutation({
-    mutationFn: (s: AppSettings) => api.updateSettings(s),
-    onSuccess: (s) => qc.setQueryData(qk.settings, s),
-  });
-  const set = (patch: Partial<AppSettings>) => save.mutate({ ...settings, ...patch });
+  const save = useSettingsPatch();
+  const set = save.mutate;
   const chat = (installed ?? []).filter((m) => m.capabilities.includes('CHAT'));
   const missing = (value: string | null, shown: string[]) =>
     value && !value.startsWith('cloud:') && !shown.includes(value) ? (
@@ -144,7 +141,7 @@ export function RoleModelsSettings({ settings }: { settings: AppSettings }) {
               aria-label={`Modelo de ${r.label}`}
               disabled={save.isPending}
               value={value ?? ''}
-              onChange={(e) => set({ roleModels: { ...settings.roleModels, [r.key]: e.target.value || null } })}
+              onChange={(e) => set({ roleModels: { [r.key]: e.target.value || null } })}
             >
               <option value="">Automático</option>
               {missing(

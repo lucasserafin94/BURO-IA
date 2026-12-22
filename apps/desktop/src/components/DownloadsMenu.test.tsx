@@ -54,6 +54,23 @@ describe('DownloadsMenu', () => {
     expect(screen.getByText('sem espaço')).toBeInTheDocument();
   });
 
+  it('says why no byte arrives: checking the partial file, waiting after a drop', async () => {
+    useDownloads.getState().setAll([
+      dl({
+        status: 'verifying',
+        phase: 'verifying partial',
+        completedBytes: 420,
+        bytesPerSecond: 0,
+        etaSeconds: null,
+      }),
+      dl({ id: 'b', modelId: 'Outro', phase: 'retrying', bytesPerSecond: 0, etaSeconds: null }),
+    ]);
+    render(<DownloadsMenu />);
+    await userEvent.click(screen.getByRole('button', { name: /Downloads: 2 em andamento/ }));
+    expect(screen.getByText('Conferindo o que já foi baixado… 42%')).toBeInTheDocument();
+    expect(screen.getByText('A conexão caiu. Tentando de novo em instantes…')).toBeInTheDocument();
+  });
+
   it('says when nothing is downloading', async () => {
     useDownloads.getState().setAll([]);
     render(<DownloadsMenu />);

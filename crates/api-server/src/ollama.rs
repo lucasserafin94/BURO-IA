@@ -164,8 +164,8 @@ fn mime_of(b64: &str) -> &'static str {
     }
 }
 
-/// `options` and `format` of an Ollama request, as OpenAI fields.
-fn apply_options(req: &Value, body: &mut Map<String, Value>) {
+/// `options`, `format` and `think` of an Ollama request, as OpenAI fields.
+fn apply_options(req: &Value, body: &mut Map<String, Value>) -> Result<(), String> {
     if let Some(opts) = req.get("options").and_then(Value::as_object) {
         for (from, to) in [
             ("temperature", "temperature"),
@@ -200,12 +200,39 @@ fn apply_options(req: &Value, body: &mut Map<String, Value>) {
         }
         _ => {}
     }
-    if let Some(think) = req.get("think").and_then(Value::as_bool) {
-        body.insert(
-            "chat_template_kwargs".into(),
-            json!({ "enable_thinking": think }),
-        );
+    match req.get("think") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(think)) => {
+            body.insert(
+                "chat_template_kwargs".into(),
+                json!({ "enable_thinking": think }),
+            );
+        }
+        Some(level) => {
+            let level = level.as_str().and_then(effort).ok_or(
+                "\"think\" deve ser true, false, \"low\", \"medium\", \"high\" ou \"max\"",
+            )?;
+            body.insert("chat_template_kwargs".into(), thinking_kwargs(level));
+        }
     }
+    Ok(())
+}
+
+/// A level of effort as the chat templates name it. They know three (the
+/// ones above `high` are other vendors'). `None`: not a level.
+pub(crate) fn effort(level: &str) -> Option<&'static str> {
+    match level {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" | "max" => Some("high"),
+        _ => None,
+    }
+}
+
+/// Thinking on, at a level: templates read one switch or the other
+/// (`enable_thinking` in Qwen3's, `reasoning_effort` in gpt-oss's).
+pub(crate) fn thinking_kwargs(effort: &str) -> Value {
+    json!({ "enable_thinking": true, "reasoning_effort": effort })
 }
 
 fn model_of(req: &Value) -> Result<String, String> {
@@ -276,7 +303,7 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
     if let Some(tools) = req.get("tools").filter(|t| t.is_array()) {
         body.insert("tools".into(), tools.clone());
     }
-    apply_options(req, &mut body);
+    apply_options(req, &mut body)?;
     let keep_alive = KeepAlive::parse(req.get("keep_alive"));
     Ok(Translated {
         load_only: body["messages"].as_array().is_some_and(Vec::is_empty),
@@ -327,7 +354,7 @@ pub fn generate_request(req: &Value) -> Result<Translated, String> {
     if stream && target != Target::Infill {
         body.insert("stream_options".into(), json!({ "include_usage": true }));
     }
-    apply_options(req, &mut body);
+    apply_options(req, &mut body)?;
     if target != Target::Chat {
         // Without a chat template there is no thinking to turn on or off.
         body.remove("chat_template_kwargs");
@@ -906,5 +933,27 @@ mod tests {
         let whole = json!({ "choices": [{ "finish_reason": "tool_calls", "message": { "content": null,
             "tool_calls": [{ "function": { "name": "apagar", "arguments": "[1]" } }] } }] });
         assert!(whole_response(Kind::Chat, "m", &whole).is_err());
+    }
+
+    #[test]
+    fn think_takes_levels_and_refuses_what_it_does_not_know() {
+        let kwargs = |think: Value| {
+            let req = json!({ "model": "m", "think": think,
+                "messages": [{ "role": "user", "content": "oi" }] });
+            chat_request(&req).map(|t| t.body["chat_template_kwargs"].clone())
+        };
+        assert_eq!(
+            kwargs(json!(true)).unwrap(),
+            json!({ "enable_thinking": true })
+        );
+        assert_eq!(kwargs(Value::Null).unwrap(), Value::Null);
+        for (level, sent) in [("low", "low"), ("medium", "medium"), ("max", "high")] {
+            assert_eq!(
+                kwargs(json!(level)).unwrap(),
+                json!({ "enable_thinking": true, "reasoning_effort": sent })
+            );
+        }
+        assert!(kwargs(json!("muito")).is_err());
+        assert!(kwargs(json!(3)).is_err());
     }
 }

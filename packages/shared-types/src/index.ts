@@ -286,6 +286,12 @@ export interface AppSettings {
   cloud: CloudSettings;
 }
 
+/** A change to the settings: only what it names is saved, the rest stays as it is on the computer. */
+export type SettingsPatch = Partial<Omit<AppSettings, 'cloud' | 'roleModels'>> & {
+  cloud?: Partial<CloudSettings>;
+  roleModels?: Partial<RoleModels>;
+};
+
 export interface CloudSettings {
   /** OpenAI image model; null/absent keeps image generation local. */
   imageModel?: string | null;

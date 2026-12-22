@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { AppSettings, Rating } from '@buro/shared-types';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { Rating } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { HardwareCard, ModelCard } from './models';
 import { HuggingFaceBrowser } from './HuggingFace';
 import { Logo } from './Icon';
@@ -11,7 +12,7 @@ type Step = 'hardware' | 'model';
 
 const USABLE: Rating[] = ['excellent', 'good', 'compatible', 'slow'];
 
-export function Onboarding({ settings }: { settings: AppSettings }) {
+export function Onboarding() {
   const qc = useQueryClient();
   const [step, setStep] = useState<Step>('hardware');
   const [advanced, setAdvanced] = useState(false);
@@ -24,13 +25,8 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
   });
   const installed = useQuery({ queryKey: qk.installed, queryFn: api.listInstalledModels, enabled: step === 'model' });
 
-  const finish = useMutation({
-    mutationFn: () => api.updateSettings({ ...settings, onboardingCompleted: true }),
-    onSuccess: (s) => {
-      qc.setQueryData(qk.settings, s);
-      void qc.invalidateQueries({ queryKey: qk.installed });
-    },
-  });
+  const save = useSettingsPatch(() => void qc.invalidateQueries({ queryKey: qk.installed }));
+  const finish = () => save.mutate({ onboardingCompleted: true });
 
   const hasChatModel = (installed.data ?? []).some((m) => m.capabilities.includes('CHAT'));
   const others = (recs.data?.others ?? []).filter((e) => advanced || USABLE.includes(e.recommendation.rating));
@@ -70,11 +66,16 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
 
         {step === 'model' && (
           <section className="onb-section">
+            {save.error && (
+              <div className="error-text" role="alert">
+                Não consegui salvar: {errorMessage(save.error)}
+              </div>
+            )}
             {hasChatModel && (
               <div className="runtime-card ok">
                 <p>Você já tem um modelo de conversa instalado. Pode começar agora ou instalar outro.</p>
                 <div className="onb-actions">
-                  <button type="button" className="primary-btn" onClick={() => finish.mutate()}>
+                  <button type="button" className="primary-btn" onClick={() => finish()}>
                     Começar a conversar
                   </button>
                 </div>
@@ -87,7 +88,7 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
             {recs.data?.top && (
               <>
                 <div className="section-label">Recomendado para este computador</div>
-                <ModelCard entry={recs.data.top} featured advanced={advanced} onInstalled={() => finish.mutate()} />
+                <ModelCard entry={recs.data.top} featured advanced={advanced} onInstalled={() => finish()} />
               </>
             )}
             {recs.data && !recs.data.top && (
@@ -106,12 +107,7 @@ export function Onboarding({ settings }: { settings: AppSettings }) {
                 </div>
                 <div className="model-list">
                   {others.map((e) => (
-                    <ModelCard
-                      key={e.descriptor.id}
-                      entry={e}
-                      advanced={advanced}
-                      onInstalled={() => finish.mutate()}
-                    />
+                    <ModelCard key={e.descriptor.id} entry={e} advanced={advanced} onInstalled={() => finish()} />
                   ))}
                 </div>
               </>

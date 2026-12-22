@@ -11,7 +11,10 @@ use crate::state::AppState;
 use buro_remote_protocol::{RemoteMethod, RemoteScope};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// A phone deleted a conversation: carries its id.
+const CONVERSATION_DELETED_EVENT: &str = "buro://conversation-deleted";
 
 /// Settings a phone may change (others, like the theme, stay per screen).
 const SETTINGS_KEYS: &[&str] = &[
@@ -77,20 +80,18 @@ fn needs_verification() -> CallError {
 
 /// Merges the allowed keys of `patch` into the current settings.
 pub fn merge_settings(current: &AppSettings, patch: &Value) -> Result<AppSettings, CallError> {
-    let mut v = serde_json::to_value(current).map_err(|e| err("internal", e.to_string()))?;
     let Some(p) = patch.as_object() else {
         return Err(err("invalid", "Configurações inválidas."));
     };
-    for (k, val) in p {
-        if !SETTINGS_KEYS.contains(&k.as_str()) {
-            return Err(err(
-                "invalid",
-                format!("Esta configuração não muda pelo celular: {k}"),
-            ));
-        }
-        v[k] = val.clone();
+    if let Some(k) = p.keys().find(|k| !SETTINGS_KEYS.contains(&k.as_str())) {
+        return Err(err(
+            "invalid",
+            format!("Esta configuração não muda pelo celular: {k}"),
+        ));
     }
-    serde_json::from_value(v).map_err(|_| err("invalid", "Configurações inválidas."))
+    current
+        .patched(p)
+        .map_err(|e| err("invalid", e.to_string()))
 }
 
 /// Widens access: internet turned on/up, automatic installs turned on, the
@@ -311,12 +312,15 @@ pub async fn call(
         M::BrowserClose => to_value(crate::browser_panel::browser_close(s()).await),
         M::GetSettings => to_value(system::get_settings(s())),
         M::UpdateSettings => {
-            let old = system::get_settings(s())?;
-            let new = merge_settings(&old, args)?;
-            if widens(&old, &new) && !user_verified {
-                return Err(needs_verification());
-            }
-            to_value(system::update_settings(app.clone(), s(), new))
+            // Checked against the settings as they are when it is saved.
+            let new = system::change_settings(app, &state, |now| {
+                let new = merge_settings(now, args)?;
+                if widens(now, &new) && !user_verified {
+                    return Err(needs_verification());
+                }
+                Ok(new)
+            })?;
+            to_value(Ok(new))
         }
         M::ListAuditLog => to_value(crate::agent::list_audit_log(s(), arg(args, "limit")?)),
         M::ListInstalledModels => to_value(models::list_installed_models(s()).await),
@@ -393,7 +397,13 @@ pub async fn call(
             if !user_verified {
                 return Err(needs_verification());
             }
-            to_value(conv::delete_conversation(s(), arg(args, "id")?))
+            let id: String = arg(args, "id")?;
+            conv::delete_conversation(s(), id.clone())?;
+            // The window keeps an unsent draft and the open conversation.
+            if let Err(e) = app.emit(CONVERSATION_DELETED_EVENT, &id) {
+                tracing::warn!(error = %e, "conversation deleted event");
+            }
+            to_value(Ok(()))
         }
         M::ListTasks => to_value(crate::tasks::list_tasks(s())),
         M::CreateTask => to_value(crate::tasks::create_task(s(), arg(args, "text")?)),

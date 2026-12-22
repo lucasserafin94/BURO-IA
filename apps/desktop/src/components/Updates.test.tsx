@@ -56,18 +56,18 @@ describe('UpdateSettings', () => {
   it('installing alone needs the check at launch, and is saved', async () => {
     const { invoke } = await import('@tauri-apps/api/core');
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
-      cmd === 'update_settings' ? (args as { settings: AppSettings }).settings : { version: '0.4.0' },
+      cmd === 'patch_settings' ? { ...settings, ...(args as { patch: object }).patch } : { version: '0.4.0' },
     );
     show({ ...settings, checkUpdates: false });
     expect(screen.getByLabelText('Instalar atualizações sozinho')).toBeDisabled();
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
-      cmd === 'update_settings' ? (args as { settings: AppSettings }).settings : { version: '0.4.0' },
+      cmd === 'patch_settings' ? { ...settings, ...(args as { patch: object }).patch } : { version: '0.4.0' },
     );
     document.body.innerHTML = '';
     show();
     await userEvent.click(screen.getByLabelText('Instalar atualizações sozinho'));
-    expect(invoke).toHaveBeenCalledWith('update_settings', { settings: { ...settings, installUpdates: true } });
+    expect(invoke).toHaveBeenCalledWith('patch_settings', { patch: { installUpdates: true } });
     vi.mocked(invoke).mockReset();
   });
 });

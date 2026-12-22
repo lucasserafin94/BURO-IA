@@ -4,12 +4,15 @@ import { listen } from '@tauri-apps/api/event';
 import type { ChatEventEnvelope, DownloadState, Theme } from '@buro/shared-types';
 import { api, CHAT_EVENT, DOWNLOAD_EVENT, errorMessage, JOB_EVENT } from './lib/ipc';
 import { applyBackgroundEvent, applyJobEvent, qk } from './lib/chat';
+import { useConversationEvents } from './lib/conversations';
+import { useSettingsEvents } from './lib/settings';
 import { useDownloads, useUi } from './store/ui';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
 import { Onboarding } from './components/Onboarding';
 import { SettingsDialog } from './components/Settings';
 import { Logo } from './components/Icon';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { InfoPanel } from './components/InfoPanel';
 import { BrowserPanel } from './components/BrowserPanel';
 import { CanvasPanel } from './components/Canvas';
@@ -94,6 +97,7 @@ function useJobEvents() {
 export function App() {
   const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const settingsOpen = useUi((s) => s.settingsOpen);
+  const closeSettings = useUi((s) => s.closeSettings);
   const panelOpen = useUi((s) => s.panelOpen);
   const sidebarOpen = useUi((s) => s.sidebarOpen);
   const browserOpen = useUi((s) => s.browserOpen);
@@ -109,6 +113,8 @@ export function App() {
   useDownloadEvents();
   useBackgroundChatEvents();
   useJobEvents();
+  useSettingsEvents();
+  useConversationEvents();
 
   if (settings.isLoading) {
     return (
@@ -117,15 +123,24 @@ export function App() {
       </div>
     );
   }
-  if (settings.error || !settings.data) {
+  // Once loaded, a later read that fails keeps the window as it is.
+  if (!settings.data) {
     return (
-      <div className="splash">
+      <div className="splash" role="alert">
         <p className="error-text">Não foi possível iniciar: {errorMessage(settings.error)}</p>
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => void settings.refetch()}
+          disabled={settings.isFetching}
+        >
+          {settings.isFetching ? 'Tentando…' : 'Tentar de novo'}
+        </button>
       </div>
     );
   }
   if (!settings.data.onboardingCompleted) {
-    return <Onboarding settings={settings.data} />;
+    return <Onboarding />;
   }
   return (
     <div
@@ -136,21 +151,54 @@ export function App() {
           : undefined
       }
     >
-      {sidebarOpen && <Sidebar />}
-      <ChatView />
-      {browserOpen ? (
-        <BrowserPanel />
-      ) : canvasOpen && canvasFor ? (
-        <CanvasPanel conversationId={canvasFor} />
-      ) : activityOpen ? (
-        <ActivityPanel />
-      ) : (
-        panelOpen && <InfoPanel />
+      {sidebarOpen && (
+        <ErrorBoundary name="Sidebar">
+          <Sidebar />
+        </ErrorBoundary>
       )}
-      {settingsOpen && <SettingsDialog settings={settings.data} />}
-      <UpdateBanner />
-      <ApprovalNotice />
-      <ChatCompletionNotice />
+      <ErrorBoundary name="ChatView" resetKey={activeId}>
+        <ChatView />
+      </ErrorBoundary>
+      {(side || panelOpen) && (
+        <ErrorBoundary name="SidePanel" resetKey={`${browserOpen} ${canvasOpen} ${activityOpen} ${activeId}`}>
+          {browserOpen ? (
+            <BrowserPanel />
+          ) : canvasOpen && canvasFor ? (
+            <CanvasPanel conversationId={canvasFor} />
+          ) : activityOpen ? (
+            <ActivityPanel />
+          ) : (
+            <InfoPanel />
+          )}
+        </ErrorBoundary>
+      )}
+      {settingsOpen && (
+        <ErrorBoundary
+          name="SettingsDialog"
+          fallback={() => (
+            <div className="modal-backdrop" role="alert">
+              <div className="empty-card part-error">
+                <p>Não consegui mostrar as configurações.</p>
+                <button type="button" className="ghost-btn small" onClick={closeSettings}>
+                  Fechar
+                </button>
+              </div>
+            </div>
+          )}
+        >
+          <SettingsDialog settings={settings.data} />
+        </ErrorBoundary>
+      )}
+      {/* Floating notices: the chat and the list show the same requests. */}
+      <ErrorBoundary name="UpdateBanner" fallback={() => null}>
+        <UpdateBanner />
+      </ErrorBoundary>
+      <ErrorBoundary name="ApprovalNotice" fallback={() => null}>
+        <ApprovalNotice />
+      </ErrorBoundary>
+      <ErrorBoundary name="ChatCompletionNotice" fallback={() => null}>
+        <ChatCompletionNotice />
+      </ErrorBoundary>
     </div>
   );
 }

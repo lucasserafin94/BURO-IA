@@ -1,9 +1,12 @@
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { Conversation } from '@buro/shared-types';
-import { api } from '../lib/ipc';
+import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { forgetConversation } from '../lib/conversations';
 import { chatResultLabel, useChat, useUi } from '../store/ui';
+import { hasDraft, useDrafts } from '../store/drafts';
+import { LoadError } from './ErrorBoundary';
 import { Icon, Logo } from './Icon';
 
 function groupLabel(iso: string): string {
@@ -16,7 +19,16 @@ function groupLabel(iso: string): string {
   return 'Anteriores';
 }
 
-function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
+function ConversationRow({
+  c,
+  active,
+  onProblem,
+}: {
+  c: Conversation;
+  active: boolean;
+  /** Something asked here was not done (null = asking again). */
+  onProblem: (text: string | null) => void;
+}) {
   const qc = useQueryClient();
   const setActive = useUi((s) => s.setActiveConversation);
   const [mode, setMode] = useState<'view' | 'rename' | 'confirm'>('view');
@@ -28,19 +40,23 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
     return !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
   });
   const result = useUi((s) => s.unreadChatResults[c.id]);
+  const draft = useDrafts((s) => hasDraft(s.drafts[c.id]));
+  const draftOnDisk = useDrafts((s) => !!s.onDisk[c.id]);
 
   const rename = useMutation({
     mutationFn: (t: string) => api.renameConversation(c.id, t),
+    onMutate: () => onProblem(null),
+    onError: (e) => onProblem(`Não consegui renomear a conversa: ${errorMessage(e)}`),
     onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
   });
   const remove = useMutation({
     mutationFn: () => api.deleteConversation(c.id),
-    onSuccess: () => {
-      if (active) setActive(null);
-      useUi.getState().clearChatResult(c.id);
-      useUi.getState().rememberConversationModel(c.id, null);
-      qc.removeQueries({ queryKey: qk.messages(c.id) });
+    onMutate: () => onProblem(null),
+    onError: (e) => {
+      setMode('view');
+      onProblem(`Não consegui excluir a conversa: ${errorMessage(e)}`);
     },
+    onSuccess: () => forgetConversation(qc, c.id),
     onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
   });
 
@@ -71,7 +87,12 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
     return (
       <div className="conv-row confirm">
         <span>Excluir conversa?</span>
-        <button type="button" className="ghost-btn small danger" onClick={() => remove.mutate()}>
+        <button
+          type="button"
+          className="ghost-btn small danger"
+          onClick={() => remove.mutate()}
+          disabled={remove.isPending}
+        >
           Excluir
         </button>
         <button type="button" className="ghost-btn small" onClick={() => setMode('view')}>
@@ -101,6 +122,17 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
         >
           <Icon name={result === 'complete' ? 'check' : result === 'cancelled' ? 'x' : 'alert'} size={14} />
         </span>
+      ) : draft && !active ? (
+        <span
+          className="conv-state draft"
+          title={
+            draftOnDisk
+              ? 'Você começou uma mensagem e não enviou'
+              : 'Você começou uma mensagem e não enviou. Ela some se o BURO fechar'
+          }
+        >
+          Rascunho
+        </span>
       ) : null}
       <div className="conv-actions">
         <button
@@ -126,18 +158,25 @@ export function Sidebar() {
   const qc = useQueryClient();
   const [query, setQuery] = useState('');
   const activeId = useUi((s) => s.activeConversationId);
-  const setActive = useUi((s) => s.setActiveConversation);
+  const startConversation = useUi((s) => s.startConversation);
   const openSettings = useUi((s) => s.openSettings);
 
-  const { data: conversations = [] } = useQuery({
+  const list = useQuery({
     queryKey: qk.conversations(query),
     queryFn: () => api.listConversations(query),
+    // While a search runs the list stays, instead of blinking empty.
+    placeholderData: keepPreviousData,
   });
+  const conversations = list.data ?? [];
+  const [problem, setProblem] = useState<string | null>(null);
 
   const create = useMutation({
     mutationFn: api.createConversation,
+    onMutate: () => setProblem(null),
+    onError: (e) => setProblem(`Não consegui criar a conversa: ${errorMessage(e)}`),
     onSuccess: (c) => {
-      setActive(c.id);
+      // What was written on the new-chat screen goes along.
+      startConversation(c.id);
       void qc.invalidateQueries({ queryKey: ['conversations'] });
     },
   });
@@ -171,16 +210,37 @@ export function Sidebar() {
           aria-label="Buscar conversas"
         />
       </label>
+      {problem && (
+        <div className="error-text conv-problem" role="alert">
+          {problem}
+          <button type="button" className="icon-btn tiny" aria-label="Fechar" onClick={() => setProblem(null)}>
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
       <nav className="conv-list" aria-label="Histórico">
+        {list.isError && (
+          <LoadError
+            text={query ? 'Não consegui buscar.' : 'Não consegui carregar suas conversas.'}
+            error={list.error}
+            retrying={list.isFetching}
+            onRetry={() => void list.refetch()}
+          />
+        )}
+        {list.isPending && (
+          <div className="conv-empty late" role="status">
+            Carregando…
+          </div>
+        )}
         {groups.map(([label, items]) => (
           <div key={label} className="conv-group">
             <div className="conv-group-label">{label}</div>
             {items.map((c) => (
-              <ConversationRow key={c.id} c={c} active={c.id === activeId} />
+              <ConversationRow key={c.id} c={c} active={c.id === activeId} onProblem={setProblem} />
             ))}
           </div>
         ))}
-        {conversations.length === 0 && (
+        {list.isSuccess && !list.isPlaceholderData && conversations.length === 0 && (
           <div className="conv-empty">{query ? 'Nada encontrado.' : 'Suas conversas aparecem aqui.'}</div>
         )}
       </nav>

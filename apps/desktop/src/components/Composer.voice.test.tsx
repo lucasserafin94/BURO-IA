@@ -86,4 +86,23 @@ describe('Composer voice', () => {
     expect(onSend).toHaveBeenCalledWith('Abra o Claude Code', [], false, 'auto');
     mocked.mockReset();
   });
+
+  it('leaving the conversation ends the recording, and the text goes to the one where it started', async () => {
+    speechReady();
+    const client = new QueryClient();
+    const show = (key: string) => (
+      <QueryClientProvider client={client}>
+        <Composer busy={false} onSend={() => {}} onStop={() => {}} conversationKey={key} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(show('a'));
+    await startRecording();
+    rerender(show('b'));
+    // The box of B is free to write in, with no recording behind it.
+    expect(screen.queryByLabelText('Gravando áudio')).toBeNull();
+    expect(await screen.findByText(/O texto ditado ficou na conversa/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Mensagem')).toHaveValue('');
+    rerender(show('a'));
+    expect(screen.getByLabelText('Mensagem')).toHaveValue('Abra o Claude Code');
+  });
 });

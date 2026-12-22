@@ -96,6 +96,53 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<AppSettings> {
     state.settings()
 }
 
+/// The settings changed, here or on a paired phone: carries all of them.
+pub const SETTINGS_EVENT: &str = "buro://settings-changed";
+
+/// Every saved change of the settings reaches the window from now on.
+pub fn announce_settings(app: &tauri::AppHandle, state: &AppState) {
+    use tauri::Emitter;
+    let app = app.clone();
+    state.on_settings_saved(move |s| {
+        if let Err(e) = app.emit(SETTINGS_EVENT, s) {
+            tracing::warn!(error = %e, "settings event");
+        }
+    });
+}
+
+/// [`AppState::change_settings`], and what a change needs outside the
+/// settings: the voice keyboard's shortcut.
+pub fn change_settings<E: From<CommandError>>(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, E>,
+) -> Result<AppSettings, E> {
+    let mut voice_before = false;
+    let new = state.change_settings(|now| {
+        voice_before = now.voice_keyboard;
+        change(now)
+    })?;
+    if voice_before != new.voice_keyboard {
+        crate::voice_keyboard::apply(app, new.voice_keyboard);
+    }
+    Ok(new)
+}
+
+/// Changes only the settings named in `patch`.
+#[tauri::command]
+pub fn patch_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> CmdResult<AppSettings> {
+    change_settings(&app, &state, |now| {
+        now.patched(&patch)
+            .map_err(|e| CommandError::invalid(e.to_string()))
+    })
+}
+
+/// Replaces all the settings. Being retired: a caller with an old copy
+/// undoes changes made elsewhere, so new code uses [`patch_settings`].
 #[tauri::command]
 pub fn update_settings(
     app: tauri::AppHandle,
@@ -103,10 +150,5 @@ pub fn update_settings(
     settings: AppSettings,
 ) -> CmdResult<AppSettings> {
     settings.validate().map_err(CommandError::invalid)?;
-    let before = state.settings()?.voice_keyboard;
-    state.save_settings(&settings)?;
-    if before != settings.voice_keyboard {
-        crate::voice_keyboard::apply(&app, settings.voice_keyboard);
-    }
-    Ok(settings)
+    change_settings(&app, &state, |_| Ok(settings))
 }

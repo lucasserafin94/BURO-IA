@@ -4376,3 +4376,40 @@ svg.flip {
   display: grid;
   gap: 6px;
 }
+
+/* ------------------------------------------------------------ loading and errors */
+
+/* A quick answer never blinks a "loading" notice. */
+.late {
+  animation:
+    fade 0.2s ease 0.3s backwards,
+    pulse 1.4s ease-in-out 0.5s infinite;
+}
+.load-error p,
+.part-error p {
+  margin: 0 0 10px;
+}
+.part-error {
+  align-self: start;
+  margin: 12px;
+}
+.splash:has(.ghost-btn) {
+  place-content: center;
+  gap: 14px;
+}
+.splash-actions {
+  display: flex;
+  gap: 8px;
+}
+.conv-problem {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+.composer-wrap > .error-banner {
+  margin-bottom: 8px;
+}
+.save-error {
+  margin-bottom: 12px;
+}

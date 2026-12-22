@@ -137,6 +137,8 @@ vídeos e áudios da conversa, com botão para baixar).
 
 Você pode subir para ler mensagens ou ações antigas enquanto o modelo trabalha. A seta para baixo volta à mensagem ou ação mais recente. Se outra conversa terminar, um aviso permite abri-la e o resultado fica indicado na barra lateral até você entrar nela.
 
+O que você escreve e anexa fica na conversa em que começou. A palavra Rascunho, na barra lateral, marca a conversa com uma mensagem não enviada. O texto volta mesmo depois de fechar o BURO (os anexos não); em conversas só locais, ele some ao fechar.
+
 Abra **Ramificações da conversa** no topo para copiar a conversa até aqui, ou clique em **Ramificar daqui** numa mensagem para escolher o ponto de origem. Adicione os ramos e defina um modelo, um agente e uma tarefa inicial opcional para cada um. **Dividir com o modelo principal** preenche sugestões de tarefas pelo modelo selecionado ou pelo coordenador do Guru. Revise as sugestões e clique em **Criar ramificações** para iniciar. Os ramos continuam separados e podem ser reabertos pelo mesmo menu. Diferentes modelos no motor local podem aguardar a vez.
 
 ## Controles da caixa de mensagem

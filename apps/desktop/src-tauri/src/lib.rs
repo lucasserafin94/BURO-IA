@@ -166,6 +166,7 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
     let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
     let state = AppState::new(paths, store, registry, installed_tx);
     models_folder::apply(&state);
+    commands::system::announce_settings(app.handle(), &state);
     app.manage(state);
     if asked {
         startup::show_again(app.handle());
@@ -262,6 +263,7 @@ pub fn run() {
             commands::system::update_registry,
             commands::system::get_settings,
             commands::system::update_settings,
+            commands::system::patch_settings,
             commands::models::list_installed_models,
             commands::models::get_recommendations,
             commands::models::start_model_download,

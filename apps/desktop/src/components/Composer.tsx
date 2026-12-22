@@ -4,7 +4,7 @@ import { Icon } from './Icon';
 import { MicButton, Waveform, useVoice } from './MicButton';
 import { api, errorMessage } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
-import { useComposerFiles } from '../store/ui';
+import { draftTarget, EMPTY_DRAFT, NEW_CHAT, useDrafts, type AgentMode, type Draft } from '../store/drafts';
 
 const KIND_ICON = { text: 'file', code: 'file', pdf: 'file', image: 'file', audio: 'mic', other: 'file' } as const;
 const KIND_LABEL = {
@@ -138,7 +138,7 @@ interface Props {
   placeholder?: string;
   onSend: (text: string, attachments: string[], keepWorking: boolean, agentMode: AgentMode) => void;
   onStop: () => void;
-  /** The conversation on screen: a queued message never goes to another one. */
+  /** The conversation on screen: what is written or queued for it never goes to another one. */
   conversationKey?: string | null;
   /** The chosen model's effort, fast mode and usage, under the message box. */
   controls?: ReactNode;
@@ -150,7 +150,6 @@ interface Props {
 const PASTE_AS_FILE_CHARS = 20_000;
 /** The computer refuses messages longer than this (MAX_INPUT_CHARS in Rust). */
 const MAX_MESSAGE_CHARS = 100_000;
-type AgentMode = 'auto' | 'computer' | 'code';
 const AGENT_MODES: { value: AgentMode; label: string; help: string }[] = [
   { value: 'auto', label: 'Automático', help: 'O BURO escolhe entre responder e agir.' },
   { value: 'computer', label: 'Agente do computador', help: 'Usa as ferramentas do BURO para agir no PC.' },
@@ -161,14 +160,28 @@ const AGENT_MODES: { value: AgentMode; label: string; help: string }[] = [
   },
 ];
 
-interface Queued {
+interface Queued extends Omit<Draft, 'updatedAt'> {
   /** The conversation it was written for: it is sent only there. */
-  key: string | null;
-  text: string;
-  /** Whole attachments, so they can go back to the box. */
-  files: StagedAttachment[];
-  keepWorking: boolean;
-  agentMode: AgentMode;
+  key: string;
+}
+
+/** Files ready for a conversation; false (and the files dropped) if it was deleted meanwhile. */
+export function stage(key: string, files: StagedAttachment[]): boolean {
+  if (useDrafts.getState().addFiles(key, files)) return true;
+  for (const f of files) void api.removeAttachment(f.id);
+  return false;
+}
+
+/** Puts a queued message back in its conversation's box, before what was written after it. */
+function unqueue(q: Queued) {
+  const kept = useDrafts.getState().update(q.key, (d) => ({
+    text: [q.text, d.text].filter(Boolean).join('\n\n'),
+    files: [...q.files, ...d.files],
+    keepWorking: q.keepWorking,
+    agentMode: q.agentMode,
+  }));
+  // The conversation was deleted: its waiting files go too.
+  if (!kept) for (const f of q.files) void api.removeAttachment(f.id);
 }
 
 export function Composer({
@@ -185,35 +198,64 @@ export function Composer({
   controls,
   mentions,
 }: Props) {
-  const [text, setText] = useState('');
+  const key = conversationKey ?? NEW_CHAT;
+  const { text, files, keepWorking, agentMode } = useDrafts((st) => st.drafts[key]) ?? EMPTY_DRAFT;
+  const { update, removeFile, sent } = useDrafts.getState();
+  const setText = (next: string) => update(key, { text: next });
   // Sent while an answer is still coming: it waits here and goes out by itself
   // when the answer ends (Enter used to do nothing, and the text just sat there).
   const [queued, setQueued] = useState<Queued | null>(null);
-  const files = useComposerFiles((st) => st.files);
-  const addFiles = useComposerFiles((st) => st.add);
-  const removeFile = useComposerFiles((st) => st.remove);
-  const clearFiles = useComposerFiles((st) => st.clear);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [keepWorking, setKeepWorking] = useState(false);
-  const [agentMode, setAgentMode] = useState<AgentMode>('auto');
+  /** Something that got ready for another conversation went there. */
+  const [elsewhere, setElsewhere] = useState<string | null>(null);
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  const onScreen = useRef(key);
+  useEffect(() => {
+    onScreen.current = key;
+    setFileError(null);
+    setElsewhere(null);
+  }, [key]);
 
   const pickFiles = async () => {
     setFileError(null);
+    const target = draftTarget(key);
     try {
       const staged = await api.pickAttachments();
-      if (staged.length) addFiles(staged);
+      if (staged.length === 0) return;
+      if (!stage(target(), staged)) return;
+      if (target() !== onScreen.current) setElsewhere('Os arquivos ficaram na conversa em que você os escolheu.');
     } catch (e) {
       setFileError(errorMessage(e));
     }
   };
   const ref = useRef<HTMLTextAreaElement>(null);
+  // The conversation where the dictation started: the text goes there, even
+  // when another one is on screen by the time it is ready.
+  const [dictation, setDictation] = useState<(() => string) | null>(null);
   const voice = useVoice((t) => {
-    setText((cur) => (cur.trim() ? `${cur.trimEnd()} ${t}` : t));
-    ref.current?.focus();
+    const target = dictation?.() ?? key;
+    if (!update(target, (d) => ({ text: d.text.trim() ? `${d.text.trimEnd()} ${t}` : t }))) return;
+    if (target === onScreen.current) ref.current?.focus();
+    else setElsewhere('O texto ditado ficou na conversa em que você começou a falar.');
   });
-  const recording = voice.phase === 'recording';
-  const transcribing = voice.phase === 'transcribing';
+  const [lastPhase, setLastPhase] = useState(voice.phase);
+  if (voice.phase !== lastPhase) {
+    setLastPhase(voice.phase);
+    if (voice.phase === 'recording') {
+      const target = draftTarget(key);
+      setDictation(() => target);
+    }
+  }
+  const dictatingHere = !dictation || dictation() === key;
+  const recording = voice.phase === 'recording' && dictatingHere;
+  const transcribing = voice.phase === 'transcribing' && dictatingHere;
+  // Leaving the conversation ends the recording: the microphone is never on
+  // behind a screen that does not show it.
+  const leftRecording = voice.phase === 'recording' && !dictatingHere;
+  const { toggle: toggleVoice } = voice;
+  useEffect(() => {
+    if (leftRecording) void toggleVoice();
+  }, [leftRecording, toggleVoice]);
 
   // After a recording the box comes back: focus it with the cursor at the
   // end, so the dictated text can be checked and edited before sending.
@@ -241,7 +283,6 @@ export function Composer({
     if (!busy) ref.current?.focus();
   }, [busy]);
 
-  const key = conversationKey ?? null;
   useEffect(() => {
     if (busy || !queued || queued.key !== key) return;
     setQueued(null);
@@ -253,26 +294,33 @@ export function Composer({
     );
   }, [busy, queued, key, onSend]);
 
-  // Another conversation on screen: the queued message goes back to the box
-  // (text and attachments) instead of being sent there or lost.
+  // Another conversation on screen (or the box closing): the queued message
+  // waits as the draft of its own conversation.
   useEffect(() => {
     if (!queued || queued.key === key) return;
-    setText((cur) => [queued.text, cur].filter(Boolean).join('\n\n'));
-    addFiles(queued.files);
-    setKeepWorking(queued.keepWorking);
-    setAgentMode(queued.agentMode);
+    unqueue(queued);
     setQueued(null);
-  }, [key, queued, addFiles]);
+  }, [key, queued]);
+  const waiting = useRef<Queued | null>(null);
+  useEffect(() => {
+    waiting.current = queued;
+  }, [queued]);
+  useEffect(
+    () => () => {
+      if (waiting.current) unqueue(waiting.current);
+    },
+    [],
+  );
 
-  /** Stages a long text as a file; null (and the reason shown) if it failed. */
-  const asFile = async (long: string): Promise<string | null> => {
+  /** Stages a long text as a file; false (and the reason shown) if it failed. */
+  const asFile = async (long: string, target: () => string): Promise<boolean> => {
     try {
       const staged = await api.attachPastedText(long);
-      addFiles([staged]);
-      return staged.id;
+      stage(target(), [staged]);
+      return true;
     } catch (e) {
       setFileError(errorMessage(e));
-      return null;
+      return false;
     }
   };
 
@@ -281,14 +329,15 @@ export function Composer({
     if (pasted.length <= PASTE_AS_FILE_CHARS) return;
     e.preventDefault();
     setFileError(null);
-    void asFile(pasted);
+    void asFile(pasted, draftTarget(key));
   };
 
   const submit = async () => {
     if (disabled || transcribing) return;
     // Typed (or dictated) past the limit: send it as a file, not an error.
     if (text.trim().length > MAX_MESSAGE_CHARS) {
-      if (await asFile(text.trim())) setText('');
+      const target = draftTarget(key);
+      if (await asFile(text.trim(), target)) update(target(), { text: '' });
       return;
     }
     // Send (or Enter) while recording: stop and put the text in the box to
@@ -308,8 +357,7 @@ export function Composer({
         keepWorking,
         agentMode,
       }));
-      setText('');
-      clearFiles();
+      sent(key);
       return;
     }
     const t = text.trim();
@@ -320,8 +368,7 @@ export function Composer({
       keepWorking,
       agentMode,
     );
-    setText('');
-    clearFiles();
+    sent(key);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -356,7 +403,7 @@ export function Composer({
                 className="icon-btn tiny"
                 aria-label={`Remover ${f.name}`}
                 onClick={() => {
-                  removeFile(f.id);
+                  removeFile(key, f.id);
                   void api.removeAttachment(f.id);
                 }}
               >
@@ -367,6 +414,11 @@ export function Composer({
         </div>
       )}
       {fileError && <div className="error-text file-error">{fileError}</div>}
+      {elsewhere && (
+        <div className="muted small file-error" role="status">
+          {elsewhere}
+        </div>
+      )}
       {queued && (
         <div className="queued-chip" role="status">
           <span className="queued-label">Na fila, vai quando a resposta terminar:</span>
@@ -377,10 +429,7 @@ export function Composer({
             aria-label="Tirar da fila"
             title="Tirar da fila (o texto e os anexos voltam para a caixa)"
             onClick={() => {
-              setText(queued.text);
-              addFiles(queued.files);
-              setKeepWorking(queued.keepWorking);
-              setAgentMode(queued.agentMode);
+              unqueue(queued);
               setQueued(null);
             }}
           >
@@ -439,7 +488,7 @@ export function Composer({
                     aria-checked={mode.value === agentMode}
                     className={mode.value === agentMode ? 'checked' : ''}
                     onClick={() => {
-                      setAgentMode(mode.value);
+                      update(key, { agentMode: mode.value });
                       setAgentMenuOpen(false);
                     }}
                   >
@@ -456,7 +505,7 @@ export function Composer({
           <button
             type="button"
             className={`icon-btn internet-btn${keepWorking ? ' on' : ''}`}
-            onClick={() => setKeepWorking((value) => !value)}
+            onClick={() => update(key, (d) => ({ keepWorking: !d.keepWorking }))}
             aria-pressed={keepWorking}
             title="Continue usando ferramentas até concluir e verificar o objetivo (limite de 512 etapas; você pode parar a qualquer momento)"
             aria-label={`Execução até concluir: ${keepWorking ? 'ligada' : 'desligada'}`}
@@ -483,7 +532,7 @@ export function Composer({
                 key={a}
                 type="button"
                 className="mention-chip"
-                onClick={() => setText((t) => (t.includes(`@${a}`) ? t : `@${a} ${t}`))}
+                onClick={() => setText(text.includes(`@${a}`) ? text : `@${a} ${text}`)}
                 title={`Mandar esta mensagem só para @${a}`}
               >
                 @{a}

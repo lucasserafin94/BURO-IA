@@ -656,11 +656,7 @@ pub async fn openrouter_connect(
     guard.commit()?;
     crate::cloud::store_key(&state, CloudProvider::OpenRouter, Some(&key), "user")?;
     if enable_cloud.unwrap_or(false) {
-        let mut settings = state.settings()?;
-        if !settings.cloud.enabled {
-            settings.cloud.enabled = true;
-            state.save_settings(&settings)?;
-        }
+        state.update_settings(|s| s.cloud.enabled = true)?;
     }
     if let Err(e) = crate::cloud::refresh_models(&state, CloudProvider::OpenRouter).await {
         // The key is saved; the list can be refreshed by hand.

@@ -399,23 +399,7 @@ pub async fn delete_model(
         state.adapter(runtime)?.delete_model(&name).await?;
     }
     // Forget the selection if the user removed the chosen model.
-    let mut s = state.settings()?;
-    if s.role_models.all().any(|m| *m == name) {
-        s.role_models.forget(&name);
-        state.save_settings(&s)?;
-    }
-    if s.chat_model.as_deref() == Some(name.as_str()) {
-        s.chat_model = None;
-        state.save_settings(&s)?;
-    }
-    if s.speech_model.as_deref() == Some(name.as_str()) {
-        s.speech_model = None;
-        state.save_settings(&s)?;
-    }
-    if s.image_model.as_deref() == Some(name.as_str()) {
-        s.image_model = None;
-        state.save_settings(&s)?;
-    }
+    state.update_settings(|s| s.forget_model(&name))?;
     state
         .store()?
         .audit("user", "model.delete", Some(&name), "allowed", None)?;

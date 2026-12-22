@@ -879,6 +879,7 @@ impl CloudAdapter {
             out.completion_tokens = c;
         }
         out.cancelled = !finished;
+        out.finish_reason = finish;
         out.tool_calls = calls
             .into_iter()
             .zip(extras.into_iter().chain(std::iter::repeat(None)))

@@ -163,7 +163,7 @@ async fn chat_streams_deltas_and_metrics() {
         r#"{"model":"qwen3:8b","created_at":"x","message":{"role":"assistant","content":"","thinking":"Hmm"},"done":false}"#,
         r#"{"model":"qwen3:8b","created_at":"x","message":{"role":"assistant","content":"Olá"},"done":false}"#,
         r#"{"model":"qwen3:8b","created_at":"x","message":{"role":"assistant","content":"!"},"done":false}"#,
-        r#"{"model":"qwen3:8b","created_at":"x","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","total_duration":2000000000,"load_duration":1000000,"prompt_eval_count":12,"eval_count":3}"#,
+        r#"{"model":"qwen3:8b","created_at":"x","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","total_duration":2000000000,"load_duration":1000000,"prompt_eval_count":12,"prompt_eval_duration":6000000,"eval_count":3,"eval_duration":150000000}"#,
     ]
     .join("\n");
     Mock::given(method("POST"))
@@ -203,6 +203,16 @@ async fn chat_streams_deltas_and_metrics() {
     assert_eq!(out.prompt_tokens, Some(12));
     assert_eq!(out.total_duration_ms, Some(2000));
     assert!(!out.cancelled);
+    assert_eq!(
+        out.timings,
+        Some(EngineTimings {
+            prompt_tokens: 12,
+            prompt_us: 6_000,
+            generated_tokens: 3,
+            generation_us: 150_000,
+            cached_tokens: 0,
+        })
+    );
 }
 
 #[tokio::test]
@@ -369,6 +379,115 @@ async fn llamacpp_streams_sse() {
     assert_eq!(out.content, "Oi!");
     assert_eq!(out.completion_tokens, Some(2));
     assert_eq!(out.done_reason.as_deref(), Some("stop"));
+}
+
+fn plain_request() -> ChatRequest {
+    ChatRequest {
+        model: "local".into(),
+        messages: vec![],
+        temperature: None,
+        num_ctx: None,
+        think: None,
+        images: Vec::new(),
+        num_gpu: None,
+        effort: None,
+        sampling: Default::default(),
+    }
+}
+
+async fn llamacpp_answering(body: &str) -> (MockServer, LlamaCppAdapter) {
+    let s = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&s)
+        .await;
+    let a = LlamaCppAdapter::new(s.uri());
+    (s, a)
+}
+
+/// The chunks of a real llama-server answer that hit the size limit:
+/// prompt progress (the counts include the cached start), text, the reason
+/// it stopped and the engine's own timings.
+const CUT_ANSWER: &str = r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"role":"assistant","content":null}}],"object":"chat.completion.chunk","prompt_progress":{"total":4000,"cache":2000,"processed":2000,"time_ms":1}}
+
+data: {"choices":[{"finish_reason":null,"index":0,"delta":{"role":"assistant","content":null}}],"object":"chat.completion.chunk","prompt_progress":{"total":4000,"cache":2000,"processed":3000,"time_ms":410}}
+
+data: {"choices":[{"finish_reason":null,"index":0,"delta":{"content":"Era uma"}}]}
+
+data: {"choices":[{"finish_reason":"length","index":0,"delta":{}}]}
+
+data: {"choices":[],"usage":{"completion_tokens":100,"prompt_tokens":4000,"total_tokens":4100},"timings":{"cache_n":2000,"prompt_n":2000,"prompt_ms":812.5,"prompt_per_token_ms":0.4,"prompt_per_second":2461.5,"predicted_n":100,"predicted_ms":2500.25,"predicted_per_token_ms":25.0,"predicted_per_second":39.99}}
+
+data: [DONE]
+
+"#;
+
+#[tokio::test]
+async fn llamacpp_tells_the_cut_the_speed_and_how_much_was_read() {
+    let (server, a) = llamacpp_answering(CUT_ANSWER).await;
+    let read = Mutex::new(Vec::new());
+    let out = a
+        .chat_stream_with_progress(
+            plain_request(),
+            &|_| {},
+            &|p| read.lock().unwrap().push((p.read, p.total)),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "Era uma");
+    assert_eq!(out.done_reason.as_deref(), Some("length"));
+    // Only what the engine had to read, not what its cache already held.
+    assert_eq!(*read.lock().unwrap(), [(0, 2000), (1000, 2000)]);
+    let expected = EngineTimings {
+        prompt_tokens: 2000,
+        prompt_us: 812_500,
+        generated_tokens: 100,
+        generation_us: 2_500_250,
+        cached_tokens: 2000,
+    };
+    assert_eq!(out.timings, Some(expected));
+    let sent: serde_json::Value =
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(sent["return_progress"], true);
+
+    // An agent step says the same.
+    let step = a
+        .chat_tools(
+            ToolChatRequest {
+                model: "local".into(),
+                ..Default::default()
+            },
+            &|_| {},
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(step.finish_reason.as_deref(), Some("length"));
+    assert_eq!(step.timings, Some(expected));
+}
+
+/// Another OpenAI-compatible server may use these names for something else:
+/// the answer is what matters.
+#[tokio::test]
+async fn llamacpp_ignores_timings_it_does_not_know() {
+    let (_server, a) = llamacpp_answering(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Oi\"},\"finish_reason\":\"stop\"}],\
+         \"timings\":\"fast\",\"prompt_progress\":[1,2]}\n\ndata: [DONE]\n\n",
+    )
+    .await;
+    let out = a
+        .chat_stream_with_progress(
+            plain_request(),
+            &|_| {},
+            &|_| panic!("no progress to tell"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.content, "Oi");
+    assert_eq!(out.timings, None);
 }
 
 /// Real Ollama: `BURO_OLLAMA_IT=1 BURO_OLLAMA_MODEL=qwen3:0.6b cargo test -p buro-runtime -- --ignored`

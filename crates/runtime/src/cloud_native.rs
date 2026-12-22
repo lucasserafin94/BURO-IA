@@ -856,6 +856,7 @@ impl CloudAdapter {
         out.prompt_tokens = step.acc.prompt;
         out.completion_tokens = step.acc.completion;
         out.cancelled = !step.finished;
+        out.finish_reason = step.acc.finish;
         out.tool_calls = step
             .acc
             .calls

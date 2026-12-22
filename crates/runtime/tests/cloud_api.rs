@@ -249,6 +249,7 @@ async fn tool_calls_arrive_in_fragments() {
     assert_eq!(out.tool_calls.len(), 1);
     assert_eq!(out.tool_calls[0].name, "read_file");
     assert_eq!(out.tool_calls[0].arguments["path"], "a.txt");
+    assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
     assert_eq!(out.prompt_tokens, Some(50));
     // Ollama Cloud is paid by plan: tokens counted, cost unknown.
     let m = a.meter();

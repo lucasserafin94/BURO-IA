@@ -189,6 +189,28 @@ pub struct EngineTimings {
     pub cached_tokens: u64,
 }
 
+impl EngineTimings {
+    /// Two steps of the same answer (an agent run) as one measure.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            prompt_tokens: self.prompt_tokens + other.prompt_tokens,
+            prompt_us: self.prompt_us + other.prompt_us,
+            generated_tokens: self.generated_tokens + other.generated_tokens,
+            generation_us: self.generation_us + other.generation_us,
+            cached_tokens: self.cached_tokens + other.cached_tokens,
+        }
+    }
+}
+
+/// How far the engine is in reading the prompt of an answer, before its
+/// first word. Only what it really has to read: tokens reused from its
+/// cache are left out, so 0 to `total` is the wait itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptProgress {
+    pub read: u64,
+    pub total: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatOutcome {
@@ -405,6 +427,19 @@ pub trait RuntimeAdapter: Send + Sync {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome>;
+
+    /// [`RuntimeAdapter::chat_stream`] that also tells how much of the
+    /// prompt was read. A runtime that does not report it never calls
+    /// `on_prompt`.
+    async fn chat_stream_with_progress(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        _on_prompt: &(dyn Fn(PromptProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ChatOutcome> {
+        self.chat_stream(request, on_delta, cancel).await
+    }
 
     /// One model step with function calling. Text deltas stream through
     /// `on_delta`; requested tool calls are returned, not executed.

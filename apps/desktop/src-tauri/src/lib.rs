@@ -133,6 +133,7 @@ pub fn run() {
                 default_hook(info);
             }));
 
+            projects::remove_expired_copies(paths.data_dir.clone());
             let store = Store::open(&paths.db_path)?;
             let recovered = store.recover_interrupted()?;
             if recovered > 0 {

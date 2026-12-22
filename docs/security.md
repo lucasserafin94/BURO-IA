@@ -327,9 +327,10 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   Desktop: não vai para o log de auditoria nem para o celular.
 - **Histórico fora de projeto**: antes da primeira mudança de cada resposta, uma cópia do arquivo
   vai para `<dados>/file-history/<conversa>/<resposta>` (até 50 MB por arquivo, 1 GB no total, 30
-  dias; as respostas mais antigas saem primeiro). As cópias não são cifradas, ficam na pasta de
+  dias; as respostas mais antigas saem primeiro, e as vencidas também ao abrir o BURO). As cópias não são cifradas, ficam na pasta de
   dados que as ferramentas de arquivo não leem, e são apagadas com a conversa. "Desfazer" não toca num arquivo
-  que alguém mudou depois da resposta, e diz qual.
+  que alguém mudou depois da resposta, e diz qual. Dentro de um projeto, "Desfazer" volta os arquivos
+  para como estavam antes da resposta, mesmo que tenham mudado depois.
 - **`shell_run`**: `timeout_s` vai até 30 minutos, e acima de 2 minutos o cartão mostra o tempo. No
   "Parar" e no fim do tempo, todos os programas que o comando abriu são encerrados (Job Object com
   `kill-on-close` no Windows, grupo de processos no Unix); o que um comando que terminou sozinho

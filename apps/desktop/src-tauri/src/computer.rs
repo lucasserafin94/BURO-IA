@@ -1052,9 +1052,12 @@ impl Tool for Screenshot {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "enum": ["tela", "janela ativa"] }
-                },
-                "required": ["target"]
+                    "target": {
+                        "type": "string",
+                        "enum": ["tela", "janela ativa"],
+                        "description": "O que capturar; sem isto, a tela inteira"
+                    }
+                }
             }),
         }
     }

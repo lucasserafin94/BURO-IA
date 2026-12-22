@@ -11,6 +11,7 @@ pub mod documents;
 pub mod loop_guard;
 pub mod paths;
 pub mod project;
+pub mod repair;
 pub mod shell_read;
 pub mod tools;
 pub mod untrusted;

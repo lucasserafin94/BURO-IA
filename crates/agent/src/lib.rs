@@ -6,6 +6,7 @@
 //! reasoning is never exposed — only operational activity (which tool,
 //! what it is doing, the result).
 
+pub mod context;
 pub mod documents;
 pub mod loop_guard;
 pub mod paths;

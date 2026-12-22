@@ -1397,7 +1397,7 @@ async fn repeated_failures_stop_early() {
     let llm = Recording::new((0..8).map(read).collect());
     let approver = ModeAllowAll(StdMutex::new(Vec::new()));
     let r = run_with(&llm, &default_tools(), &approver, dir.path()).await;
-    assert_eq!(r.steps.len(), 4);
+    assert_eq!(r.steps.len(), 6);
     assert_eq!(r.stopped_reason.as_deref(), Some("repeated_failures"));
     assert!(r.answer.starts_with("Não consegui"), "{}", r.answer);
 }

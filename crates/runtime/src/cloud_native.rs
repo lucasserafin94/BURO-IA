@@ -427,7 +427,8 @@ fn anthropic_event(acc: &mut Acc, ev: &Value) -> RuntimeResult<Vec<Piece>> {
             if let Some(r) = ev["delta"]["stop_reason"].as_str() {
                 acc.finish = Some(
                     match r {
-                        "max_tokens" => "length",
+                        // The model's window ran out: cut all the same.
+                        "max_tokens" | "model_context_window_exceeded" => "length",
                         "tool_use" => "tool_calls",
                         "refusal" => "refusal",
                         _ => "stop",

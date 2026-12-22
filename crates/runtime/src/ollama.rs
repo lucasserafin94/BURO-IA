@@ -370,7 +370,6 @@ struct ChatChunk {
     done_reason: Option<String>,
     prompt_eval_count: Option<u64>,
     eval_count: Option<u64>,
-    prompt_eval_duration: Option<u64>,
     eval_duration: Option<u64>,
     load_duration: Option<u64>,
     total_duration: Option<u64>,
@@ -800,10 +799,8 @@ impl RuntimeAdapter for OllamaAdapter {
                         .and_then(|x| x.as_str())
                         .map(String::from);
                     let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
-                    out.timings = engine_timings(
-                        (n("prompt_eval_count"), n("prompt_eval_duration")),
-                        (n("eval_count"), n("eval_duration")),
-                    );
+                    out.timings =
+                        engine_timings(n("prompt_eval_count"), n("eval_count"), n("eval_duration"));
                     return Ok(out);
                 }
             }
@@ -924,8 +921,9 @@ impl RuntimeAdapter for OllamaAdapter {
                     out.prompt_tokens = chunk.prompt_eval_count;
                     out.completion_tokens = chunk.eval_count;
                     out.timings = engine_timings(
-                        (chunk.prompt_eval_count, chunk.prompt_eval_duration),
-                        (chunk.eval_count, chunk.eval_duration),
+                        chunk.prompt_eval_count,
+                        chunk.eval_count,
+                        chunk.eval_duration,
                     );
                     out.load_duration_ms = ns_to_ms(chunk.load_duration);
                     out.total_duration_ms = ns_to_ms(chunk.total_duration);
@@ -941,17 +939,19 @@ impl RuntimeAdapter for OllamaAdapter {
     }
 }
 
-/// Ollama's counters and durations (nanoseconds) of the prompt and of the
-/// answer. It does not say how much of the prompt came from its cache.
+/// Ollama's counters, and the duration (nanoseconds) of the answer. The time
+/// it took to read the prompt is left out: its counter is the whole prompt,
+/// also the part its cache already had, so the two make no real speed.
 fn engine_timings(
-    prompt: (Option<u64>, Option<u64>),
-    answer: (Option<u64>, Option<u64>),
+    prompt_tokens: Option<u64>,
+    generated_tokens: Option<u64>,
+    generation_ns: Option<u64>,
 ) -> Option<EngineTimings> {
     Some(EngineTimings {
-        prompt_tokens: prompt.0.unwrap_or(0),
-        prompt_us: prompt.1.unwrap_or(0) / 1000,
-        generated_tokens: answer.0?,
-        generation_us: answer.1? / 1000,
+        prompt_tokens: prompt_tokens.unwrap_or(0),
+        prompt_us: 0,
+        generated_tokens: generated_tokens?,
+        generation_us: generation_ns? / 1000,
         cached_tokens: 0,
     })
 }

@@ -207,7 +207,8 @@ async fn chat_streams_deltas_and_metrics() {
         out.timings,
         Some(EngineTimings {
             prompt_tokens: 12,
-            prompt_us: 6_000,
+            // The counter includes what its cache had: no reading speed.
+            prompt_us: 0,
             generated_tokens: 3,
             generation_us: 150_000,
             cached_tokens: 0,

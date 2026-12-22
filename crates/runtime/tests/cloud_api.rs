@@ -1454,6 +1454,41 @@ async fn claude_chat_turn_with_tools_keeps_effort_and_image() {
     assert_eq!(out.content, "<think>hum</think>Oi!");
 }
 
+/// The answer limit and the model's own window both cut an answer; in both
+/// kinds of request.
+#[tokio::test]
+async fn claude_says_when_an_answer_was_cut() {
+    for reason in ["max_tokens", "model_context_window_exceeded"] {
+        let s = MockServer::start().await;
+        let body = [
+            named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Era uma"}})),
+            named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":3}})),
+        ]
+        .concat();
+        Mock::given(method("POST"))
+            .and(path("/messages"))
+            .respond_with(stream_response(body))
+            .mount(&s)
+            .await;
+        let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()));
+        let request = chat("cloud:anthropic/claude-opus-5-5", "x");
+        let out = a
+            .chat_stream(request.clone(), &|_| {}, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.done_reason.as_deref(), Some("length"), "{reason}");
+        let step = a
+            .chat_tools(
+                ToolChatRequest::from_chat(&request, Vec::new()),
+                &|_| {},
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(step.finish_reason.as_deref(), Some("length"), "{reason}");
+    }
+}
+
 #[tokio::test]
 async fn claude_refusal_with_tools_says_so_as_plain_chat() {
     let s = MockServer::start().await;

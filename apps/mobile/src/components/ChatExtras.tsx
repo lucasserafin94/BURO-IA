@@ -6,7 +6,7 @@ import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { router } from 'expo-router';
 import type { AgentPermissions, AppSettings, InternetAccess } from '@buro/shared-types';
 import type { Progress, Stage } from '../lib/chat';
-import { elapsed } from '../lib/labels';
+import { elapsed, progressDetail } from '../lib/labels';
 import { useTheme } from '../lib/theme';
 import { useAction, useCallData } from './ui';
 
@@ -41,7 +41,7 @@ export function Working({ progress, since, stages }: { progress?: Progress; sinc
   // The timer counts the current step, like on the computer.
   const from = progress?.at ?? since;
   const secs = from ? Math.max(0, Math.round((now - from) / 1000)) : null;
-  const steps = progress?.total ? ` · passo ${progress.current ?? 0} de ${progress.total}` : '';
+  const detail = progress && progressDetail(progress);
   return (
     <View style={{ gap: 4 }}>
       {(stages ?? []).map((st, i) => (
@@ -51,7 +51,7 @@ export function Working({ progress, since, stages }: { progress?: Progress; sinc
       ))}
       <Text style={{ color: t.textFaint }}>
         {progress?.label ?? 'Pensando'}
-        {steps}
+        {detail ? ` · ${detail}` : ''}
         {secs != null ? ` · ${elapsed(secs)}` : '…'}
       </Text>
       {progress?.total ? (

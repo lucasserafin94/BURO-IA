@@ -955,6 +955,26 @@ export interface ExecutionPlan {
   route?: RouteRecord;
 }
 
+/** The engine's own measurements of an answer (`EngineTimings` in Rust); times in microseconds. */
+export interface EngineTimings {
+  /** Prompt tokens read (the ones reused from the cache are not here). */
+  promptTokens: number;
+  promptUs: number;
+  generatedTokens: number;
+  generationUs: number;
+  /** Prompt tokens reused from the engine's cache. */
+  cachedTokens: number;
+}
+
+/** What the backend adds to the stored plan of an answer; each is absent when unknown. */
+export interface AnswerPlanExtras {
+  /** What the engine ran with ("Ligado: flash attention…"). */
+  engine?: string;
+  /** `length`: the size limit cut the answer. */
+  stopReason?: 'length';
+  timings?: EngineTimings;
+}
+
 /** What decided the route of a turn. */
 export type RouteSource =
   'rules' | 'arbiter' | 'skill' | 'mcp' | 'tool-path' | 'delegation' | 'media-card' | 'shortcut';

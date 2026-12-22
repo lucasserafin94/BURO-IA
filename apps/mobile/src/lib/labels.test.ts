@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answerModel, contextReport, elapsed, messageTime } from './labels';
+import { answerModel, contextReport, elapsed, messageTime, progressDetail, writingSpeed } from './labels';
 
 describe('elapsed', () => {
   it('shows seconds, then minutes, then hours', () => {
@@ -7,6 +7,30 @@ describe('elapsed', () => {
     expect(elapsed(60)).toBe('1 min');
     expect(elapsed(130)).toBe('2 min 10 s');
     expect(elapsed(3900)).toBe('1 h 5 min');
+  });
+});
+
+describe('progressDetail', () => {
+  it('shows a percentage while the conversation is read and steps for the rest', () => {
+    expect(progressDetail({ label: 'Lendo a conversa', current: 42, total: 100 })).toBe('42%');
+    expect(progressDetail({ label: 'Gerando imagem', current: 4, total: 8 })).toBe('passo 4 de 8');
+    expect(progressDetail({ label: 'Lendo a conversa', current: null, total: null })).toBeNull();
+  });
+});
+
+describe('writingSpeed', () => {
+  it('prefers the engine timings, then the time after the first token, then nothing', () => {
+    const old = { completionTokens: 100, latencyMs: 12_000, firstTokenMs: 2_000 };
+    const timings = {
+      promptTokens: 10,
+      promptUs: 1,
+      generatedTokens: 100,
+      generationUs: 2_500_000,
+      cachedTokens: 0,
+    };
+    expect(writingSpeed({ ...old, plan: { timings } })).toBe(40);
+    expect(writingSpeed(old)).toBe(10);
+    expect(writingSpeed({ ...old, firstTokenMs: null })).toBeNull();
   });
 });
 

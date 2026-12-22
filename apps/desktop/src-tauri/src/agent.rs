@@ -3,6 +3,7 @@
 //! actions that need confirmation show an approval card and wait for the
 //! user's answer (denied on timeout).
 
+use crate::answer_stats::AnswerStats;
 use crate::commands::chat::{
     build_history, resolve_model, turn_options, AgentChoice, ChatEvent, TurnOptions, ANSWER_RESERVE,
 };
@@ -46,6 +47,8 @@ struct RuntimeLlm {
     template: ToolChatRequest,
     /// Prompt + answer tokens the engine reported, over all steps.
     used: AtomicU64,
+    /// Why the last step stopped and how fast the steps were.
+    stats: Mutex<AnswerStats>,
 }
 
 #[async_trait]
@@ -63,6 +66,9 @@ impl Llm for RuntimeLlm {
                 o.prompt_tokens.unwrap_or(0) + o.completion_tokens.unwrap_or(0),
                 Ordering::Relaxed,
             );
+            if let Ok(mut s) = self.stats.lock() {
+                s.step(o);
+            }
             // Shown reasoning stays on the screen; the next step does not
             // need it back.
             if self.template.show_reasoning && !o.tool_calls.is_empty() {
@@ -78,6 +84,10 @@ impl Llm for RuntimeLlm {
 }
 
 impl RuntimeLlm {
+    fn stats(&self) -> AnswerStats {
+        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
     async fn step_once(
         &self,
         messages: &[AgentMessage],
@@ -872,6 +882,7 @@ impl<'a> ToolChat<'a> {
             adapter: self.cloud.clone(),
             template: ToolChatRequest::from_chat(&request, Vec::new()),
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let result = run_agent(
             &llm,
@@ -915,9 +926,12 @@ impl<'a> ToolChat<'a> {
             }
         }
         let run = result?;
+        let stats = llm.stats();
         let outcome = buro_runtime::ChatOutcome {
             content: run.answer.clone(),
             cancelled: run.cancelled,
+            done_reason: stats.finish_reason,
+            timings: stats.timings,
             ..Default::default()
         };
         if let Ok(mut r) = self.run.lock() {
@@ -1002,12 +1016,12 @@ struct Round<'a> {
 impl Round<'_> {
     /// Runs the agent through the PermissionsEngine and the approval cards.
     /// `extra` is one more user turn (the reviewer's redo request). Also
-    /// returns the tokens the model reported.
+    /// returns the tokens the model reported and how its steps went.
     async fn execute(
         &self,
         extra: Option<String>,
         token: CancellationToken,
-    ) -> CmdResult<(RuntimeResult<AgentRun>, u64)> {
+    ) -> CmdResult<(RuntimeResult<AgentRun>, u64, AnswerStats)> {
         let (state, settings, conversation_id) = (self.state, self.settings, self.conversation_id);
         let chosen = self.chosen;
         let send = self.send;
@@ -1153,6 +1167,7 @@ impl Round<'_> {
                 ..Default::default()
             },
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let result = run_agent(
             &llm,
@@ -1175,7 +1190,7 @@ impl Round<'_> {
         )
         .await
         .map_err(buro_runtime::RuntimeError::from);
-        Ok((result, llm.used.load(Ordering::Relaxed)))
+        Ok((result, llm.used.load(Ordering::Relaxed), llm.stats()))
     }
 }
 
@@ -1255,7 +1270,7 @@ pub async fn run(
     let started = Instant::now();
     let executed = round.execute(None, token.clone()).await;
     end_turn(state, conversation_id);
-    let (result, _) = executed?;
+    let (result, _, stats) = executed?;
     let register =
         |paths: &[String]| register_images(state, conversation_id, &assistant.id, &assets, paths);
     let latency_ms = started.elapsed().as_millis() as i64;
@@ -1308,6 +1323,8 @@ pub async fn run(
             status,
         );
     }
+    let mut plan_json = crate::route::plan_json(plan, Some(&meta), None)?;
+    stats.store(&mut plan_json, status != MessageStatus::Complete);
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -1315,7 +1332,7 @@ pub async fn run(
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
-            plan: crate::route::plan_json(plan, Some(&meta), None)?,
+            plan: plan_json,
             model: Some(chosen.model.name.clone()),
             runtime: Some(chosen.runtime.to_string()),
             locality: if cloud.is_some() { "CLOUD" } else { "LOCAL" }.into(),
@@ -1407,6 +1424,8 @@ struct Delegation<'a> {
     cloud_tokens: AtomicU64,
     /// What the review calls used (and cost) on the cloud.
     review_meter: Mutex<buro_runtime::Meter>,
+    /// How the last local run that answered went: its text is the one shown.
+    stats: Mutex<AnswerStats>,
 }
 
 impl Delegation<'_> {
@@ -1556,8 +1575,11 @@ impl crate::delegate::Ops for Delegation<'_> {
         self.emit(AgentEvent::TextReset);
         let res = self.round.execute(redo, self.token.clone()).await;
         let res = match res {
-            Ok((r, used)) => {
+            Ok((r, used, stats)) => {
                 self.local_tokens.fetch_add(used, Ordering::Relaxed);
+                if let (Ok(_), Ok(mut s)) = (&r, self.stats.lock()) {
+                    *s = stats;
+                }
                 r.map_err(|e| e.to_string())
             }
             Err(e) => Err(e.message),
@@ -1695,6 +1717,7 @@ pub async fn run_delegated(
         local_tokens: AtomicU64::new(0),
         cloud_tokens: AtomicU64::new(0),
         review_meter: Mutex::new(buro_runtime::Meter::default()),
+        stats: Mutex::default(),
     };
     let context = crate::delegate::conversation_excerpt(&history, &user_message_id);
     let started = Instant::now();
@@ -1759,6 +1782,12 @@ pub async fn run_delegated(
     // what it cost.
     let review = ops.review_meter.lock().map(|m| *m).unwrap_or_default();
     let cloud = crate::delegate::review_usage(&review);
+    let mut plan_json = crate::route::plan_json(plan, Some(&meta), None)?;
+    ops.stats
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+        .store(&mut plan_json, status != MessageStatus::Complete);
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -1766,7 +1795,7 @@ pub async fn run_delegated(
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
-            plan: crate::route::plan_json(plan, Some(&meta), None)?,
+            plan: plan_json,
             model: Some(executor.model.name.clone()),
             runtime: Some(executor.runtime.to_string()),
             locality: cloud.locality.into(),
@@ -2019,6 +2048,7 @@ mod tests {
                 ..Default::default()
             },
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let outcome = llm
             .step(
@@ -2051,6 +2081,7 @@ mod tests {
                 ..Default::default()
             },
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let error = llm
             .step(

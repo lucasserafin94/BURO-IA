@@ -22,7 +22,16 @@ export function messageTime(createdAt: string, latencyMs?: number | null): strin
  * What BURO is doing right now: animated mark, a short operational label
  * and the elapsed time. Shows activity, never the model's private reasoning.
  */
-export function Activity({ label, since }: { label: string; since: number | null }) {
+export function Activity({
+  label,
+  since,
+  percent = null,
+}: {
+  label: string;
+  since: number | null;
+  /** How much of this step is done, when it is known. */
+  percent?: number | null;
+}) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 500);
@@ -37,6 +46,7 @@ export function Activity({ label, since }: { label: string; since: number | null
         <i />
       </span>
       <span className="activity-label">{label}</span>
+      {percent !== null && <span className="activity-time">{percent}%</span>}
       {since !== null && <span className="activity-time">{formatElapsed(now - since)}</span>}
     </span>
   );

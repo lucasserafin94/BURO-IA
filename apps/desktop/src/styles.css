@@ -644,6 +644,13 @@ h3 {
 .msg-flag.error {
   color: var(--danger);
 }
+.msg-flag.cut {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-soft);
+}
 .error-banner {
   display: flex;
   align-items: center;
@@ -766,13 +773,6 @@ h3 {
   color: var(--accent-strong);
   text-decoration: underline dotted;
 }
-.codeblock {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  overflow: hidden;
-  margin: 0 0 12px;
-  background: var(--bg-sunken);
-}
 .opens {
   cursor: pointer;
 }
@@ -816,6 +816,13 @@ h3 {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
+}
+.codeblock {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  margin: 0 0 12px;
+  background: var(--bg-sunken);
 }
 .codeblock-bar {
   display: flex;

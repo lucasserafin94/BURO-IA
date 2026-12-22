@@ -2,6 +2,7 @@
 //! exposes typed commands; domain logic lives in `crates/*`.
 
 mod agent;
+mod answer_stats;
 mod api_server;
 mod app_actions;
 mod apps;
@@ -19,8 +20,8 @@ mod computer;
 mod context_auto;
 mod custom_models;
 mod delegate;
-mod dialogs;
 mod delta_batch;
+mod dialogs;
 mod engine_builds;
 mod error;
 mod escalation;
@@ -226,8 +227,8 @@ pub fn run() {
             commands::outputs::save_asset_copy,
             commands::outputs::preview_output,
             commands::outputs::save_canvas,
-            coding_tools::list_coding_tools,
             commands::outputs::open_external_url,
+            coding_tools::list_coding_tools,
             coding_tools::launch_coding_tool,
             attachments::pick_attachments,
             attachments::attach_dropped_files,

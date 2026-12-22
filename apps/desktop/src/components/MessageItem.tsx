@@ -15,9 +15,10 @@ import { splitThinking } from '../lib/think';
 import { formatBytes, formatDuration } from '../lib/format';
 import { api, errorMessage } from '../lib/ipc';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { qk, sendChat } from '../lib/chat';
+import { continueChat, qk, sendChat } from '../lib/chat';
 import { modelBadge } from '../lib/modelBadge';
 import { routeOf } from '../lib/route';
+import { planExtras, speedText, wasCut } from '../lib/stats';
 import { useUi } from '../store/ui';
 import { useCanvas } from '../lib/canvas';
 import { DiffView } from './DiffView';
@@ -581,10 +582,30 @@ function Thinking({ text, open }: { text: string; open: boolean }) {
   );
 }
 
-/** What the engine ran with ("Ligado: flash attention…"), when recorded. */
-function engineSentence(plan: unknown): string | null {
-  if (typeof plan !== 'object' || plan === null || !('engine' in plan)) return null;
-  return typeof plan.engine === 'string' ? plan.engine : null;
+/** The size limit ended the answer: says so and, on the last answer, offers the rest. */
+function CutAnswer({ message, busy, canContinue }: { message: Message; busy: boolean; canContinue: boolean }) {
+  const qc = useQueryClient();
+  return (
+    <div className="msg-flag cut">
+      A resposta foi cortada pelo limite de tamanho.
+      {canContinue && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={busy}
+          onClick={() => void continueChat(qc, message, useUi.getState().modelOverride)}
+        >
+          Continuar
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** How much of the current step is done, in percent, when the backend counts it. */
+function progressPercent(stream: StreamState | undefined): number | null {
+  const { current, total } = stream?.progress ?? {};
+  return current != null && total ? Math.min(100, Math.round((100 * current) / total)) : null;
 }
 
 /** "Gemma 3 12B · LOCAL" above an answer: which model wrote it, always shown. */
@@ -611,11 +632,8 @@ function ModelLine({
 function Details({ message }: { message: Message }) {
   const e = message.execution;
   if (!e) return null;
-  const tps =
-    e.completionTokens && e.latencyMs && e.latencyMs > 0
-      ? (e.completionTokens / (e.latencyMs / 1000)).toFixed(1)
-      : null;
-  const engine = engineSentence(e.plan);
+  const speed = speedText(e);
+  const { engine } = planExtras(e.plan);
   const route = routeOf(message);
   return (
     <dl className="msg-details">
@@ -655,8 +673,14 @@ function Details({ message }: { message: Message }) {
         <>
           <dt>Tokens</dt>
           <dd>
-            {e.promptTokens ?? '—'} entrada · {e.completionTokens} saída{tps ? ` · ${tps} tok/s` : ''}
+            {e.promptTokens ?? '—'} entrada · {e.completionTokens} saída
           </dd>
+        </>
+      )}
+      {speed && (
+        <>
+          <dt>Velocidade</dt>
+          <dd>{speed}</dd>
         </>
       )}
       <dt>Latência</dt>
@@ -851,10 +875,16 @@ export function MessageItem({
         <Activity
           label={stream?.progress?.label || (thinkingOpen || thinking ? 'Pensando' : 'Preparando a resposta')}
           since={stream?.progressAt ?? stream?.startedAt ?? null}
+          percent={progressPercent(stream)}
         />
       )}
       {answer && <Markdown text={answer} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
+      {!streaming && message.status === 'complete' && wasCut(message.execution) && (
+        // Without a word of answer (it was all reasoning) there is nothing
+        // to continue; "Regenerar" stays. After a newer message, only the note.
+        <CutAnswer message={message} busy={historyBusy} canContinue={!!answer && !!onRegenerate} />
+      )}
       {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
       {!streaming && message.status === 'error' && (
         <div className="msg-flag error">

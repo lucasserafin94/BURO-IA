@@ -180,26 +180,25 @@ pub async fn call(
         M::TranscribeUpload => {
             let upload_id: String = arg(args, "uploadId")?;
             // Dictation consumes the upload; its slot is free again.
-            let staged_id = super::lock(&state.remote.uploads)
-                .remove(&format!("{peer}/{upload_id}"))
-                .and_then(|u| u.staged)
-                .ok_or_else(|| {
-                    err(
-                        "upload_missing",
-                        "O áudio não chegou inteiro. Grave de novo.",
-                    )
-                })?;
+            let missing = || {
+                err(
+                    "upload_missing",
+                    "O áudio não chegou inteiro. Grave de novo.",
+                )
+            };
+            let arrived = state
+                .remote
+                .uploads
+                .take(peer, &upload_id)
+                .ok_or_else(missing)?;
+            // Why the audio could not be read was already told to the phone.
+            let staged_id = arrived.attached().await.map_err(|_| missing())?;
             let path = state
                 .staged
                 .lock()
                 .ok()
                 .and_then(|s| s.get(&staged_id).map(|a| a.path.clone()))
-                .ok_or_else(|| {
-                    err(
-                        "upload_missing",
-                        "O áudio não chegou inteiro. Grave de novo.",
-                    )
-                })?;
+                .ok_or_else(missing)?;
             let text = crate::speech::transcribe_path(&state, &path).await;
             // A voice message is dictation: the file is not kept.
             if let Some(a) = state

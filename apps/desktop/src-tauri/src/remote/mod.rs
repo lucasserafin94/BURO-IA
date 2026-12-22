@@ -6,13 +6,17 @@
 //!
 //! - `bus`: chat events → protocol events, numbered per conversation in
 //!   `conversation_events` so a phone resumes with `Resume { after_seq }`.
-//! - `host`: relay connection, handshakes, sessions, device commands.
+//! - `link`: the relay connection: retries, pings, dead-line detection.
+//! - `host`: handshakes, sessions, device commands.
+//! - `uploads`: files arriving from phones, finished off the relay loop.
 
 pub(crate) mod audio;
 pub mod bus;
 mod calls;
 mod host;
+mod link;
 mod push;
+mod uploads;
 
 use crate::commands::chat::ChatEvent;
 use crate::error::{CmdResult, CommandError};
@@ -24,7 +28,7 @@ use bus::{IssuedApproval, TurnMapper};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::mpsc;
@@ -204,7 +208,7 @@ pub struct RemoteRuntime {
     /// `client_turn_id` → (`turn_id`, conversation id).
     turns: Mutex<IdempotencyCache<String>>,
     /// Files being received from phones, by `peer/upload_id`.
-    uploads: Mutex<HashMap<String, host::Upload>>,
+    uploads: Arc<uploads::Uploads>,
     push: Mutex<push::PushState>,
     /// The embedded home-network relay, while it runs.
     home_relay: Mutex<Option<HomeRelay>>,
@@ -228,7 +232,7 @@ impl RemoteRuntime {
             last_error: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
             turns: Mutex::new(IdempotencyCache::new(512)),
-            uploads: Mutex::new(HashMap::new()),
+            uploads: Arc::default(),
             push: Mutex::new(push::PushState::default()),
             home_relay: Mutex::new(None),
         }

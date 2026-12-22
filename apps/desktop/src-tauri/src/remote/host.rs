@@ -3,52 +3,25 @@
 //! same calls the desktop window makes; nothing here runs shell commands
 //! or touches files directly.
 
+use super::link::{self, Endpoint};
+use super::uploads::{Arrived, Chunk};
 use super::{config, lock, HostCmd, PairedDevice, PendingPair, MAX_DEVICES};
 use crate::commands::chat::{orchestrate, ChatEvent};
 use crate::state::AppState;
 use buro_conversations::{MessageStatus, Role};
 use buro_remote_crypto::{Handshake, Identity, Session};
 use buro_remote_protocol::pairing::{DeviceHandshake, HostHandshake};
-use buro_remote_protocol::relay::{relay_auth_payload, PeerRole, RelayFrame};
+use buro_remote_protocol::relay::RelayFrame;
 use buro_remote_protocol::{self as rp, Envelope, Message, PairingState};
-use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::Message as Ws;
 use tokio_util::sync::CancellationToken;
 
 const MAX_TEXT_CHARS: usize = 20_000;
-/// Same limits as files picked on the computer.
-const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_UPLOADS_PER_PHONE: usize = 10;
-
-/// A file arriving from a phone in `UploadChunk`s.
-pub struct Upload {
-    path: std::path::PathBuf,
-    name: String,
-    total: u64,
-    received: u64,
-    /// Attachment id once the last chunk arrived.
-    pub(super) staged: Option<String>,
-    /// Arrival order, so the limit drops the oldest upload.
-    started: std::time::Instant,
-}
-
-/// Upload to drop when a phone reaches the limit: the oldest unfinished one
-/// (an abandoned send), else the oldest finished one. A HashMap has no
-/// order, so without `started` the file just sent with the same message
-/// could be dropped.
-fn upload_to_evict(uploads: &HashMap<String, Upload>, peer: &str) -> Option<String> {
-    let prefix = format!("{peer}/");
-    uploads
-        .iter()
-        .filter(|(k, _)| k.starts_with(&prefix))
-        .min_by_key(|(_, u)| (u.staged.is_some(), u.started))
-        .map(|(k, _)| k.clone())
-}
 const RESUME_LIMIT: u32 = 2000;
 
 enum Peer {
@@ -72,6 +45,26 @@ struct Worker {
     host_id: String,
     peers: HashMap<String, Peer>,
     out: Vec<RelayFrame>,
+    /// `client_turn_id`s being started (their files may still be converting).
+    starting: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Marks a turn as being started until dropped.
+struct Starting(Arc<Mutex<HashSet<String>>>, String);
+
+impl Starting {
+    /// `None` when the same turn is already on its way.
+    fn begin(set: &Arc<Mutex<HashSet<String>>>, client_turn_id: &str) -> Option<Self> {
+        lock(set)
+            .insert(client_turn_id.to_string())
+            .then(|| Self(set.clone(), client_turn_id.to_string()))
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        lock(&self.0).remove(&self.1);
+    }
 }
 
 pub async fn run(
@@ -83,140 +76,72 @@ pub async fn run(
 ) {
     let host_id = id.id("h_");
     let mut w = Worker {
-        app: app.clone(),
+        app,
         id,
         host_id,
         peers: HashMap::new(),
         out: Vec::new(),
+        starting: Arc::default(),
     };
-    let mut retry = 0u32;
-    loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let res = w.connect_once(&relay_url, &mut rx, &cancel).await;
-        let rt = &app.state::<AppState>().remote;
-        rt.connected.store(false, Ordering::Relaxed);
-        lock(&rt.online).clear();
-        *lock(&rt.pending) = None;
-        w.peers.clear();
-        match res {
-            Ok(()) => retry = 0,
-            Err(e) => {
+    link::run(
+        &mut w,
+        &relay_url,
+        &mut rx,
+        &cancel,
+        &link::Timing::default(),
+    )
+    .await;
+}
+
+impl Endpoint for Worker {
+    fn identity(&self) -> &Identity {
+        &self.id
+    }
+
+    fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    fn on_ready(&mut self) {
+        let rt = &self.state().remote;
+        rt.connected.store(true, Ordering::Relaxed);
+        rt.set_error(None);
+    }
+
+    fn on_lost(&mut self, error: Option<&str>) {
+        {
+            let rt = &self.state().remote;
+            rt.connected.store(false, Ordering::Relaxed);
+            lock(&rt.online).clear();
+            *lock(&rt.pending) = None;
+            if let Some(e) = error {
                 tracing::warn!(error = %e, "remote relay connection failed");
                 rt.set_error(Some(format!("Sem conexão com o relay: {e}")));
             }
         }
-        if cancel.is_cancelled() {
-            break;
-        }
-        let delay = Duration::from_secs((1u64 << retry.min(5)).min(30));
-        retry += 1;
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::sleep(delay) => {}
-        }
+        self.peers.clear();
+        // Encrypted for sessions that no longer exist.
+        self.out.clear();
     }
-}
 
-fn frame_text(f: &RelayFrame) -> Ws {
-    Ws::Text(serde_json::to_string(f).unwrap_or_default())
+    fn on_peer_close(&mut self, peer: &str) {
+        self.drop_peer(peer);
+    }
+
+    fn on_data(&mut self, peer: &str, data: &str) {
+        self.on_frame(peer, data);
+    }
+
+    fn on_cmd(&mut self, cmd: HostCmd) {
+        self.on_host_cmd(cmd);
+    }
+
+    fn take_out(&mut self) -> Vec<RelayFrame> {
+        std::mem::take(&mut self.out)
+    }
 }
 
 impl Worker {
-    async fn connect_once(
-        &mut self,
-        relay_url: &str,
-        rx: &mut mpsc::UnboundedReceiver<HostCmd>,
-        cancel: &CancellationToken,
-    ) -> Result<(), String> {
-        let url = format!("{}/v1/ws", relay_url.trim_end_matches('/'));
-        let (ws, _) = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio_tungstenite::connect_async(url.as_str()),
-        )
-        .await
-        .map_err(|_| "tempo esgotado".to_string())?
-        .map_err(|e| e.to_string())?;
-        let (mut sink, mut stream) = ws.split();
-
-        // Challenge → signed auth → ready.
-        let challenge = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .map_err(|_| "relay não respondeu".to_string())?;
-        let nonce = match challenge {
-            Some(Ok(Ws::Text(t))) => match serde_json::from_str::<RelayFrame>(&t) {
-                Ok(RelayFrame::Challenge { nonce }) => nonce,
-                _ => return Err("resposta inesperada do relay".into()),
-            },
-            _ => return Err("relay fechou a conexão".into()),
-        };
-        let auth = RelayFrame::Auth {
-            role: PeerRole::Host,
-            public_key: self.id.sign_public_b64(),
-            signature: self
-                .id
-                .sign_b64(&relay_auth_payload(PeerRole::Host, &nonce)),
-            host_id: None,
-        };
-        sink.send(frame_text(&auth))
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let rt_ok = |app: &AppHandle| {
-            let rt = &app.state::<AppState>().remote;
-            rt.connected.store(true, Ordering::Relaxed);
-            rt.set_error(None);
-        };
-        let mut ping = tokio::time::interval(Duration::from_secs(25));
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    let _ = sink.close().await;
-                    return Ok(());
-                }
-                msg = stream.next() => {
-                    let Some(msg) = msg else { return Err("relay fechou a conexão".into()) };
-                    match msg.map_err(|e| e.to_string())? {
-                        Ws::Text(t) => {
-                            let Ok(f) = serde_json::from_str::<RelayFrame>(&t) else { continue };
-                            match f {
-                                RelayFrame::Ready { id } => {
-                                    if id != self.host_id {
-                                        return Err("relay devolveu outro id".into());
-                                    }
-                                    rt_ok(&self.app);
-                                    tracing::info!("remote: connected to relay");
-                                }
-                                RelayFrame::PeerOpen { .. } => {}
-                                RelayFrame::PeerClose { peer } => self.drop_peer(&peer),
-                                RelayFrame::Data { peer: Some(peer), data } => {
-                                    self.on_data(&peer, &data);
-                                }
-                                RelayFrame::Error { code, message } => {
-                                    tracing::debug!(%code, %message, "relay error");
-                                }
-                                _ => {}
-                            }
-                        }
-                        Ws::Close(_) => return Err("relay fechou a conexão".into()),
-                        _ => {}
-                    }
-                }
-                cmd = rx.recv() => {
-                    let Some(cmd) = cmd else { return Ok(()) };
-                    self.on_cmd(cmd);
-                }
-                _ = ping.tick() => {
-                    sink.send(Ws::Ping(Vec::new())).await.map_err(|e| e.to_string())?;
-                }
-            }
-            for f in self.out.drain(..) {
-                sink.send(frame_text(&f)).await.map_err(|e| e.to_string())?;
-            }
-        }
-    }
-
     fn state(&self) -> tauri::State<'_, AppState> {
         self.app.state::<AppState>()
     }
@@ -273,7 +198,7 @@ impl Worker {
         self.send_env(peer, env);
     }
 
-    fn on_cmd(&mut self, cmd: HostCmd) {
+    fn on_host_cmd(&mut self, cmd: HostCmd) {
         match cmd {
             HostCmd::Broadcast {
                 conversation_id,
@@ -353,7 +278,7 @@ impl Worker {
         }
     }
 
-    fn on_data(&mut self, peer: &str, data: &str) {
+    fn on_frame(&mut self, peer: &str, data: &str) {
         let Ok(bytes) = buro_remote_crypto::unb64(data) else {
             return;
         };
@@ -657,44 +582,60 @@ impl Worker {
                 attachments,
                 model,
             } => {
-                let found: Result<Vec<String>, String> = {
-                    let state = self.state();
-                    // A resent turn is answered as a duplicate; its uploads
-                    // were already handed to the message.
-                    if lock(&state.remote.turns).get(&client_turn_id).is_some() {
-                        Ok(Vec::new())
-                    } else {
-                        let uploads = lock(&state.remote.uploads);
-                        attachments
-                            .iter()
-                            .map(|a| {
-                                uploads
-                                    .get(&format!("{peer}/{}", a.upload_id))
-                                    .and_then(|u| u.staged.clone())
-                                    .ok_or_else(|| a.name.clone())
-                            })
-                            .collect()
-                    }
-                };
-                let staged = match found {
-                    Ok(s) => s,
-                    Err(name) => {
-                        self.send_msg(
-                            peer,
-                            Message::Error {
-                                code: "upload_missing".into(),
-                                message: format!(
-                                    "O arquivo {name} não chegou inteiro. Envie de novo."
-                                ),
-                                asset_id: None,
-                            },
-                        );
+                // A resent turn is answered as a duplicate; its uploads were
+                // already handed to the message.
+                let known = lock(&self.state().remote.turns)
+                    .get(&client_turn_id)
+                    .is_some();
+                let starting = if known {
+                    None
+                } else {
+                    let Some(s) = Starting::begin(&self.starting, &client_turn_id) else {
+                        // Still waiting for its files: the first one answers.
                         return;
-                    }
+                    };
+                    Some(s)
+                };
+                let files: Vec<(String, Option<Arrived>)> = if known {
+                    Vec::new()
+                } else {
+                    let state = self.state();
+                    attachments
+                        .into_iter()
+                        .map(|a| {
+                            let file = state.remote.uploads.arrived(peer, &a.upload_id);
+                            (a.name, file)
+                        })
+                        .collect()
                 };
                 let app = self.app.clone();
                 let peer = peer.to_string();
                 tauri::async_runtime::spawn(async move {
+                    let _starting = starting;
+                    // The last chunk came just before this message; the file
+                    // may still be being written or converted.
+                    let mut staged = Vec::with_capacity(files.len());
+                    for (name, file) in files {
+                        let attached = match file {
+                            Some(f) => f.attached().await.ok(),
+                            None => None,
+                        };
+                        let Some(id) = attached else {
+                            app.state::<AppState>().remote.send(HostCmd::SendTo {
+                                peer,
+                                conversation_id: None,
+                                message: Message::Error {
+                                    code: "upload_missing".into(),
+                                    message: format!(
+                                        "O arquivo {name} não chegou inteiro. Envie de novo."
+                                    ),
+                                    asset_id: None,
+                                },
+                            });
+                            return;
+                        };
+                        staged.push(id);
+                    }
                     remote_turn(
                         app,
                         peer,
@@ -796,119 +737,70 @@ impl Worker {
                 last,
                 ..
             } => {
-                if let Err(e) =
-                    self.on_upload(peer, &upload_id, &name, total_size, offset, &data, last)
-                {
-                    lock(&self.state().remote.uploads).remove(&format!("{peer}/{upload_id}"));
-                    self.send_msg(
-                        peer,
-                        Message::Error {
-                            code: "upload".into(),
-                            message: e,
-                            asset_id: None,
-                        },
-                    );
+                let chunk = Chunk {
+                    peer,
+                    upload_id: &upload_id,
+                    name: &name,
+                    total: total_size,
+                    offset,
+                    data: &data,
+                    last,
+                };
+                if let Err(e) = self.on_upload(chunk) {
+                    self.send_msg(peer, upload_error(e));
                 }
             }
             _ => {}
         }
     }
+
+    /// Queues one chunk; the file is written, converted and attached outside
+    /// this loop, like a file picked on the computer (same limits and kinds).
+    fn on_upload(&self, chunk: Chunk<'_>) -> Result<(), String> {
+        let state = self.state();
+        let dir = state.paths.data_dir.join("remote-uploads");
+        let app = self.app.clone();
+        let finish = move |path: &Path, name: &str| attach_upload(&app, path, name);
+        let app = self.app.clone();
+        let peer = chunk.peer.to_string();
+        let failed = move |e: String| {
+            app.state::<AppState>().remote.send(HostCmd::SendTo {
+                peer,
+                conversation_id: None,
+                message: upload_error(e),
+            });
+        };
+        state.remote.uploads.accept(chunk, &dir, finish, failed)
+    }
 }
 
-impl Worker {
-    /// Appends one chunk; the last one stages the file like a file picked
-    /// on the computer (same size limits and kinds).
-    #[allow(clippy::too_many_arguments)]
-    fn on_upload(
-        &mut self,
-        peer: &str,
-        upload_id: &str,
-        name: &str,
-        total: u64,
-        offset: u64,
-        data: &str,
-        last: bool,
-    ) -> Result<(), String> {
-        use std::io::Write;
-        if total > MAX_UPLOAD_BYTES {
-            return Err("Arquivo grande demais (máximo 50 MB).".into());
-        }
-        let bytes = buro_remote_crypto::unb64(data).map_err(|_| "Bloco inválido.".to_string())?;
-        if bytes.len() > rp::ASSET_CHUNK_BYTES {
-            return Err("Bloco grande demais.".into());
-        }
-        let key = format!("{peer}/{upload_id}");
-        let state = self.state();
-        let mut uploads = lock(&state.remote.uploads);
-        if !uploads.contains_key(&key) {
-            if offset != 0 {
-                return Err("Envio fora de ordem. Envie o arquivo de novo.".into());
-            }
-            let mine = uploads
-                .keys()
-                .filter(|k| k.starts_with(&format!("{peer}/")))
-                .count();
-            if mine >= MAX_UPLOADS_PER_PHONE {
-                if let Some(k) = upload_to_evict(&uploads, peer) {
-                    if let Some(u) = uploads.remove(&k) {
-                        let _ = std::fs::remove_file(&u.path);
-                    }
-                }
-            }
-            let dir = state.paths.data_dir.join("remote-uploads");
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let safe = crate::attachments::sanitize_name(name);
-            let path = dir.join(format!("{}-{safe}", uuid::Uuid::new_v4()));
-            uploads.insert(
-                key.clone(),
-                Upload {
-                    path,
-                    name: safe,
-                    total,
-                    received: 0,
-                    staged: None,
-                    started: std::time::Instant::now(),
-                },
-            );
-        }
-        let Some(u) = uploads.get_mut(&key) else {
-            return Err("Envio perdido.".into());
-        };
-        if u.staged.is_some() || offset != u.received || u.received + bytes.len() as u64 > u.total {
-            return Err("Envio fora de ordem. Envie o arquivo de novo.".into());
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&u.path)
-            .map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        u.received += bytes.len() as u64;
-        if last {
-            if u.received != u.total {
-                return Err("O arquivo chegou incompleto.".into());
-            }
-            // Voice messages (AAC/M4A) become WAV for the speech engine.
-            let (src, name) = if super::audio::needs_conversion(&u.name) {
-                let wav = u.path.with_extension("wav");
-                let converted = super::audio::to_wav(&u.path, &wav);
-                let _ = std::fs::remove_file(&u.path);
-                converted?;
-                let stem = std::path::Path::new(&u.name)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "audio".into());
-                (wav, format!("{stem}.wav"))
-            } else {
-                (u.path.clone(), u.name.clone())
-            };
-            let staged =
-                crate::attachments::stage_received(&state, &src, &name).map_err(|e| e.message)?;
-            let _ = std::fs::remove_file(&src);
-            u.staged = Some(staged.id);
-        }
-        Ok(())
+fn upload_error(message: String) -> Message {
+    Message::Error {
+        code: "upload".into(),
+        message,
+        asset_id: None,
     }
+}
+
+/// Turns a received file into an attachment and returns its id. Voice
+/// messages (AAC/M4A) become WAV for the speech engine.
+fn attach_upload(app: &AppHandle, path: &Path, name: &str) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let stage = |src: &Path, name: &str| {
+        crate::attachments::stage_received(&state, src, name)
+            .map(|a| a.id)
+            .map_err(|e| e.message)
+    };
+    if !super::audio::needs_conversion(name) {
+        return stage(path, name);
+    }
+    let wav = path.with_extension("wav");
+    let stem = Path::new(name)
+        .file_stem()
+        .map_or_else(|| "audio".into(), |s| s.to_string_lossy());
+    let res = super::audio::to_wav(path, &wav).and_then(|()| stage(&wav, &format!("{stem}.wav")));
+    let _ = std::fs::remove_file(&wav);
+    res
 }
 
 fn constant_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1235,11 +1127,7 @@ async fn remote_turn(
         match bound {
             Ok(m) => {
                 // The message owns the files now; free the phone's slots.
-                let prefix = format!("{peer}/");
-                lock(&rt.uploads).retain(|k, u| {
-                    !(k.starts_with(&prefix)
-                        && u.staged.as_ref().is_some_and(|s| attachments.contains(s)))
-                });
+                rt.uploads.release(&peer, &attachments);
                 m
             }
             Err(e) => {
@@ -1287,32 +1175,15 @@ async fn remote_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
-
-    fn upload(staged: bool, started: Instant) -> Upload {
-        Upload {
-            path: std::path::PathBuf::from("x"),
-            name: "x".into(),
-            total: 1,
-            received: u64::from(staged),
-            staged: staged.then(|| "s".to_string()),
-            started,
-        }
-    }
 
     #[test]
-    fn evicts_oldest_unfinished_upload_then_oldest() {
-        let t = Instant::now();
-        let at = |s| t + Duration::from_secs(s);
-        let mut m = HashMap::new();
-        for i in 0..9u64 {
-            m.insert(format!("p/done-{i}"), upload(true, at(i + 10)));
-        }
-        m.insert("p/abandoned".into(), upload(false, at(5)));
-        m.insert("other/old".into(), upload(false, at(0)));
-        assert_eq!(upload_to_evict(&m, "p").as_deref(), Some("p/abandoned"));
-        m.remove("p/abandoned");
-        assert_eq!(upload_to_evict(&m, "p").as_deref(), Some("p/done-0"));
-        assert_eq!(upload_to_evict(&m, "nobody"), None);
+    fn a_turn_waiting_for_its_files_is_started_once() {
+        let set = Arc::default();
+        let first = Starting::begin(&set, "t1").unwrap();
+        assert!(Starting::begin(&set, "t1").is_none(), "resent meanwhile");
+        assert!(Starting::begin(&set, "t2").is_some());
+        // It failed (a file was missing): sending it again works.
+        drop(first);
+        assert!(Starting::begin(&set, "t1").is_some());
     }
 }

@@ -7,8 +7,12 @@
 //! what it is doing, the result).
 
 pub mod documents;
+mod edit;
+mod grep;
 pub mod paths;
 pub mod project;
+mod read;
+mod shell;
 pub mod shell_read;
 pub mod tools;
 pub mod untrusted;

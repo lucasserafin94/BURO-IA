@@ -827,7 +827,7 @@ async fn a_slow_document_does_not_hold_the_turn() {
     let p = h.join("enorme.pdf");
     std::fs::write(&p, b"%PDF-1.4").unwrap();
     let started = Instant::now();
-    let out = tools::read_document(
+    let out = crate::read::read_document(
         Arc::new(SlowReader),
         &p,
         Duration::from_millis(100),
@@ -848,7 +848,8 @@ async fn a_slow_document_does_not_hold_the_turn() {
         stopper.cancel();
     });
     let out =
-        tools::read_document(Arc::new(SlowReader), &p, Duration::from_secs(60), &cancel).await;
+        crate::read::read_document(Arc::new(SlowReader), &p, Duration::from_secs(60), &cancel)
+            .await;
     assert!(
         !out.ok && out.content.contains("cancelada"),
         "{}",

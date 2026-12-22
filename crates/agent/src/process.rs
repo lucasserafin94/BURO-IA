@@ -220,10 +220,6 @@ impl Output {
         self.lines.iter().all(|l| l.trim().is_empty())
     }
 
-    pub(crate) fn contains(&self, text: &str) -> bool {
-        self.lines.iter().any(|l| l.contains(text))
-    }
-
     pub(crate) fn chars(&self) -> usize {
         self.lines.iter().map(|l| l.chars().count() + 1).sum()
     }

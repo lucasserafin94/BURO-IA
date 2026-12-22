@@ -190,7 +190,7 @@ fn report(f: &Finished, limit: Duration) -> ToolOutput {
         End::Exited(None) => return failed("o comando foi encerrado pelo sistema".into(), both(f)),
         End::Exited(Some(code)) => code,
     };
-    if code == NOT_FOUND || f.stderr.contains("CommandNotFoundException") {
+    if code == NOT_FOUND {
         return failed("comando não encontrado".into(), both(f));
     }
     let mut out = ToolOutput::ok_limited(
@@ -839,6 +839,15 @@ mod tests {
             ),
             // It worked, and only wrote to stderr.
             ("cmd /c 'echo x 1>&2' 2>&1", 0),
+            ("cmd /c exit 5 | Select-Object -Last 3", 5),
+            (
+                "cmd /c 'echo x 1>&2 & exit 0' 2>&1 | Select-Object -Last 3",
+                0,
+            ),
+            ("cmd /c exit 1 | Out-Null; echo ok", 0),
+            // The code is the last command's, as for any other error.
+            ("nao-existe-xyz; cmd /c exit 3", 3),
+            ("nao-existe-xyz; echo ok", 0),
             // Left open: still an error, never joined to what comes after.
             ("echo 'abc", 1),
             ("echo \"abc", 1),

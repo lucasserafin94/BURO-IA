@@ -4187,6 +4187,8 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         } else {
             turn.await
         };
+        // The last text goes before what is told below.
+        drop(events);
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {

@@ -1205,6 +1205,8 @@ fn spawn_turn(app: &AppHandle, job: Parked) {
         });
         let emit = |ev: ChatEvent| events.send(ev);
         let res = run_resumed(&app, &state, &cid, job.user_message, &job.resume, &emit).await;
+        // The last text goes before what is told below.
+        drop(events);
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {

@@ -165,6 +165,14 @@ mod tests {
             buro_capability_router::Intent::Conversation,
             "{text}"
         );
+        // Nor does it wait for another model's opinion or match a command.
+        assert!(!buro_capability_router::needs_arbitration(text, &[]));
+        assert!(!buro_capability_router::vague_create(text));
+        assert!(crate::user_memory::parse(text).is_none());
+        assert!(!crate::compaction::is_compact_request(text));
+        assert!(buro_skills::app_query(text).is_none());
+        let settings = crate::settings::AppSettings::default();
+        assert!(crate::app_actions::parse(text, &settings, None, 8192, false).is_none());
     }
 
     #[test]

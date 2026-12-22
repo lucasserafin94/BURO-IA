@@ -278,6 +278,11 @@ pub struct ToolChatRequest {
     /// chat does (agent steps keep it hidden).
     #[serde(default)]
     pub show_reasoning: bool,
+    /// The answer must be a tool call (`tool_choice: "required"`): BURO's
+    /// engine and OpenAI-style providers. The other adapters let the model
+    /// choose, as always.
+    #[serde(default)]
+    pub require_tool: bool,
 }
 
 impl ChatRequest {
@@ -324,6 +329,7 @@ impl ToolChatRequest {
             }),
             sampling: request.sampling.clone(),
             show_reasoning: true,
+            require_tool: false,
         }
     }
 }

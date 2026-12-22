@@ -689,9 +689,8 @@ impl RuntimeAdapter for OllamaAdapter {
                     o["tool_calls"] = json!(m
                         .tool_calls
                         .iter()
-                        .map(
-                            |c| json!({ "function": { "name": c.name, "arguments": c.arguments } })
-                        )
+                        .map(|c| json!({ "function": { "name": c.name,
+                                "arguments": crate::tool_args::for_history(&c.arguments) } }))
                         .collect::<Vec<_>>());
                 }
                 if let Some(t) = &m.tool_name {
@@ -778,21 +777,28 @@ impl RuntimeAdapter for OllamaAdapter {
                             if name.is_empty() {
                                 continue;
                             }
-                            let mut args = f.get("arguments").cloned().unwrap_or(json!({}));
                             // Some models send arguments as a JSON string.
-                            if let Some(s) = args.as_str() {
-                                args = serde_json::from_str(s).unwrap_or(json!({}));
-                            }
-                            out.tool_calls.push(ToolCall {
-                                name: name.to_string(),
-                                arguments: args,
-                            });
+                            let raw = match f.get("arguments") {
+                                Some(serde_json::Value::String(s)) => s.clone(),
+                                Some(v) => v.to_string(),
+                                None => String::new(),
+                            };
+                            let (read, errors) =
+                                crate::tool_args::read_calls([(name.to_string(), raw)]);
+                            let at = out.tool_calls.len();
+                            out.call_errors
+                                .extend(errors.into_iter().map(|(_, raw)| (at, raw)));
+                            out.tool_calls.extend(read);
                         }
                     }
                 }
                 if v.get("done").and_then(|d| d.as_bool()) == Some(true) {
                     out.prompt_tokens = v.get("prompt_eval_count").and_then(|x| x.as_u64());
                     out.completion_tokens = v.get("eval_count").and_then(|x| x.as_u64());
+                    out.finish_reason = v
+                        .get("done_reason")
+                        .and_then(|x| x.as_str())
+                        .map(String::from);
                     return Ok(out);
                 }
             }

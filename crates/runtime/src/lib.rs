@@ -17,6 +17,7 @@ mod llamacpp;
 mod ndjson;
 mod ollama;
 mod process;
+mod tool_args;
 
 pub use adapter::*;
 pub use cloud::{

@@ -1234,7 +1234,10 @@ pub async fn resolve_memory_split(
         let state = app2.state::<AppState>();
         let emit_app = app2.clone();
         let emit_cid = cid.clone();
-        let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
+        let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+            crate::image::emit_global(&emit_app, &emit_cid, ev)
+        });
+        let emit = |ev: ChatEvent| events.send(ev);
         // Resumed by a click in the desktop: the turn can show cards.
         let res = crate::delegate::desktop_turn(crate::commands::chat::orchestrate_with(
             options,

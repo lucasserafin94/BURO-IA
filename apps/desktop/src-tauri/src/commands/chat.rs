@@ -1611,11 +1611,8 @@ pub async fn send_message(
 ) -> CmdResult<()> {
     let attachment_ids = attachments.unwrap_or_default();
     let text = message_text(&text, !attachment_ids.is_empty())?;
-    let send = |ev: ChatEvent| {
-        if let Err(e) = on_event.send(ev) {
-            tracing::debug!(error = %e, "chat channel closed");
-        }
-    };
+    let events = crate::delta_batch::DeltaBatcher::for_channel(on_event);
+    let send = |ev: ChatEvent| events.send(ev);
 
     // 1. Persist the user message (and its files); name the conversation.
     let user_message = {
@@ -4141,7 +4138,10 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         }
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
-        let emit = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
+        let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+            crate::image::emit_global(&app_for_emit, &cid_for_emit, ev)
+        });
+        let emit = |ev: ChatEvent| events.send(ev);
         let turn = orchestrate_with(
             options,
             &app,

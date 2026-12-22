@@ -20,6 +20,7 @@ mod context_auto;
 mod custom_models;
 mod delegate;
 mod dialogs;
+mod delta_batch;
 mod engine_builds;
 mod error;
 mod escalation;

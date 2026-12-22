@@ -1200,7 +1200,10 @@ fn spawn_turn(app: &AppHandle, job: Parked) {
         }
         let emit_app = app.clone();
         let emit_cid = cid.clone();
-        let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
+        let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+            crate::image::emit_global(&emit_app, &emit_cid, ev)
+        });
+        let emit = |ev: ChatEvent| events.send(ev);
         let res = run_resumed(&app, &state, &cid, job.user_message, &job.resume, &emit).await;
         let status = if res.is_ok() {
             PendingStatus::Done

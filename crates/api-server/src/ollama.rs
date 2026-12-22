@@ -497,22 +497,42 @@ impl StreamTranslator {
         out
     }
 
-    /// The last line (`done: true`) with the counters Ollama clients show.
-    pub fn finish(&mut self) -> Vec<Value> {
+    /// The tool calls (Ollama sends them whole, near the end) and the last
+    /// line. `Err` when a call's arguments are not a JSON object: sent as
+    /// `{}` they would run a tool the model did not ask for.
+    pub fn finish(&mut self) -> Result<Vec<Value>, String> {
         let mut out = Vec::new();
         if !self.calls.is_empty() && self.kind == Kind::Chat {
-            let calls: Vec<Value> = self
-                .calls
-                .iter()
-                .map(|(name, args)| {
-                    let arguments = serde_json::from_str::<Value>(args).unwrap_or(json!({}));
-                    json!({ "function": { "name": name, "arguments": arguments } })
-                })
-                .collect();
-            let mut l = self.line("", "");
-            l["message"]["tool_calls"] = Value::Array(calls);
-            out.push(l);
+            let mut calls = Vec::new();
+            for (name, args) in &self.calls {
+                match call_arguments(args) {
+                    Some(a) => {
+                        calls.push(json!({ "function": { "name": name, "arguments": a } }));
+                    }
+                    // Cut by the token limit, and `done_reason` says so.
+                    None if self.done_reason == "length" => {}
+                    None => return Err(bad_arguments(name)),
+                }
+            }
+            if !calls.is_empty() {
+                let mut l = self.line("", "");
+                l["message"]["tool_calls"] = Value::Array(calls);
+                out.push(l);
+            }
         }
+        out.push(self.last());
+        Ok(out)
+    }
+
+    /// The only line of a request that just loads or unloads the model.
+    pub fn nothing_said(&self, done_reason: &str) -> Value {
+        let mut last = self.last();
+        last["done_reason"] = json!(done_reason);
+        last
+    }
+
+    /// The last line (`done: true`) with the counters Ollama clients show.
+    fn last(&self) -> Value {
         let mut last = self.line("", "");
         last["done"] = json!(true);
         last["done_reason"] = json!(self.done_reason);
@@ -531,26 +551,45 @@ impl StreamTranslator {
         if self.kind == Kind::Generate {
             last["context"] = json!([]);
         }
-        out.push(last);
-        out
+        last
     }
 }
 
+/// A call's `arguments` (a JSON text) as an object. `None` when it is not
+/// one; an empty text means no arguments.
+pub(crate) fn call_arguments(text: &str) -> Option<Value> {
+    if text.trim().is_empty() {
+        return Some(json!({}));
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(v @ Value::Object(_)) => Some(v),
+        Ok(Value::Null) => Some(json!({})),
+        _ => None,
+    }
+}
+
+/// What the client reads when a call cannot be delivered.
+pub(crate) fn bad_arguments(name: &str) -> String {
+    format!(
+        "o modelo chamou a ferramenta \"{name}\" com argumentos que não são um JSON válido; tente de novo"
+    )
+}
+
 /// A whole (non-streamed) llama-server answer as one Ollama answer.
-pub fn whole_response(kind: Kind, model: &str, resp: &Value) -> Value {
+pub fn whole_response(kind: Kind, model: &str, resp: &Value) -> Result<Value, String> {
     whole_with(StreamTranslator::new(kind, model), resp)
 }
 
 /// [`whole_response`] with a translator that already knows the timings.
-pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Value {
+pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Result<Value, String> {
     let kind = t.kind;
     if resp.get("choices").is_none() {
         // `/infill` answers in its streamed form, all at once.
         let text = str_field(resp, "content").unwrap_or("").to_string();
         t.chunk(resp);
-        let mut last = t.finish().pop().unwrap_or_default();
+        let mut last = t.last();
         last["response"] = json!(text);
-        return last;
+        return Ok(last);
     }
     let choice = resp.pointer("/choices/0").cloned().unwrap_or_default();
     let msg = choice.get("message").cloned().unwrap_or_default();
@@ -587,7 +626,7 @@ pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Value {
         })
         .collect();
     let thinking = str_field(&msg, "reasoning_content").unwrap_or("");
-    let mut fin = t.finish();
+    let mut fin = t.finish()?;
     let mut last = fin.pop().unwrap_or_default();
     match kind {
         Kind::Chat => {
@@ -606,7 +645,7 @@ pub fn whole_with(mut t: StreamTranslator, resp: &Value) -> Value {
             }
         }
     }
-    last
+    Ok(last)
 }
 
 #[cfg(test)]
@@ -751,7 +790,7 @@ mod tests {
         let l = s.chunk(&json!({ "content": "", "stop": true, "stop_type": "limit",
             "tokens_predicted": 4, "tokens_evaluated": 9 }));
         assert!(l.is_empty());
-        let last = s.finish().pop().unwrap();
+        let last = s.finish().unwrap().pop().unwrap();
         assert_eq!(last["done_reason"], "length");
         assert_eq!(last["eval_count"], 4);
         assert_eq!(last["prompt_eval_count"], 9);
@@ -760,13 +799,15 @@ mod tests {
             Kind::Generate,
             "m",
             &json!({ "choices": [{ "text": "391", "finish_reason": "stop" }] }),
-        );
+        )
+        .unwrap();
         assert_eq!(g["response"], "391");
         let g = whole_response(
             Kind::Generate,
             "m",
             &json!({ "content": "a + b", "stop": true, "tokens_predicted": 3 }),
-        );
+        )
+        .unwrap();
         assert_eq!(g["response"], "a + b");
         assert_eq!(g["eval_count"], 3);
     }
@@ -777,7 +818,7 @@ mod tests {
             .timed(Instant::now(), Duration::from_millis(1500));
         s.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }],
             "timings": { "prompt_n": 12, "prompt_ms": 40.5, "predicted_n": 5, "predicted_ms": 100.0 } }));
-        let last = s.finish().pop().unwrap();
+        let last = s.finish().unwrap().pop().unwrap();
         assert_eq!(last["prompt_eval_duration"], 40_500_000);
         assert_eq!(last["eval_duration"], 100_000_000);
         assert_eq!(last["load_duration"], 1_500_000_000u64);
@@ -790,7 +831,7 @@ mod tests {
             "usage": { "prompt_tokens": 3, "completion_tokens": 1 },
             "timings": { "prompt_ms": 2.0, "predicted_ms": 8.0 }
         });
-        let v = whole_response(Kind::Generate, "m", &resp);
+        let v = whole_response(Kind::Generate, "m", &resp).unwrap();
         assert_eq!(v["eval_duration"], 8_000_000);
         assert_eq!(v["prompt_eval_duration"], 2_000_000);
         assert_eq!(v["eval_count"], 1);
@@ -809,7 +850,7 @@ mod tests {
         s.chunk(
             &json!({ "choices": [], "usage": { "prompt_tokens": 12, "completion_tokens": 5 } }),
         );
-        let end = s.finish();
+        let end = s.finish().unwrap();
         assert_eq!(
             end[0]["message"]["tool_calls"][0]["function"]["arguments"]["tz"],
             "BRT"
@@ -828,14 +869,42 @@ mod tests {
                 "finish_reason": "stop" }],
             "usage": { "prompt_tokens": 3, "completion_tokens": 1 }
         });
-        let v = whole_response(Kind::Chat, "m", &resp);
+        let v = whole_response(Kind::Chat, "m", &resp).unwrap();
         assert_eq!(v["message"]["content"], "391");
         assert_eq!(
             v["message"]["tool_calls"][0]["function"]["arguments"]["a"],
             1
         );
         assert_eq!(v["done"], true);
-        let g = whole_response(Kind::Generate, "m", &resp);
+        let g = whole_response(Kind::Generate, "m", &resp).unwrap();
         assert_eq!(g["response"], "391");
+    }
+
+    #[test]
+    fn a_call_with_broken_arguments_is_an_error_not_an_empty_call() {
+        let part = |args: &str, finish: &str| {
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0,
+                "function": { "name": "apagar", "arguments": args } }] }, "finish_reason": finish }] })
+        };
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("{\"pasta\":", "tool_calls"));
+        assert!(s.finish().unwrap_err().contains("apagar"));
+        // Cut by the limit: the call is left out and the reason says why.
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("{\"pasta\":", "length"));
+        let end = s.finish().unwrap();
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0]["done_reason"], "length");
+        // No arguments at all is a valid call.
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("", "tool_calls"));
+        let end = s.finish().unwrap();
+        assert_eq!(
+            end[0]["message"]["tool_calls"][0]["function"]["arguments"],
+            json!({})
+        );
+        let whole = json!({ "choices": [{ "finish_reason": "tool_calls", "message": { "content": null,
+            "tool_calls": [{ "function": { "name": "apagar", "arguments": "[1]" } }] } }] });
+        assert!(whole_response(Kind::Chat, "m", &whole).is_err());
     }
 }

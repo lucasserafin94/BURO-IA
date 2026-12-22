@@ -1,6 +1,7 @@
 //! Who may use the API: this computer's own programs (and the local network
 //! when it is on), never a web page, and with the key when one is required.
 
+use crate::error::ApiError;
 use crate::{Config, Shared};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -100,7 +101,7 @@ pub(crate) fn check_place(headers: &HeaderMap, cfg: &Config) -> Result<(), (Stat
     Ok(())
 }
 
-pub(crate) fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode, String)> {
+pub(crate) fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), ApiError> {
     check_place(headers, cfg)?;
     let text = |h: &str| headers.get(h).and_then(|v| v.to_str().ok());
     if let Some(key) = &cfg.api_key {
@@ -111,9 +112,9 @@ pub(crate) fn check(headers: &HeaderMap, cfg: &Config) -> Result<(), (StatusCode
             .or_else(|| text("x-api-key"))
             .unwrap_or("");
         if !constant_eq(sent.as_bytes(), key.as_bytes()) {
-            return Err((
+            return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
-                "chave da API do BURO ausente ou errada".into(),
+                "chave da API do BURO ausente ou errada",
             ));
         }
     }

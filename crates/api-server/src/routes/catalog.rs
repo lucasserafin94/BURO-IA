@@ -1,6 +1,6 @@
 //! What is installed and running: versions, model lists and details.
 
-use crate::error::{error, parse, Style};
+use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
 use crate::{names, ModelInfo, Shared, OLLAMA_API_VERSION};
 use axum::body::Bytes;
@@ -10,15 +10,15 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
 pub(crate) async fn root(State(ctx): Shared, headers: HeaderMap) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return (s, m).into_response();
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return (e.status, e.message).into_response();
     }
     "BURO está rodando (API compatível com Ollama e OpenAI)".into_response()
 }
 
 pub(crate) async fn version(State(ctx): Shared, headers: HeaderMap) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::Ollama, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::Ollama);
     }
     axum::Json(json!({ "version": OLLAMA_API_VERSION })).into_response()
 }
@@ -42,8 +42,8 @@ pub(crate) fn ollama_details(m: &ModelInfo) -> Value {
 }
 
 pub(crate) async fn tags(State(ctx): Shared, headers: HeaderMap) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::Ollama, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::Ollama);
     }
     let models: Vec<Value> = ctx
         .backend
@@ -70,8 +70,8 @@ pub(crate) const NEVER_EXPIRES: &str = "2318-11-25T00:00:00Z";
 
 /// Ollama's `/api/ps`: the models in memory now (chat and embeddings).
 pub(crate) async fn ps(State(ctx): Shared, headers: HeaderMap) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::Ollama, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::Ollama);
     }
     let models = ctx.backend.models().await;
     let loaded: Vec<Value> = ctx
@@ -99,12 +99,12 @@ pub(crate) async fn ps(State(ctx): Shared, headers: HeaderMap) -> Response {
 }
 
 pub(crate) async fn show(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::Ollama, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::Ollama);
     }
     let req = match parse(&body) {
         Ok(v) => v,
-        Err((s, m)) => return error(Style::Ollama, s, &m),
+        Err(e) => return e.response(Style::Ollama),
     };
     let requested = req
         .get("model")
@@ -115,11 +115,11 @@ pub(crate) async fn show(State(ctx): Shared, headers: HeaderMap, body: Bytes) ->
     let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
     let Some(m) = names::resolve(requested, &ids).and_then(|id| models.iter().find(|m| m.id == id))
     else {
-        return error(
-            Style::Ollama,
+        return ApiError::new(
             StatusCode::NOT_FOUND,
-            &format!("o modelo \"{requested}\" não está instalado no BURO"),
-        );
+            format!("o modelo \"{requested}\" não está instalado no BURO"),
+        )
+        .response(Style::Ollama);
     };
     let mut caps = vec![if m.embedding {
         "embedding"
@@ -148,8 +148,8 @@ pub(crate) async fn show(State(ctx): Shared, headers: HeaderMap, body: Bytes) ->
 }
 
 pub(crate) async fn openai_models(State(ctx): Shared, headers: HeaderMap) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::OpenAi, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::OpenAi);
     }
     let data: Vec<Value> = ctx
         .backend
@@ -162,12 +162,12 @@ pub(crate) async fn openai_models(State(ctx): Shared, headers: HeaderMap) -> Res
 }
 
 pub(crate) async fn not_here(State(ctx): Shared, headers: HeaderMap) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::Ollama, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::Ollama);
     }
-    error(
-        Style::Ollama,
+    ApiError::new(
         StatusCode::NOT_IMPLEMENTED,
         "instale, apague e crie modelos pelo BURO (Descobrir → Modelos); a API só conversa",
     )
+    .response(Style::Ollama)
 }

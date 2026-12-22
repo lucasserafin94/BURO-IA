@@ -635,8 +635,8 @@ impl StreamTranslator {
         out
     }
 
-    /// `response.failed` with the engine's message.
-    pub fn failed(&mut self, message: &str) -> Event {
+    /// `response.failed` with an error code clients know and the message.
+    pub fn failed(&mut self, code: &str, message: &str) -> Event {
         let mut r = response(
             &self.resp_id(),
             &self.model,
@@ -644,7 +644,7 @@ impl StreamTranslator {
             self.done.clone(),
             None,
         );
-        r["error"] = json!({ "code": "server_error", "message": message });
+        r["error"] = json!({ "code": code, "message": message });
         self.event("response.failed", json!({ "response": r }))
     }
 }

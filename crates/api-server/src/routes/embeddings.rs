@@ -1,30 +1,34 @@
 //! Embeddings in OpenAI's and Ollama's forms.
 
-use crate::engine::{open, send};
-use crate::error::{error, parse, Style};
+use crate::engine::{json_of, open, send, Served};
+use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
+use crate::ollama::KeepAlive;
 use crate::{Ctx, Shared};
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 /// Embeddings of `inputs` from llama-server's OpenAI-style endpoint.
 pub(crate) async fn embed(
-    ctx: &Ctx,
+    ctx: &Arc<Ctx>,
     requested: &str,
     inputs: Value,
-    route: &str,
-) -> Result<(Value, String), (StatusCode, String)> {
+    route: &'static str,
+) -> Result<(Value, String), ApiError> {
     let (id, up) = open(ctx, requested, true, None).await?;
-    let resp = send(ctx, &up, "/v1/embeddings", json!({ "input": inputs })).await;
-    ctx.backend.record(route, &id, resp.is_ok());
-    let v: Value = resp?
-        .json()
-        .await
-        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok((v, id))
+    let mut served = Served::new(ctx, route, id.clone(), &up, KeepAlive::Default);
+    let answer = async {
+        json_of(send(ctx, &up, "/v1/embeddings", json!({ "input": inputs })).await?).await
+    }
+    .await;
+    if answer.is_err() {
+        served.failed();
+    }
+    Ok((answer?, id))
 }
 
 pub(crate) async fn openai_embeddings(
@@ -32,12 +36,12 @@ pub(crate) async fn openai_embeddings(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::OpenAi, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::OpenAi);
     }
     let req = match parse(&body) {
         Ok(v) => v,
-        Err((s, m)) => return error(Style::OpenAi, s, &m),
+        Err(e) => return e.response(Style::OpenAi),
     };
     let model = req.get("model").and_then(Value::as_str).unwrap_or("");
     let input = req.get("input").cloned().unwrap_or(Value::Null);
@@ -46,7 +50,7 @@ pub(crate) async fn openai_embeddings(
             v["model"] = json!(id);
             axum::Json(v).into_response()
         }
-        Err((s, m)) => error(Style::OpenAi, s, &m),
+        Err(e) => e.response(Style::OpenAi),
     }
 }
 
@@ -64,12 +68,12 @@ pub(crate) fn vectors(v: &Value) -> Vec<Value> {
 
 /// Ollama's `/api/embed`: `input` is a text or a list of texts.
 pub(crate) async fn ollama_embed(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::Ollama, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::Ollama);
     }
     let req = match parse(&body) {
         Ok(v) => v,
-        Err((s, m)) => return error(Style::Ollama, s, &m),
+        Err(e) => return e.response(Style::Ollama),
     };
     let model = req
         .get("model")
@@ -86,7 +90,7 @@ pub(crate) async fn ollama_embed(State(ctx): Shared, headers: HeaderMap, body: B
             "prompt_eval_count": v.pointer("/usage/prompt_tokens").cloned().unwrap_or(json!(0)),
         }))
         .into_response(),
-        Err((s, m)) => error(Style::Ollama, s, &m),
+        Err(e) => e.response(Style::Ollama),
     }
 }
 
@@ -96,12 +100,12 @@ pub(crate) async fn ollama_embeddings_legacy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::Ollama, s, &m);
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::Ollama);
     }
     let req = match parse(&body) {
         Ok(v) => v,
-        Err((s, m)) => return error(Style::Ollama, s, &m),
+        Err(e) => return e.response(Style::Ollama),
     };
     let model = req
         .get("model")
@@ -114,6 +118,6 @@ pub(crate) async fn ollama_embeddings_legacy(
             "embedding": vectors(&v).into_iter().next().unwrap_or_default(),
         }))
         .into_response(),
-        Err((s, m)) => error(Style::Ollama, s, &m),
+        Err(e) => e.response(Style::Ollama),
     }
 }

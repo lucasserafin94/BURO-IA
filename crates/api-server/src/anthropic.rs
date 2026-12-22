@@ -10,6 +10,7 @@
 //! (web search, code execution…), which have no `input_schema`, run on
 //! Anthropic's side: they are left out, as a local model cannot run them.
 
+use crate::ollama::{bad_arguments, call_arguments};
 use serde_json::{json, Map, Value};
 
 /// An Anthropic request turned into a llama-server chat request.
@@ -381,22 +382,9 @@ fn tool_id(id: Option<&str>, index: usize) -> String {
     }
 }
 
-/// A call's `arguments` (a JSON text) as the `input` object. Arguments a
-/// model got wrong go back under `_raw`, so the client can say what failed.
-fn arguments(v: Option<&Value>) -> Value {
-    match v {
-        Some(Value::String(s)) if s.trim().is_empty() => json!({}),
-        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
-            Ok(v @ Value::Object(_)) => v,
-            _ => json!({ "_raw": s }),
-        },
-        Some(v @ Value::Object(_)) => v.clone(),
-        _ => json!({}),
-    }
-}
-
 /// A whole (non-streamed) llama-server answer as one Anthropic message.
-pub fn whole(model: &str, id: &str, resp: &Value, thinking: bool) -> Value {
+/// `Err` when a tool call's arguments are not a JSON object.
+pub fn whole(model: &str, id: &str, resp: &Value, thinking: bool) -> Result<Value, String> {
     let choice = resp.pointer("/choices/0").cloned().unwrap_or_default();
     let msg = choice.get("message").cloned().unwrap_or_default();
     let mut content = Vec::new();
@@ -406,28 +394,39 @@ pub fn whole(model: &str, id: &str, resp: &Value, thinking: bool) -> Value {
         }
     }
     let text = str_field(&msg, "content").unwrap_or("");
-    let calls = msg
+    let mut finish = str_field(&choice, "finish_reason").unwrap_or("stop");
+    let mut calls = Vec::new();
+    for c in msg
         .get("tool_calls")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .into_iter()
+        .flatten()
+    {
+        let field = |p: &str| c.pointer(p).and_then(Value::as_str).unwrap_or("");
+        let name = field("/function/name");
+        match call_arguments(field("/function/arguments")) {
+            Some(input) => calls.push((str_field(c, "id"), name, input)),
+            // Cut by `max_tokens`, and the stop reason says so.
+            None if finish == "length" => {}
+            None => return Err(bad_arguments(name)),
+        }
+    }
     if !text.is_empty() || (content.is_empty() && calls.is_empty()) {
         content.push(json!({ "type": "text", "text": text }));
     }
-    for (i, c) in calls.iter().enumerate() {
-        content.push(json!({
-            "type": "tool_use",
-            "id": tool_id(str_field(c, "id"), i),
-            "name": c.pointer("/function/name").and_then(Value::as_str).unwrap_or(""),
-            "input": arguments(c.pointer("/function/arguments")),
-        }));
-    }
-    let mut finish = str_field(&choice, "finish_reason").unwrap_or("stop");
-    if !calls.is_empty() {
+    if !calls.is_empty() && finish != "length" {
         finish = "tool_calls";
     }
+    for (i, (call_id, name, input)) in calls.into_iter().enumerate() {
+        content.push(json!({
+            "type": "tool_use",
+            "id": tool_id(call_id, i),
+            "name": name,
+            "input": input,
+        }));
+    }
     let (input, output) = tokens(resp);
-    json!({
+    Ok(json!({
         "id": id,
         "type": "message",
         "role": "assistant",
@@ -436,7 +435,7 @@ pub fn whole(model: &str, id: &str, resp: &Value, thinking: bool) -> Value {
         "stop_reason": stop_reason(finish),
         "stop_sequence": null,
         "usage": { "input_tokens": input.unwrap_or(0), "output_tokens": output.unwrap_or(0) },
-    })
+    }))
 }
 
 /// One Anthropic SSE event: its name and its data.
@@ -468,6 +467,10 @@ pub struct StreamTranslator {
     output_tokens: u64,
     /// Tool calls streamed so far.
     tools: usize,
+    /// Name and arguments of the call being streamed.
+    call: (String, String),
+    /// A call whose arguments turned out not to be JSON.
+    broken: Option<String>,
 }
 
 impl StreamTranslator {
@@ -482,6 +485,8 @@ impl StreamTranslator {
             input_tokens: 0,
             output_tokens: 0,
             tools: 0,
+            call: Default::default(),
+            broken: None,
         }
     }
 
@@ -501,7 +506,13 @@ impl StreamTranslator {
     }
 
     fn close(&mut self, out: &mut Vec<Event>) {
-        if self.open.take().is_some() {
+        if let Some(open) = self.open.take() {
+            if matches!(open, Block::Tool(_)) {
+                let (name, args) = std::mem::take(&mut self.call);
+                if call_arguments(&args).is_none() {
+                    self.broken.get_or_insert(name);
+                }
+            }
             out.push((
                 "content_block_stop",
                 json!({ "type": "content_block_stop", "index": self.next - 1 }),
@@ -576,7 +587,7 @@ impl StreamTranslator {
             if let Some(r) = str_field(c, "finish_reason") {
                 self.stop_reason = stop_reason(r);
             }
-            if self.tools > 0 {
+            if self.tools > 0 && self.stop_reason == "end_turn" {
                 self.stop_reason = "tool_use";
             }
         }
@@ -600,6 +611,7 @@ impl StreamTranslator {
                     "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} } }),
             ));
             self.open = Some(Block::Tool(index));
+            self.call = (name.to_string(), String::new());
             self.next += 1;
             self.tools += 1;
         }
@@ -608,18 +620,26 @@ impl StreamTranslator {
             .and_then(Value::as_str)
             .unwrap_or("");
         if !args.is_empty() {
+            self.call.1.push_str(args);
             out.push(self.delta(json!({ "type": "input_json_delta", "partial_json": args })));
         }
     }
 
     /// Closes the open block, then `message_delta` and `message_stop`.
-    pub fn finish(&mut self) -> Vec<Event> {
+    /// `Err` when a tool call's arguments were not JSON (unless
+    /// `max_tokens` cut them, which the stop reason tells).
+    pub fn finish(&mut self) -> Result<Vec<Event>, String> {
         let mut out = Vec::new();
         if self.next == 0 {
             // An empty answer still has one (empty) text block.
             self.ensure(Block::Text, &mut out);
         }
         self.close(&mut out);
+        if let Some(name) = self.broken.take() {
+            if self.stop_reason != "max_tokens" {
+                return Err(bad_arguments(&name));
+            }
+        }
         out.push((
             "message_delta",
             json!({ "type": "message_delta",
@@ -627,7 +647,7 @@ impl StreamTranslator {
                 "usage": { "input_tokens": self.input_tokens, "output_tokens": self.output_tokens } }),
         ));
         out.push(("message_stop", json!({ "type": "message_stop" })));
-        out
+        Ok(out)
     }
 }
 
@@ -768,9 +788,9 @@ mod tests {
             "content": "",
             "tool_calls": [
                 { "id": "call_9", "type": "function", "function": { "name": "Read", "arguments": "{\"path\":\"a.txt\"}" } },
-                { "type": "function", "function": { "name": "Bash", "arguments": "não é json" } }
+                { "type": "function", "function": { "name": "Bash", "arguments": "" } }
             ] } }] });
-        let m = whole("m", "msg_1", &resp, false);
+        let m = whole("m", "msg_1", &resp, false).unwrap();
         assert_eq!(m["stop_reason"], "tool_use");
         assert_eq!(
             m["content"][0],
@@ -780,8 +800,35 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("toolu_"));
-        assert_eq!(m["content"][1]["input"], json!({ "_raw": "não é json" }));
+        assert_eq!(m["content"][1]["input"], json!({}));
         assert_eq!(m["content"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn broken_arguments_are_an_error_unless_max_tokens_cut_them() {
+        let whole_with = |finish: &str| {
+            let resp = json!({ "choices": [{ "finish_reason": finish, "message": { "content": "Vou ver.",
+                "tool_calls": [{ "id": "c", "function": { "name": "Bash", "arguments": "{\"cmd\":" } }] } }] });
+            whole("m", "msg_1", &resp, false)
+        };
+        assert!(whole_with("tool_calls").unwrap_err().contains("Bash"));
+        let m = whole_with("length").unwrap();
+        assert_eq!(m["stop_reason"], "max_tokens");
+        assert_eq!(m["content"].as_array().map(Vec::len), Some(1));
+
+        let streamed = |finish: &str| {
+            let mut s = StreamTranslator::new("m", "msg_1", false);
+            s.chunk(
+                &json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "c",
+                "function": { "name": "Bash", "arguments": "{\"cmd\":" } }] } }] }),
+            );
+            s.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": finish }] }));
+            s.finish()
+        };
+        assert!(streamed("tool_calls").unwrap_err().contains("Bash"));
+        let end = streamed("length").unwrap();
+        assert_eq!(end[1].1["delta"]["stop_reason"], "max_tokens");
+        assert_eq!(end[2].0, "message_stop");
     }
 
     #[test]
@@ -798,7 +845,7 @@ mod tests {
         ev.extend(s.chunk(&json!({ "choices": [{ "delta": { "tool_calls": [
             { "index": 1, "id": "call_2", "function": { "name": "Bash", "arguments": "{}" } }] } }] })));
         ev.extend(s.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] })));
-        ev.extend(s.finish());
+        ev.extend(s.finish().unwrap());
         let names: Vec<&str> = ev.iter().map(|e| e.0).collect();
         assert_eq!(
             names,
@@ -866,12 +913,12 @@ mod tests {
             "choices": [{ "message": { "content": "391", "reasoning_content": "17*23" }, "finish_reason": "length" }],
             "usage": { "prompt_tokens": 9, "completion_tokens": 2 }
         });
-        let m = whole("gemma3-12b", "msg_1", &resp, false);
+        let m = whole("gemma3-12b", "msg_1", &resp, false).unwrap();
         assert_eq!(m["type"], "message");
         assert_eq!(m["content"], json!([{ "type": "text", "text": "391" }]));
         assert_eq!(m["stop_reason"], "max_tokens");
         assert_eq!(m["usage"], json!({ "input_tokens": 9, "output_tokens": 2 }));
-        let m = whole("gemma3-12b", "msg_1", &resp, true);
+        let m = whole("gemma3-12b", "msg_1", &resp, true).unwrap();
         assert_eq!(m["content"][0]["type"], "thinking");
         assert_eq!(m["content"][1]["text"], "391");
     }
@@ -888,7 +935,7 @@ mod tests {
         ev.extend(s.chunk(
             &json!({ "choices": [], "usage": { "prompt_tokens": 7, "completion_tokens": 2 } }),
         ));
-        ev.extend(s.finish());
+        ev.extend(s.finish().unwrap());
         let names: Vec<&str> = ev.iter().map(|e| e.0).collect();
         assert_eq!(
             names,
@@ -921,7 +968,7 @@ mod tests {
         assert!(s
             .chunk(&json!({ "choices": [{ "delta": { "reasoning_content": "x" } }] }))
             .is_empty());
-        let names: Vec<&str> = s.finish().iter().map(|e| e.0).collect();
+        let names: Vec<&str> = s.finish().unwrap().iter().map(|e| e.0).collect();
         assert_eq!(
             names,
             [

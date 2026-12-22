@@ -21,6 +21,7 @@ pub mod names;
 pub mod ollama;
 pub mod responses;
 mod routes;
+mod stream;
 
 use async_trait::async_trait;
 use axum::extract::{DefaultBodyLimit, State};

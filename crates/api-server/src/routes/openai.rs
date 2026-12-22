@@ -1,40 +1,68 @@
 //! OpenAI's chat, completions and Responses APIs.
 
 use super::message_id;
-use crate::engine::{channel_body, next_unless_gone, open, send, sse_values};
-use crate::error::{error, parse, Style};
+use crate::engine::{json_of, open, send, Served};
+use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
-use crate::{ollama, responses, Shared};
-use axum::body::{Body, Bytes};
+use crate::ollama::{self, KeepAlive};
+use crate::stream::{respond, Chunk, Translator};
+use crate::{responses, Ctx, Shared};
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
 use serde_json::Value;
+use std::sync::Arc;
 
-pub(crate) async fn openai_chat(state: Shared, headers: HeaderMap, body: Bytes) -> Response {
-    openai_pass(state, headers, body, "/v1/chat/completions").await
+pub(crate) async fn openai_chat(State(ctx): Shared, headers: HeaderMap, body: Bytes) -> Response {
+    pass(&ctx, &headers, &body, "/v1/chat/completions")
+        .await
+        .unwrap_or_else(|e| e.response(Style::OpenAi))
 }
 
-pub(crate) async fn openai_completions(state: Shared, headers: HeaderMap, body: Bytes) -> Response {
-    openai_pass(state, headers, body, "/v1/completions").await
-}
-
-/// OpenAI requests go to llama-server as they are (it speaks the same
-/// API); only the model name changes. Streams pass through untouched.
-pub(crate) async fn openai_pass(
+pub(crate) async fn openai_completions(
     State(ctx): Shared,
     headers: HeaderMap,
     body: Bytes,
-    path: &str,
 ) -> Response {
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::OpenAi, s, &m);
+    pass(&ctx, &headers, &body, "/v1/completions")
+        .await
+        .unwrap_or_else(|e| e.response(Style::OpenAi))
+}
+
+/// The engine's chunks as they are (it speaks the same API). Only the
+/// ending is BURO's: `[DONE]` or an error.
+struct PassThrough;
+
+impl Translator for PassThrough {
+    fn chunk(&mut self, chunk: &Chunk, out: &mut Vec<u8>) {
+        data(&chunk.raw, out);
     }
-    let mut req = match parse(&body) {
-        Ok(v) => v,
-        Err((s, m)) => return error(Style::OpenAi, s, &m),
-    };
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), ApiError> {
+        data("[DONE]", out);
+        Ok(())
+    }
+    fn failed(&mut self, error: &ApiError, out: &mut Vec<u8>) {
+        data(&error.body(Style::OpenAi).to_string(), out);
+    }
+}
+
+fn data(text: &str, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"data: ");
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\n\n");
+}
+
+/// OpenAI requests go to llama-server as they are (it speaks the same
+/// API); only the model name changes, and answers come back untouched.
+async fn pass(
+    ctx: &Arc<Ctx>,
+    headers: &HeaderMap,
+    body: &Bytes,
+    path: &'static str,
+) -> Result<Response, ApiError> {
+    check(headers, &ctx.cfg)?;
+    let mut req = parse(body)?;
     let requested = req
         .get("model")
         .and_then(Value::as_str)
@@ -52,31 +80,41 @@ pub(crate) async fn openai_pass(
             }
         }
     }
-    let (id, up) = match open(&ctx, &requested, false, num_ctx).await {
-        Ok(x) => x,
-        Err((s, m)) => return error(Style::OpenAi, s, &m),
-    };
-    let resp = match send(&ctx, &up, path, req).await {
-        Ok(r) => r,
-        Err((s, m)) => {
-            ctx.backend.record(path, &id, false);
-            return error(Style::OpenAi, s, &m);
-        }
-    };
-    ctx.backend.record(path, &id, true);
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok())
-        .unwrap_or(HeaderValue::from_static("application/json"));
-    let hold = up.hold.clone();
-    let body = resp.bytes_stream().map(move |chunk| {
-        let _in_use = &hold;
-        chunk
-    });
-    let mut out = Response::new(Body::from_stream(body));
-    out.headers_mut().insert(header::CONTENT_TYPE, content_type);
-    out
+    let stream = req.get("stream").and_then(Value::as_bool) == Some(true);
+    let (id, up) = open(ctx, &requested, false, num_ctx).await?;
+    let mut served = Served::new(ctx, path, id, &up, KeepAlive::Default);
+    let resp = send(ctx, &up, path, req)
+        .await
+        .inspect_err(|_| served.failed())?;
+    if stream {
+        return Ok(respond(resp, served, PassThrough, "text/event-stream"));
+    }
+    let answer = json_of(resp).await.inspect_err(|_| served.failed())?;
+    Ok(axum::Json(answer).into_response())
+}
+
+impl Translator for responses::StreamTranslator {
+    fn start(&mut self, out: &mut Vec<u8>) {
+        write(&responses::StreamTranslator::start(self), out);
+    }
+    fn chunk(&mut self, chunk: &Chunk, out: &mut Vec<u8>) {
+        write(&responses::StreamTranslator::chunk(self, &chunk.json), out);
+    }
+    fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), ApiError> {
+        write(&responses::StreamTranslator::finish(self), out);
+        Ok(())
+    }
+    fn failed(&mut self, error: &ApiError, out: &mut Vec<u8>) {
+        let code = error.code.unwrap_or("server_error");
+        let e = responses::StreamTranslator::failed(self, code, &error.message);
+        write(&[e], out);
+    }
+}
+
+fn write(events: &[responses::Event], out: &mut Vec<u8>) {
+    for e in events {
+        out.extend_from_slice(responses::sse(e).as_bytes());
+    }
 }
 
 /// OpenAI's Responses API (Codex): a whole `response`, or the Responses
@@ -86,68 +124,39 @@ pub(crate) async fn openai_responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    const ROUTE: &str = "/v1/responses";
-    if let Err((s, m)) = check(&headers, &ctx.cfg) {
-        return error(Style::OpenAi, s, &m);
-    }
-    let t = match parse(&body)
-        .and_then(|req| responses::request(&req).map_err(|m| (StatusCode::BAD_REQUEST, m)))
-    {
-        Ok(t) => t,
-        Err((s, m)) => return error(Style::OpenAi, s, &m),
-    };
-    let (id, up) = match open(&ctx, &t.model, false, None).await {
-        Ok(x) => x,
-        Err((s, m)) => return error(Style::OpenAi, s, &m),
-    };
-    let resp = match send(&ctx, &up, "/v1/chat/completions", t.body).await {
-        Ok(r) => r,
-        Err((s, m)) => {
-            ctx.backend.record(ROUTE, &id, false);
-            return error(Style::OpenAi, s, &m);
+    create_response(&ctx, &headers, &body)
+        .await
+        .unwrap_or_else(|e| e.response(Style::OpenAi))
+}
+
+async fn create_response(
+    ctx: &Arc<Ctx>,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Response, ApiError> {
+    check(headers, &ctx.cfg)?;
+    let req = parse(body)?;
+    // Refused, not ignored: the model would answer without the
+    // conversation the client believes it has.
+    for field in ["previous_response_id", "conversation"] {
+        if req.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(ApiError::unsupported(
+                field,
+                format!("o BURO não guarda respostas entre pedidos (\"{field}\"); envie a conversa inteira em \"input\""),
+            ));
         }
-    };
-    ctx.backend.record(ROUTE, &id, true);
+    }
+    let t = responses::request(&req).map_err(ApiError::bad_request)?;
+    let (id, up) = open(ctx, &t.model, false, None).await?;
+    let mut served = Served::new(ctx, "/v1/responses", id, &up, KeepAlive::Default);
+    let resp = send(ctx, &up, "/v1/chat/completions", t.body)
+        .await
+        .inspect_err(|_| served.failed())?;
     let resp_id = message_id().trim_start_matches("msg_").to_string();
-    if !t.stream {
-        return match resp.json::<Value>().await {
-            Ok(v) => axum::Json(responses::whole(&t.model, &resp_id, &v)).into_response(),
-            Err(e) => error(Style::OpenAi, StatusCode::BAD_GATEWAY, &e.to_string()),
-        };
+    if t.stream {
+        let tr = responses::StreamTranslator::new(&t.model, resp_id);
+        return Ok(respond(resp, served, tr, "text/event-stream"));
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
-    let hold = up.hold.clone();
-    let mut tr = responses::StreamTranslator::new(&t.model, resp_id);
-    tokio::spawn(async move {
-        let _in_use = hold;
-        let event = |e: &responses::Event| Ok(Bytes::from(responses::sse(e)));
-        for e in tr.start() {
-            if tx.send(event(&e)).await.is_err() {
-                return;
-            }
-        }
-        let mut values = Box::pin(sse_values(resp));
-        // Stops when the client goes away, even while nothing is sent.
-        while let Some(v) = next_unless_gone(&mut values, &tx).await {
-            if let Some(e) = v.get("error") {
-                let message = e
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("erro no motor");
-                let _ = tx.send(event(&tr.failed(message))).await;
-                return;
-            }
-            for e in tr.chunk(&v) {
-                if tx.send(event(&e)).await.is_err() {
-                    return;
-                }
-            }
-        }
-        for e in tr.finish() {
-            if tx.send(event(&e)).await.is_err() {
-                return;
-            }
-        }
-    });
-    channel_body(rx, "text/event-stream")
+    let answer = json_of(resp).await.inspect_err(|_| served.failed())?;
+    Ok(axum::Json(responses::whole(&t.model, &resp_id, &answer)).into_response())
 }

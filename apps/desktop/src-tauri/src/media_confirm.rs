@@ -852,7 +852,10 @@ async fn answer_plain(
 ) -> CmdResult<()> {
     let emit_app = app.clone();
     let emit_cid = cid.to_string();
-    let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
+    let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+        crate::image::emit_global(&emit_app, &emit_cid, ev)
+    });
+    let emit = |ev: ChatEvent| events.send(ev);
     crate::delegate::desktop_turn(crate::commands::chat::orchestrate_with(
         TurnOptions {
             chat_only: true,

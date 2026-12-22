@@ -140,15 +140,3 @@ pub fn patch_settings(
             .map_err(|e| CommandError::invalid(e.to_string()))
     })
 }
-
-/// Replaces all the settings. Being retired: a caller with an old copy
-/// undoes changes made elsewhere, so new code uses [`patch_settings`].
-#[tauri::command]
-pub fn update_settings(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> CmdResult<AppSettings> {
-    settings.validate().map_err(CommandError::invalid)?;
-    change_settings(&app, &state, |_| Ok(settings))
-}

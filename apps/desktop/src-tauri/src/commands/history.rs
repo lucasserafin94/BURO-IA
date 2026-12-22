@@ -8,6 +8,7 @@
 //! wait for an idle conversation. Branches can copy a stable prefix at any time.
 
 use crate::commands::chat::{self, ChatEvent};
+use crate::delta_batch::DeltaBatcher;
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use buro_conversations::{
@@ -205,14 +206,6 @@ fn remove_files(state: &AppState, removed: &RemovedFiles) {
     );
 }
 
-fn channel_sender(on_event: &Channel<ChatEvent>) -> impl Fn(ChatEvent) + Send + Sync + '_ {
-    move |ev: ChatEvent| {
-        if let Err(e) = on_event.send(ev) {
-            tracing::debug!(error = %e, "chat channel closed");
-        }
-    }
-}
-
 /// "Regenerar": drops the last answer (every message after the last one you
 /// wrote) and answers that message again, with the same files and, unless
 /// `model` picks another, the local model that wrote the answer. A conversation
@@ -252,7 +245,8 @@ pub async fn regenerate_message(
         );
         (user_message, model)
     };
-    let send = channel_sender(&on_event);
+    let events = DeltaBatcher::for_channel(on_event);
+    let send = |ev: ChatEvent| events.send(ev);
     chat::answer_turn(
         &app,
         &state,
@@ -301,7 +295,8 @@ pub async fn edit_message(
         );
         edited
     };
-    let send = channel_sender(&on_event);
+    let events = DeltaBatcher::for_channel(on_event);
+    let send = |ev: ChatEvent| events.send(ev);
     chat::answer_turn(
         &app,
         &state,

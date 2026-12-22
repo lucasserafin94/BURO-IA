@@ -1,5 +1,34 @@
 // Same words as the computer's app (apps/desktop/src/lib/format.ts).
-import type { Capability, ContextUsage, Placement, Rating } from '@buro/shared-types';
+import type { AnswerPlanExtras, Capability, ContextUsage, Execution, Placement, Rating } from '@buro/shared-types';
+
+/** The step of a long job: "42%" while the computer reads the conversation, "passo 3 de 8" for the others. */
+export function progressDetail(p: { label: string; current?: number | null; total?: number | null }): string | null {
+  if (!p.total) return null;
+  const current = p.current ?? 0;
+  return p.label === 'Lendo a conversa'
+    ? `${Math.round((100 * current) / p.total)}%`
+    : `passo ${current} de ${p.total}`;
+}
+
+/** The size limit ended the answer before the model did. */
+export function wasCut(details: unknown): boolean {
+  const e = details as Partial<Execution> | null | undefined;
+  return (e?.plan as AnswerPlanExtras | null | undefined)?.stopReason === 'length';
+}
+
+/**
+ * Tokens written per second: the engine's own timing, else by the time after the first token, else unknown.
+ * As on the computer (lib/stats.ts), the second is not for a turn that used tools nor for a count that
+ * is far more than the text has (reasoning that did not come with it).
+ */
+export function writingSpeed(e: Partial<Execution>, text: string, usedTools: boolean): number | null {
+  const plan = e.plan as AnswerPlanExtras | null | undefined;
+  const t = plan?.timings;
+  if (t) return t.generatedTokens > 0 && t.generationUs > 0 ? t.generatedTokens / (t.generationUs / 1_000_000) : null;
+  const ms = e.latencyMs != null && e.firstTokenMs != null ? e.latencyMs - e.firstTokenMs : 0;
+  if (usedTools || (e.completionTokens ?? 0) * 2 > text.length) return null;
+  return e.completionTokens && ms > 0 ? e.completionTokens / (ms / 1000) : null;
+}
 
 export const RATING_LABEL: Record<Rating, string> = {
   excellent: 'Excelente',

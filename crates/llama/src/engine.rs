@@ -15,8 +15,8 @@ use buro_model_manager::http::download_file;
 use buro_model_registry::{HuggingFaceRef, ModelRegistry, LLAMACPP_REF_PREFIX};
 use buro_runtime::{
     ChatOutcome, ChatRequest, InstalledModel, KvCacheType, LlamaCppAdapter, LoadedModel,
-    PullProgress, RuntimeAdapter, RuntimeCapabilities, RuntimeError, RuntimeResult, RuntimeStatus,
-    ToolChatOutcome, ToolChatRequest,
+    PromptProgress, PullProgress, RuntimeAdapter, RuntimeCapabilities, RuntimeError, RuntimeResult,
+    RuntimeStatus, ToolChatOutcome, ToolChatRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -3056,7 +3056,22 @@ impl RuntimeAdapter for LlamaEngine {
         let (model, gpu, ctx) = (request.model.clone(), request.num_gpu, request.num_ctx);
         self.with_server(&model, gpu, ctx, |api| {
             let (request, cancel) = (request.clone(), cancel.clone());
-            async move { api.stream_chat(request, on_delta, cancel).await }
+            async move { api.chat_stream(request, on_delta, cancel).await }
+        })
+        .await
+    }
+
+    async fn chat_stream_with_progress(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        on_prompt: &(dyn Fn(PromptProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ChatOutcome> {
+        let (model, gpu, ctx) = (request.model.clone(), request.num_gpu, request.num_ctx);
+        self.with_server(&model, gpu, ctx, |api| {
+            let (request, cancel) = (request.clone(), cancel.clone());
+            async move { api.stream_chat(request, on_delta, on_prompt, cancel).await }
         })
         .await
     }

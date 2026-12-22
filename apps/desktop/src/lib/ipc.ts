@@ -139,8 +139,6 @@ export const api = {
   updateNow: () => invoke<UpdateInfo>('update_now'),
   updateRegistry: () => invoke<boolean>('update_registry'),
   getSettings: () => invoke<AppSettings>('get_settings'),
-  /** Saves everything, undoing changes made elsewhere: being retired, use `patchSettings`. */
-  updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
   /** Saves only the settings named in `patch`; returns all of them. */
   patchSettings: (patch: SettingsPatch) => invoke<AppSettings>('patch_settings', { patch }),
 
@@ -328,6 +326,8 @@ export const api = {
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
+  /** Only after the person confirmed the site (`ExternalLink`). http and https only, checked again in Rust. */
+  openExternalUrl: (url: string) => invoke<null>('open_external_url', { url }),
   previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
   listCodingTools: () => invoke<CodingToolView[]>('list_coding_tools'),
   engineStatus: () => invoke<EngineView>('engine_status'),

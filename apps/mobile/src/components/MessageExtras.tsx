@@ -10,7 +10,7 @@ import * as Speech from 'expo-speech';
 import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import type { DownloadState, Execution } from '@buro/shared-types';
 import { useRemote } from '../lib/remote';
-import { elapsed, size } from '../lib/labels';
+import { elapsed, size, writingSpeed } from '../lib/labels';
 import { Progress } from './DownloadProgress';
 import { useTheme } from '../lib/theme';
 import { Btn, useAction } from './ui';
@@ -406,14 +406,11 @@ export function AnswerActions({
 }
 
 /** Model, tokens and time, like "Mostrar detalhes" on the computer. */
-export function Details({ details }: { details: unknown }) {
+export function Details({ details, text, usedTools }: { details: unknown; text: string; usedTools: boolean }) {
   const t = useTheme();
   const e = details as Partial<Execution> | undefined;
   if (!e || typeof e !== 'object') return null;
-  const tokPerSec =
-    e.completionTokens && e.latencyMs && e.latencyMs > (e.firstTokenMs ?? 0)
-      ? e.completionTokens / ((e.latencyMs - (e.firstTokenMs ?? 0)) / 1000)
-      : null;
+  const tokPerSec = writingSpeed(e, text, usedTools);
   // What the engine ran with ("Ligado: flash attention…"), when recorded.
   const plan = (e as { plan?: unknown }).plan;
   const engine =

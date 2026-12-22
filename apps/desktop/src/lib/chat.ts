@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { ChatEvent, Message } from '@buro/shared-types';
+import { isCloudRef } from './cloud';
 import { api, errorMessage } from './ipc';
 import { useChat, useJobs, useUi } from '../store/ui';
 
@@ -154,6 +155,15 @@ export async function sendChat(
   } finally {
     await afterTurn(qc, conversationId);
   }
+}
+
+/** What "Continuar" asks under an answer the size limit cut. The cut text is already in the conversation. */
+export const CONTINUE_TEXT = 'Continue a sua resposta exatamente de onde ela parou, sem repetir o que já escreveu.';
+
+/** The rest of a cut answer, by the model that wrote it unless another was picked (as in "Regenerar", never a cloud model on its own). */
+export function continueChat(qc: QueryClient, answer: Message, picked: string | null): Promise<void> {
+  const wrote = answer.execution?.model ?? null;
+  return sendChat(qc, answer.conversationId, CONTINUE_TEXT, picked ?? (isCloudRef(wrote) ? null : wrote));
 }
 
 // ------------------------------------------------------ history controls

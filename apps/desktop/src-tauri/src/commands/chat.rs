@@ -1611,11 +1611,8 @@ pub async fn send_message(
 ) -> CmdResult<()> {
     let attachment_ids = attachments.unwrap_or_default();
     let text = message_text(&text, !attachment_ids.is_empty())?;
-    let send = |ev: ChatEvent| {
-        if let Err(e) = on_event.send(ev) {
-            tracing::debug!(error = %e, "chat channel closed");
-        }
-    };
+    let events = crate::delta_batch::DeltaBatcher::for_channel(on_event);
+    let send = |ev: ChatEvent| events.send(ev);
 
     // 1. Persist the user message (and its files); name the conversation.
     let user_message = {
@@ -3298,6 +3295,19 @@ Instruções do usuário para este modelo (siga-as):
         checked_at.store(0, std::sync::atomic::Ordering::Relaxed);
     };
     stage(READING_LABEL.into());
+    // How much of the conversation the engine already read: with a long one
+    // on a slow card this is most of the wait.
+    let reading = crate::answer_stats::ReadingMeter::default();
+    let on_prompt = |p: buro_runtime::PromptProgress| {
+        if let Some(percent) = reading.percent(p, Instant::now()) {
+            send(ChatEvent::Progress {
+                message_id: assistant.id.clone(),
+                label: READING_LABEL.into(),
+                current: Some(percent),
+                total: Some(100),
+            });
+        }
+    };
     let mut result = match preload {
         Ok(()) => match &tool_chat {
             Some(tc) => {
@@ -3312,7 +3322,12 @@ Instruções do usuário para este modelo (siga-as):
             }
             None => {
                 adapter
-                    .chat_stream(request.clone(), &on_delta, token.clone())
+                    .chat_stream_with_progress(
+                        request.clone(),
+                        &on_delta,
+                        &on_prompt,
+                        token.clone(),
+                    )
                     .await
             }
         },
@@ -3344,7 +3359,7 @@ Instruções do usuário para este modelo (siga-as):
         tracing::warn!(runtime = %chosen.runtime, "runtime not reachable mid-chat; restarting and retrying once");
         if adapter.start().await.is_ok() {
             result = adapter
-                .chat_stream(request.clone(), &on_delta, token.clone())
+                .chat_stream_with_progress(request.clone(), &on_delta, &on_prompt, token.clone())
                 .await;
         }
     }
@@ -3428,6 +3443,7 @@ Instruções do usuário para este modelo (siga-as):
                     (Some(a), Some(b)) => Some(a + b),
                     (a, b) => a.or(b),
                 };
+                out.timings = crate::answer_stats::add(out.timings, r.timings);
             }
             r.filter(|r| {
                 crate::script_guard::retry_usable(
@@ -3445,6 +3461,11 @@ Instruções do usuário para este modelo (siga-as):
                 retry.as_ref().map(|r| r.content.as_str()),
                 &allowed,
             );
+        }
+        // The second answer is the one shown: whether the size limit cut the
+        // first no longer matters.
+        if let Some(r) = retry.filter(|r| !r.content.trim().is_empty()) {
+            out.done_reason = r.done_reason;
         }
     }
     drop(generation);
@@ -3582,6 +3603,13 @@ _({})_",
             crate::route::plan_json(&exec_plan, acted_meta.as_ref(), first_token_ms)?;
         if let Some(engine) = &engine {
             plan_json["engine"] = serde_json::json!(engine);
+        }
+        if let Ok(out) = &result {
+            crate::answer_stats::AnswerStats {
+                finish_reason: out.done_reason.clone(),
+                timings: out.timings,
+            }
+            .store(&mut plan_json, out.cancelled || looped || spend_limited);
         }
         if cloud.is_none() {
             let total = prompt_tokens.unwrap_or(0) + completion_tokens.unwrap_or(0);
@@ -4141,7 +4169,10 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         }
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
-        let emit = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
+        let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+            crate::image::emit_global(&app_for_emit, &cid_for_emit, ev)
+        });
+        let emit = |ev: ChatEvent| events.send(ev);
         let turn = orchestrate_with(
             options,
             &app,
@@ -4156,6 +4187,8 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         } else {
             turn.await
         };
+        // The last text goes before what is told below.
+        drop(events);
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {

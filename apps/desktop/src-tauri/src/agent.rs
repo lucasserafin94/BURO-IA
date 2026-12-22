@@ -3,6 +3,7 @@
 //! actions that need confirmation show an approval card and wait for the
 //! user's answer (denied on timeout).
 
+use crate::answer_stats::AnswerStats;
 use crate::commands::chat::{
     build_history, resolve_model, turn_options, AgentChoice, ChatEvent, TurnOptions, ANSWER_RESERVE,
 };
@@ -47,6 +48,8 @@ struct RuntimeLlm {
     template: ToolChatRequest,
     /// Prompt + answer tokens the engine reported, over all steps.
     used: AtomicU64,
+    /// Why the last step stopped and how fast the steps were.
+    stats: Mutex<AnswerStats>,
 }
 
 #[async_trait]
@@ -97,6 +100,9 @@ impl RuntimeLlm {
                 o.prompt_tokens.unwrap_or(0) + o.completion_tokens.unwrap_or(0),
                 Ordering::Relaxed,
             );
+            if let Ok(mut s) = self.stats.lock() {
+                s.step(o);
+            }
             // Shown reasoning stays on the screen; the next step does not
             // need it back.
             if self.template.show_reasoning && !o.tool_calls.is_empty() {
@@ -104,6 +110,10 @@ impl RuntimeLlm {
             }
         }
         out
+    }
+
+    fn stats(&self) -> AnswerStats {
+        self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     async fn step_once(
@@ -885,6 +895,7 @@ impl<'a> ToolChat<'a> {
             adapter: self.cloud.clone(),
             template: ToolChatRequest::from_chat(&request, Vec::new()),
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let result = run_agent(
             &llm,
@@ -931,9 +942,13 @@ impl<'a> ToolChat<'a> {
         };
         match result {
             Ok(run) => {
+                let stats = llm.stats();
                 let outcome = buro_runtime::ChatOutcome {
                     content: run.answer.clone(),
                     cancelled: run.cancelled,
+                    // Not of a text BURO wrote itself to end the run.
+                    done_reason: stats.finish_reason.filter(|_| run.stopped_reason.is_none()),
+                    timings: stats.timings,
                     ..Default::default()
                 };
                 keep(run, None);
@@ -1046,6 +1061,32 @@ impl From<CommandError> for FailedRun {
     }
 }
 
+/// What the model reported over the runs of one answer.
+#[derive(Default)]
+struct RunTally {
+    /// Prompt + answer tokens, of every run.
+    used: AtomicU64,
+    /// How the last run that answered went: its text is the one shown.
+    stats: Mutex<AnswerStats>,
+}
+
+impl RunTally {
+    fn add(&self, llm: &RuntimeLlm, answered: bool) {
+        self.used
+            .fetch_add(llm.used.load(Ordering::Relaxed), Ordering::Relaxed);
+        if let (true, Ok(mut s)) = (answered, self.stats.lock()) {
+            *s = llm.stats();
+        }
+    }
+
+    /// See [`AnswerStats::store`].
+    fn store(&self, plan: &mut serde_json::Value, stopped: bool) {
+        if let Ok(s) = self.stats.lock() {
+            s.store(plan, stopped);
+        }
+    }
+}
+
 /// One agent run on `chosen`, streaming its steps on `message_id`.
 struct Round<'a> {
     state: &'a AppState,
@@ -1063,13 +1104,13 @@ struct Round<'a> {
 
 impl Round<'_> {
     /// Runs the agent through the PermissionsEngine and the approval cards.
-    /// `extra` is one more user turn (the reviewer's redo request). The
-    /// tokens the model reports are added to `used`.
+    /// `extra` is one more user turn (the reviewer's redo request). What the
+    /// model reports goes to `tally`.
     async fn execute(
         &self,
         extra: Option<String>,
         token: CancellationToken,
-        used: &AtomicU64,
+        tally: &RunTally,
     ) -> Result<AgentRun, FailedRun> {
         let (state, settings, conversation_id) = (self.state, self.settings, self.conversation_id);
         let chosen = self.chosen;
@@ -1222,6 +1263,7 @@ impl Round<'_> {
             )
             .await,
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let result = run_agent(
             &llm,
@@ -1243,7 +1285,7 @@ impl Round<'_> {
             token,
         )
         .await;
-        used.fetch_add(llm.used.load(Ordering::Relaxed), Ordering::Relaxed);
+        tally.add(&llm, result.is_ok());
         Ok(result?)
     }
 }
@@ -1356,9 +1398,8 @@ pub async fn run(
         send,
     };
     let started = Instant::now();
-    let result = round
-        .execute(None, turn.token().clone(), &AtomicU64::new(0))
-        .await;
+    let tally = RunTally::default();
+    let result = round.execute(None, turn.token().clone(), &tally).await;
     turn.end();
     let shown = |steps: &[StepRecord]| -> Vec<StepRecord> {
         steps
@@ -1416,6 +1457,12 @@ pub async fn run(
         &content,
         status,
     );
+    let mut plan_json = crate::route::plan_json(plan, Some(&meta), None)?;
+    let ended_by_buro = result.as_ref().is_ok_and(|r| r.stopped_reason.is_some());
+    tally.store(
+        &mut plan_json,
+        status != MessageStatus::Complete || ended_by_buro,
+    );
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -1423,7 +1470,7 @@ pub async fn run(
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
-            plan: crate::route::plan_json(plan, Some(&meta), None)?,
+            plan: plan_json,
             model: Some(chosen.model.name.clone()),
             runtime: Some(chosen.runtime.to_string()),
             locality: if cloud.is_some() { "CLOUD" } else { "LOCAL" }.into(),
@@ -1513,7 +1560,8 @@ struct Delegation<'a> {
     token: CancellationToken,
     timeline: Mutex<Vec<StepRecord>>,
     runs: AtomicU32,
-    local_tokens: AtomicU64,
+    /// What the local runs reported.
+    tally: RunTally,
     cloud_tokens: AtomicU64,
     /// What the review calls used (and cost) on the cloud.
     review_meter: Mutex<buro_runtime::Meter>,
@@ -1667,7 +1715,7 @@ impl crate::delegate::Ops for Delegation<'_> {
         self.emit(AgentEvent::TextReset);
         let res = self
             .round
-            .execute(redo, self.token.clone(), &self.local_tokens)
+            .execute(redo, self.token.clone(), &self.tally)
             .await;
         // The steps of a run that failed were taken all the same.
         let (ok, summary, steps) = match &res {
@@ -1798,7 +1846,7 @@ pub async fn run_delegated(
         token: turn.token().clone(),
         timeline: Mutex::new(Vec::new()),
         runs: AtomicU32::new(0),
-        local_tokens: AtomicU64::new(0),
+        tally: RunTally::default(),
         cloud_tokens: AtomicU64::new(0),
         review_meter: Mutex::new(buro_runtime::Meter::default()),
     };
@@ -1833,7 +1881,7 @@ pub async fn run_delegated(
     let mut delegation = info("");
     delegation["verdict"] = serde_json::json!(done.outcome);
     delegation["rounds"] = serde_json::json!(done.runs.len());
-    delegation["localTokens"] = serde_json::json!(ops.local_tokens.load(Ordering::Relaxed));
+    delegation["localTokens"] = serde_json::json!(ops.tally.used.load(Ordering::Relaxed));
     delegation["cloudTokens"] = serde_json::json!(ops.cloud_tokens.load(Ordering::Relaxed));
     delegation["problems"] = serde_json::json!(done.problems);
     if let Some(note) = &done.note {
@@ -1864,6 +1912,12 @@ pub async fn run_delegated(
     // what it cost.
     let review = ops.review_meter.lock().map(|m| *m).unwrap_or_default();
     let cloud = crate::delegate::review_usage(&review);
+    let mut plan_json = crate::route::plan_json(plan, Some(&meta), None)?;
+    let ended_by_buro = done.runs.last().is_some_and(|r| r.stopped_reason.is_some());
+    ops.tally.store(
+        &mut plan_json,
+        status != MessageStatus::Complete || ended_by_buro,
+    );
     let final_message = {
         let store = state.store()?;
         store.update_message(&assistant.id, &content, status)?;
@@ -1871,7 +1925,7 @@ pub async fn run_delegated(
         store.record_execution(&Execution {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: assistant.id.clone(),
-            plan: crate::route::plan_json(plan, Some(&meta), None)?,
+            plan: plan_json,
             model: Some(executor.model.name.clone()),
             runtime: Some(executor.runtime.to_string()),
             locality: cloud.locality.into(),
@@ -2125,6 +2179,7 @@ mod tests {
                 ..Default::default()
             },
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let outcome = llm
             .step(
@@ -2157,6 +2212,7 @@ mod tests {
                 ..Default::default()
             },
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let error = llm
             .step(
@@ -2596,6 +2652,7 @@ mod tests {
                 ..Default::default()
             },
             used: AtomicU64::new(0),
+            stats: Mutex::default(),
         };
         let messages = [AgentMessage::new("user", "oi")];
         let tools = default_tools().only(&["fs_read".to_string()]).specs();
@@ -2715,7 +2772,7 @@ mod tests {
             .execute(
                 Some("leia notas.txt".into()),
                 CancellationToken::new(),
-                &AtomicU64::new(0),
+                &RunTally::default(),
             )
             .await
             .err()
@@ -2731,7 +2788,7 @@ mod tests {
             token: CancellationToken::new(),
             timeline: Mutex::new(Vec::new()),
             runs: AtomicU32::new(0),
-            local_tokens: AtomicU64::new(0),
+            tally: RunTally::default(),
             cloud_tokens: AtomicU64::new(0),
             review_meter: Mutex::new(buro_runtime::Meter::default()),
         };

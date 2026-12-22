@@ -6,10 +6,10 @@ Princípio: **defense-in-depth, local-first, nada silencioso.**
 
 | Superfície | Risco | Controle atual |
 |---|---|---|
-| WebView (UI) | XSS via saída de modelo → acesso a comandos | CSP restrita (`script-src 'self'`, sem eval). O Markdown é renderizado por `react-markdown` sem HTML bruto. Links e imagens de saída de modelo **não** são navegáveis nem buscados |
+| WebView (UI) | XSS via saída de modelo → acesso a comandos | CSP restrita (`script-src 'self'`, sem eval). O Markdown é renderizado por `react-markdown` sem HTML bruto. Imagens de saída de modelo **não** são buscadas. Um link não navega a janela do BURO: o clique mostra o site e o endereço completo e só abre depois da confirmação |
 | Comandos IPC | Entrada maliciosa | Toda entrada é validada em Rust (tamanho de mensagem, referência de modelo, nome de arquivo). Nenhum comando aceita caminho de arquivo vindo do frontend |
 | Permissões Tauri | Frontend com poder demais | Capabilities: só `core:default`. Sem shell, sem fs, sem diálogo, sem opener no frontend |
-| Abertura de URLs | Abrir URL arbitrária | Só o backend abre URLs |
+| Abertura de URLs | Abrir URL arbitrária | Só o backend abre URLs. Links e fontes de respostas (`open_external_url`): só http e https, sem usuário ou senha embutidos, sem espaços ou caracteres de controle e até 2048 caracteres; abrem no navegador da pessoa depois da confirmação, nunca a pedido de um modelo, e o audit log guarda só o site |
 | Processos | Execução arbitrária | O motor de IA (`llama-server` fixado) roda sem janela, com argumentos montados pelo backend (nenhum vindo da UI), escuta só em 127.0.0.1 numa porta livre e exige uma chave aleatória por processo; no Windows fica num Job Object e morre com o BURO. Os probes de hardware são fixos (`nvidia-smi`, `powershell` com script embutido, `system_profiler`) |
 | Rede | Exfiltração | Sem telemetria. Conexões: downloads fixados (GitHub releases do llama.cpp, stable-diffusion.cpp e whisper.cpp; Hugging Face para pesos) , o catálogo oficial assinado (só quando uma chave estiver configurada no binário) e a procura de atualização do BURO no GitHub (`latest.json`, desligável); a atualização só instala com o clique e depois de conferir a assinatura minisign |
 | Downloads de modelos | Arquivo adulterado / disco cheio | HTTPS, tamanho e sha256 fixados no catálogo (ou na tabela de releases) e conferidos antes de usar; retomada via `Range`; checagem de espaço antes de iniciar; origem registrada no audit log |

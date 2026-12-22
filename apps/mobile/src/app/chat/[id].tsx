@@ -27,7 +27,7 @@ import { ModelControls } from '../../components/ModelControls';
 import { ErrorBanner, QuickSettings, Suggestions, Thinking, Working } from '../../components/ChatExtras';
 import { InstallCard, isInstallMeta } from '../../components/InstallCard';
 import type { AppSettings, CompactStart, ContextUsage } from '@buro/shared-types';
-import { answerModel, contextReport, messageTime } from '../../lib/labels';
+import { answerModel, contextReport, messageTime, wasCut } from '../../lib/labels';
 import {
   AnswerActions,
   AppActionCard,
@@ -267,7 +267,12 @@ export default function Chat() {
             {m.role === 'assistant' && body && m.status === 'complete' ? (
               <AnswerActions text={body} conversationId={id} messageId={m.id} />
             ) : null}
-            {m.role === 'assistant' && settings.data?.showDetails ? <Details details={m.details} /> : null}
+            {m.role === 'assistant' && m.status === 'complete' && wasCut(m.details) ? (
+              <Text style={{ color: t.textSoft, fontSize: 12 }}>A resposta foi cortada pelo limite de tamanho.</Text>
+            ) : null}
+            {m.role === 'assistant' && settings.data?.showDetails ? (
+              <Details details={m.details} text={m.content} usedTools={meta?.type === 'agent'} />
+            ) : null}
             {m.status === 'error' || m.status === 'cancelled' ? (
               <Text style={{ color: t.danger, fontSize: 12 }}>{m.status === 'error' ? 'Falhou' : 'Interrompida'}</Text>
             ) : null}

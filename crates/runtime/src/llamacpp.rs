@@ -261,6 +261,48 @@ pub(crate) struct SseChunk {
     #[serde(default)]
     pub(crate) choices: Vec<SseChoice>,
     pub(crate) usage: Option<Usage>,
+    /// llama-server's own measurements, in the last chunk. Kept as raw JSON:
+    /// another server's field of the same name must not break the answer.
+    #[serde(default)]
+    timings: serde_json::Value,
+    /// llama-server, while it reads the prompt (`return_progress`).
+    #[serde(default)]
+    prompt_progress: serde_json::Value,
+}
+
+impl SseChunk {
+    /// The engine's timings, when this chunk carries them.
+    fn engine_timings(&self) -> Option<EngineTimings> {
+        let t = self.timings.as_object()?;
+        let n = |k: &str| t.get(k).and_then(serde_json::Value::as_u64);
+        let us = |k: &str| {
+            t.get(k)
+                .and_then(serde_json::Value::as_f64)
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .map_or(0, |ms| (ms * 1000.0).round() as u64)
+        };
+        Some(EngineTimings {
+            prompt_tokens: n("prompt_n").unwrap_or(0),
+            prompt_us: us("prompt_ms"),
+            generated_tokens: n("predicted_n")?,
+            generation_us: us("predicted_ms"),
+            cached_tokens: n("cache_n").unwrap_or(0),
+        })
+    }
+
+    /// How much of the prompt was read, without what came from the cache
+    /// (`processed` and `total` count it).
+    fn prompt_read(&self) -> Option<PromptProgress> {
+        let n = |k: &str| {
+            self.prompt_progress
+                .get(k)
+                .and_then(serde_json::Value::as_u64)
+        };
+        let cached = n("cache").unwrap_or(0);
+        let total = n("total")?.saturating_sub(cached);
+        let read = n("processed")?.saturating_sub(cached).min(total);
+        (total > 0).then_some(PromptProgress { read, total })
+    }
 }
 
 #[derive(Deserialize)]
@@ -392,6 +434,7 @@ impl LlamaCppAdapter {
         &self,
         request: ChatRequest,
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        on_prompt: &(dyn Fn(PromptProgress) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome> {
         let turns = normalize_turns(&request.messages);
@@ -413,6 +456,8 @@ impl LlamaCppAdapter {
             "messages": messages,
             "stream": true,
             "stream_options": { "include_usage": true },
+            // Ignored by builds that do not know it.
+            "return_progress": true,
             "stop": STOP_MARKERS,
         });
         if let Some(t) = request.temperature {
@@ -447,6 +492,12 @@ impl LlamaCppAdapter {
             on_delta(text);
         };
         let finished = read_sse(resp, &cancel, |chunk| {
+            if let Some(p) = chunk.prompt_read() {
+                on_prompt(p);
+            }
+            if let Some(t) = chunk.engine_timings() {
+                out.timings = Some(t);
+            }
             if let Some(u) = chunk.usage {
                 out.prompt_tokens = u.prompt_tokens;
                 out.completion_tokens = u.completion_tokens;
@@ -540,6 +591,9 @@ impl LlamaCppAdapter {
         let mut calls: Vec<(String, String)> = Vec::new();
         let mut in_thinking = false;
         let finished = read_sse(resp, &cancel, |chunk| {
+            if let Some(t) = chunk.engine_timings() {
+                out.timings = Some(t);
+            }
             if let Some(u) = chunk.usage {
                 out.prompt_tokens = u.prompt_tokens;
                 out.completion_tokens = u.completion_tokens;
@@ -707,7 +761,17 @@ impl RuntimeAdapter for LlamaCppAdapter {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome> {
-        self.stream_chat(request, on_delta, cancel).await
+        self.stream_chat(request, on_delta, &|_| {}, cancel).await
+    }
+
+    async fn chat_stream_with_progress(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        on_prompt: &(dyn Fn(PromptProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ChatOutcome> {
+        self.stream_chat(request, on_delta, on_prompt, cancel).await
     }
 
     async fn chat_tools(

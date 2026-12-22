@@ -141,6 +141,8 @@ O que você escreve e anexa fica na conversa em que começou. A palavra Rascunho
 
 Abra **Ramificações da conversa** no topo para copiar a conversa até aqui, ou clique em **Ramificar daqui** numa mensagem para escolher o ponto de origem. Adicione os ramos e defina um modelo, um agente e uma tarefa inicial opcional para cada um. **Dividir com o modelo principal** preenche sugestões de tarefas pelo modelo selecionado ou pelo coordenador do Guru. Revise as sugestões e clique em **Criar ramificações** para iniciar. Os ramos continuam separados e podem ser reabertos pelo mesmo menu. Diferentes modelos no motor local podem aguardar a vez.
 
+Quando aparecer "A resposta foi cortada pelo limite de tamanho", clique em **Continuar** para receber o resto. Clicar num link ou numa fonte de uma resposta mostra o site e pergunta antes de abrir no seu navegador.
+
 ## Controles da caixa de mensagem
 
 Abaixo da caixa de mensagem: o seletor de Modelo (Automático, Neste computador ou ☁ Nuvem), o

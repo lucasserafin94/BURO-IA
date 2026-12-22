@@ -370,6 +370,7 @@ struct ChatChunk {
     done_reason: Option<String>,
     prompt_eval_count: Option<u64>,
     eval_count: Option<u64>,
+    eval_duration: Option<u64>,
     load_duration: Option<u64>,
     total_duration: Option<u64>,
     error: Option<String>,
@@ -799,6 +800,9 @@ impl RuntimeAdapter for OllamaAdapter {
                         .get("done_reason")
                         .and_then(|x| x.as_str())
                         .map(String::from);
+                    let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
+                    out.timings =
+                        engine_timings(n("prompt_eval_count"), n("eval_count"), n("eval_duration"));
                     return Ok(out);
                 }
             }
@@ -918,6 +922,11 @@ impl RuntimeAdapter for OllamaAdapter {
                     out.done_reason = chunk.done_reason;
                     out.prompt_tokens = chunk.prompt_eval_count;
                     out.completion_tokens = chunk.eval_count;
+                    out.timings = engine_timings(
+                        chunk.prompt_eval_count,
+                        chunk.eval_count,
+                        chunk.eval_duration,
+                    );
                     out.load_duration_ms = ns_to_ms(chunk.load_duration);
                     out.total_duration_ms = ns_to_ms(chunk.total_duration);
                     return Ok(out);
@@ -930,6 +939,23 @@ impl RuntimeAdapter for OllamaAdapter {
             }
         }
     }
+}
+
+/// Ollama's counters, and the duration (nanoseconds) of the answer. The time
+/// it took to read the prompt is left out: its counter is the whole prompt,
+/// also the part its cache already had, so the two make no real speed.
+fn engine_timings(
+    prompt_tokens: Option<u64>,
+    generated_tokens: Option<u64>,
+    generation_ns: Option<u64>,
+) -> Option<EngineTimings> {
+    Some(EngineTimings {
+        prompt_tokens: prompt_tokens.unwrap_or(0),
+        prompt_us: 0,
+        generated_tokens: generated_tokens?,
+        generation_us: generation_ns? / 1000,
+        cached_tokens: 0,
+    })
 }
 
 /// Processes pull status lines. Returns true when the stream is finished.

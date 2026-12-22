@@ -1,6 +1,7 @@
 import { memo, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { ExternalLink } from './ExternalLink';
 import { Icon } from './Icon';
 import { api, errorMessage } from '../lib/ipc';
 import { protectBareNumbers } from '../lib/format';
@@ -117,14 +118,12 @@ const components: Components = {
       <table>{children}</table>
     </div>
   ),
-  // Model output must not navigate the app webview, and opening arbitrary
-  // URLs will go through the permissions engine (Phase 3). Until then links
-  // render as text with the URL in the tooltip, and remote images are not
-  // fetched.
+  // Model output must not navigate the app webview: a link asks first and
+  // opens in the person's browser. Remote images are not fetched.
   a: ({ children, href }) => (
-    <span className="md-link" title={href}>
+    <ExternalLink url={href} text={textOf(children)}>
       {children}
-    </span>
+    </ExternalLink>
   ),
   img: ({ alt }) => <span className="md-link">[imagem: {alt}]</span>,
 };

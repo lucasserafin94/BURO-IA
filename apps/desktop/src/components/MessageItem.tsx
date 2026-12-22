@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
+import type { Message, MessageMeta, SettingsPatch } from '@buro/shared-types';
 import { formatUsd } from '../lib/cloud';
+import { ExternalLink, webHost } from './ExternalLink';
 import { Markdown } from './Markdown';
 import { Activity, formatElapsed, messageTime } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
@@ -14,9 +15,11 @@ import { splitThinking } from '../lib/think';
 import { formatBytes, formatDuration } from '../lib/format';
 import { api, errorMessage } from '../lib/ipc';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { qk, sendChat } from '../lib/chat';
+import { continueChat, qk, sendChat } from '../lib/chat';
 import { modelBadge } from '../lib/modelBadge';
 import { routeOf } from '../lib/route';
+import { useSettingsPatch } from '../lib/settings';
+import { planExtras, speedText, wasCut } from '../lib/stats';
 import { useUi } from '../store/ui';
 import { useCanvas } from '../lib/canvas';
 import { DiffView } from './DiffView';
@@ -25,15 +28,15 @@ import { AnswerDocuments } from './DocumentPreview';
 import { RouteRows } from './RouteInfo';
 
 /** A settings change asked in the chat: nothing changes until the person confirms. */
-function AppActionCard({ patch, label }: { patch: Partial<AppSettings>; label: string }) {
+function AppActionCard({ patch, label }: { patch: SettingsPatch; label: string }) {
   const qc = useQueryClient();
+  const save = useSettingsPatch();
   const [state, setState] = useState<'idle' | 'busy' | 'done' | 'no'>('idle');
   const [error, setError] = useState<string | null>(null);
   const apply = async () => {
     setState('busy');
     try {
-      const s = await api.getSettings();
-      qc.setQueryData(qk.settings, await api.updateSettings({ ...s, ...patch }));
+      await save.mutateAsync(patch);
       void qc.invalidateQueries({ queryKey: ['context'] });
       setState('done');
     } catch (e) {
@@ -142,13 +145,13 @@ function EscalateCard({
 /** One-click fix for a skill requirement, then the request runs again. */
 function FixAction({ retry, conversationId }: { retry: string; conversationId: string }) {
   const qc = useQueryClient();
+  const save = useSettingsPatch();
   const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
   const [error, setError] = useState<string | null>(null);
   const go = async () => {
     setState('busy');
     try {
-      const s = await api.getSettings();
-      qc.setQueryData(qk.settings, await api.updateSettings({ ...s, internet: 'full' }));
+      await save.mutateAsync({ internet: 'full' });
       setState('done');
       await sendChat(qc, conversationId, retry, useUi.getState().modelOverride);
     } catch (e) {
@@ -180,7 +183,7 @@ type VoiceState = 'idle' | 'choosing' | 'installing' | 'speaking' | 'playing';
 /** "Ouvir": the system voice, or BURO's natural voice (installed once). The
  *  first click asks which one. */
 function useVoice(conversationId: string, messageId: string, text: string) {
-  const qc = useQueryClient();
+  const save = useSettingsPatch();
   const [state, setState] = useState<VoiceState>('idle');
   const [error, setError] = useState<string | null>(null);
   const [audio, setAudio] = useState<HTMLAudioElement | null>(null);
@@ -232,8 +235,12 @@ function useVoice(conversationId: string, messageId: string, text: string) {
     }
   };
   const choose = async (mode: 'system' | 'neural') => {
-    const s = await api.getSettings();
-    qc.setQueryData(qk.settings, await api.updateSettings({ ...s, speakMode: mode }));
+    try {
+      await save.mutateAsync({ speakMode: mode });
+    } catch (e) {
+      setError(errorMessage(e));
+      return;
+    }
     await run(mode);
   };
   const click = async () => {
@@ -581,10 +588,30 @@ function Thinking({ text, open }: { text: string; open: boolean }) {
   );
 }
 
-/** What the engine ran with ("Ligado: flash attention…"), when recorded. */
-function engineSentence(plan: unknown): string | null {
-  if (typeof plan !== 'object' || plan === null || !('engine' in plan)) return null;
-  return typeof plan.engine === 'string' ? plan.engine : null;
+/** The size limit ended the answer: says so and, on the last answer, offers the rest. */
+function CutAnswer({ message, busy, canContinue }: { message: Message; busy: boolean; canContinue: boolean }) {
+  const qc = useQueryClient();
+  return (
+    <div className="msg-flag cut">
+      A resposta foi cortada pelo limite de tamanho.
+      {canContinue && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={busy}
+          onClick={() => void continueChat(qc, message, useUi.getState().modelOverride)}
+        >
+          Continuar
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** How much of the current step is done, in percent, when the backend counts it. */
+function progressPercent(stream: StreamState | undefined): number | null {
+  const { current, total } = stream?.progress ?? {};
+  return current != null && total ? Math.min(100, Math.round((100 * current) / total)) : null;
 }
 
 /** "Gemma 3 12B · LOCAL" above an answer: which model wrote it, always shown. */
@@ -611,11 +638,8 @@ function ModelLine({
 function Details({ message }: { message: Message }) {
   const e = message.execution;
   if (!e) return null;
-  const tps =
-    e.completionTokens && e.latencyMs && e.latencyMs > 0
-      ? (e.completionTokens / (e.latencyMs / 1000)).toFixed(1)
-      : null;
-  const engine = engineSentence(e.plan);
+  const speed = speedText(message, e);
+  const { engine } = planExtras(e.plan);
   const route = routeOf(message);
   return (
     <dl className="msg-details">
@@ -655,8 +679,14 @@ function Details({ message }: { message: Message }) {
         <>
           <dt>Tokens</dt>
           <dd>
-            {e.promptTokens ?? '—'} entrada · {e.completionTokens} saída{tps ? ` · ${tps} tok/s` : ''}
+            {e.promptTokens ?? '—'} entrada · {e.completionTokens} saída
           </dd>
+        </>
+      )}
+      {speed && (
+        <>
+          <dt>Velocidade</dt>
+          <dd>{speed}</dd>
         </>
       )}
       <dt>Latência</dt>
@@ -731,14 +761,6 @@ function CompactionLine({
       {open && <pre className="compaction-summary">{meta.summary}</pre>}
     </div>
   );
-}
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '');
-  } catch {
-    return url;
-  }
 }
 
 export function MessageItem({
@@ -859,10 +881,16 @@ export function MessageItem({
         <Activity
           label={stream?.progress?.label || (thinkingOpen || thinking ? 'Pensando' : 'Preparando a resposta')}
           since={stream?.progressAt ?? stream?.startedAt ?? null}
+          percent={progressPercent(stream)}
         />
       )}
       {answer && <Markdown text={answer} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
+      {!streaming && message.status === 'complete' && wasCut(message.execution) && (
+        // Without a word of answer (it was all reasoning) there is nothing
+        // to continue; "Regenerar" stays. After a newer message, only the note.
+        <CutAnswer message={message} busy={historyBusy} canContinue={!!answer && !!onRegenerate} />
+      )}
       {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
       {!streaming && message.status === 'error' && (
         <div className="msg-flag error">
@@ -882,8 +910,10 @@ export function MessageItem({
             {meta.sources.map((s) => (
               <li key={s.index} title={s.url}>
                 <span className="source-idx">{s.index}</span>
-                <span className="source-title">{s.title}</span>
-                <span className="source-host">{hostOf(s.url)}</span>
+                <ExternalLink url={s.url} text={s.title} className="source-title">
+                  {s.title}
+                </ExternalLink>
+                <span className="source-host">{webHost(s.url)?.replace(/^www\./, '') ?? s.url}</span>
               </li>
             ))}
           </ol>

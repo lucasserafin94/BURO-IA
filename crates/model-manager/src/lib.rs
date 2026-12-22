@@ -815,6 +815,34 @@ mod tests {
         assert!(seen.iter().any(|s| s.phase == PHASE_RETRYING));
     }
 
+    #[tokio::test]
+    async fn a_damaged_full_partial_file_does_not_use_up_the_attempts() {
+        use sha2::Digest;
+        let body: Vec<u8> = (0..100u8).collect();
+        // The new download drops 11 times too, always with progress.
+        let (url, _) = http::tests::flaky_server(body.clone(), 9, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(dir.path().join("f.bin.part"), [0u8; 100]).unwrap();
+        let m = DownloadManager::new();
+        let (sink, _) = sink();
+        let st = m
+            .start(
+                Arc::new(FilePuller {
+                    url,
+                    dest: dest.clone(),
+                    size: 100,
+                    sha256: http::hex(&sha2::Sha256::digest(&body)),
+                }),
+                req("f"),
+                sink,
+            )
+            .unwrap();
+        let done = wait_terminal(&m, &st.id).await;
+        assert_eq!(done.status, DownloadStatus::Completed, "{:?}", done.error);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
     #[test]
     fn growth_is_counted_per_file() {
         let layer = |file: &str, done: u64| PullProgress {

@@ -58,8 +58,8 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Hashes the partial file of a resumed download, so the whole file is
-/// verified at the end. Tens of gigabytes take minutes: progress is reported
+/// Hashes what is already on the disk (the partial file of a resumed
+/// download, so the whole file is verified at the end). Tens of gigabytes take minutes: progress is reported
 /// and a cancel is obeyed between blocks.
 async fn hash_part(
     path: &Path,
@@ -154,6 +154,22 @@ pub(crate) async fn download_with_idle(
     }
     let part = part_path(dest);
 
+    // An engine comes in several archives and keeps the finished ones until
+    // all are here: a drop in the second must not download the first again.
+    if let (Some(size), Some(expected)) = (expected_size, expected_sha256) {
+        let whole = tokio::fs::metadata(dest)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() == size);
+        if whole {
+            let mut hasher = Sha256::new();
+            hash_part(dest, size, &mut hasher, cancel).await?;
+            if hex(&hasher.finalize()).eq_ignore_ascii_case(expected) {
+                on_progress(size, size);
+                return Ok(());
+            }
+        }
+    }
+
     let mut hasher = Sha256::new();
     let mut have = match tokio::fs::metadata(&part).await {
         // A full partial file with a known sum only missed its last step
@@ -178,7 +194,6 @@ pub(crate) async fn download_with_idle(
 
     if let (Some(size), Some(expected)) = (expected_size, expected_sha256) {
         if have == size && have > 0 {
-            on_progress(have, size);
             if !hex(&hasher.finalize()).eq_ignore_ascii_case(expected) {
                 crate::cleanup::remove_file_auto(
                     &part,
@@ -188,6 +203,9 @@ pub(crate) async fn download_with_idle(
                     "o arquivo parcial estava corrompido, recomeçando".into(),
                 ));
             }
+            // Told only now: a damaged file is not progress, and counting it
+            // would hide the progress of the download that replaces it.
+            on_progress(have, size);
             let file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .open(&part)
@@ -571,6 +589,22 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(err.is_transient(), "{err:?}");
+        get(&url, &dest, Some(10), Some(&sha(&full))).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), full);
+        assert_eq!(*asked.lock().unwrap(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn a_finished_file_is_checked_and_kept() {
+        let full = b"0123456789".to_vec();
+        let (url, asked) = flaky_server(full.clone(), 10, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(&dest, &full).unwrap();
+        get(&url, &dest, Some(10), Some(&sha(&full))).await.unwrap();
+        assert!(asked.lock().unwrap().is_empty());
+        // Same size, wrong bytes: replaced.
+        std::fs::write(&dest, b"012345678X").unwrap();
         get(&url, &dest, Some(10), Some(&sha(&full))).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), full);
         assert_eq!(*asked.lock().unwrap(), vec![0]);

@@ -590,7 +590,7 @@ function Memory() {
       })}
       {dedicated.length > 1 && (
         <div className="ip-sub mem-sub">
-          {dedicated.length} placas unidas: os modelos podem usar {formatMemory(data.vramTotal)} juntas.
+          Cada modelo de conversa usa uma placa só: até {formatMemory(data.vramTotal)}.
         </div>
       )}
       <div className="mem-block">

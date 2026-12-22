@@ -577,9 +577,10 @@ async fn restore_models(state: &AppState, freed: &[(String, u64)]) {
             num_ctx,
         ));
     }
+    let gpu = crate::memory::engine_gpu_name(state);
     tokio::spawn(async move {
         for (adapter, name, vram, num_gpu, num_ctx) in plan {
-            wait_for_vram(vram).await;
+            wait_for_vram(vram, gpu.as_deref()).await;
             let started = std::time::Instant::now();
             match adapter.load_model_with(&name, num_gpu, num_ctx).await {
                 Ok(()) => {
@@ -591,20 +592,23 @@ async fn restore_models(state: &AppState, freed: &[(String, u64)]) {
     });
 }
 
-/// Waits (up to 20 s) until the card has `needed` bytes free again. A model
-/// loaded onto a card still holding the image process's memory spills into
-/// shared memory: minutes to load and to answer. No live reading (not
-/// NVIDIA): no wait.
-async fn wait_for_vram(needed: u64) {
+/// Waits (up to 20 s) until `gpu`, the card chat models run on, has `needed`
+/// bytes free again. A model loaded onto a card still holding the image
+/// process's memory spills into shared memory: minutes to load and to answer.
+/// Another card's free memory does not help. No live reading (not NVIDIA): no
+/// wait.
+async fn wait_for_vram(needed: u64, gpu: Option<&str>) {
     const MARGIN: u64 = 512 * 1024 * 1024;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
             .await
             .unwrap_or_default();
-        let free: u64 = live.iter().map(|g| g.free).sum();
-        if live.is_empty() || free >= needed + MARGIN || std::time::Instant::now() > deadline {
-            if !live.is_empty() && free < needed + MARGIN {
+        let Some(free) = crate::memory::free_on_gpu(&live, gpu) else {
+            return;
+        };
+        if free >= needed + MARGIN || std::time::Instant::now() > deadline {
+            if free < needed + MARGIN {
                 tracing::warn!(
                     free,
                     needed,

@@ -2574,10 +2574,16 @@ pub fn pick_device(devices: &[(String, String)], gpu_name: Option<&str>) -> Opti
         return None;
     }
     if let Some(name) = gpu_name.map(str::to_ascii_lowercase) {
-        if let Some((n, _)) = devices.iter().find(|(_, d)| {
-            let d = d.to_ascii_lowercase();
-            d.contains(&name) || name.contains(&d)
-        }) {
+        // The exact name first: "RTX 3060" is also part of "RTX 3060 Ti",
+        // another card with another amount of memory.
+        let exact = devices.iter().find(|(_, d)| d.eq_ignore_ascii_case(&name));
+        let close = || {
+            devices.iter().find(|(_, d)| {
+                let d = d.to_ascii_lowercase();
+                d.contains(&name) || name.contains(&d)
+            })
+        };
+        if let Some((n, _)) = exact.or_else(close) {
             return Some(n.clone());
         }
     }
@@ -3378,5 +3384,14 @@ mod tests {
             Some("Vulkan0")
         );
         assert_eq!(pick_device(&d[..1], None), None);
+        // The same name inside a longer one is another card.
+        let d = parse_devices(
+            "  CUDA0: NVIDIA GeForce RTX 3060 Ti (8192 MiB, 8000 MiB free)\n  \
+             CUDA1: NVIDIA GeForce RTX 3060 (12288 MiB, 12000 MiB free)\n",
+        );
+        assert_eq!(
+            pick_device(&d, Some("NVIDIA GeForce RTX 3060")).as_deref(),
+            Some("CUDA1")
+        );
     }
 }

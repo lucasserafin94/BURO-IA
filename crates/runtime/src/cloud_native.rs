@@ -273,11 +273,7 @@ pub(crate) fn anthropic_messages(messages: &[AgentMessage]) -> Vec<Value> {
                 for (k, c) in m.tool_calls.iter().enumerate() {
                     let id = format!("toolu_{i}_{k}");
                     pending.push_back(id.clone());
-                    let input = if c.arguments.is_object() {
-                        c.arguments.clone()
-                    } else {
-                        json!({})
-                    };
+                    let input = crate::tool_args::for_history(&c.arguments);
                     blocks.push(
                         json!({ "type": "tool_use", "id": id, "name": c.name, "input": input }),
                     );
@@ -479,7 +475,7 @@ pub(crate) fn responses_input(messages: &[AgentMessage]) -> Vec<Value> {
                     pending.push_back(id.clone());
                     out.push(
                         json!({ "type": "function_call", "call_id": id, "name": c.name,
-                                     "arguments": c.arguments.to_string() }),
+                                     "arguments": crate::tool_args::for_history(&c.arguments).to_string() }),
                     );
                 }
             }
@@ -856,20 +852,13 @@ impl CloudAdapter {
         out.prompt_tokens = step.acc.prompt;
         out.completion_tokens = step.acc.completion;
         out.cancelled = !step.finished;
-        out.tool_calls = step
-            .acc
-            .calls
-            .into_iter()
-            .filter(|(_, name, _)| !name.is_empty())
-            .map(|(_, name, args)| ToolCall {
-                name,
-                arguments: if args.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&args).unwrap_or(json!({}))
-                },
-            })
-            .collect();
+        out.finish_reason = step.acc.finish;
+        (out.tool_calls, out.call_errors) = crate::tool_args::read_calls(
+            step.acc
+                .calls
+                .into_iter()
+                .map(|(_, name, args)| (name, args)),
+        );
         Ok(out)
     }
 }

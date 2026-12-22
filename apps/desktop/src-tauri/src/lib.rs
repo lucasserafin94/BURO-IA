@@ -54,6 +54,7 @@ mod tasks;
 mod telegram;
 mod terminal;
 mod tts;
+mod turn;
 mod updates;
 mod user_memory;
 mod voice_keyboard;

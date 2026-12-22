@@ -1483,3 +1483,71 @@ async fn claude_refusal_with_tools_says_so_as_plain_chat() {
     );
     assert_eq!(*got.lock().unwrap(), out.content);
 }
+
+/// A call cut in the middle: reported with its raw text, never run with
+/// `{}`; `tool_choice` goes out only when a call is required.
+#[tokio::test]
+async fn openai_dialect_reports_a_cut_call_and_can_require_one() {
+    let s = MockServer::start().await;
+    let cut = r#"{"path":"a.txt","content":"meta"#;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(stream_response(sse(&[
+            serde_json::json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"x","function":{"name":"fs_write","arguments":cut}},
+                {"index":1,"id":"y","function":{"name":"list_dir","arguments":""}}
+            ]},"finish_reason":"length"}]}),
+        ])))
+        .mount(&s)
+        .await;
+    let mut request = tool_request("cloud:openrouter/m", serde_json::json!({}));
+    for required in [false, true] {
+        request.require_tool = required;
+        let out = adapter(&s)
+            .chat_tools(request.clone(), &|_| {}, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.tool_calls[0].arguments, serde_json::Value::Null);
+        assert_eq!(out.tool_calls[1].arguments, serde_json::json!({}));
+        assert_eq!(out.call_errors, vec![(0, cut.to_string())]);
+        assert_eq!(out.finish_reason.as_deref(), Some("length"));
+    }
+    let sent = s.received_requests().await.unwrap();
+    let body = |i: usize| -> serde_json::Value { serde_json::from_slice(&sent[i].body).unwrap() };
+    assert!(body(0).get("tool_choice").is_none());
+    assert_eq!(body(1)["tool_choice"], "required");
+}
+
+#[tokio::test]
+async fn claude_reports_a_cut_call_and_replays_it_as_an_object() {
+    let s = MockServer::start().await;
+    let cut = r#"{"path":"a.t"#;
+    let body = [
+        named("content_block_start", serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"list_dir","input":{}}})),
+        named("content_block_delta", serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":cut}})),
+        named("message_delta", serde_json::json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}})),
+        named("message_stop", serde_json::json!({"type":"message_stop"})),
+    ]
+    .concat();
+    Mock::given(method("POST"))
+        .respond_with(stream_response(body))
+        .mount(&s)
+        .await;
+    let a = CloudAdapter::new(CloudProvider::Anthropic, s.uri(), Some(KEY.into()));
+    // The previous step's broken call is in the history.
+    let request = tool_request("cloud:anthropic/claude-x", serde_json::Value::Null);
+    let out = a
+        .chat_tools(request, &|_| {}, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(out.call_errors, vec![(0, cut.to_string())]);
+    assert_eq!(out.tool_calls[0].arguments, serde_json::Value::Null);
+    assert_eq!(out.finish_reason.as_deref(), Some("length"));
+    let sent = s.received_requests().await.unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+    assert_eq!(
+        sent["messages"][1]["content"][0]["input"],
+        serde_json::json!({})
+    );
+}

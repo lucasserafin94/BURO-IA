@@ -51,6 +51,17 @@ pub trait Llm: Send + Sync {
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome>;
 
+    /// The same step when the answer must be a tool call. An engine that can
+    /// enforce it does; the text of the answer is not shown.
+    async fn step_with_call(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSpec],
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        self.step(messages, tools, &|_| {}, cancel).await
+    }
+
     /// Tokens that fit in the model's window, when known.
     fn context_window(&self) -> Option<u32> {
         None
@@ -322,6 +333,28 @@ pub async fn run_agent(
                     });
                 }
             }
+            // A call written as text is never run, but the model gets one
+            // chance to make it for real, through the same permission check.
+            // Not in a run with content from outside, nor when the call is in
+            // something the model read: then it is not the model's own idea.
+            if out.tool_calls.is_empty() && !tainted && !(ctx.native_calls && steps.is_empty()) {
+                if let Some(name) = text_tool_call(&out.content, ctx.tools)
+                    .filter(|_| !quotes_the_conversation(&out.content, &messages))
+                {
+                    emit(AgentEvent::TextReset);
+                    let again =
+                        real_call(llm, &messages, &specs, &out.content, &name, &cancel).await;
+                    if cancel.is_cancelled() {
+                        return Ok(AgentRun {
+                            answer: String::new(),
+                            steps,
+                            stopped_reason: None,
+                            cancelled: true,
+                        });
+                    }
+                    out = again.unwrap_or(out);
+                }
+            }
             if out.tool_calls.is_empty() {
                 // A tool call written as text is never run (it skipped the
                 // engine's parser); the person gets a plain explanation instead
@@ -590,15 +623,71 @@ pub async fn run_agent(
     })
 }
 
+/// Asks once more for a call the model wrote as text. Only calls to the
+/// same tool, and that can be read, are accepted.
+async fn real_call(
+    llm: &dyn Llm,
+    messages: &[AgentMessage],
+    specs: &[ToolSpec],
+    written: &str,
+    name: &str,
+    cancel: &CancellationToken,
+) -> Option<ToolChatOutcome> {
+    let mut retry = messages.to_vec();
+    retry.push(AgentMessage::new("assistant", written));
+    retry.push(AgentMessage::new(
+        "user",
+        format!(
+            "{NOTE_MARK}: você escreveu a chamada da ferramenta {name} como texto, e assim nada \
+             foi executado. Chame {name} agora pela função, com os mesmos argumentos."
+        ),
+    ));
+    match llm.step_with_call(&retry, specs, cancel.clone()).await {
+        Ok(out)
+            if !out.cancelled
+                && !out.tool_calls.is_empty()
+                && out.call_errors.is_empty()
+                && out.tool_calls.iter().all(|c| c.name == name) =>
+        {
+            Some(out)
+        }
+        Ok(_) => None,
+        Err(_) => {
+            tracing::warn!("the model could not repeat a tool call written as text");
+            None
+        }
+    }
+}
+
+/// Whether the call written in `content` is in a message the model read (a
+/// file it opened, the person's own text): it is quoting, not calling.
+fn quotes_the_conversation(content: &str, messages: &[AgentMessage]) -> bool {
+    let squeeze = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    let call = squeeze(bare_call(content));
+    messages
+        .iter()
+        .filter(|m| m.role != "assistant")
+        .any(|m| squeeze(&m.content).contains(&call))
+}
+
+/// A call without the wrapping models put around it: a code fence, or the
+/// `<tool_call>` tags of their own format when the engine did not read them.
+fn bare_call(content: &str) -> &str {
+    let t = content.trim();
+    let t = match t.split_once("<tool_call>") {
+        Some((_, call)) => call.split("</tool_call>").next().unwrap_or(call),
+        None => t,
+    };
+    t.trim()
+        .trim_start_matches("```json")
+        .trim_matches('`')
+        .trim()
+}
+
 /// The tool named by an answer that is only a tool call written as JSON
 /// (`{"name": "...", "parameters": {...}}`), as small models sometimes do.
 fn text_tool_call(content: &str, tools: &ToolRegistry) -> Option<String> {
-    let t = content
-        .trim()
-        .trim_start_matches("```json")
-        .trim_matches('`')
-        .trim();
-    let v: serde_json::Value = serde_json::from_str(t).ok()?;
+    let v: serde_json::Value = serde_json::from_str(bare_call(content)).ok()?;
     let name = v
         .get("name")
         .or_else(|| v.get("function").and_then(|f| f.get("name")))?

@@ -1,6 +1,7 @@
 use crate::adapter::*;
 use crate::ndjson::NdjsonDecoder;
 use crate::process::find_executable;
+use crate::tool_args;
 use async_trait::async_trait;
 use buro_core::RuntimeKind;
 use futures_util::StreamExt;
@@ -139,6 +140,10 @@ const STOP_MARKERS: [&str; 6] = [
     "<|im_start|>",
 ];
 
+/// Temperature of an agent step when the person set none. The engine's own
+/// default (0.8) is for prose; a call has one right form.
+const TOOLS_TEMPERATURE: f32 = 0.2;
+
 pub(crate) fn connect_error(e: reqwest::Error) -> RuntimeError {
     if e.is_connect() {
         RuntimeError::NotRunning
@@ -223,7 +228,8 @@ pub fn openai_messages(messages: &[AgentMessage]) -> Vec<serde_json::Value> {
                     let id = format!("call_{i}_{k}");
                     pending.push_back(id.clone());
                     json!({ "id": id, "type": "function",
-                            "function": { "name": c.name, "arguments": c.arguments.to_string() } })
+                            "function": { "name": c.name,
+                                          "arguments": tool_args::for_history(&c.arguments).to_string() } })
                 })
                 .collect();
             o["tool_calls"] = json!(calls);
@@ -479,7 +485,10 @@ impl LlamaCppAdapter {
         Ok(out)
     }
 
-    /// One function-calling step (see [`RuntimeAdapter::chat_tools`]).
+    /// One function-calling step (see [`RuntimeAdapter::chat_tools`]), with
+    /// the person's temperature, sampling and effort. Their answer length is
+    /// left out: it would cut the JSON of a call in half. Reasoning stays off
+    /// unless they turned it on, and off in a step that must be a call.
     pub async fn stream_tools(
         &self,
         request: ToolChatRequest,
@@ -494,15 +503,34 @@ impl LlamaCppAdapter {
                     "name": t.name, "description": t.description, "parameters": t.parameters } })
             })
             .collect();
-        let body = json!({
+        let require_tool = request.require_tool && !tools.is_empty();
+        let effort = request
+            .effort
+            .filter(|e| *e != crate::Effort::Off && !require_tool);
+        let mut kwargs = json!({ "enable_thinking": effort.is_some() });
+        if let Some(level) = effort.and_then(crate::Effort::level_name) {
+            kwargs["reasoning_effort"] = json!(level);
+        }
+        let mut body = json!({
             "model": request.model,
             "messages": openai_messages(&request.messages),
             "tools": tools,
             "stream": true,
             "stream_options": { "include_usage": true },
             "stop": STOP_MARKERS,
-            "chat_template_kwargs": { "enable_thinking": false },
+            "temperature": request.temperature.unwrap_or(TOOLS_TEMPERATURE),
+            "chat_template_kwargs": kwargs,
         });
+        apply_sampling(
+            &mut body,
+            &Sampling {
+                max_tokens: None,
+                ..request.sampling.clone()
+            },
+        );
+        if require_tool {
+            body["tool_choice"] = json!("required");
+        }
         let mut out = ToolChatOutcome::default();
         let resp = tokio::select! {
             _ = cancel.cancelled() => { out.cancelled = true; return Ok(out); }
@@ -510,14 +538,37 @@ impl LlamaCppAdapter {
         };
         // Tool calls arrive in fragments keyed by index.
         let mut calls: Vec<(String, String)> = Vec::new();
+        let mut in_thinking = false;
         let finished = read_sse(resp, &cancel, |chunk| {
             if let Some(u) = chunk.usage {
                 out.prompt_tokens = u.prompt_tokens;
                 out.completion_tokens = u.completion_tokens;
             }
             for c in chunk.choices {
+                if c.finish_reason.is_some() {
+                    out.finish_reason = c.finish_reason;
+                }
                 let Some(d) = c.delta else { continue };
+                // Hidden in agent steps, never mixed with the text or a call.
+                if let Some(r) = d
+                    .reasoning_content
+                    .or(d.reasoning)
+                    .filter(|r| request.show_reasoning && !r.is_empty())
+                {
+                    if !in_thinking {
+                        out.content.push_str("<think>");
+                        on_delta("<think>");
+                        in_thinking = true;
+                    }
+                    out.content.push_str(&r);
+                    on_delta(&r);
+                }
                 if let Some(t) = d.content.filter(|t| !t.is_empty()) {
+                    if in_thinking {
+                        out.content.push_str("</think>");
+                        on_delta("</think>");
+                        in_thinking = false;
+                    }
                     out.content.push_str(&t);
                     on_delta(&t);
                 }
@@ -537,15 +588,12 @@ impl LlamaCppAdapter {
             }
         })
         .await?;
+        if in_thinking {
+            out.content.push_str("</think>");
+            on_delta("</think>");
+        }
         out.cancelled = !finished;
-        out.tool_calls = calls
-            .into_iter()
-            .filter(|(name, _)| !name.is_empty())
-            .map(|(name, args)| ToolCall {
-                name,
-                arguments: serde_json::from_str(&args).unwrap_or(json!({})),
-            })
-            .collect();
+        (out.tool_calls, out.call_errors) = tool_args::read_calls(calls);
         Ok(out)
     }
 

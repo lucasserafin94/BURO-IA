@@ -274,10 +274,14 @@ fn facts_of(file: &Path) -> FileFacts {
     if let Some(known) = facts_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
         return known;
     }
-    let facts = read_facts(file).unwrap_or_else(|e| {
-        tracing::debug!(error = %e, "model header not read");
-        FileFacts::default()
-    });
+    let facts = match read_facts(file) {
+        Ok(facts) => facts,
+        Err(e) => {
+            // Not remembered: the file may only be busy (an antivirus).
+            tracing::debug!(error = %e, "model header not read");
+            return FileFacts::default();
+        }
+    };
     if let Ok(mut c) = facts_cache().lock() {
         c.insert(key, facts.clone());
     }

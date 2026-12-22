@@ -40,7 +40,8 @@ const ALIASES: &[(&str, &[&str])] = &[
 ];
 
 /// What the model is told about a call cut off by the length limit.
-const CUT: &str = "a chamada foi cortada pelo limite de tamanho da resposta e NÃO foi executada. \
+pub const CUT: &str =
+    "a chamada foi cortada pelo limite de tamanho da resposta e NÃO foi executada. \
      Mande menos conteúdo de cada vez: crie o arquivo com a primeira parte em fs_write e \
      acrescente as outras com append: true, ou altere só o trecho necessário com fs_edit";
 
@@ -403,8 +404,20 @@ fn repaired_string(quoted: &str, holds_path: bool) -> String {
         quoted.to_string()
     };
     let mut out = String::with_capacity(quoted.len());
+    let mut escaped = false;
     for c in quoted.chars() {
+        // A lone backslash before a real line break (a command continued on
+        // the next line): escaping only the break would save `\n` as two
+        // letters. Left as it is, it is reported as unreadable.
+        if std::mem::take(&mut escaped) {
+            out.push(c);
+            continue;
+        }
         match c {
+            '\\' => {
+                escaped = true;
+                out.push(c);
+            }
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -545,6 +558,21 @@ mod tests {
         // A wrong escape in a text could mean anything.
         let e = read("fs_write", r#"{"path": "a", "content": "\d+"}"#).unwrap_err();
         assert!(e.contains("coluna"), "{e}");
+        // So could a single backslash at the end of a line.
+        let e = read(
+            "fs_write",
+            "{\"path\": \"a\", \"content\": \"make \\\n  tudo\"}",
+        )
+        .unwrap_err();
+        assert!(e.contains("coluna"), "{e}");
+        assert_eq!(
+            read(
+                "fs_write",
+                "{\"path\": \"a\", \"content\": \"make \\\\\n  tudo\"}"
+            )
+            .unwrap()["content"],
+            "make \\\n  tudo"
+        );
     }
 
     #[test]

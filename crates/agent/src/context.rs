@@ -132,7 +132,9 @@ impl ContextKeeper {
             args: call.arguments.clone(),
             ok: record.is_none_or(|r| r.ok),
             exit_code: record.and_then(|r| r.exit_code),
-            error: record.map(|r| r.summary.clone()).unwrap_or_default(),
+            error: record
+                .map(|r| crate::error_for_model(r).to_string())
+                .unwrap_or_default(),
             stub: false,
         });
     }
@@ -223,6 +225,15 @@ impl ContextKeeper {
         if size(messages) > limits.stop {
             self.drop_steps(messages, KEEP_RESULTS);
         }
+        // The call that carries the list can hold a whole file.
+        if self.listed && size(messages) > limits.start {
+            if let Some(m) = messages[self.head..]
+                .iter_mut()
+                .find(|m| !m.tool_calls.is_empty())
+            {
+                m.tool_calls.iter_mut().for_each(without_long_arguments);
+            }
+        }
         // 3. The oldest turns of the conversation, before the newest
         //    results. With no result yet, only when it would not fit at all.
         let turns_limit = if self.results.is_empty() {
@@ -295,7 +306,10 @@ impl ContextKeeper {
 
     /// Takes out whole steps (a call with its results, and BURO's notes
     /// between them) until at most `keep` results are left. The last step
-    /// always stays. The first call taken out remains, to carry the list.
+    /// always stays. One of the calls taken out remains, to carry the list:
+    /// a short one when there is one. It stays as the model wrote it while
+    /// there is room, because a provider may have signed it (Gemini refuses
+    /// a past call that does not match).
     fn drop_steps(&mut self, messages: &mut Vec<AgentMessage>, keep: usize) {
         let calls: Vec<usize> = (self.head..messages.len())
             .filter(|i| !messages[*i].tool_calls.is_empty())
@@ -318,9 +332,13 @@ impl ContextKeeper {
             return;
         }
         let steps: Vec<Step> = self.results.drain(..gone).collect();
-        let first = calls[0];
-        let mut call = messages[first].tool_calls[0].clone();
-        without_long_arguments(&mut call);
+        let whole = |i: &&usize| !has_long_arguments(&messages[**i].tool_calls[0]);
+        let first = calls
+            .iter()
+            .take_while(|i| **i < cut)
+            .find(whole)
+            .unwrap_or(&calls[0]);
+        let call = messages[*first].tool_calls[0].clone();
         let name = call.name.clone();
         for step in steps.into_iter().skip(usize::from(self.listed)) {
             if !step.stub {
@@ -488,11 +506,21 @@ impl ContextKeeper {
 /// parameter", and never writes the note into a file.
 fn without_long_arguments(call: &mut ToolCall) {
     if let Some(args) = call.arguments.as_object_mut() {
-        args.retain(|_, v| match v {
-            Value::String(s) => s.len() <= LONG_ARGUMENT,
-            Value::Array(_) | Value::Object(_) => v.to_string().len() <= LONG_ARGUMENT,
-            _ => true,
-        });
+        args.retain(|_, v| !is_long(v));
+    }
+}
+
+fn has_long_arguments(call: &ToolCall) -> bool {
+    call.arguments
+        .as_object()
+        .is_some_and(|args| args.values().any(is_long))
+}
+
+fn is_long(v: &Value) -> bool {
+    match v {
+        Value::String(s) => s.len() > LONG_ARGUMENT,
+        Value::Array(_) | Value::Object(_) => v.to_string().len() > LONG_ARGUMENT,
+        _ => false,
     }
 }
 
@@ -543,6 +571,10 @@ pub fn is_overflow(e: &RuntimeError) -> bool {
         "maximum context length",
         "prompt is too long",
         "exceeds the context window",
+        "exceed context limit",
+        "exceeds the maximum number of tokens",
+        "maximum prompt length",
+        "reduce the length of the messages",
     ]
     .iter()
     .any(|p| m.contains(p))
@@ -720,6 +752,39 @@ mod tests {
         assert!(!list.contains("<|im_start|>"), "{list}");
     }
 
+    /// The call left to carry the list is one the model wrote as it is: a
+    /// provider that signs calls refuses a changed one.
+    #[test]
+    fn the_list_hangs_on_an_unchanged_call() {
+        let mut t = Talk::new(32_768, 0);
+        let long = json!({"path": "a.txt", "content": "z".repeat(3_000)});
+        t.step(
+            call("fs_write", long.clone()),
+            &record(true, None, ""),
+            "ok",
+        );
+        for n in 0..12 {
+            t.step(
+                call("fs_read", json!({"path": format!("{n}.rs")})),
+                &record(true, None, ""),
+                &"y".repeat(12_000),
+            );
+            t.keeper.fit(&mut t.messages, &[], 0.0);
+            t.check();
+            let carrier = &t.messages[2].tool_calls[0];
+            assert!(
+                carrier.name == "fs_read" || carrier.arguments == long,
+                "{carrier:?}"
+            );
+        }
+        assert_eq!(
+            t.messages[2].tool_calls[0],
+            call("fs_read", json!({"path": "0.rs"}))
+        );
+        let list = &t.messages[3].content;
+        assert!(list.contains("fs_write a.txt → feito"), "{list}");
+    }
+
     /// A conversation that fills the window gives up its oldest turns, not
     /// the result the model has just asked for.
     #[test]
@@ -823,6 +888,8 @@ mod tests {
         for m in [
             "400 Bad Request: request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it",
             "Context size has been exceeded.",
+            "400 Bad Request: The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+            "400 Bad Request: input length and `max_tokens` exceed context limit: 199000 + 8192 > 200000",
         ] {
             assert!(is_overflow(&RuntimeError::Remote(m.into())), "{m}");
         }

@@ -444,6 +444,35 @@ async fn failures_get_one_note_and_then_stop() {
     assert!(notes[0].content.contains("fs_list"));
 }
 
+/// Many calls in one message can fail together: the model reads the errors
+/// once before BURO gives up.
+#[tokio::test]
+async fn calls_that_fail_together_get_the_note_before_the_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+    let many = |from: usize| {
+        let mut out = call("fs_read", json!({"path": format!("nao-{from}")}));
+        for n in from + 1..from + 7 {
+            let next = call("fs_read", json!({"path": format!("nao-{n}")}));
+            out.tool_calls.extend(next.tool_calls);
+        }
+        out
+    };
+    let llm = Model::new(vec![
+        many(0),
+        call("fs_read", json!({"path": "a.txt"})),
+        // A new row of failures gets its own note, and then the stop.
+        many(10),
+        many(20),
+    ]);
+    let o = run_in(&llm, &files_and(vec![]), dir.path(), 20, false).await;
+    let steps = llm.steps();
+    assert!(last_result(&steps[1]).contains(NOTE_MARK));
+    assert!(last_result(&steps[3]).contains(NOTE_MARK));
+    assert_eq!(steps.len(), 4);
+    assert_eq!(o.run().stopped_reason.as_deref(), Some("repeated_failures"));
+}
+
 // ---- The model's window ----
 
 #[tokio::test]
@@ -547,6 +576,9 @@ async fn a_cut_write_never_runs() {
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "o arquivo inteiro");
     assert!(o.cards.is_empty());
     assert!(o.run().steps.iter().all(|s| s.decision == "invalid"));
+    // The person is told what happened, not how to write a call.
+    assert!(o.run().answer.contains("foi cortada"), "{}", o.run().answer);
+    assert!(!o.run().answer.contains("append"), "{}", o.run().answer);
     for m in &llm.steps()[1..] {
         assert!(last_result(m).contains("append"), "{}", last_result(m));
     }
@@ -583,6 +615,9 @@ async fn repaired_arguments_are_the_ones_approved_and_run() {
     assert!(o.cards[0].target.contains("novo.txt"), "{:?}", o.cards[0]);
     let text = std::fs::read_to_string(dir.path().join("novo.txt")).unwrap();
     assert_eq!(text, "um\ndois");
+    // The model sees the call it made, not an empty one that worked.
+    let made = &llm.steps()[1][2].tool_calls[0].arguments;
+    assert_eq!(made["content"], "um\ndois");
 }
 
 /// A tool left out of the list is refused once, joins the list, and still

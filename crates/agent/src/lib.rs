@@ -552,6 +552,7 @@ pub async fn run_agent(
             tool_name: None,
             images: Vec::new(),
         });
+        let asked = messages.len() - 1;
         let batch_start = steps.len();
         for (tool, args) in keeper.take_removed() {
             guard.forget(&tool, &args);
@@ -568,6 +569,13 @@ pub async fn run_agent(
                     let is_cut = cut == Some(n);
                     match repair::arguments(&t.spec(), &t.source(), &call.arguments, raw, is_cut) {
                         Ok(args) => {
+                            // Read from the raw text: the conversation has
+                            // `{}`, and would say that an empty call worked.
+                            if raw.is_some() || !call.arguments.is_object() {
+                                if let Some(c) = messages[asked].tool_calls.get_mut(n) {
+                                    c.arguments = args.clone();
+                                }
+                            }
                             call.arguments = args;
                             None
                         }
@@ -694,16 +702,18 @@ pub async fn run_agent(
         }
         // The tools keep failing: the model is told once to change course,
         // then BURO says what happened instead of guessing on until the
-        // step limit.
+        // step limit. Never before the model had a turn to read the note:
+        // one message can bring many calls that fail together.
         let failing = steps.iter().rev().take_while(|s| s.failed()).count();
         let (before, failed) = steps.split_at(steps.len() - failing);
-        if failing < FAILURES_BEFORE_NOTE {
+        if failing <= steps.len() - batch_start {
+            // This row of failures began in the calls just made.
             warned_of_failures = false;
-        } else if !warned_of_failures {
+        }
+        if failing >= FAILURES_BEFORE_NOTE && !warned_of_failures {
             warned_of_failures = true;
             add_note(&mut messages, &failures_note(failed, &tools));
-        }
-        if failing >= MAX_FAILURES_IN_A_ROW {
+        } else if failing >= MAX_FAILURES_IN_A_ROW {
             let mut answer = failure_answer(failed);
             let done = done_list(before);
             if !done.is_empty() {
@@ -864,13 +874,23 @@ fn add_note(messages: &mut [AgentMessage], note: &str) {
     }
 }
 
+/// Why a step failed, for the model. A call that did not run says it in the
+/// detail: its summary is for the person.
+fn error_for_model(s: &StepRecord) -> &str {
+    if s.decision == "invalid" {
+        s.detail.trim_start_matches("ERRO: ")
+    } else {
+        &s.summary
+    }
+}
+
 /// What the model is told when its calls keep failing: the errors, and how
 /// the tools it called are used. The errors can quote text from outside.
 fn failures_note(failed: &[StepRecord], tools: &ToolRegistry) -> String {
     let mut errors: Vec<String> = Vec::new();
     let mut usage: Vec<String> = Vec::new();
     for s in failed {
-        let error: String = s.summary.trim().chars().take(200).collect();
+        let error: String = error_for_model(s).trim().chars().take(200).collect();
         let error = defuse_note_mark(&untrusted::neutralize(&error));
         let line = format!("- {}: {error}", s.tool);
         if !errors.contains(&line) {
@@ -1020,7 +1040,18 @@ struct CallDone {
 fn refuse_call(ctx: &AgentContext<'_>, call: &ToolCall, problem: CallProblem) -> CallDone {
     let name = &call.name;
     let (started, summary, error) = match problem {
-        CallProblem::Arguments(e) => (format!("{name}: pedido inválido"), e.clone(), e),
+        // The error tells the model how to write the call; the person only
+        // needs to know that nothing ran.
+        CallProblem::Arguments(e) => (
+            format!("{name}: pedido inválido"),
+            if e == repair::CUT {
+                "A resposta do modelo foi cortada por ser longa demais, e nada foi executado"
+            } else {
+                "O modelo escreveu o pedido com erro, e nada foi executado"
+            }
+            .to_string(),
+            e,
+        ),
         CallProblem::Unknown(e) => (
             format!("Ferramenta {name}"),
             format!("Ferramenta desconhecida: {name}"),
@@ -1028,7 +1059,10 @@ fn refuse_call(ctx: &AgentContext<'_>, call: &ToolCall, problem: CallProblem) ->
         ),
         CallProblem::NowOffered => (
             format!("Ferramenta {name}"),
-            format!("A ferramenta {name} não estava na lista deste pedido e entrou agora"),
+            format!(
+                "A ferramenta {name} não estava entre as escolhidas para este pedido; já foi \
+                 incluída, e o modelo pode tentar de novo"
+            ),
             format!(
                 "a ferramenta {name} não tinha sido oferecida e nada foi executado. Ela está \
                  disponível a partir de agora: se ainda precisar, chame de novo"

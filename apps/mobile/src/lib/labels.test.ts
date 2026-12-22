@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answerModel, contextReport, elapsed, messageTime, progressDetail, writingSpeed } from './labels';
+import { answerModel, contextReport, elapsed, messageTime, progressDetail, wasCut, writingSpeed } from './labels';
 
 describe('elapsed', () => {
   it('shows seconds, then minutes, then hours', () => {
@@ -28,9 +28,20 @@ describe('writingSpeed', () => {
       generationUs: 2_500_000,
       cachedTokens: 0,
     };
-    expect(writingSpeed({ ...old, plan: { timings } })).toBe(40);
-    expect(writingSpeed(old)).toBe(10);
-    expect(writingSpeed({ ...old, firstTokenMs: null })).toBeNull();
+    const text = 'palavra '.repeat(50);
+    expect(writingSpeed({ ...old, plan: { timings } }, 'Sim.', true)).toBe(40);
+    expect(writingSpeed(old, text, false)).toBe(10);
+    expect(writingSpeed({ ...old, firstTokenMs: null }, text, false)).toBeNull();
+    // Tools, or reasoning that did not come with the text: no speed to tell.
+    expect(writingSpeed(old, text, true)).toBeNull();
+    expect(writingSpeed({ ...old, completionTokens: 2_100 }, text, false)).toBeNull();
+  });
+});
+
+describe('wasCut', () => {
+  it('only when the size limit ended the answer', () => {
+    expect(wasCut({ plan: { stopReason: 'length' } })).toBe(true);
+    for (const d of [undefined, null, {}, { plan: null }, { plan: {} }]) expect(wasCut(d)).toBe(false);
   });
 });
 

@@ -18,8 +18,8 @@ use serde_json::{json, Map, Value};
 pub struct Translated {
     pub model: String,
     pub stream: bool,
-    /// `thinking: {type: "enabled"}`: the reasoning goes back as
-    /// `thinking` blocks (otherwise it is left out, as Anthropic does).
+    /// `thinking: {type: "enabled"}` or `"adaptive"`: the reasoning goes
+    /// back as `thinking` blocks (otherwise it is left out, as Anthropic does).
     pub thinking: bool,
     pub body: Value,
 }
@@ -345,6 +345,9 @@ pub fn request(req: &Value) -> Result<Translated, String> {
             );
             false
         }
+        // What newer clients send: the model decides whether to think, so
+        // the switch stays as the template has it.
+        Some("adaptive") => true,
         _ => false,
     };
     Ok(Translated {
@@ -905,6 +908,11 @@ mod tests {
         assert!(t.thinking && t.stream);
         assert_eq!(t.body["chat_template_kwargs"]["enable_thinking"], true);
         assert_eq!(t.body["stream_options"]["include_usage"], true);
+        let t = request(&json!({ "model": "m", "thinking": { "type": "adaptive" },
+            "messages": [{ "role": "user", "content": "oi" }] }))
+        .unwrap();
+        assert!(t.thinking);
+        assert!(t.body.get("chat_template_kwargs").is_none());
     }
 
     #[test]

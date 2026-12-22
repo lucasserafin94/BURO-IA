@@ -116,7 +116,7 @@ impl Tool for FsWrite {
                 }
             }
             Before::NotText => note.push_str(
-                " (o original era binário ou estava em outra codificação: não dá para mostrar o \
+                " (o original era binário, grande demais ou de outra codificação: não dá para mostrar o \
                  que mudou)",
             ),
         }

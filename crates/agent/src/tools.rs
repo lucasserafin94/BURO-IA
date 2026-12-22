@@ -22,7 +22,6 @@ pub use crate::shell::{
     shell_permission, simulates_input, ShellRun,
 };
 
-pub(crate) const MAX_READ_CHARS: usize = 40_000;
 pub(crate) const MAX_TOOL_OUTPUT: usize = 12_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

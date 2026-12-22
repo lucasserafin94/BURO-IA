@@ -11,6 +11,7 @@ pub mod documents;
 mod edit;
 mod grep;
 pub mod history;
+mod matching;
 pub mod paths;
 pub mod project;
 mod read;

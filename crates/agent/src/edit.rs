@@ -1,6 +1,10 @@
 //! Writing and changing text files: `fs_write` and `fs_edit`.
 
-use crate::tools::{arg, spec, truncate, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT};
+use crate::matching::{apply, Edit, Found};
+use crate::text::{decode, Encoding};
+use crate::tools::{
+    arg, int_arg, spec, truncate, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
+};
 use async_trait::async_trait;
 use buro_permissions::Permission;
 use buro_runtime::ToolSpec;
@@ -66,42 +70,110 @@ impl Tool for FsWrite {
         if content.len() > 5_000_000 {
             return ToolOutput::err("conteúdo grande demais");
         }
+        let append = args.get("append").and_then(|v| v.as_bool()) == Some(true);
+        let (bytes, before) = match new_content(&p, content, append) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::err(e),
+        };
         if let Some(parent) = p.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 return ToolOutput::err(format!("não foi possível criar a pasta: {e}"));
             }
         }
-        let append = args.get("append").and_then(|v| v.as_bool()) == Some(true);
-        // A project file: kept in the answer's checkpoint first, and the
-        // change shown line by line.
-        let before = ctx
-            .in_project(&p)
-            .then(|| std::fs::read_to_string(&p).unwrap_or_default());
-        if let Err(e) = ctx.checkpoint(&p) {
-            return ToolOutput::err(e);
-        }
-        let res = if append {
-            use std::io::Write;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .and_then(|mut f| f.write_all(content.as_bytes()))
-        } else {
-            std::fs::write(&p, content)
+        // Kept first in the answer's checkpoint, or in the history of files
+        // outside a project.
+        let mut note = match ctx.save_before(&p) {
+            Ok(n) => n.unwrap_or_default(),
+            Err(e) => return ToolOutput::err(e),
         };
-        match res {
-            Ok(()) => {
-                let mut out = ToolOutput::ok(
-                    format!("Salvou {}", shown(ctx, &p)),
-                    format!("ok: {} bytes em {}", content.len(), p.display()),
-                );
-                out.diff = before.and_then(|b| project_diff(ctx, &p, &b));
-                out
-            }
-            Err(e) => ToolOutput::err(format!("não foi possível salvar: {e}")),
+        if let Err(e) = crate::atomic::replace(&p, &bytes) {
+            return ToolOutput::err(format!("não foi possível salvar: {e}"));
         }
+        ctx.wrote(&p, &bytes);
+        let mut diff = None;
+        match before {
+            Before::Text(before, encoding) => {
+                if let Some(e) = encoding.label().filter(|_| !append) {
+                    note.push_str(&format!(" (o original estava em {e}; agora está em UTF-8)"));
+                }
+                // The change to a project file is shown line by line.
+                if ctx.in_project(&p) {
+                    let after = decode(&bytes).map(|d| d.text).unwrap_or_default();
+                    diff = shown_diff(ctx, &p, &before, &after);
+                }
+            }
+            Before::NotText => note.push_str(
+                " (o original era binário ou estava em outra codificação: não dá para mostrar o \
+                 que mudou)",
+            ),
+        }
+        let mut out = ToolOutput::ok(
+            format!("Salvou {}{note}", shown(ctx, &p)),
+            format!("ok: {} bytes em {}{note}", content.len(), p.display()),
+        );
+        out.diff = diff;
+        out
     }
+}
+
+/// Largest text file changed in memory.
+const MAX_TEXT_BYTES: u64 = 20 * 1024 * 1024;
+
+/// What a file had before `fs_write`.
+enum Before {
+    /// Empty when it did not exist.
+    Text(String, Encoding),
+    NotText,
+}
+
+/// The bytes to save, and what is there now. Text is added to an existing
+/// file in the encoding it already has.
+fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before), String> {
+    let fail = |e: std::io::Error| format!("não foi possível ler {}: {e}", p.display());
+    let size = match std::fs::metadata(p) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                content.as_bytes().to_vec(),
+                Before::Text(String::new(), Encoding::Utf8),
+            ))
+        }
+        Err(e) => return Err(fail(e)),
+    };
+    if size > MAX_TEXT_BYTES {
+        return if append {
+            Err(format!(
+                "o arquivo é grande demais para acrescentar texto (máximo {} MB)",
+                MAX_TEXT_BYTES / (1024 * 1024)
+            ))
+        } else {
+            Ok((content.as_bytes().to_vec(), Before::NotText))
+        };
+    }
+    let old = std::fs::read(p).map_err(fail)?;
+    let decoded = decode(&old);
+    if !append {
+        return Ok((
+            content.as_bytes().to_vec(),
+            decoded.map_or(Before::NotText, |d| Before::Text(d.text, d.encoding)),
+        ));
+    }
+    let Some(d) = decoded else {
+        return Err("o arquivo é binário: não dá para acrescentar texto".into());
+    };
+    let bytes = encode(d.encoding, &format!("{}{content}", d.text))?;
+    Ok((bytes, Before::Text(d.text, d.encoding)))
+}
+
+fn encode(encoding: Encoding, text: &str) -> Result<Vec<u8>, String> {
+    encoding.encode(text).ok_or_else(|| {
+        format!(
+            "o arquivo está em {}, que não tem algum dos caracteres do texto novo; nada foi \
+             alterado: use só caracteres comuns ou reescreva o arquivo inteiro com fs_write \
+             (ele passa a UTF-8)",
+            encoding.label().unwrap_or("UTF-8")
+        )
+    })
 }
 
 /// A path as the person sees it: relative inside a project.
@@ -112,15 +184,15 @@ pub(crate) fn shown(ctx: &ToolContext, p: &Path) -> String {
     }
 }
 
-/// The change to a project file, from its text `before` to what is on disk.
-fn project_diff(ctx: &ToolContext, p: &Path, before: &str) -> Option<String> {
-    let after = std::fs::read_to_string(p).unwrap_or_default();
-    let d = crate::project::unified_diff(&shown(ctx, p), before, &after);
+/// The change from `before` to `after`, for the card.
+fn shown_diff(ctx: &ToolContext, p: &Path, before: &str, after: &str) -> Option<String> {
+    let d = crate::project::unified_diff(&shown(ctx, p), before, after);
     (!d.is_empty()).then(|| truncate(d, MAX_TOOL_OUTPUT))
 }
 
 /// Changes part of a text file: `old_text` (which must appear exactly once,
-/// unless `replace_all`) becomes `new_text`. Small models change files far
+/// unless `replace_all`) becomes `new_text`, and any more `edits` with it, all
+/// or none. Small models change files far
 /// more reliably this way than by rewriting them, and the card shows only
 /// the lines that changed.
 pub struct FsEdit;
@@ -133,13 +205,27 @@ impl Tool for FsEdit {
         spec(
             "fs_edit",
             "Altera um trecho de um arquivo de texto: troca old_text (copiado exatamente do \
-             arquivo, incluindo espaços) por new_text. old_text precisa aparecer uma vez só; use \
-             replace_all para trocar todas. Prefira esta ferramenta a reescrever o arquivo inteiro.",
+             arquivo, incluindo espaços, sem o número de linha do fs_read) por new_text. old_text \
+             precisa aparecer uma vez só; se aparecer mais, indique a linha com near_line ou use \
+             replace_all para trocar todas. Para várias trocas no mesmo arquivo, ponha as outras \
+             em edits: ou todas são feitas, ou nenhuma. Prefira esta ferramenta a reescrever o \
+             arquivo inteiro.",
             json!({"type":"object","properties":{
                 "path":{"type":"string"},
                 "old_text":{"type":"string"},
                 "new_text":{"type":"string"},
-                "replace_all":{"type":"boolean"}
+                "replace_all":{"type":"boolean"},
+                "near_line":{"type":"integer","description":"Linha perto do trecho certo, quando old_text se repete"},
+                "edits":{"type":"array","description":"Outras trocas no mesmo arquivo, feitas junto","items":{
+                    "type":"object",
+                    "properties":{
+                        "old_text":{"type":"string"},
+                        "new_text":{"type":"string"},
+                        "replace_all":{"type":"boolean"},
+                        "near_line":{"type":"integer"}
+                    },
+                    "required":["old_text","new_text"]
+                }}
             },"required":["path","old_text","new_text"]}),
         )
     }
@@ -150,14 +236,7 @@ impl Tool for FsEdit {
         if !p.is_file() {
             return Err(format!("o arquivo não existe: {}", p.display()));
         }
-        if args
-            .get("old_text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err("parâmetro obrigatório ausente: old_text".into());
-        }
+        edits_of(args)?;
         if crate::paths::is_autostart(&p, &ctx.home) {
             return Ok(Intent {
                 permission: Permission::ShellExecute,
@@ -179,56 +258,194 @@ impl Tool for FsEdit {
         let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
             return ToolOutput::err("destino inválido");
         };
-        let old = args.get("old_text").and_then(Value::as_str).unwrap_or("");
-        let new = args.get("new_text").and_then(Value::as_str).unwrap_or("");
-        let all = args.get("replace_all").and_then(Value::as_bool) == Some(true);
-        let before = match std::fs::read_to_string(&p) {
-            Ok(t) => t,
-            Err(e) => return ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
-        };
-        let after = match edit_text(&before, old, new, all) {
-            Ok(t) => t,
+        let edits = match edits_of(args) {
+            Ok(e) => e,
             Err(e) => return ToolOutput::err(e),
         };
-        if let Err(e) = ctx.checkpoint(&p) {
-            return ToolOutput::err(e);
+        let old = match read_text(&p) {
+            Ok(o) => o,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let changed = ctx.files.changed_since_seen(&p, &old.bytes);
+        let made = edit_all(&old.text, &edits, strict_indent(&p));
+        if changed {
+            // Told once, with how the place is now; the next try goes by the
+            // unique match alone.
+            ctx.files.saw(&p, &old.bytes);
+            return ToolOutput::err(format!(
+                "o arquivo mudou desde a leitura (outro programa ou comando o alterou); nada foi \
+                 alterado por esta edição. {}",
+                match made {
+                    Ok(_) =>
+                        "O trecho de old_text ainda está lá: repita a edição se ela ainda fizer \
+                         sentido, ou leia o arquivo de novo antes"
+                            .to_string(),
+                    Err(e) => e,
+                }
+            ));
         }
-        if let Err(e) = std::fs::write(&p, &after) {
+        let (after, reindented) = match made {
+            Ok(m) => m,
+            Err(e) => return ToolOutput::err(e),
+        };
+        if after == old.text {
+            return ToolOutput::ok(
+                format!("Editou {} (nada mudou)", shown(ctx, &p)),
+                "ok: nada mudou",
+            );
+        }
+        let bytes = match encode(old.encoding, &after) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let mut note = match ctx.save_before(&p) {
+            Ok(n) => n.unwrap_or_default(),
+            Err(e) => return ToolOutput::err(e),
+        };
+        if let Err(e) = crate::atomic::replace_unchanged(&p, &old.bytes, &bytes) {
             return ToolOutput::err(format!("não foi possível salvar: {e}"));
         }
-        let d = crate::project::unified_diff(&shown(ctx, &p), &before, &after);
+        ctx.wrote(&p, &bytes);
+        if reindented {
+            note.push_str(REINDENTED);
+        }
         let mut out = ToolOutput::ok(
-            format!("Editou {}", shown(ctx, &p)),
-            if d.is_empty() {
-                "ok: nada mudou".to_string()
-            } else {
-                format!("ok: {}\n{d}", p.display())
-            },
+            format!("Editou {}{note}", shown(ctx, &p)),
+            format!(
+                "ok: {}{note}\nComo ficou (número da linha antes do texto):\n{}",
+                p.display(),
+                around_changes(&old.text, &after)
+            ),
         );
-        out.diff = (!d.is_empty()).then(|| truncate(d, MAX_TOOL_OUTPUT));
+        out.diff = shown_diff(ctx, &p, &old.text, &after);
         out
     }
+}
+
+const REINDENTED: &str = " (com a indentação ajustada à do arquivo)";
+
+/// The replacements a call asks for: the main one, then `edits`.
+fn edits_of(args: &Value) -> Result<Vec<Edit>, String> {
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let one = |v: &Value| Edit {
+        old: text(v, "old_text"),
+        new: text(v, "new_text"),
+        all: v.get("replace_all").and_then(Value::as_bool) == Some(true),
+        near_line: int_arg(v, &["near_line"]),
+    };
+    let more = match args.get("edits") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err("edits precisa ser uma lista de {old_text, new_text}".into()),
+    };
+    let main = one(args);
+    let mut out = Vec::new();
+    if !main.old.is_empty() {
+        out.push(main);
+    } else if more.is_empty() || !main.new.is_empty() {
+        return Err("parâmetro obrigatório ausente: old_text".into());
+    }
+    out.extend(more.iter().map(one));
+    if out.iter().any(|e| e.old.is_empty()) {
+        return Err("um item de edits está sem old_text".into());
+    }
+    Ok(out)
+}
+
+/// `text` with every edit, one after the other, and whether any was given
+/// the file's indentation.
+fn edit_all(text: &str, edits: &[Edit], strict: bool) -> Result<(String, bool), String> {
+    let mut now = text.to_string();
+    let mut reindented = false;
+    for (i, e) in edits.iter().enumerate() {
+        let (next, found) = apply(&now, e, strict).map_err(|m| {
+            if edits.len() == 1 {
+                m
+            } else {
+                format!(
+                    "troca {} de {} (nenhuma foi feita): {m}",
+                    i + 1,
+                    edits.len()
+                )
+            }
+        })?;
+        now = next;
+        reindented |= found == Found::Indentation;
+    }
+    Ok((now, reindented))
+}
+
+/// Languages where the indentation is part of the program.
+fn strict_indent(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["py", "pyi", "pyw", "yaml", "yml"]
+            .iter()
+            .any(|s| e.eq_ignore_ascii_case(s))
+    })
+}
+
+struct TextFile {
+    bytes: Vec<u8>,
+    text: String,
+    encoding: Encoding,
+}
+
+fn read_text(p: &Path) -> Result<TextFile, String> {
+    let fail = |e: std::io::Error| format!("não foi possível ler {}: {e}", p.display());
+    if std::fs::metadata(p).map_err(fail)?.len() > MAX_TEXT_BYTES {
+        return Err(format!(
+            "o arquivo é grande demais para editar (máximo {} MB)",
+            MAX_TEXT_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(p).map_err(fail)?;
+    let d = decode(&bytes).ok_or("o arquivo é binário")?;
+    Ok(TextFile {
+        bytes,
+        text: d.text,
+        encoding: d.encoding,
+    })
+}
+
+/// The changed places of `after`, with a few lines around them, numbered.
+fn around_changes(before: &str, after: &str) -> String {
+    const AROUND: usize = 5;
+    const CHARS: usize = 6_000;
+    let diff = similar::TextDiff::configure()
+        .timeout(crate::project::DIFF_TIME)
+        .diff_lines(before, after);
+    let lines: Vec<&str> = after.lines().collect();
+    let mut out = String::new();
+    let groups = diff.grouped_ops(AROUND);
+    for (i, ops) in groups.iter().enumerate() {
+        let start = ops.first().map_or(0, |o| o.new_range().start);
+        let end = ops.last().map_or(0, |o| o.new_range().end);
+        if i > 0 {
+            out.push_str("…\n");
+        }
+        for (n, l) in lines.iter().enumerate().take(end).skip(start) {
+            out.push_str(&format!("{}\t{l}\n", n + 1));
+        }
+        if out.chars().count() > CHARS {
+            let rest = groups.len() - i - 1;
+            out = truncate(out, CHARS);
+            if rest > 0 {
+                out.push_str(&format!("\n[… e mais {rest} trecho(s) alterado(s)]"));
+            }
+            break;
+        }
+    }
+    out
 }
 
 /// `text` with `old` replaced by `new`: once (it must be there exactly once)
 /// or everywhere. Windows line endings in the file are matched too.
 pub fn edit_text(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
-    let (old, new) = if text.contains("\r\n") && !old.contains("\r\n") {
-        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
-    } else {
-        (old.to_string(), new.to_string())
+    let edit = Edit {
+        old: old.into(),
+        new: new.into(),
+        all,
+        near_line: None,
     };
-    let count = text.matches(&old).count();
-    match (count, all) {
-        (0, _) => Err(
-            "old_text não foi encontrado no arquivo: leia o arquivo de novo e copie o trecho \
-             exatamente como está"
-                .into(),
-        ),
-        (1, _) | (_, true) => Ok(text.replace(&old, &new)),
-        (n, false) => Err(format!(
-            "old_text aparece {n} vezes: inclua mais linhas ao redor para ficar único, ou use \
-             replace_all"
-        )),
-    }
+    apply(text, &edit, false).map(|(t, _)| t)
 }

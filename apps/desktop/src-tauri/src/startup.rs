@@ -33,7 +33,7 @@ pub enum StartError {
 pub struct Damage {
     /// The newest copy that passed the check.
     pub copy: Option<BackupFile>,
-    /// SQLite still opens the file, with some part of it unreadable.
+    /// The conversations can still be listed, with some part unreadable.
     pub opens: bool,
 }
 
@@ -46,8 +46,22 @@ pub enum Choice {
 }
 
 /// Opens the database and puts back in order what the last close cut short.
-fn open(db: &Path) -> Result<Store, StoreError> {
-    let store = Store::open(db)?;
+/// `anyway`: the person chose to open a damaged file. That tidying reads
+/// everything, so it may fail there, and must not keep the rest closed.
+fn open(db: &Path, anyway: bool) -> Result<Store, StoreError> {
+    if !anyway {
+        let store = Store::open(db)?;
+        tidy(&store)?;
+        return Ok(store);
+    }
+    let store = Store::open_damaged(db)?;
+    if let Err(e) = tidy(&store) {
+        tracing::warn!(error = %e, "the damaged database could not be tidied up");
+    }
+    Ok(store)
+}
+
+fn tidy(store: &Store) -> Result<(), StoreError> {
     let recovered = store.recover_interrupted()?;
     if recovered > 0 {
         tracing::warn!(recovered, "marked interrupted generations as cancelled");
@@ -56,26 +70,28 @@ fn open(db: &Path) -> Result<Store, StoreError> {
     if queued + interrupted > 0 {
         tracing::warn!(queued, interrupted, "tasks cut by the last close");
     }
-    Ok(store)
+    Ok(())
 }
 
 /// [`open`], asking what to do when the file is damaged. Call it only with
 /// the folder's lock held.
 pub fn open_store(db: &Path, ask: &mut dyn FnMut(&Damage) -> Choice) -> Result<Store, StartError> {
-    // The daily check flagged the file: opening it may well work.
-    let mut opens = false;
+    // The daily check flagged the file: opening it may well work, so ask
+    // before trying.
+    let mut ask_first = false;
     if backup::damage_flagged(db) {
         match backup::check(db) {
             Ok(()) => backup::clear_damage_flag(db),
             Err(e) => {
                 tracing::error!(error = %e, "the database is damaged");
-                opens = e.is_damaged();
+                ask_first = e.is_damaged();
             }
         }
     }
+    let mut anyway = false;
     loop {
-        if !opens {
-            match open(db) {
+        if !ask_first {
+            match open(db, anyway) {
                 Ok(store) => return Ok(store),
                 Err(e) if e.is_damaged() => tracing::error!(error = %e, "the database is damaged"),
                 Err(e) => return Err(e.into()),
@@ -83,8 +99,11 @@ pub fn open_store(db: &Path, ask: &mut dyn FnMut(&Damage) -> Choice) -> Result<S
         }
         let damage = Damage {
             copy: backup::newest_good(db),
-            opens,
+            // Not offered again after it did not work.
+            opens: !anyway && backup::readable(db),
         };
+        ask_first = false;
+        anyway = false;
         match (ask(&damage), &damage.copy) {
             (Choice::Restore, Some(copy)) => {
                 backup::restore(db, copy)?;
@@ -94,10 +113,9 @@ pub fn open_store(db: &Path, ask: &mut dyn FnMut(&Damage) -> Choice) -> Result<S
                 backup::set_aside(db)?;
                 tracing::warn!("damaged database moved aside; starting empty");
             }
-            (Choice::OpenAnyway, _) if opens => {}
+            (Choice::OpenAnyway, _) if damage.opens => anyway = true,
             _ => return Err(StartError::Declined),
         }
-        opens = false;
     }
 }
 
@@ -144,6 +162,26 @@ fn damage_dialog(damage: &Damage, db: &Path) -> (String, Vec<(&'static str, Choi
     (text, buttons)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn show(dialog: MessageDialog) -> MessageDialogResult {
+    dialog.show()
+}
+
+/// On Linux the dialog is drawn by GTK's loop, and `setup` runs with that
+/// loop owned by this thread: waiting for the answer without turning it
+/// would hang BURO for good, with nothing on the screen.
+#[cfg(target_os = "linux")]
+fn show(dialog: MessageDialog) -> MessageDialogResult {
+    let answer = std::thread::spawn(move || dialog.show());
+    let gtk = glib::MainContext::default();
+    while !answer.is_finished() {
+        if !gtk.iteration(false) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    answer.join().unwrap_or(MessageDialogResult::Cancel)
+}
+
 /// Blocks on the main thread, which is where `setup` runs and what macOS
 /// asks for. Closing the dialog is the last button.
 fn choose(text: &str, buttons: &[(&'static str, Choice)]) -> Choice {
@@ -152,12 +190,13 @@ fn choose(text: &str, buttons: &[(&'static str, Choice)]) -> Choice {
         3 => MessageButtons::YesNoCancelCustom(label(0), label(1), label(2)),
         _ => MessageButtons::OkCancelCustom(label(0), label(1)),
     };
-    let answer = MessageDialog::new()
-        .set_level(MessageLevel::Warning)
-        .set_title("BURO")
-        .set_description(text)
-        .set_buttons(kind)
-        .show();
+    let answer = show(
+        MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title("BURO")
+            .set_description(text)
+            .set_buttons(kind),
+    );
     let index = match &answer {
         MessageDialogResult::Custom(s) => buttons.iter().position(|b| b.0 == s),
         // Linux answers with the plain button instead of its label.
@@ -237,12 +276,13 @@ pub fn fail(app: &AppHandle, error: &StartError) -> ! {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.hide();
         }
-        MessageDialog::new()
-            .set_level(MessageLevel::Error)
-            .set_title("O BURO não abriu")
-            .set_description(text)
-            .set_buttons(MessageButtons::Ok)
-            .show();
+        show(
+            MessageDialog::new()
+                .set_level(MessageLevel::Error)
+                .set_title("O BURO não abriu")
+                .set_description(text)
+                .set_buttons(MessageButtons::Ok),
+        );
     }
     // The next start must not find this one still "open".
     tauri_plugin_single_instance::destroy(app);
@@ -415,6 +455,41 @@ mod tests {
         .unwrap();
         assert_eq!(count(&s), 1);
         assert!(!backup::damage_flagged(&db));
+    }
+
+    #[test]
+    fn a_file_that_can_still_be_read_never_leaves_only_starting_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("buro.db");
+        {
+            let s = Store::open(&db).unwrap();
+            let c = s.create_conversation("Viagem").unwrap();
+            for i in 0..200 {
+                s.add_message(
+                    &c.id,
+                    buro_conversations::Role::User,
+                    &format!("{i} {}", "x".repeat(400)),
+                    buro_conversations::MessageStatus::Complete,
+                )
+                .unwrap();
+            }
+        }
+        // Messages are lost, so the tidying at start fails. No copy exists.
+        let mut bytes = std::fs::read(&db).unwrap();
+        let end = bytes.len();
+        bytes[end - 40_960..].fill(0xAA);
+        std::fs::write(&db, bytes).unwrap();
+        let mut asked = 0;
+        let s = open_store(&db, &mut |d| {
+            asked += 1;
+            assert_eq!(d.copy, None);
+            let offered: Vec<_> = damage_dialog(d, &db).1.iter().map(|b| b.1).collect();
+            assert_eq!(offered, [Choice::OpenAnyway, Choice::Close]);
+            Choice::OpenAnyway
+        })
+        .unwrap();
+        assert_eq!(asked, 1);
+        assert_eq!(count(&s), 1);
     }
 
     #[test]

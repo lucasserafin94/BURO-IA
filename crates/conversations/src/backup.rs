@@ -110,6 +110,21 @@ pub fn check(path: &Path) -> StoreResult<()> {
     quick_check(&conn)
 }
 
+/// The conversations in a damaged file can still be listed, so opening it
+/// anyway is worth offering.
+pub fn readable(db: &Path) -> bool {
+    let count = || -> StoreResult<i64> {
+        let conn = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        // The title is only in the table, so this reads every row.
+        Ok(conn.query_row("SELECT count(title) FROM conversations", [], |r| r.get(0))?)
+    };
+    count().is_ok()
+}
+
 /// Copies the open database into [`dir`]. The copy gets its final name only
 /// after it was checked and written to the disk.
 pub(crate) fn create(conn: &Connection, db: &Path, kind: Kind) -> StoreResult<BackupFile> {
@@ -117,6 +132,7 @@ pub(crate) fn create(conn: &Connection, db: &Path, kind: Kind) -> StoreResult<Ba
     let taken_at = Utc::now();
     let folder = dir(db);
     std::fs::create_dir_all(&folder)?;
+    remove_partials(&folder);
     let name = format!(
         "buro-{}-v{schema}-{}.db",
         kind.as_str(),
@@ -132,6 +148,20 @@ pub(crate) fn create(conn: &Connection, db: &Path, kind: Kind) -> StoreResult<Ba
     rotate(db);
     // Read back, so what is returned is what `list` will find.
     parse_name(path).ok_or_else(|| StoreError::Invalid(name))
+}
+
+/// Copies cut half way (BURO closed meanwhile) are as big as the database
+/// and nothing else would remove them. Only one BURO uses the folder.
+fn remove_partials(folder: &Path) {
+    for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let ours = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with("buro-") && n.contains(".db.partial"));
+        if ours {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 fn write_copy(from: &Connection, to: &Path) -> StoreResult<()> {
@@ -257,6 +287,24 @@ fn beside(db: &Path, suffix: &str) -> PathBuf {
     let mut name: OsString = db.as_os_str().to_owned();
     name.push(suffix);
     name.into()
+}
+
+/// Copies the damaged database, with no connection open, to a folder under
+/// [`damaged_dir`] and returns it. The original stays in use.
+pub(crate) fn keep_as_is(db: &Path) -> StoreResult<PathBuf> {
+    let folder = damaged_dir(db).join(Utc::now().format(STAMP).to_string());
+    std::fs::create_dir_all(&folder)?;
+    for from in [db.to_path_buf(), beside(db, "-wal")] {
+        let Some(name) = from.file_name() else {
+            continue;
+        };
+        match std::fs::copy(&from, folder.join(name)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(folder)
 }
 
 /// Moves the database and its -wal/-shm to a folder of their own under
@@ -415,6 +463,41 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_old_database_is_updated_only_when_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("buro.db");
+        old_database(&db, 9);
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('x', ?1)",
+                [format!("\"{}\"", "x".repeat(20_000))],
+            )
+            .unwrap();
+        }
+        // The end of that long setting: everything else stays readable.
+        let mut bytes = std::fs::read(&db).unwrap();
+        let end = bytes.len();
+        bytes[end - 12_288..].fill(0xAA);
+        std::fs::write(&db, &bytes).unwrap();
+        assert!(check(&db).unwrap_err().is_damaged());
+
+        let e = Store::open(&db).err().expect("no good copy, no update");
+        assert!(matches!(e, StoreError::BackupFailed(_)), "{e}");
+        assert!(e.is_damaged());
+        assert!(readable(&db));
+
+        let s = Store::open_damaged(&db).unwrap();
+        assert_eq!(s.schema_version().unwrap(), LATEST_SCHEMA);
+        assert_eq!(s.list_conversations().unwrap()[0].title, "Antiga");
+        assert!(list(&db).is_empty(), "never counted as a good copy");
+        let kept: Vec<_> = std::fs::read_dir(damaged_dir(&db)).unwrap().collect();
+        assert_eq!(kept.len(), 1);
+        let kept = kept[0].as_ref().unwrap().path().join("buro.db");
+        assert_eq!(std::fs::read(kept).unwrap(), bytes, "as it was");
+    }
+
+    #[test]
     fn a_newer_schema_is_refused_and_not_touched() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("buro.db");
@@ -535,6 +618,12 @@ mod tests {
         let old_update = folder.join("buro-antes-de-atualizar-v9-20260101T100000000Z.db");
         std::fs::write(&old_update, "x").unwrap();
         std::fs::write(folder.join("minhas-notas.txt"), "x").unwrap();
+        // BURO was closed in the middle of a copy.
+        std::fs::write(
+            folder.join("buro-diaria-v10-20260107T100000000Z.db.partial"),
+            "x",
+        )
+        .unwrap();
         // The app is open and writing while the copy is made.
         let live = Store::open(&db).unwrap();
         live.create_conversation("Nova").unwrap();

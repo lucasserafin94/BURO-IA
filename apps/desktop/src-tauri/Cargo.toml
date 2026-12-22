@@ -88,6 +88,8 @@ keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["linux-native"] }
+# Turns GTK's loop while the start-failure dialog waits. Same version as Tauri's.
+glib = "0.18"
 
 [dev-dependencies]
 tempfile.workspace = true

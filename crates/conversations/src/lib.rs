@@ -409,6 +409,18 @@ impl Store {
     /// copied to [`backup::dir`] before it is updated; one from a newer
     /// version is refused without being written to.
     pub fn open(path: &Path) -> StoreResult<Self> {
+        Self::open_file(path, false)
+    }
+
+    /// [`Store::open`] for a damaged file the person chose to open anyway.
+    /// No copy of it can pass the check, so before a schema update the file
+    /// is kept as it is in [`backup::damaged_dir`] instead: otherwise the
+    /// next update would lock the person out of what can still be read.
+    pub fn open_damaged(path: &Path) -> StoreResult<Self> {
+        Self::open_file(path, true)
+    }
+
+    fn open_file(path: &Path, damage_accepted: bool) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -418,15 +430,23 @@ impl Store {
             // a new database, and the person would find an empty BURO.
             return Err(StoreError::Damaged("the file is empty".into()));
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let version = schema_version(&conn)?;
         if version > LATEST_SCHEMA {
             return Err(StoreError::FutureSchema(version));
         }
         if version > 0 && version < LATEST_SCHEMA {
-            backup::create(&conn, path, backup::Kind::BeforeUpdate)
-                .map_err(|e| StoreError::BackupFailed(Box::new(e)))?;
+            match backup::create(&conn, path, backup::Kind::BeforeUpdate) {
+                Ok(_) => {}
+                Err(e) if damage_accepted && e.is_damaged() => {
+                    // Closed first: that also brings the -wal into the file.
+                    drop(conn);
+                    backup::keep_as_is(path).map_err(|e| StoreError::BackupFailed(Box::new(e)))?;
+                    conn = Connection::open(path)?;
+                }
+                Err(e) => return Err(StoreError::BackupFailed(Box::new(e))),
+            }
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)

@@ -36,7 +36,8 @@ impl From<SaveError> for Error {
 const RENAME_TRIES: u32 = if cfg!(windows) { 6 } else { 1 };
 
 /// Puts `bytes` in `path` (new or existing). A link is followed: the file
-/// it points to is replaced, not the link.
+/// it points to is replaced, not the link. A file keeps the name it has on
+/// the disk, however `path` spells it.
 pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
     replace_with(path, None, |f| f.write_all(bytes))
 }
@@ -69,10 +70,11 @@ pub(crate) fn replace_with(
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> Result<(), SaveError> {
     let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    let target = if is_link {
-        std::fs::canonicalize(path)?
-    } else {
-        path.to_path_buf()
+    let target = match std::fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(e) if is_link => return Err(e.into()),
+        // Not there yet, or a disk that does not give the full name.
+        Err(_) => path.to_path_buf(),
     };
     let old = match std::fs::metadata(&target) {
         Ok(m) => Some(m),
@@ -97,6 +99,12 @@ pub(crate) fn replace_with(
         const HIDDEN: u32 = 0x2;
         const SYSTEM: u32 = 0x4;
         options.attributes(m.file_attributes() & (HIDDEN | SYSTEM));
+    }
+    // Private until it has the old file's own permissions.
+    #[cfg(unix)]
+    if old.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
     let mut file = options.open(&name).map_err(denied)?;
     let mut temp = Temp(Some(name.clone()));
@@ -234,6 +242,45 @@ mod tests {
         replace(&p, b"dois").unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"dois");
         assert_ne!(std::fs::metadata(&p).unwrap().file_attributes() & 0x2, 0);
+    }
+
+    /// Typed as `readme.md`, the file is still `README.md` afterwards.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_keeps_the_name_it_has_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("README.md"), "um").unwrap();
+        let typed = dir.path().join("readme.md");
+        replace(&typed, b"dois").unwrap();
+        assert_eq!(names(dir.path()), ["README.md"]);
+        assert_eq!(std::fs::read(&typed).unwrap(), b"dois");
+    }
+
+    /// Attributes a program cannot set by hand (compressed, sparse, kept on
+    /// the disk by OneDrive) do not stop the file from being saved.
+    #[cfg(windows)]
+    #[test]
+    fn files_with_special_attributes_are_saved() {
+        use std::os::windows::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (program, args) in [
+            ("compact", &["/c"][..]),
+            ("fsutil", &["sparse", "setflag"]),
+            ("attrib", &["+P"]),
+            ("attrib", &["+U"]),
+            ("attrib", &["+I"]),
+        ] {
+            let p = dir.path().join("a.txt");
+            std::fs::write(&p, "um").unwrap();
+            let _ = std::process::Command::new(program)
+                .args(args)
+                .arg(&p)
+                .output();
+            let had = std::fs::metadata(&p).unwrap().file_attributes();
+            replace(&p, b"dois").unwrap_or_else(|e| panic!("{program} {args:?} {had:#x}: {e}"));
+            assert_eq!(std::fs::read(&p).unwrap(), b"dois");
+            std::fs::remove_file(&p).unwrap();
+        }
     }
 
     /// Word keeps the document open without letting anyone replace it.

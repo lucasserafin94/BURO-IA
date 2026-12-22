@@ -112,8 +112,52 @@ fn overview(root: &Path) -> String {
         .join(", ")
 }
 
-/// What the model is told about the project (empty without one).
-pub fn prompt_section(state: &AppState, conversation_id: &str) -> String {
+/// How to work in the project with the tools of this turn. A tool that is
+/// not on offer is never named: the model would call it and be told it does
+/// not exist.
+fn how_to_work(offers: impl Fn(&str) -> bool) -> String {
+    let mut s = String::new();
+    let find: Vec<&str> = ["fs_list", "fs_search", "fs_grep"]
+        .into_iter()
+        .filter(|t| offers(t))
+        .collect();
+    if !find.is_empty() {
+        s.push_str(&format!(
+            " Para achar arquivos e trechos, use {}.",
+            find.join(", ")
+        ));
+    }
+    if offers("fs_read") {
+        s.push_str(" Antes de mudar um arquivo, leia com fs_read.");
+    }
+    if offers("fs_edit") {
+        s.push_str(" Para mudar um trecho, use fs_edit (old_text copiado exatamente do arquivo).");
+    }
+    if offers("fs_write") {
+        s.push_str(" Para criar um arquivo, use fs_write.");
+    }
+    if offers("fs_edit") || offers("fs_write") {
+        s.push_str(
+            " Cada mudança é guardada e a pessoa pode desfazer a resposta inteira. No fim, diga \
+             em poucas linhas o que mudou e em quais arquivos.",
+        );
+    }
+    if offers("shell_run") {
+        s.push_str(
+            " Para compilar ou rodar testes, use shell_run (ele já começa na pasta do projeto) e \
+             leia o resultado antes de dizer que funcionou.",
+        );
+    }
+    s
+}
+
+/// What the model is told about the project (empty without one), with the
+/// tools this turn offers.
+pub fn prompt_section(
+    state: &AppState,
+    conversation_id: &str,
+    tools: &buro_agent::ToolRegistry,
+) -> String {
     let Some(root) = folder_of(state, conversation_id) else {
         return String::new();
     };
@@ -123,13 +167,9 @@ pub fn prompt_section(state: &AppState, conversation_id: &str) -> String {
         .unwrap_or_default();
     let mut s = format!(
         "\n\nProjeto de código: \"{name}\" (pasta {}). Trabalhe dentro dela com caminhos \
-         relativos (ex.: src/main.rs). Antes de mudar um arquivo, leia com fs_read; para mudar \
-         um trecho use fs_edit (old_text copiado exatamente do arquivo); para criar um arquivo, \
-         fs_write. Cada mudança é guardada e a pessoa pode desfazer a resposta inteira. Para \
-         compilar ou rodar testes, use shell_run (ele já começa na pasta do projeto) e leia o \
-         resultado antes de dizer que funcionou. No fim, diga em poucas linhas o que mudou e \
-         em quais arquivos.\nNa raiz: {}.",
+         relativos (ex.: src/main.rs).{}\nNa raiz: {}.",
         root.display(),
+        how_to_work(|t| tools.get(t).is_some()),
         overview(&root)
     );
     if let Some((file, text)) = AGENT_NOTES
@@ -284,6 +324,34 @@ mod tests {
         assert!(!safe_id("../x"));
         assert!(!safe_id(""));
         assert!(!safe_id("a/b"));
+    }
+
+    /// The prompt names a tool exactly when it is on offer.
+    #[test]
+    fn the_project_prompt_names_only_the_tools_on_offer() {
+        let all = buro_agent::default_tools();
+        let names: Vec<String> = all.infos().into_iter().map(|i| i.name).collect();
+        let named = |text: &str| -> Vec<String> {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|w| names.iter().any(|n| n == w))
+                .map(str::to_string)
+                .collect()
+        };
+        for offered in [
+            buro_capability_router::tools::CODE_TOOLS.to_vec(),
+            vec!["fs_read", "fs_list"],
+            vec!["fs_write", "shell_run"],
+            vec!["web_search"],
+            vec![],
+        ] {
+            let text = how_to_work(|t| offered.contains(&t));
+            for n in named(&text) {
+                assert!(offered.contains(&n.as_str()), "{n} is not offered: {text}");
+            }
+            for n in offered.iter().filter(|n| **n != "web_search") {
+                assert!(text.contains(n), "{n} is offered: {text}");
+            }
+        }
     }
 
     #[test]

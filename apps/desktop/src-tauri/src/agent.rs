@@ -15,7 +15,7 @@ use buro_agent::{
     ApprovalRequest, Approver, InternetLevel, Llm, StepRecord, ToolContext, ToolInfo, ToolRegistry,
     DEFAULT_MAX_STEPS,
 };
-use buro_capability_router::tools::{select_tools, ToolCandidate, MAX_TOOLS};
+use buro_capability_router::tools::{select_tools_for, ToolCandidate, ToolProfile, MAX_TOOLS};
 use buro_capability_router::ExecutionPlan;
 use buro_conversations::{Execution, Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
@@ -57,7 +57,40 @@ impl Llm for RuntimeLlm {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome> {
-        let mut out = self.step_once(messages, tools, on_delta, cancel).await;
+        self.counted(messages, tools, false, on_delta, cancel).await
+    }
+
+    async fn step_with_call(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSpec],
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        self.counted(messages, tools, true, &|_| {}, cancel).await
+    }
+
+    fn context_window(&self) -> Option<u32> {
+        self.template.num_ctx
+    }
+}
+
+impl RuntimeLlm {
+    /// One step, with its tokens added to the run's.
+    async fn counted(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolSpec],
+        require_tool: bool,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ToolChatOutcome> {
+        let request = ToolChatRequest {
+            messages: messages.to_vec(),
+            tools: tools.to_vec(),
+            require_tool,
+            ..self.template.clone()
+        };
+        let mut out = self.step_once(request, on_delta, cancel).await;
         if let Ok(o) = &mut out {
             self.used.fetch_add(
                 o.prompt_tokens.unwrap_or(0) + o.completion_tokens.unwrap_or(0),
@@ -72,24 +105,12 @@ impl Llm for RuntimeLlm {
         out
     }
 
-    fn context_window(&self) -> Option<u32> {
-        self.template.num_ctx
-    }
-}
-
-impl RuntimeLlm {
     async fn step_once(
         &self,
-        messages: &[AgentMessage],
-        tools: &[ToolSpec],
+        request: ToolChatRequest,
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ToolChatOutcome> {
-        let request = ToolChatRequest {
-            messages: messages.to_vec(),
-            tools: tools.to_vec(),
-            ..self.template.clone()
-        };
         let emitted = std::sync::atomic::AtomicBool::new(false);
         let track_delta = |delta: &str| {
             emitted.store(true, Ordering::Relaxed);
@@ -598,25 +619,27 @@ fn mode_section(options: TurnOptions) -> String {
     s
 }
 
-/// Words that make a local model's few tools ([`select_tools`]) include what
-/// the chosen agent works with, whatever the request says.
-fn tool_words(agent: Option<AgentChoice>) -> &'static str {
-    match agent {
-        Some(AgentChoice::Code) => " arquivos pasta terminal comando",
-        _ => "",
+/// The work this turn's few tools are for: code when the person chose the
+/// Code agent or the conversation has a project.
+fn tool_profile(agent: Option<AgentChoice>, in_project: bool) -> ToolProfile {
+    if in_project || agent == Some(AgentChoice::Code) {
+        ToolProfile::Code
+    } else {
+        ToolProfile::Auto
     }
 }
 
 /// Names of the tools offered to the model. A cloud model gets every tool
 /// that can work at the internet access set (it picks well among many); a
-/// local one only the few the request points at ([`select_tools`]), so a
-/// small model picks the right one.
+/// local one only the few the request and `profile` point at
+/// ([`select_tools_for`]), so a small model picks the right one.
 fn offered_tools(
     request_text: &str,
     infos: &[ToolInfo],
     mcp_words: &HashMap<String, Vec<String>>,
     all: bool,
     internet: InternetLevel,
+    profile: ToolProfile,
 ) -> Vec<String> {
     if all {
         return infos
@@ -634,7 +657,7 @@ fn offered_tools(
             keywords: mcp_words.get(&i.group).map(Vec::as_slice).unwrap_or(&[]),
         })
         .collect();
-    select_tools(request_text, &candidates, MAX_TOOLS)
+    select_tools_for(profile, request_text, &candidates, MAX_TOOLS)
 }
 
 /// The tools' view of the internet switch.
@@ -749,6 +772,7 @@ impl<'a> ToolChat<'a> {
             &self.mcp_words,
             true,
             internet_level(self.settings.internet),
+            ToolProfile::Auto,
         );
         self.registry.only(&offered)
     }
@@ -1020,20 +1044,24 @@ impl Round<'_> {
         // A local model sees only the few tools that matter for this request,
         // so it picks the right one; a cloud model sees them all. The prompt
         // names only the MCP servers among them.
-        let wanted = format!("{}{}", self.request_text, tool_words(turn_options().agent));
+        let profile = tool_profile(
+            turn_options().agent,
+            crate::projects::is_project(state, conversation_id),
+        );
         let offered = offered_tools(
-            &wanted,
+            self.request_text,
             &registry.infos(),
             &mcp_words,
             self.cloud.is_some(),
             internet_level(settings.internet),
+            profile,
         );
         tracing::info!(?offered, total = registry.len(), "agent tools");
         let tools = registry.only(&offered);
         let system = system_prompt(&home, settings.internet, registry.get(APP_OPEN).is_some())
             + &crate::user_memory::prompt_section(state)
             + &crate::mcp::prompt_section(state, &tools.infos())
-            + &crate::projects::prompt_section(state, self.conversation_id)
+            + &crate::projects::prompt_section(state, conversation_id, &tools)
             + &mode_section(turn_options());
         // As much of the conversation as this model's window holds.
         let compacted = crate::compaction::for_prompt(
@@ -1146,12 +1174,14 @@ impl Round<'_> {
         };
         let llm = RuntimeLlm {
             adapter,
-            template: ToolChatRequest {
-                model: chosen.model.name.clone(),
-                num_ctx: Some(num_ctx),
-                num_gpu: self.num_gpu,
-                ..Default::default()
-            },
+            template: step_template(
+                state,
+                conversation_id,
+                &chosen.model.name,
+                num_ctx,
+                self.num_gpu,
+            )
+            .await,
             used: AtomicU64::new(0),
         };
         let result = run_agent(
@@ -1176,6 +1206,39 @@ impl Round<'_> {
         .await
         .map_err(buro_runtime::RuntimeError::from);
         Ok((result, llm.used.load(Ordering::Relaxed)))
+    }
+}
+
+/// What every step of a run asks of `model`: the temperature, sampling and
+/// effort the person set for it, as in a chat answer. Their answer length is
+/// left out: it is for prose, and would cut a file being written in half.
+async fn step_template(
+    state: &AppState,
+    conversation_id: &str,
+    model: &str,
+    num_ctx: u32,
+    num_gpu: Option<u32>,
+) -> ToolChatRequest {
+    let preset = crate::model_presets::preset_for(state, model);
+    // A cloud model's effort is in its adapter (`crate::cloud::adapter_for`).
+    let effort = if buro_runtime::is_cloud_ref(model) {
+        None
+    } else {
+        crate::model_controls::choice_for(state, conversation_id, model)
+            .await
+            .and_then(|c| c.effort)
+    };
+    ToolChatRequest {
+        model: model.to_string(),
+        num_ctx: Some(num_ctx),
+        num_gpu,
+        temperature: preset.temperature,
+        sampling: Sampling {
+            max_tokens: None,
+            ..preset.sampling
+        },
+        effort,
+        ..Default::default()
     }
 }
 
@@ -2377,15 +2440,23 @@ mod tests {
         let reg = default_tools();
         let infos = reg.infos();
         let words = HashMap::new();
-        let all = offered_tools("abra o spotify", &infos, &words, true, InternetLevel::Full);
+        let auto = ToolProfile::Auto;
+        let all = offered_tools(
+            "abra o spotify",
+            &infos,
+            &words,
+            true,
+            InternetLevel::Full,
+            auto,
+        );
         assert_eq!(all.len(), reg.len());
         // Internet off: the web and the browser are not on offer.
-        let offline = offered_tools("", &infos, &words, true, InternetLevel::Off);
+        let offline = offered_tools("", &infos, &words, true, InternetLevel::Off, auto);
         assert!(offline.contains(&"fs_read".to_string()));
         for n in ["web_search", "web_fetch", "browser_open"] {
             assert!(!offline.contains(&n.to_string()), "{n}");
         }
-        let limited = offered_tools("", &infos, &words, true, InternetLevel::Limited);
+        let limited = offered_tools("", &infos, &words, true, InternetLevel::Limited, auto);
         assert!(limited.contains(&"web_search".to_string()));
         assert!(!limited.contains(&"browser_open".to_string()));
         let some = offered_tools(
@@ -2394,9 +2465,110 @@ mod tests {
             &words,
             false,
             InternetLevel::Full,
+            auto,
         );
         assert!(some.len() <= MAX_TOOLS && some.len() < reg.len());
         assert!(some.contains(&"fs_list".to_string()));
+    }
+
+    /// "Corrija o erro de compilação" names no file and no terminal: the
+    /// tools to do it are there all the same, in the Code agent, in a
+    /// project and in "Automático".
+    #[test]
+    fn coding_requests_always_get_edit_and_shell() {
+        let infos = default_tools().infos();
+        let code = Some(AgentChoice::Code);
+        assert_eq!(tool_profile(code, false), ToolProfile::Code);
+        assert_eq!(tool_profile(None, true), ToolProfile::Code);
+        assert_eq!(tool_profile(None, false), ToolProfile::Auto);
+        for request in [
+            "corrija o erro de compilação",
+            "rode os testes e conserte o que falhar",
+            "refatore a função soma em src/lib.rs",
+            "adicione uma rota /health na API",
+            "continue",
+        ] {
+            for profile in [ToolProfile::Code, ToolProfile::Auto] {
+                let offered = offered_tools(
+                    request,
+                    &infos,
+                    &HashMap::new(),
+                    false,
+                    InternetLevel::Full,
+                    profile,
+                );
+                assert!(offered.len() <= MAX_TOOLS, "{request}: {offered:?}");
+                for t in ["fs_edit", "shell_run"] {
+                    assert!(
+                        offered.contains(&t.to_string()),
+                        "{request} ({profile:?}): no {t} in {offered:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The model's saved settings reach every step; the answer length does
+    /// not, and nothing is invented for a model without settings.
+    #[tokio::test]
+    async fn a_step_carries_the_models_settings_but_not_the_answer_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        st.store()
+            .unwrap()
+            .set_setting(
+                "model_preset:llamacpp/m",
+                &serde_json::json!({
+                    "temperature": 0.6,
+                    "sampling": { "topK": 20, "maxTokens": 100 }
+                }),
+            )
+            .unwrap();
+        let t = step_template(&st, "c1", "llamacpp/m", 8192, Some(12)).await;
+        assert_eq!(t.temperature, Some(0.6));
+        assert_eq!(t.sampling.top_k, Some(20));
+        assert_eq!(t.sampling.max_tokens, None);
+        assert_eq!((t.num_ctx, t.num_gpu), (Some(8192), Some(12)));
+        let t = step_template(&st, "c1", "llamacpp/outro", 8192, None).await;
+        assert_eq!((t.temperature, t.effort), (None, None));
+        assert_eq!(t.sampling, Sampling::default());
+    }
+
+    /// Only the retry of a call written as text forces a tool.
+    #[tokio::test]
+    async fn only_the_retry_of_a_written_call_requires_a_tool() {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(sse(&[serde_json::json!(
+                {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}
+            )]))
+            .expect(2)
+            .mount(&s)
+            .await;
+        let llm = RuntimeLlm {
+            adapter: cloud(&s),
+            template: ToolChatRequest {
+                model: "cloud:openrouter/m".into(),
+                ..Default::default()
+            },
+            used: AtomicU64::new(0),
+        };
+        let messages = [AgentMessage::new("user", "oi")];
+        let tools = default_tools().only(&["fs_read".to_string()]).specs();
+        llm.step(&messages, &tools, &|_| {}, CancellationToken::new())
+            .await
+            .unwrap();
+        llm.step_with_call(&messages, &tools, CancellationToken::new())
+            .await
+            .unwrap();
+        let sent = s.received_requests().await.unwrap();
+        let choice = |i: usize| {
+            let b: serde_json::Value = serde_json::from_slice(&sent[i].body).unwrap();
+            b["tool_choice"].clone()
+        };
+        assert_eq!(choice(0), serde_json::Value::Null);
+        assert_eq!(choice(1), "required");
     }
 
     #[test]

@@ -448,11 +448,14 @@ struct SlotOwner {
     /// replaced the cache since, and saving it would store that request
     /// under this conversation's name.
     uses: u64,
+    /// The cache has more than the saved file: a turn ended since the last
+    /// save or restore.
+    dirty: bool,
 }
 
 impl SlotOwner {
     fn worth_saving(&self, uses: u64) -> bool {
-        self.tokens >= MIN_SLOT_TOKENS && self.uses == uses
+        self.dirty && self.tokens >= MIN_SLOT_TOKENS && self.uses == uses
     }
 }
 
@@ -461,6 +464,14 @@ const MIN_SLOT_TOKENS: u64 = 1500;
 /// Disk kept for saved conversations; the oldest files go first.
 const SLOT_DISK_BUDGET: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_SLOT_FILES: usize = 24;
+/// Longest wait for a conversation to be written before another takes its
+/// place or the model leaves the memory (a few GB on a slow disk).
+const SAVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// The same while BURO closes: the app gives the whole stop 5 seconds.
+const CLOSING_SAVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Extension while a file is being written. An interrupted save never leaves
+/// a broken `.bin`, the only kind that is restored.
+const PARTIAL_SLOT: &str = "part";
 
 /// Keeps the newest saved conversations within [`SLOT_DISK_BUDGET`] and
 /// [`MAX_SLOT_FILES`]; `keep` (just written) always stays.
@@ -479,6 +490,15 @@ fn evict_slot_files(dir: &Path, keep: &str) {
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     for path in slot_files_to_remove(&files, keep) {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Removes what interrupted saves left. Only when no server is writing one.
+fn remove_partial_slot_files(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == PARTIAL_SLOT) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -553,6 +573,9 @@ pub struct LlamaEngine {
     /// Whose conversation the server's KV cache holds now (see
     /// [`LlamaEngine::switch_conversation`]).
     slot_owner: std::sync::Mutex<Option<SlotOwner>>,
+    /// One save at a time: a stop during the idle save waits for it and then
+    /// finds nothing left to write.
+    saving: tokio::sync::Mutex<()>,
     /// Name of the GPU to run on (from the hardware profile).
     gpu_hint: std::sync::Mutex<Option<String>>,
     /// Devices reported by `--list-devices`, read once.
@@ -597,6 +620,7 @@ impl LlamaEngine {
             needs_safe: std::sync::Mutex::new(std::collections::HashSet::new()),
             abort_load: std::sync::atomic::AtomicBool::new(false),
             slot_owner: std::sync::Mutex::new(None),
+            saving: tokio::sync::Mutex::new(()),
             gpu_hint: std::sync::Mutex::new(None),
             devices: tokio::sync::Mutex::new(None),
             release_api: LLAMA_RELEASE_API.into(),
@@ -992,7 +1016,8 @@ impl LlamaEngine {
         let previous = self.current_selection().filter(|p| p.dir != dir);
         // The server running the old build stops; the next message starts
         // the new one.
-        self.stop_server().await;
+        // The saved files belong to the build that wrote them.
+        self.discard_server().await;
         self.stop_embedding_server().await;
         buro_model_manager::cleanup::replace_dir_auto(&staging, &target, "old llama.cpp engine")
             .map_err(|e| err(format!("erro ao instalar o motor: {e}")))?;
@@ -1031,7 +1056,7 @@ impl LlamaEngine {
             3,
         )
         .ok_or_else(|| err("a versão anterior não está mais no disco"))?;
-        self.stop_server().await;
+        self.discard_server().await;
         self.stop_embedding_server().await;
         let sel = Selection {
             previous: Some(Box::new(Selection {
@@ -1764,10 +1789,7 @@ impl LlamaEngine {
             .as_ref()
             .filter(|s| s.model == reference && s.settings.overrides == overrides)
             .map(|s| s.settings);
-        if let Some(mut old) = guard.take() {
-            self.set_running(None);
-            let _ = old.child.kill().await;
-        }
+        self.stop_held(&mut guard, SAVE_TIMEOUT).await;
         let mtp = self.gguf_info(reference).is_ok_and(|i| i.mtp_layers > 0);
         let gpu_layers = gpu_layers
             .or(overrides.gpu_layers)
@@ -1883,6 +1905,7 @@ impl LlamaEngine {
         // Saved conversations ("já lido"): text models only, like cache reuse.
         let slots = man.mmproj.is_none() && std::fs::create_dir_all(self.slot_dir()).is_ok();
         if slots {
+            remove_partial_slot_files(&self.slot_dir());
             args.push("--slot-save-path".into());
             args.push(self.slot_dir().display().to_string());
         }
@@ -2044,7 +2067,7 @@ impl LlamaEngine {
     /// Returns the tokens restored. Never fails the turn: any error just
     /// means the prompt is processed as usual.
     pub async fn switch_conversation(&self, reference: &str, conversation: &str) -> Option<u64> {
-        let (api, file) = {
+        let (api, file, settings) = {
             let guard = self.server.try_lock().ok()?;
             let s = guard.as_ref()?;
             if s.model != reference || !s.slots {
@@ -2052,22 +2075,20 @@ impl LlamaEngine {
             }
             let tag = self.flavor_for(reference).unwrap_or(Flavor::Official).tag();
             let file = Self::slot_file_name(conversation, &s.model, &s.settings, tag)?;
-            (s.api.clone(), file)
+            (s.api.clone(), file, s.settings)
         };
         let previous = self.slot_owner.lock().ok()?.clone();
-        if previous.as_ref().is_some_and(|p| p.file == file) {
-            return None;
-        }
         let uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
-        if let Some(prev) = previous.filter(|p| p.worth_saving(uses)) {
-            match api.slot_file("save", &prev.file).await {
-                Ok(n) => {
-                    tracing::info!(tokens = n, "saved the previous conversation's cache");
-                    evict_slot_files(&self.slot_dir(), &prev.file);
-                }
-                Err(e) => tracing::info!(error = %e, "could not save the conversation cache"),
+        if let Some(p) = previous.filter(|p| p.file == file) {
+            // Nothing else used the cache since this conversation's last
+            // turn, or llama-server kept a newer copy of it in RAM than the
+            // saved file. Without that copy (little RAM) the file is the
+            // only way back.
+            if p.uses == uses || self.kept_in_ram(reference, &settings, p.tokens) {
+                return None;
             }
         }
+        self.save_conversation(&api, SAVE_TIMEOUT).await;
         let mut restored = None;
         if self.slot_dir().join(&file).is_file() {
             match api.slot_file("restore", &file).await {
@@ -2086,9 +2107,108 @@ impl LlamaEngine {
                 file,
                 tokens: restored.unwrap_or(0),
                 uses,
+                dirty: false,
             });
         }
         restored
+    }
+
+    /// Whether llama-server's RAM cache has room for a conversation of
+    /// `tokens`, so it kept it when another request took the slot.
+    fn kept_in_ram(&self, reference: &str, settings: &LaunchSettings, tokens: u64) -> bool {
+        // Without the option llama-server keeps up to 8 GB.
+        let Some(cache) = settings.tuning.prompt_cache else {
+            return true;
+        };
+        let kv = self
+            .gguf_info(reference)
+            .ok()
+            .and_then(|i| i.kv_bytes_per_token)
+            .map_or(0, |kv| settings.tuning.cache.from_f16(kv));
+        cache.holds(kv.saturating_mul(tokens))
+    }
+
+    /// Writes the conversation in the server's cache to its file when a turn
+    /// ended since the last save. Every place that replaces that cache or
+    /// stops the server comes here first. Written under another name and
+    /// renamed at the end; gives up after `timeout`. Returns whether the
+    /// conversation was saved.
+    async fn save_conversation(&self, api: &LlamaCppAdapter, timeout: Duration) -> bool {
+        let current = || {
+            let uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
+            let owner = self.slot_owner.lock().ok()?.clone()?;
+            owner.worth_saving(uses).then_some(owner)
+        };
+        if current().is_none() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let Ok(_one) = tokio::time::timeout_at(deadline, self.saving.lock()).await else {
+            return false;
+        };
+        // Saved while this waited.
+        let Some(owner) = current() else {
+            return false;
+        };
+        let file = self.slot_dir().join(&owner.file);
+        let partial = file.with_extension(PARTIAL_SLOT);
+        let Some(name) = partial.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let started = Instant::now();
+        let saved = tokio::time::timeout_at(deadline, api.slot_file("save", name)).await;
+        // Not when another request took the slot or the conversation was
+        // deleted meanwhile: the file may hold something else.
+        let same = current().is_some_and(|o| o.file == owner.file && o.tokens == owner.tokens);
+        let result = match saved {
+            Ok(Ok(tokens)) if same => std::fs::rename(&partial, &file)
+                .map(|()| tokens)
+                .map_err(|e| e.to_string()),
+            Ok(Ok(_)) => Err("the cache changed meanwhile".to_string()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("took too long".to_string()),
+        };
+        match result {
+            Ok(tokens) => {
+                if let Ok(mut o) = self.slot_owner.lock() {
+                    if let Some(o) = o.as_mut().filter(|o| o.file == owner.file) {
+                        o.dirty = o.tokens != owner.tokens;
+                    }
+                }
+                tracing::info!(
+                    tokens,
+                    ms = started.elapsed().as_millis() as u64,
+                    "saved the conversation cache"
+                );
+                evict_slot_files(&self.slot_dir(), &owner.file);
+                true
+            }
+            Err(reason) => {
+                tracing::info!(%reason, "could not save the conversation cache");
+                let _ = std::fs::remove_file(&partial);
+                false
+            }
+        }
+    }
+
+    /// Saves the conversation in the cache once nothing used the engine for
+    /// `idle`, so a crash or a power cut does not lose it and the next stop
+    /// has nothing to wait for. Not after each answer: a long conversation
+    /// is a file of gigabytes.
+    pub async fn save_if_idle(&self, idle: Duration) -> bool {
+        if self.usage.busy() || self.idle_for() < idle {
+            return false;
+        }
+        let api = {
+            let Ok(guard) = self.server.try_lock() else {
+                return false;
+            };
+            match guard.as_ref() {
+                Some(s) if s.slots => s.api.clone(),
+                _ => return false,
+            }
+        };
+        self.save_conversation(&api, SAVE_TIMEOUT).await
     }
 
     /// A deleted conversation: its saved cache files go too.
@@ -2105,11 +2225,14 @@ impl LlamaEngine {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                // Exactly "<id>-<16 hex>.bin": another id that only starts
-                // with this one is left alone.
+                // Exactly "<id>-<16 hex>.bin" (or still being written):
+                // another id that only starts with this one is left alone.
                 let ours = name
                     .strip_prefix(&prefix)
-                    .and_then(|rest| rest.strip_suffix(".bin"))
+                    .and_then(|rest| {
+                        rest.strip_suffix(".bin")
+                            .or_else(|| rest.strip_suffix(PARTIAL_SLOT)?.strip_suffix('.'))
+                    })
                     .is_some_and(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit()));
                 if ours {
                     let _ = std::fs::remove_file(e.path());
@@ -2129,6 +2252,7 @@ impl LlamaEngine {
             if let Some(owner) = o.as_mut() {
                 owner.tokens = tokens;
                 owner.uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
+                owner.dirty = true;
             }
         }
     }
@@ -2158,7 +2282,6 @@ impl LlamaEngine {
         loading
     }
 
-    /// Stops the server (frees all GPU memory it held).
     fn touch(&self) {
         self.usage.touch();
     }
@@ -2212,20 +2335,7 @@ impl LlamaEngine {
             };
             (s.api.clone(), s.model.clone())
         };
-        let owner = self.slot_owner.lock().ok().and_then(|o| o.clone());
-        let uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
-        if let Some(prev) = owner.filter(|p| p.worth_saving(uses)) {
-            match api.slot_file("save", &prev.file).await {
-                Ok(n) => {
-                    tracing::info!(
-                        tokens = n,
-                        "saved the conversation cache before freeing the GPU"
-                    );
-                    evict_slot_files(&self.slot_dir(), &prev.file);
-                }
-                Err(e) => tracing::info!(error = %e, "could not save the conversation cache"),
-            }
-        }
+        self.save_conversation(&api, SAVE_TIMEOUT).await;
         // A request that came in meanwhile keeps the model.
         let mut guard = self.server.lock().await;
         if self.usage.busy()
@@ -2234,13 +2344,7 @@ impl LlamaEngine {
         {
             return None;
         }
-        if let Ok(mut o) = self.slot_owner.lock() {
-            *o = None;
-        }
-        if let Some(mut s) = guard.take() {
-            self.set_running(None);
-            let _ = s.child.kill().await;
-        }
+        self.kill_held(&mut guard).await;
         tracing::info!(%model, idle_secs = idle.as_secs(), "freed the GPU after the model sat idle");
         Some(model)
     }
@@ -2390,11 +2494,36 @@ impl LlamaEngine {
         }
     }
 
+    /// Stops the server (frees all GPU memory it held), keeping the
+    /// conversation in its cache for later.
     pub async fn stop_server(&self) {
+        let mut guard = self.server.lock().await;
+        self.stop_held(&mut guard, SAVE_TIMEOUT).await;
+    }
+
+    /// Stops the server without saving anything: its model or its build is
+    /// about to go, and a saved cache only fits the two that made it.
+    async fn discard_server(&self) {
+        let mut guard = self.server.lock().await;
+        self.kill_held(&mut guard).await;
+    }
+
+    /// Saves the conversation in the cache, then stops the server. The
+    /// caller holds the lock: no request can start in between.
+    async fn stop_held(&self, server: &mut Option<Server>, save: Duration) {
+        if let Some(s) = server.as_mut() {
+            if s.slots && s.alive() {
+                self.save_conversation(&s.api, save).await;
+            }
+        }
+        self.kill_held(server).await;
+    }
+
+    async fn kill_held(&self, server: &mut Option<Server>) {
         if let Ok(mut o) = self.slot_owner.lock() {
             *o = None;
         }
-        if let Some(mut s) = self.server.lock().await.take() {
+        if let Some(mut s) = server.take() {
             self.set_running(None);
             let _ = s.child.kill().await;
             tracing::info!(model = %s.model, "stopped llama-server");
@@ -2421,14 +2550,7 @@ impl LlamaEngine {
                     return Ok(false);
                 }
                 if !self.usage.busy() {
-                    if let Ok(mut o) = self.slot_owner.lock() {
-                        *o = None;
-                    }
-                    if let Some(mut s) = guard.take() {
-                        self.set_running(None);
-                        let _ = s.child.kill().await;
-                        tracing::info!(model = %s.model, "stopped llama-server");
-                    }
+                    self.stop_held(&mut guard, SAVE_TIMEOUT).await;
                     return Ok(true);
                 }
             }
@@ -2446,14 +2568,16 @@ impl LlamaEngine {
     }
 
     /// BURO is closing: a load or a wait for another answer stops at once
-    /// (both hold the lock the stop needs), then both servers stop.
+    /// (both hold the lock the stop needs), then both servers stop. The
+    /// conversation in the cache gets [`CLOSING_SAVE_TIMEOUT`] to be saved.
     pub async fn shutdown(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.abort_load
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.stop_embedding_server().await;
-        self.stop_server().await;
+        let mut guard = self.server.lock().await;
+        self.stop_held(&mut guard, CLOSING_SAVE_TIMEOUT).await;
     }
 
     /// Process id of the running server (diagnostics and tests).
@@ -2800,7 +2924,7 @@ impl RuntimeAdapter for LlamaEngine {
             ));
         }
         if self.active_model().await.is_some_and(|(m, _)| m == model) {
-            self.stop_server().await;
+            self.discard_server().await;
         }
         // Windows does not delete a file the embedding server has open.
         self.stop_embedding_server_for(model).await;
@@ -3427,8 +3551,15 @@ mod tests {
             file: "p.bin".into(),
             tokens: 5000,
             uses: 7,
+            dirty: true,
         };
         assert!(owner.worth_saving(7));
+        // Nothing new since the last save.
+        let clean = SlotOwner {
+            dirty: false,
+            ..owner.clone()
+        };
+        assert!(!clean.worth_saving(7));
         // The arbiter, the agent or another app used the slot since.
         assert!(!owner.worth_saving(8));
         let short = SlotOwner {
@@ -3436,6 +3567,287 @@ mod tests {
             ..owner
         };
         assert!(!short.worth_saving(7));
+    }
+
+    /// A llama-server that saves by writing the file asked for, `delay`
+    /// after the request, and counts what it was asked.
+    struct FakeSlots {
+        dir: PathBuf,
+        delay: Duration,
+        restore: u16,
+    }
+
+    impl wiremock::Respond for FakeSlots {
+        fn respond(&self, r: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            let name = body["filename"].as_str().unwrap().to_string();
+            if r.url.query() == Some("action=restore") {
+                assert!(name.ends_with(".bin"));
+                return wiremock::ResponseTemplate::new(self.restore)
+                    .set_body_json(serde_json::json!({ "n_restored": 4000 }));
+            }
+            std::fs::write(self.dir.join(name), b"cache").unwrap();
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "n_saved": 4000 }))
+                .set_delay(self.delay)
+        }
+    }
+
+    const M: &str = "llamacpp:m/v";
+
+    /// Something alive to stand for the server process.
+    fn idle_process() -> tokio::process::Child {
+        let mut c = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        c.stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    /// An engine "running" `M` on a fake server, and the names of the files
+    /// it was asked to save.
+    async fn running(
+        delay: Duration,
+        restore: u16,
+    ) -> (tempfile::TempDir, LlamaEngine, wiremock::MockServer) {
+        let (dir, engine) = engine();
+        std::fs::create_dir_all(engine.slot_dir()).unwrap();
+        let mock = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/slots/0"))
+            .respond_with(FakeSlots {
+                dir: engine.slot_dir(),
+                delay,
+                restore,
+            })
+            .mount(&mock)
+            .await;
+        start_fake(&engine, &mock, LaunchSettings::basic(None, 8192)).await;
+        (dir, engine, mock)
+    }
+
+    async fn start_fake(
+        engine: &LlamaEngine,
+        mock: &wiremock::MockServer,
+        settings: LaunchSettings,
+    ) {
+        *engine.server.lock().await = Some(Server {
+            child: idle_process(),
+            model: M.into(),
+            settings,
+            api: LlamaCppAdapter::new(mock.uri()),
+            weights: 1,
+            started: Instant::now(),
+            slots: true,
+        });
+    }
+
+    /// A turn of `conversation` that left `tokens` in the cache.
+    async fn turn(engine: &LlamaEngine, conversation: &str, tokens: u64) {
+        engine.switch_conversation(M, conversation).await;
+        drop(engine.hold_server());
+        engine.note_conversation_tokens(tokens);
+    }
+
+    async fn asked(mock: &wiremock::MockServer, action: &str) -> usize {
+        let query = format!("action={action}");
+        mock.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.query() == Some(query.as_str()))
+            .count()
+    }
+
+    /// Names in the slots folder.
+    fn files(engine: &LlamaEngine) -> Vec<String> {
+        std::fs::read_dir(engine.slot_dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn only_the_saved_file(engine: &LlamaEngine, conversation: &str) {
+        let f = files(engine);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert!(
+            f[0].starts_with(&format!("{conversation}-")) && f[0].ends_with(".bin"),
+            "{f:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_planned_stop_saves_the_conversation_once() {
+        for stop in ["close", "stop", "unload", "another model", "idle"] {
+            let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+            turn(&engine, "c1", 5000).await;
+            match stop {
+                "close" => engine.shutdown().await,
+                "stop" => engine.stop_server().await,
+                "unload" => {
+                    let done = engine
+                        .unload_when_free(M, Duration::ZERO, &CancellationToken::new())
+                        .await;
+                    assert!(matches!(done, Ok(true)));
+                }
+                "another model" => {
+                    // No engine installed here: it fails after the old one
+                    // is gone.
+                    let r = engine.ensure_server("llamacpp:other/v", None, None).await;
+                    assert!(matches!(r, Err(RuntimeError::NotInstalled)));
+                }
+                _ => {
+                    let freed = engine.unload_if_idle(Duration::ZERO).await;
+                    assert_eq!(freed.as_deref(), Some(M));
+                }
+            }
+            assert_eq!(asked(&mock, "save").await, 1, "{stop}");
+            only_the_saved_file(&engine, "c1");
+            assert!(engine.server.lock().await.is_none(), "{stop}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_new_is_nothing_to_save() {
+        // Too short, no conversation at all, or the cache now belongs to
+        // another request.
+        for case in ["short", "none", "used by another"] {
+            let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+            match case {
+                "short" => turn(&engine, "c1", MIN_SLOT_TOKENS - 1).await,
+                "none" => {}
+                _ => {
+                    turn(&engine, "c1", 5000).await;
+                    drop(engine.hold_server());
+                }
+            }
+            engine.shutdown().await;
+            assert_eq!(asked(&mock, "save").await, 0, "{case}");
+            assert!(files(&engine).is_empty());
+        }
+        // Saved while idle: the stop has nothing left to do.
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        turn(&engine, "c1", 5000).await;
+        assert!(engine.save_if_idle(Duration::ZERO).await);
+        assert!(!engine.save_if_idle(Duration::ZERO).await);
+        engine.shutdown().await;
+        assert_eq!(asked(&mock, "save").await, 1);
+        only_the_saved_file(&engine, "c1");
+    }
+
+    #[tokio::test]
+    async fn the_idle_save_waits_for_silence_and_starts_over_with_a_new_turn() {
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        turn(&engine, "c1", 5000).await;
+        assert!(!engine.save_if_idle(Duration::from_secs(60)).await);
+        let answering = engine.hold_server();
+        assert!(!engine.save_if_idle(Duration::ZERO).await);
+        drop(answering);
+        assert_eq!(asked(&mock, "save").await, 0);
+        engine.note_conversation_tokens(6000);
+        assert!(engine.save_if_idle(Duration::ZERO).await);
+        // One more turn: there is something new again.
+        turn(&engine, "c1", 7000).await;
+        assert!(engine.save_if_idle(Duration::ZERO).await);
+        assert_eq!(asked(&mock, "save").await, 2);
+        only_the_saved_file(&engine, "c1");
+    }
+
+    #[tokio::test]
+    async fn a_slow_disk_does_not_hold_the_exit() {
+        let (_dir, engine, _mock) = running(Duration::from_secs(60), 200).await;
+        turn(&engine, "c1", 5000).await;
+        let started = Instant::now();
+        engine.shutdown().await;
+        // The app waits 5 s for everything.
+        assert!(started.elapsed() < Duration::from_millis(4500));
+        // What was half written is not a saved conversation.
+        assert!(files(&engine).is_empty());
+        assert!(engine.server.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_request_or_a_deletion_during_the_save_discards_it() {
+        for deleted in [false, true] {
+            let (_dir, engine, _mock) = running(Duration::from_millis(400), 200).await;
+            turn(&engine, "c1", 5000).await;
+            let (saved, ()) = tokio::join!(engine.save_if_idle(Duration::ZERO), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if deleted {
+                    engine.forget_conversation("c1");
+                } else {
+                    drop(engine.hold_server());
+                }
+            });
+            assert!(!saved);
+            assert!(files(&engine).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_saves_the_old_conversation_and_restores_the_new_one() {
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        turn(&engine, "c1", 5000).await;
+        assert_eq!(engine.switch_conversation(M, "c2").await, None);
+        assert_eq!(asked(&mock, "save").await, 1);
+        assert_eq!(engine.switch_conversation(M, "c1").await, Some(4000));
+        // Restored and not used yet: the file already has all of it.
+        engine.stop_server().await;
+        assert_eq!(asked(&mock, "save").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_pushed_out_comes_back_from_disk_only_without_a_ram_copy() {
+        for (ram_mib, expected) in [(8192, None), (0, Some(4000))] {
+            let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+            start_fake(&engine, &mock, with_cache(ram_mib, 4)).await;
+            turn(&engine, "c1", 5000).await;
+            assert!(engine.save_if_idle(Duration::ZERO).await);
+            // Still in the slot: proven, nothing to read.
+            assert_eq!(engine.switch_conversation(M, "c1").await, None);
+            // A title or the router used the slot in between.
+            drop(engine.hold_server());
+            assert_eq!(engine.switch_conversation(M, "c1").await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_the_server_refuses_is_removed() {
+        let (_dir, engine, _mock) = running(Duration::ZERO, 400).await;
+        turn(&engine, "c1", 5000).await;
+        engine.switch_conversation(M, "c2").await;
+        only_the_saved_file(&engine, "c1");
+        assert_eq!(engine.switch_conversation(M, "c1").await, None);
+        assert!(files(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_model_being_deleted_is_not_saved() {
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        turn(&engine, "c1", 5000).await;
+        let _ = engine.delete_model(M).await;
+        assert!(engine.server.lock().await.is_none());
+        assert_eq!(asked(&mock, "save").await, 0);
+    }
+
+    #[test]
+    fn leftovers_of_interrupted_saves_go_and_saved_files_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.bin", "a.part", "b.part"] {
+            std::fs::write(dir.path().join(f), b"x").unwrap();
+        }
+        remove_partial_slot_files(dir.path());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].file_name(), "a.bin");
     }
 
     #[tokio::test]

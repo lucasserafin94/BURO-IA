@@ -295,10 +295,13 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
 - **Arquivos só na nuvem** (atributos OFFLINE / RECALL_ON_OPEN / RECALL_ON_DATA_ACCESS do OneDrive):
   `fs_grep`, a medição e a cópia não os abrem, para não baixar nada com a internet desligada;
   `fs_grep` informa quantos ignorou.
-- **`fs_grep` (`filesystem.read`, como `fs_search`)**: busca literal, sem diferenciar maiúsculas; no
-  máximo 3000 arquivos, 2 MB por arquivo, 100 MB no total, 100 linhas e 15 s; ignora binários (pela
-  extensão e por bytes nulos), pastas ocultas, `node_modules`/`.git`/`AppData` e áreas protegidas. As
-  linhas encontradas são marcadas como dados não confiáveis.
+- **`fs_grep` (`filesystem.read`, como `fs_search`)**: busca literal ou expressão regular (`regex`),
+  sem diferenciar maiúsculas; no máximo 3000 arquivos, 2 MB por arquivo, 100 MB no total, 100
+  ocorrências (com até 5 linhas em volta) e 15 s; ignora binários (pela extensão e pelo conteúdo),
+  pastas ocultas, `node_modules`/`.git`/`AppData`, o que um `.gitignore` exclui (sempre dito no
+  resultado; `include_ignored` inclui) e áreas protegidas. O motor de regex tem tempo linear e a
+  expressão compilada tem limite de tamanho. As linhas encontradas são marcadas como dados não
+  confiáveis.
   O prazo de 15 s é conferido entre arquivos; arquivos só na nuvem não são lidos.
 - **`fs_read` de documentos**: PDF, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` passam pelos mesmos
   extratores e limites dos anexos (zip bomb, partes, células; até 50 MB no disco) e o texto é
@@ -308,6 +311,30 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   modelo recebe o caminho real. A extração tem 30 s e para no "Parar"; a thread presa é abandonada. Um PDF
   malformado que derrube o `pdf_extract` derruba o processo no build de release (`panic = "abort"`),
   como já acontecia com anexos.
+
+## Gravação de arquivos, histórico e comandos longos (agente)
+
+- **Gravação atômica** (`buro_agent::atomic`): `fs_write`, `fs_edit`, `fs_document` e "Desfazer"
+  escrevem um arquivo temporário na mesma pasta, sincronizam e renomeiam. Falha, disco cheio ou
+  arquivo aberto em outro programa deixam o original intacto. As permissões simples e os atributos
+  oculto/sistema são copiados; ACLs próprias do arquivo, fluxos alternativos e hard links não
+  sobrevivem à troca.
+- **Edição**: `fs_edit` só aplica um trecho que casa num lugar só (exato, sem espaços no fim das
+  linhas ou com outra indentação uniforme; nunca por semelhança), recusa um arquivo que mudou desde
+  que o modelo o leu ou desde que o cartão apareceu, e mantém a codificação (recusa se o texto novo
+  não couber nela).
+- **Cartão de autorização**: mostra as linhas que `fs_write`/`fs_edit` vão mudar. O diff fica no
+  Desktop: não vai para o log de auditoria nem para o celular.
+- **Histórico fora de projeto**: antes da primeira mudança de cada resposta, uma cópia do arquivo
+  vai para `<dados>/file-history/<conversa>/<resposta>` (até 50 MB por arquivo, 1 GB no total, 30
+  dias; as respostas mais antigas saem primeiro). As cópias não são cifradas, ficam na pasta de
+  dados que as ferramentas de arquivo não leem, e são apagadas com a conversa. "Desfazer" não toca num arquivo
+  que alguém mudou depois da resposta, e diz qual.
+- **`shell_run`**: `timeout_s` vai até 30 minutos, e acima de 2 minutos o cartão mostra o tempo. No
+  "Parar" e no fim do tempo, todos os programas que o comando abriu são encerrados (Job Object com
+  `kill-on-close` no Windows, grupo de processos no Unix); o que um comando que terminou sozinho
+  deixou aberto continua. O texto que o BURO acrescenta depois do comando só devolve o código de
+  saída real; o cartão, a classificação e a auditoria usam o comando como o modelo escreveu.
 
 ## Catálogo remoto assinado
 

@@ -413,6 +413,7 @@ export const useChat = create<ChatStore>((set) => ({
               canAllowConversation: e.canAllowConversation,
               origin: e.origin,
               afterInjection: e.afterInjection,
+              diff: e.diff,
             },
           };
           break;

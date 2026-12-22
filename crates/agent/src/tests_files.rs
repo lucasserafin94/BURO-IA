@@ -1461,6 +1461,44 @@ async fn a_file_open_elsewhere_keeps_its_content() {
     assert_eq!(std::fs::read_dir(&h).unwrap().count(), 1);
 }
 
+/// What the card shows is what the edit does, indentation included.
+#[tokio::test]
+async fn the_card_shows_the_change_before_it_is_made() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.rs");
+    std::fs::write(&p, "mod m {\n    fn f() {\n        1;\n    }\n}\n").unwrap();
+    let args = edit_args("a.rs", "fn f() {\n    1;\n}", "fn f() {\n    2;\n}");
+    let shown = tools::FsEdit.preview(&args, &c).unwrap();
+    assert!(shown.contains("-        1;\n+        2;\n"), "{shown}");
+    assert!(std::fs::read_to_string(&p).unwrap().contains("1;"));
+    let new = json!({"path": "a.rs", "content": "mod m {}\n"});
+    assert!(tools::FsWrite
+        .preview(&new, &c)
+        .unwrap()
+        .contains("+mod m {}"));
+    assert!(tools::FsEdit
+        .preview(&edit_args("a.rs", "nada", "x"), &c)
+        .is_none());
+    // Changed while the card waited: what was approved is not what would
+    // be made.
+    std::fs::write(
+        &p,
+        "mod m {\n    fn f() {\n        1;\n    }\n    // nova\n}\n",
+    )
+    .unwrap();
+    let out = run(&tools::FsEdit, args.clone(), &c).await;
+    assert!(
+        !out.ok && out.content.contains("mudou desde"),
+        "{}",
+        out.content
+    );
+    // Unchanged: the same lines are in the step's card.
+    let shown = tools::FsEdit.preview(&args, &c).unwrap();
+    let out = run(&tools::FsEdit, args, &c).await;
+    assert_eq!(out.diff.unwrap(), shown);
+}
+
 // ------------------------------------------- history outside a project
 
 /// A turn that keeps copies of files outside a project in `store`.

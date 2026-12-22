@@ -84,6 +84,10 @@ pub struct ApprovalRequest {
     /// assistant orders. The card warns, and the permission mode does not
     /// approve on its own: the user decides.
     pub after_injection: bool,
+    /// What the call would change in a file, line by line (unified diff).
+    /// Only for the card on this computer: never logged nor sent to the phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -913,6 +917,7 @@ async fn run_call(
                 can_allow_conversation: risk < RiskLevel::Destructive,
                 origin: tool.source().label(),
                 after_injection: *tainted,
+                diff: tool.preview(&call.arguments, ctx.tool_ctx),
             };
             let id = approval.approval_id.clone();
             emit(AgentEvent::ApprovalRequired(approval.clone()));

@@ -265,6 +265,11 @@ pub trait Tool: Send + Sync {
     /// Validates arguments and states what the call needs. Errors are
     /// returned to the model without running anything.
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String>;
+    /// What the call would change in a file, as a unified diff, for the
+    /// approval card. `None`: nothing to show line by line.
+    fn preview(&self, _args: &Value, _ctx: &ToolContext) -> Option<String> {
+        None
+    }
     async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput;
 }
 

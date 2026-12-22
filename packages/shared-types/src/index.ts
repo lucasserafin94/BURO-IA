@@ -1095,6 +1095,8 @@ export interface ApprovalRequest {
   origin: string;
   /** A tool result earlier in this request tried to give the assistant orders. */
   afterInjection: boolean;
+  /** What it would change in a file, line by line (unified diff). */
+  diff?: string | null;
 }
 
 export type AgentEvent =

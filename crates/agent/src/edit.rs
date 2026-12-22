@@ -59,6 +59,19 @@ impl Tool for FsWrite {
             summary: format!("{verb} {}", p.display()),
         })
     }
+    /// The new text against the one there now.
+    fn preview(&self, args: &Value, ctx: &ToolContext) -> Option<String> {
+        let p = ctx.writable(arg(args, "path").ok()?).ok()?;
+        if on_the_cloud(&p) {
+            return None;
+        }
+        let append = args.get("append").and_then(Value::as_bool) == Some(true);
+        let (bytes, before) = new_content(&p, args.get("content")?.as_str()?, append).ok()?;
+        match before {
+            Before::Text(before, _) => shown_diff(ctx, &p, &before, &decode(&bytes)?.text),
+            Before::NotText => None,
+        }
+    }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
         let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
             return ToolOutput::err("destino inválido");
@@ -184,6 +197,11 @@ pub(crate) fn shown(ctx: &ToolContext, p: &Path) -> String {
     }
 }
 
+/// Reading a file only in the cloud would download it.
+fn on_the_cloud(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| crate::paths::is_cloud_only(&m))
+}
+
 /// The change from `before` to `after`, for the card.
 fn shown_diff(ctx: &ToolContext, p: &Path, before: &str, after: &str) -> Option<String> {
     let d = crate::project::unified_diff(&shown(ctx, p), before, after);
@@ -253,6 +271,20 @@ impl Tool for FsEdit {
             target: p.display().to_string(),
             summary: format!("Editar {}", shown(ctx, &p)),
         })
+    }
+    /// The file as it would be, with the indentation it would get.
+    fn preview(&self, args: &Value, ctx: &ToolContext) -> Option<String> {
+        let p = ctx.writable(arg(args, "path").ok()?).ok()?;
+        if on_the_cloud(&p) {
+            return None;
+        }
+        let old = read_text(&p).ok()?;
+        let (after, _) = edit_all(&old.text, &edits_of(args).ok()?, strict_indent(&p)).ok()?;
+        // What the person approves is a change to this version.
+        if !ctx.files.changed_since_seen(&p, &old.bytes) {
+            ctx.files.saw(&p, &old.bytes);
+        }
+        shown_diff(ctx, &p, &old.text, &after)
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
         let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {

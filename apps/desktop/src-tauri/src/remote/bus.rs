@@ -348,6 +348,7 @@ mod tests {
                 can_allow_conversation: false,
                 origin: "BURO".into(),
                 after_injection: true,
+                diff: Some("+segredo".into()),
             })),
             &mut issued,
             &none,
@@ -369,6 +370,8 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+        // The lines of the file stay on this computer.
+        assert!(!format!("{out:?}").contains("segredo"));
         let out = m.map(&agent(AgentEvent::TextReset), &mut issued, &none);
         assert_eq!(kind_of(&out[0]), "MessageReset");
         assert_eq!(message_id_of(&out[0]), Some("a-1"));

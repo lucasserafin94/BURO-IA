@@ -7,6 +7,7 @@
 //! what it is doing, the result).
 
 pub mod documents;
+pub mod loop_guard;
 pub mod paths;
 pub mod project;
 pub mod shell_read;

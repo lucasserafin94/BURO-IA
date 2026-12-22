@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -10,8 +10,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactElement } from 'react';
-import { Composer } from './Composer';
-import { useComposerFiles } from '../store/ui';
+import { Composer, stage } from './Composer';
+import { draftTarget, useDrafts } from '../store/drafts';
 
 const wrap = (ui: ReactElement) => render(<QueryClientProvider client={new QueryClient()}>{ui}</QueryClientProvider>);
 
@@ -73,23 +73,87 @@ describe('Composer', () => {
     expect(onSend).toHaveBeenCalledWith('primeira\n\nsegunda', [], false, 'auto');
   });
 
-  it('a queued message never goes to another conversation: it returns to the box', async () => {
+  const file = { id: 'f1', name: 'nota.txt', kind: 'text' as const, size: 10 };
+
+  it('a queued message never goes to another conversation: it waits as the draft of its own', async () => {
     const onSend = vi.fn();
-    const file = { id: 'f1', name: 'nota.txt', kind: 'text' as const, size: 10 };
-    useComposerFiles.getState().add([file]);
-    const { rerender } = wrap(<Composer busy onSend={onSend} onStop={() => {}} conversationKey="a" />);
-    await userEvent.type(screen.getByLabelText('Mensagem'), 'para A{Enter}');
-    expect(useComposerFiles.getState().files).toEqual([]);
-    // Conversation B, which is not answering, comes on screen.
-    rerender(
-      <QueryClientProvider client={new QueryClient()}>
-        <Composer busy={false} onSend={onSend} onStop={() => {}} conversationKey="b" />
-      </QueryClientProvider>,
+    const client = new QueryClient();
+    const show = (key: string, busy: boolean) => (
+      <QueryClientProvider client={client}>
+        <Composer busy={busy} onSend={onSend} onStop={() => {}} conversationKey={key} />
+      </QueryClientProvider>
     );
+    useDrafts.getState().addFiles('a', [file]);
+    const { rerender } = render(show('a', true));
+    await userEvent.type(screen.getByLabelText('Mensagem'), 'para A{Enter}');
+    expect(screen.queryByText('nota.txt')).toBeNull();
+    // Conversation B, which is not answering, comes on screen.
+    rerender(show('b', false));
     expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Mensagem')).toHaveValue('');
+    expect(screen.queryByText('nota.txt')).toBeNull();
+    // Back in A it is in the box, with its file.
+    rerender(show('a', false));
     expect(screen.getByLabelText('Mensagem')).toHaveValue('para A');
-    expect(useComposerFiles.getState().files).toEqual([file]);
-    useComposerFiles.getState().clear();
+    expect(screen.getByText('nota.txt')).toBeInTheDocument();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('what is written, attached and chosen stays in its conversation', async () => {
+    const client = new QueryClient();
+    const onSend = vi.fn();
+    const show = (key: string) => (
+      <QueryClientProvider client={client}>
+        <Composer busy={false} onSend={onSend} onStop={() => {}} conversationKey={key} />
+      </QueryClientProvider>
+    );
+    useDrafts.getState().addFiles('a', [file]);
+    const { rerender } = render(show('a'));
+    await userEvent.type(screen.getByLabelText('Mensagem'), 'pela metade');
+    await userEvent.click(screen.getByLabelText(/Execução até concluir/));
+    rerender(show('b'));
+    expect(screen.getByLabelText('Mensagem')).toHaveValue('');
+    expect(screen.getByLabelText('Execução até concluir: desligada')).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText('Mensagem'), 'outra{Enter}');
+    expect(onSend).toHaveBeenLastCalledWith('outra', [], false, 'auto');
+    rerender(show('a'));
+    expect(screen.getByLabelText('Mensagem')).toHaveValue('pela metade');
+    expect(screen.getByLabelText('Execução até concluir: ligada')).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText('Mensagem'), '{Enter}');
+    expect(onSend).toHaveBeenLastCalledWith('pela metade', ['f1'], true, 'auto');
+  });
+
+  it('files chosen in one conversation go there even when another one is on screen by then', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    let chosen: (files: unknown) => void = () => {};
+    vi.mocked(invoke).mockImplementation((cmd: string) =>
+      cmd === 'pick_attachments' ? new Promise((resolve) => (chosen = resolve)) : Promise.resolve(null),
+    );
+    const client = new QueryClient();
+    const show = (key: string) => (
+      <QueryClientProvider client={client}>
+        <Composer busy={false} onSend={() => {}} onStop={() => {}} conversationKey={key} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(show('a'));
+    await userEvent.click(screen.getByLabelText('Anexar arquivos'));
+    rerender(show('b'));
+    await act(async () => chosen([file]));
+    expect(screen.queryByText('nota.txt')).toBeNull();
+    expect(screen.getByRole('status')).toHaveTextContent('Os arquivos ficaram na conversa em que você os escolheu.');
+    rerender(show('a'));
+    expect(screen.getByText('nota.txt')).toBeInTheDocument();
+    vi.mocked(invoke).mockReset();
+  });
+
+  it('a file for a conversation deleted meanwhile is dropped', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    vi.mocked(invoke).mockResolvedValue(null);
+    const target = draftTarget('apagada');
+    useDrafts.getState().discard('apagada');
+    expect(stage(target(), [file])).toBe(false);
+    expect(invoke).toHaveBeenCalledWith('remove_attachment', { id: 'f1' });
+    vi.mocked(invoke).mockReset();
   });
 
   it('a queued message can be taken back', async () => {
@@ -112,7 +176,6 @@ describe('Composer', () => {
     expect(invoke).toHaveBeenCalledWith('attach_pasted_text', { text: 'x'.repeat(30_000) });
     expect(await screen.findByText('texto-colado.txt')).toBeInTheDocument();
     expect(box).toHaveValue('');
-    useComposerFiles.getState().clear();
     vi.mocked(invoke).mockReset();
   });
 

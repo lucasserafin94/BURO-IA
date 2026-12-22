@@ -7,8 +7,11 @@ import { editChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter 
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { ModelSwitchBar } from './ModelSwitchBar';
-import { useChat, useComposerFiles, useJobs, useUi } from '../store/ui';
-import { Composer } from './Composer';
+import { useChat, useJobs, useUi } from '../store/ui';
+import { draftTarget, NEW_CHAT, useDrafts, type AgentMode, type Draft } from '../store/drafts';
+import { useSettingsPatch } from '../lib/settings';
+import { ErrorBoundary, LoadError } from './ErrorBoundary';
+import { Composer, stage } from './Composer';
 import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
 import { MessageItem } from './MessageItem';
@@ -97,6 +100,32 @@ function CanvasButton({ conversationId }: { conversationId: string }) {
   );
 }
 
+const NO_MESSAGES: Message[] = [];
+
+/** A message that cannot be drawn: its text can still be copied, and the others stay. */
+function MessageError({ text, onRetry }: { text: string; onRetry: () => void }) {
+  const [status, setStatus] = useState<string | null>(null);
+  const copy = () =>
+    navigator.clipboard.writeText(text).then(
+      () => setStatus('Copiado'),
+      () => setStatus('Não consegui copiar'),
+    );
+  return (
+    <div className="msg error-banner" role="alert">
+      <Icon name="alert" size={16} />
+      <span>Não consegui mostrar esta mensagem.</span>
+      {text && (
+        <button type="button" className="ghost-btn small" onClick={() => void copy()}>
+          {status ?? 'Copiar texto'}
+        </button>
+      )}
+      <button type="button" className="ghost-btn small" onClick={onRetry}>
+        Tentar de novo
+      </button>
+    </div>
+  );
+}
+
 export function ChatView() {
   const qc = useQueryClient();
   const activeId = useUi((s) => s.activeConversationId);
@@ -120,11 +149,15 @@ export function ChatView() {
     queryKey: qk.conversations(''),
     queryFn: () => api.listConversations(),
   });
-  const { data: messages = [] } = useQuery({
+  const history = useQuery({
     queryKey: qk.messages(activeId ?? ''),
     queryFn: () => api.getMessages(activeId ?? ''),
     enabled: !!activeId,
   });
+  const messages = history.data ?? NO_MESSAGES;
+  // Not read yet, or it failed: not the same as an empty conversation.
+  const historyFailed = !!activeId && !history.data && history.isError;
+  const historyLoading = !!activeId && !history.data && !history.isError;
   const conversation = conversations.find((c) => c.id === activeId);
   // Guru: the team of this conversation, its @aliases and who wrote what.
   const team = useTeam(conversation ? (activeId ?? null) : null);
@@ -137,7 +170,15 @@ export function ChatView() {
     return m ? `@${m.alias} · ${m.displayName} · ${m.cloud ? '☁ nuvem' : 'local'}` : undefined;
   };
 
+  // What is written in a "só local" conversation is not saved on disk before it is sent.
+  const localOnly = team?.localOnly;
+  useEffect(() => {
+    if (activeId && localOnly !== undefined) useDrafts.getState().setLocalOnly(activeId, localOnly);
+  }, [activeId, localOnly]);
+
   const create = useMutation({ mutationFn: api.createConversation });
+  const saveSettings = useSettingsPatch();
+  const [dropError, setDropError] = useState<string | null>(null);
 
   const busy = !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
 
@@ -145,13 +186,25 @@ export function ChatView() {
     text: string,
     attachments: string[] = [],
     keepWorking = false,
-    agentMode: 'auto' | 'computer' | 'code' = 'auto',
+    agentMode: AgentMode = 'auto',
+    /** What was in the box, to put back if the conversation cannot be created. */
+    written?: Draft,
   ) => {
     let id = activeId;
     if (!id) {
       // Effort chosen before the conversation existed goes with it.
       const draft = useUi.getState().controlsDraft;
-      const c = await create.mutateAsync();
+      const c = await create.mutateAsync().catch(() => null);
+      if (!c) {
+        // The reason shows above the box (`create.error`).
+        if (written)
+          useDrafts.getState().update(NEW_CHAT, (d) => ({
+            ...written,
+            text: [written.text, d.text].filter(Boolean).join('\n\n'),
+            files: [...written.files, ...d.files],
+          }));
+        return;
+      }
       id = c.id;
       if (draft) await api.setModelControls(id, draft.model, draft.effort, draft.fast).catch(() => {});
       startConversation(id);
@@ -170,7 +223,6 @@ export function ChatView() {
   );
   const branchEnd = firstStreaming < 0 ? rendered.length : firstStreaming;
   const lastAnswer = lastAnswerId(rendered);
-  const addFiles = useComposerFiles((st) => st.add);
   const [dragging, setDragging] = useState(false);
   const [branchFrom, setBranchFrom] = useState<{ conversationId: string; messageId: string | null } | null>(null);
 
@@ -193,12 +245,15 @@ export function ChatView() {
       .catch(() => {});
     void api
       .onFilesDropped(() => {
+        // The conversation on screen now, even if another one is by the time they are read.
+        const target = draftTarget(useUi.getState().activeConversationId ?? NEW_CHAT);
+        setDropError(null);
         void api
           .attachDroppedFiles()
           .then((staged) => {
-            if (staged.length) addFiles(staged);
+            if (staged.length) stage(target(), staged);
           })
-          .catch(() => {});
+          .catch((e: unknown) => setDropError(errorMessage(e)));
       })
       .then(keep)
       .catch(() => {});
@@ -206,11 +261,18 @@ export function ChatView() {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [addFiles]);
+  }, []);
 
   const showDetails = settings?.showDetails ?? false;
   const cloudChosen = isCloudRef(modelOverride) || (!!settings && !settings.autoMode && isCloudRef(settings.chatModel));
   const empty = rendered.length === 0 && !stream?.pendingUserText;
+  const problem = create.error
+    ? { text: `Não consegui criar a conversa: ${errorMessage(create.error)}`, clear: create.reset }
+    : saveSettings.error
+      ? { text: `Não consegui mudar esta configuração: ${errorMessage(saveSettings.error)}`, clear: saveSettings.reset }
+      : dropError
+        ? { text: dropError, clear: () => setDropError(null) }
+        : null;
   const assistantInList = stream?.assistantId ? rendered.some((m) => m.id === stream.assistantId) : false;
 
   return (
@@ -295,7 +357,18 @@ export function ChatView() {
         label="Mensagens da conversa"
         latestLabel="Ir para a mensagem mais recente"
       >
-        {empty ? (
+        {historyFailed ? (
+          <LoadError
+            text="Não consegui abrir as mensagens desta conversa."
+            error={history.error}
+            retrying={history.isFetching}
+            onRetry={() => void history.refetch()}
+          />
+        ) : historyLoading && empty ? (
+          <div className="loading-card late" role="status">
+            Abrindo a conversa…
+          </div>
+        ) : empty ? (
           <div className="chat-empty">
             <Logo size={52} />
             <h1>O que vamos fazer hoje?</h1>
@@ -314,32 +387,38 @@ export function ChatView() {
               const live = stream?.assistantId === m.id;
               const job = jobs[m.id];
               return (
-                <MessageItem
+                <ErrorBoundary
                   key={m.id}
-                  message={m}
-                  liveText={live ? stream.text : undefined}
-                  streaming={live}
-                  showDetails={showDetails}
-                  stream={job ?? stream}
-                  author={hasTeam ? authorOf(m.execution?.model) : undefined}
-                  historyBusy={busy}
-                  onRegenerate={
-                    activeId && m.id === lastAnswer
-                      ? () => void regenerateChat(qc, activeId, m.id, modelOverride)
-                      : undefined
-                  }
-                  onEdit={
-                    activeId && m.role === 'user'
-                      ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
-                      : undefined
-                  }
-                  editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
-                  onFork={
-                    activeId && index < branchEnd
-                      ? () => setBranchFrom({ conversationId: activeId, messageId: m.id })
-                      : undefined
-                  }
-                />
+                  name="MessageItem"
+                  resetKey={m}
+                  fallback={(retry) => <MessageError text={m.content} onRetry={retry} />}
+                >
+                  <MessageItem
+                    message={m}
+                    liveText={live ? stream.text : undefined}
+                    streaming={live}
+                    showDetails={showDetails}
+                    stream={job ?? stream}
+                    author={hasTeam ? authorOf(m.execution?.model) : undefined}
+                    historyBusy={busy}
+                    onRegenerate={
+                      activeId && m.id === lastAnswer
+                        ? () => void regenerateChat(qc, activeId, m.id, modelOverride)
+                        : undefined
+                    }
+                    onEdit={
+                      activeId && m.role === 'user'
+                        ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
+                        : undefined
+                    }
+                    editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
+                    onFork={
+                      activeId && index < branchEnd
+                        ? () => setBranchFrom({ conversationId: activeId, messageId: m.id })
+                        : undefined
+                    }
+                  />
+                </ErrorBoundary>
               );
             })}
             {stream?.pendingUserText && (
@@ -353,23 +432,29 @@ export function ChatView() {
               </div>
             )}
             {stream?.assistantId && !assistantInList && (
-              <MessageItem
-                message={{
-                  id: stream.assistantId,
-                  conversationId: activeId ?? '',
-                  role: 'assistant',
-                  content: '',
-                  status: 'streaming',
-                  createdAt: new Date().toISOString(),
-                  execution: null,
-                  meta: stream.media ? { type: stream.media, status: 'generating' } : null,
-                }}
-                liveText={stream.text}
-                streaming
-                showDetails={false}
-                stream={stream}
-                author={hasTeam ? authorOf(stream.model) : undefined}
-              />
+              <ErrorBoundary
+                name="MessageItem"
+                resetKey={stream.assistantId}
+                fallback={(retry) => <MessageError text={stream.text} onRetry={retry} />}
+              >
+                <MessageItem
+                  message={{
+                    id: stream.assistantId,
+                    conversationId: activeId ?? '',
+                    role: 'assistant',
+                    content: '',
+                    status: 'streaming',
+                    createdAt: new Date().toISOString(),
+                    execution: null,
+                    meta: stream.media ? { type: stream.media, status: 'generating' } : null,
+                  }}
+                  liveText={stream.text}
+                  streaming
+                  showDetails={false}
+                  stream={stream}
+                  author={hasTeam ? authorOf(stream.model) : undefined}
+                />
+              </ErrorBoundary>
             )}
             {stream?.error && (
               <div className="msg error-banner" role="alert">
@@ -400,23 +485,30 @@ export function ChatView() {
         {activeId && conversation && (
           <ModelSwitchBar conversationId={activeId} messages={rendered} picked={modelOverride} busy={busy} />
         )}
+        {problem && (
+          <div className="error-banner" role="alert">
+            <Icon name="alert" size={16} />
+            <span>{problem.text}</span>
+            <button type="button" className="icon-btn tiny" aria-label="Fechar" onClick={problem.clear}>
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        )}
         <Composer
           busy={busy}
-          onSend={(t, files, keepWorking, agentMode) => void send(t, files, keepWorking, agentMode)}
+          disabled={historyFailed}
+          onSend={(t, files, keepWorking, agentMode) =>
+            void send(t, files, keepWorking, agentMode, useDrafts.getState().drafts[activeId ?? NEW_CHAT])
+          }
           onStop={stop}
           conversationKey={activeId}
           controls={<ModelControlsBar conversationId={activeId} model={modelOverride} />}
           mentions={team?.members.map((m) => m.alias)}
           internet={settings?.internet ?? 'off'}
-          onInternetChange={(internet) => {
-            if (settings)
-              void api.updateSettings({ ...settings, internet }).then((s) => qc.setQueryData(qk.settings, s));
-          }}
+          // The buttons keep showing what is in force until the computer confirms the change.
+          onInternetChange={(internet) => saveSettings.mutate({ internet })}
           permissions={settings?.agentPermissions ?? 'ask'}
-          onPermissionsChange={(agentPermissions) => {
-            if (settings)
-              void api.updateSettings({ ...settings, agentPermissions }).then((s) => qc.setQueryData(qk.settings, s));
-          }}
+          onPermissionsChange={(agentPermissions) => saveSettings.mutate({ agentPermissions })}
         />
         <div className="composer-hint">
           <Icon name="lock" size={11} />{' '}

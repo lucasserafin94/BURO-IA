@@ -1,5 +1,6 @@
 //! One function-calling step against a mock `llama-server`: what BURO asks
 //! for and how it reads the answer.
+#![allow(clippy::unwrap_used)] // The helpers here are test code too.
 
 use buro_runtime::{
     AgentMessage, Effort, LlamaCppAdapter, Sampling, ToolChatOutcome, ToolChatRequest, ToolSpec,

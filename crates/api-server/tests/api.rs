@@ -415,6 +415,68 @@ async fn embeddings_in_both_formats_and_wrong_kinds_explained() {
     );
 }
 
+/// The OpenAI Python SDK asks for base64 when nobody chose a format.
+#[tokio::test]
+async fn base64_embeddings_reach_openai_clients_only() {
+    use base64::Engine;
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    let numbers = [0.25f32, -1.5, 3.0];
+    let bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let answer = |embedding: Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "object": "embedding", "index": 0, "embedding": embedding }],
+            "usage": { "prompt_tokens": 1, "total_tokens": 1 }
+        }))
+    };
+    // As llama-server: floats unless base64 was asked for.
+    Mock::given(path("/v1/embeddings"))
+        .and(body_partial_json(json!({ "encoding_format": "base64" })))
+        .respond_with(answer(json!(base64.encode(&bytes))))
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(path("/v1/embeddings"))
+        .respond_with(answer(json!(numbers)))
+        .mount(&mock)
+        .await;
+    let post = |route: &str, body: Value| {
+        let url = format!("{base}{route}");
+        async move {
+            let http = reqwest::Client::new();
+            let r = http.post(url).json(&body).send().await.unwrap();
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let ask = json!({ "model": "nomic-embed-text", "input": "a", "prompt": "a", "encoding_format": "base64" });
+    let v = post("/v1/embeddings", ask.clone()).await;
+    let got = base64
+        .decode(v["data"][0]["embedding"].as_str().unwrap())
+        .unwrap();
+    let got: Vec<f32> = got
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    assert_eq!(got, numbers);
+    let v = post(
+        "/v1/embeddings",
+        json!({ "model": "nomic-embed-text", "input": "a" }),
+    )
+    .await;
+    assert_eq!(v["data"][0]["embedding"], json!(numbers));
+    // Ollama's routes keep lists of numbers whatever the client sends.
+    assert_eq!(
+        post("/api/embed", ask.clone()).await["embeddings"],
+        json!([numbers])
+    );
+    assert_eq!(
+        post("/api/embeddings", ask).await["embedding"],
+        json!(numbers)
+    );
+}
+
 #[tokio::test]
 async fn editors_autocomplete_with_raw_prompts_and_suffixes() {
     let (base, mock, _fake, _stop) = start(Config::default()).await;

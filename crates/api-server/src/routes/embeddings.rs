@@ -12,19 +12,17 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// Embeddings of `inputs` from llama-server's OpenAI-style endpoint.
+/// Embeddings from llama-server's OpenAI-style endpoint: `body` has the
+/// `input` and what else the route passes on.
 pub(crate) async fn embed(
     ctx: &Arc<Ctx>,
     requested: &str,
-    inputs: Value,
+    body: Value,
     route: &'static str,
 ) -> Result<(Value, String), ApiError> {
     let (id, up) = open(ctx, requested, true, None).await?;
     let mut served = Served::new(ctx, route, id.clone(), &up, KeepAlive::Default);
-    let answer = async {
-        json_of(send(ctx, &up, "/v1/embeddings", json!({ "input": inputs })).await?).await
-    }
-    .await;
+    let answer = async { json_of(send(ctx, &up, "/v1/embeddings", body).await?).await }.await;
     if answer.is_err() {
         served.failed();
     }
@@ -44,8 +42,13 @@ pub(crate) async fn openai_embeddings(
         Err(e) => return e.response(Style::OpenAi),
     };
     let model = req.get("model").and_then(Value::as_str).unwrap_or("");
-    let input = req.get("input").cloned().unwrap_or(Value::Null);
-    match embed(&ctx, model, input, "/v1/embeddings").await {
+    let mut body = json!({ "input": req.get("input") });
+    // OpenAI's Python SDK asks for base64 when the person did not choose,
+    // and reads a list of numbers as if it were base64 bytes.
+    if let Some(f) = req.get("encoding_format").filter(|f| !f.is_null()) {
+        body["encoding_format"] = f.clone();
+    }
+    match embed(&ctx, model, body, "/v1/embeddings").await {
         Ok((mut v, id)) => {
             v["model"] = json!(id);
             axum::Json(v).into_response()
@@ -80,9 +83,10 @@ pub(crate) async fn ollama_embed(State(ctx): Shared, headers: HeaderMap, body: B
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let input = req.get("input").cloned().unwrap_or(Value::Null);
     let started = std::time::Instant::now();
-    match embed(&ctx, &model, input, "/api/embed").await {
+    // Always lists of numbers: Ollama's API has no other form.
+    let body = json!({ "input": req.get("input") });
+    match embed(&ctx, &model, body, "/api/embed").await {
         Ok((v, _)) => axum::Json(json!({
             "model": model,
             "embeddings": vectors(&v),
@@ -113,7 +117,7 @@ pub(crate) async fn ollama_embeddings_legacy(
         .unwrap_or("")
         .to_string();
     let prompt = req.get("prompt").cloned().unwrap_or(json!(""));
-    match embed(&ctx, &model, prompt, "/api/embeddings").await {
+    match embed(&ctx, &model, json!({ "input": prompt }), "/api/embeddings").await {
         Ok((v, _)) => axum::Json(json!({
             "embedding": vectors(&v).into_iter().next().unwrap_or_default(),
         }))

@@ -693,6 +693,7 @@ fn prepare_tools(
         vision,
         browser: Some(state.browser.clone()),
         project: crate::projects::for_turn(state, conversation_id, message_id),
+        files: Default::default(),
     })
 }
 

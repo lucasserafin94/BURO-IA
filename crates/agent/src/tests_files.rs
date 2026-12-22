@@ -21,6 +21,7 @@ fn ctx(home: &Path) -> ToolContext {
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     }
 }
 
@@ -917,7 +918,7 @@ async fn a_project_edits_by_relative_path_shows_the_diff_and_undoes() {
 
     // "Desfazer": the folder is back as it was before the answer.
     let restored = crate::project::restore(&cp).unwrap();
-    assert_eq!(restored.len(), 2);
+    assert_eq!(restored.files.len(), 2);
     assert!(std::fs::read_to_string(root.join("src").join("main.rs"))
         .unwrap()
         .contains("\"oi\""));

@@ -6,14 +6,17 @@
 //! reasoning is never exposed — only operational activity (which tool,
 //! what it is doing, the result).
 
+pub mod atomic;
 pub mod documents;
 mod edit;
 mod grep;
+pub mod history;
 pub mod paths;
 pub mod project;
 mod read;
 mod shell;
 pub mod shell_read;
+mod text;
 pub mod tools;
 pub mod untrusted;
 

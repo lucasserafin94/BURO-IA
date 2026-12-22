@@ -47,6 +47,8 @@ pub struct ToolContext {
     /// The folder of a code project: relative paths start there, files in
     /// it may be changed and each change is saved in the answer's checkpoint.
     pub project: Option<Arc<crate::project::Project>>,
+    /// What this answer has read and changed so far.
+    pub files: crate::history::TurnFiles,
 }
 
 impl ToolContext {
@@ -89,6 +91,30 @@ impl ToolContext {
             _ => Ok(()),
         }
     }
+
+    /// Saves `path` before its text is replaced: in the project's
+    /// checkpoint, or in the history of files outside one. `Some(note)`:
+    /// a file outside a project changes without a copy of how it was.
+    pub(crate) fn save_before(&self, path: &Path) -> Result<Option<String>, String> {
+        if self.in_project(path) {
+            return self.checkpoint(path).map(|()| None);
+        }
+        let existed = path.is_file();
+        Ok(self
+            .files
+            .save_before(path)
+            .filter(|_| existed)
+            .map(|why| format!(" (sem cópia da versão anterior: {why}; não dá para desfazer)")))
+    }
+
+    /// Records what the answer left in `path`.
+    pub(crate) fn wrote(&self, path: &Path, bytes: &[u8]) {
+        if self.in_project(path) {
+            self.files.saw(path, bytes);
+        } else {
+            self.files.wrote(path, bytes);
+        }
+    }
 }
 
 /// What a tool call will do, for the permission check and the approval UI.
@@ -117,10 +143,15 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub(crate) fn ok(summary: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::ok_limited(summary, truncate(content.into(), MAX_TOOL_OUTPUT))
+    }
+    /// For a tool that already keeps its content within its own limit and
+    /// says in it what was left out.
+    pub(crate) fn ok_limited(summary: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             ok: true,
             summary: summary.into(),
-            content: truncate(content.into(), MAX_TOOL_OUTPUT),
+            content: content.into(),
             images: Vec::new(),
             diff: None,
             exit_code: None,
@@ -152,6 +183,17 @@ pub(crate) fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("parâmetro obrigatório ausente: {key}"))
+}
+
+/// A positive whole number under the first of `keys` present, also when the
+/// model wrote it as text.
+pub(crate) fn int_arg(args: &Value, keys: &[&str]) -> Option<usize> {
+    let v = keys.iter().find_map(|k| args.get(k))?;
+    let n = v
+        .as_u64()
+        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+        .or_else(|| v.as_str()?.trim().parse().ok())?;
+    usize::try_from(n).ok()
 }
 
 /// Where a tool comes from. Everything outside BURO's own code (MCP
@@ -1909,17 +1951,19 @@ impl Tool for FsDocument {
                 return ToolOutput::err(format!("não foi possível criar a pasta: {e}"));
             }
         }
-        if let Err(e) = ctx.checkpoint(&p) {
-            return ToolOutput::err(e);
-        }
-        match std::fs::write(&p, &bytes) {
-            Ok(()) => ToolOutput::ok(
-                format!("Criou {} {}", kind.label(), shown(ctx, &p)),
-                format!("ok: {} bytes em {}", bytes.len(), p.display()),
-            ),
-            Err(e) => ToolOutput::err(format!(
-                "não foi possível salvar (o arquivo está aberto em outro programa?): {e}"
-            )),
+        let note = match ctx.save_before(&p) {
+            Ok(n) => n.unwrap_or_default(),
+            Err(e) => return ToolOutput::err(e),
+        };
+        match crate::atomic::replace(&p, &bytes) {
+            Ok(()) => {
+                ctx.wrote(&p, &bytes);
+                ToolOutput::ok(
+                    format!("Criou {} {}{note}", kind.label(), shown(ctx, &p)),
+                    format!("ok: {} bytes em {}{note}", bytes.len(), p.display()),
+                )
+            }
+            Err(e) => ToolOutput::err(format!("não foi possível salvar: {e}")),
         }
     }
 }

@@ -84,6 +84,10 @@ pub struct SavedFile {
     /// File in the checkpoint folder with the version before the answer.
     /// `None`: the answer created the file.
     pub backup: Option<PathBuf>,
+    /// Fingerprint of what the answer left in a file outside a project, so
+    /// "Desfazer" never takes away what the person wrote there later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 const MANIFEST: &str = "checkpoint.json";
@@ -127,11 +131,35 @@ impl Checkpoint {
         saved.push(SavedFile {
             path: path.to_path_buf(),
             backup,
+            after: None,
         });
-        std::fs::write(
-            self.dir.join(MANIFEST),
-            serde_json::to_vec_pretty(&*saved).map_err(std::io::Error::other)?,
-        )
+        self.write_manifest(&saved)
+    }
+
+    fn write_manifest(&self, saved: &[SavedFile]) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?;
+        crate::atomic::replace(&self.dir.join(MANIFEST), &json)?;
+        Ok(())
+    }
+
+    pub(crate) fn has(&self, path: &Path) -> bool {
+        self.saved
+            .lock()
+            .is_ok_and(|s| s.iter().any(|s| s.path == path))
+    }
+
+    /// Records what the answer left in `path`, when it was saved before.
+    pub(crate) fn record_after(&self, path: &Path, fingerprint: &str) {
+        let Ok(mut saved) = self.saved.lock() else {
+            return;
+        };
+        let Some(s) = saved.iter_mut().find(|s| s.path == path) else {
+            return;
+        };
+        s.after = Some(fingerprint.to_string());
+        if let Err(e) = self.write_manifest(&saved) {
+            tracing::warn!(error = %e, "file history not updated");
+        }
     }
 
     /// Files changed so far in this answer.
@@ -140,31 +168,72 @@ impl Checkpoint {
     }
 }
 
+/// What [`restore`] did.
+#[derive(Debug, Default)]
+pub struct Restored {
+    pub files: Vec<PathBuf>,
+    /// Changed after the answer by someone else (files outside a project):
+    /// left as they are.
+    pub changed_later: Vec<PathBuf>,
+}
+
 /// Puts back every file an answer changed (newest change first): old
-/// versions are copied back and files it created are removed. Returns the
-/// files restored.
-pub fn restore(checkpoint_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+/// versions are copied back and files it created are removed. A file that
+/// cannot be put back does not stop the others; the error names it, and
+/// running it again is safe.
+pub fn restore(checkpoint_dir: &Path) -> std::io::Result<Restored> {
     let text = std::fs::read(checkpoint_dir.join(MANIFEST))?;
     let saved: Vec<SavedFile> = serde_json::from_slice(&text).map_err(std::io::Error::other)?;
-    let mut out = Vec::new();
+    let mut out = Restored::default();
+    let mut failed = Vec::new();
     for s in saved.iter().rev() {
-        match &s.backup {
-            Some(b) => {
-                if let Some(parent) = s.path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(b, &s.path)?;
-            }
-            None => {
-                if s.path.is_file() {
-                    std::fs::remove_file(&s.path)?;
-                }
-            }
+        if someone_else_changed(s) {
+            out.changed_later.push(s.path.clone());
+            continue;
         }
-        out.push(s.path.clone());
+        match put_back(s) {
+            Ok(()) => out.files.push(s.path.clone()),
+            Err(e) => failed.push(format!("{}: {e}", s.path.display())),
+        }
     }
-    Ok(out)
+    if failed.is_empty() {
+        Ok(out)
+    } else {
+        Err(std::io::Error::other(failed.join("; ")))
+    }
 }
+
+fn put_back(s: &SavedFile) -> std::io::Result<()> {
+    match &s.backup {
+        Some(b) => {
+            if let Some(parent) = s.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            crate::atomic::replace_from(&s.path, b)?;
+        }
+        None if s.path.is_file() => std::fs::remove_file(&s.path)?,
+        None => {}
+    }
+    Ok(())
+}
+
+/// Whether a file with a recorded result is no longer that result, nor
+/// already the version before the answer (a first try that stopped midway).
+fn someone_else_changed(s: &SavedFile) -> bool {
+    let Some(after) = &s.after else {
+        return false;
+    };
+    let Ok(now) = std::fs::read(&s.path) else {
+        // Removed or moved away since: the old version can come back.
+        return false;
+    };
+    let before = s.backup.as_ref().and_then(|b| std::fs::read(b).ok());
+    crate::history::fingerprint(&now) != *after && before.as_ref() != Some(&now)
+}
+
+/// Longest a diff looks for the shortest set of changes; after it, a
+/// coarser one is given.
+pub(crate) const DIFF_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Line-by-line changes between two versions of a file, as a unified diff
 /// (`--- a` / `+++ b`, three lines of context). Empty when equal.
@@ -172,7 +241,9 @@ pub fn unified_diff(name: &str, before: &str, after: &str) -> String {
     if before == after {
         return String::new();
     }
-    similar::TextDiff::from_lines(before, after)
+    similar::TextDiff::configure()
+        .timeout(DIFF_TIME)
+        .diff_lines(before, after)
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{name}"), &format!("b/{name}"))
@@ -217,9 +288,27 @@ mod tests {
         assert_eq!(cp.files().len(), 2);
 
         let restored = restore(&dir.path().join("cp")).unwrap();
-        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.files.len(), 2);
         assert_eq!(std::fs::read_to_string(&old).unwrap(), "antes");
         assert!(!new.exists());
+    }
+
+    #[test]
+    fn undo_goes_on_past_a_file_it_cannot_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cp = Checkpoint::new(dir.path().join("cp"));
+        let (a, b) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+        for f in [&a, &b] {
+            std::fs::write(f, "antes").unwrap();
+            cp.save_before(f).unwrap();
+            std::fs::write(f, "depois").unwrap();
+        }
+        // The newest one is put back first: its copy is gone.
+        std::fs::remove_file(dir.path().join("cp").join("1.bak")).unwrap();
+        let e = restore(&dir.path().join("cp")).unwrap_err().to_string();
+        assert!(e.contains("b.txt") && !e.contains("a.txt"), "{e}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "antes");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "depois", "untouched");
     }
 
     #[test]

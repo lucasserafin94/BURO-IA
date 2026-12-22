@@ -132,6 +132,7 @@ fn ctx(dir: &Path, vision: bool) -> ToolContext {
         vision,
         browser: None,
         project: None,
+        files: Default::default(),
     }
 }
 

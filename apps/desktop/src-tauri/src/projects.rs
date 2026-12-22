@@ -263,7 +263,11 @@ pub fn undo_project_changes(
         .map_err(|e| CommandError::internal(format!("não foi possível desfazer: {e}")))?;
     std::fs::write(dir.join("undone"), b"").map_err(|e| CommandError::internal(e.to_string()))?;
     let project = Project::new(root, dir);
-    let files: Vec<String> = restored.iter().map(|p| project.relative(p)).collect();
+    let files: Vec<String> = restored
+        .files
+        .iter()
+        .map(|p| project.relative(p))
+        .collect();
     state.store()?.audit(
         "user",
         "project.undo",

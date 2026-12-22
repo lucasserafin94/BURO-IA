@@ -231,6 +231,7 @@ fn ctx(home: &std::path::Path) -> ToolContext {
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     }
 }
 

@@ -298,6 +298,7 @@ mod tests {
             vision: false,
             browser: None,
             project: None,
+            files: Default::default(),
         }
     }
 

@@ -28,7 +28,10 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::{get, post};
 use axum::Router;
 use routes::anthropic::{anthropic_count_tokens, anthropic_messages};
-use routes::catalog::{not_here, openai_models, ps, root, show, tags, version};
+use routes::catalog::{
+    not_here, openai_model, openai_models, ps, root, show, tags, unknown_route, version,
+    wrong_method,
+};
 use routes::embeddings::{ollama_embed, ollama_embeddings_legacy, openai_embeddings};
 use routes::ollama::{ollama_chat, ollama_generate};
 use routes::openai::{openai_chat, openai_completions, openai_responses};
@@ -57,6 +60,12 @@ pub struct ModelInfo {
     pub tools: bool,
     /// An embedding model (`/v1/embeddings`, `/api/embed`), not a chat one.
     pub embedding: bool,
+    /// The chat template can turn thinking on or show it (`think`).
+    pub thinking: bool,
+    /// Completes between a prefix and a `suffix` (editors' autocomplete).
+    pub insert: bool,
+    /// The GGUF's `general.architecture`, when known.
+    pub architecture: Option<String>,
     /// RFC 3339 time the model was installed, when known.
     pub modified_at: Option<String>,
 }
@@ -230,6 +239,8 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/api/chat", post(ollama_chat))
         .route("/api/generate", post(ollama_generate))
         .route("/v1/models", get(openai_models))
+        // BURO's ids have a slash (`gemma3-12b/q4_k_m`).
+        .route("/v1/models/{*id}", get(openai_model))
         .route("/v1/chat/completions", post(openai_chat))
         .route("/v1/completions", post(openai_completions))
         .route("/api/pull", post(not_here))
@@ -240,6 +251,8 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/api/embed", post(ollama_embed))
         .route("/api/embeddings", post(ollama_embeddings_legacy))
         .route("/v1/embeddings", post(openai_embeddings))
+        .fallback(unknown_route)
+        .method_not_allowed_fallback(wrong_method)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::middleware::from_fn_with_state(
             ctx.clone(),

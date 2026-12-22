@@ -4,8 +4,8 @@ use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
 use crate::{names, ModelInfo, Shared, OLLAMA_API_VERSION};
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
 
@@ -41,6 +41,25 @@ pub(crate) fn ollama_details(m: &ModelInfo) -> Value {
     })
 }
 
+/// What a model can do, in Ollama's words.
+fn capabilities(m: &ModelInfo) -> Vec<&'static str> {
+    if m.embedding {
+        return vec!["embedding"];
+    }
+    let mut caps = vec!["completion"];
+    for (has, name) in [
+        (m.tools, "tools"),
+        (m.insert, "insert"),
+        (m.vision, "vision"),
+        (m.thinking, "thinking"),
+    ] {
+        if has {
+            caps.push(name);
+        }
+    }
+    caps
+}
+
 pub(crate) async fn tags(State(ctx): Shared, headers: HeaderMap) -> Response {
     if let Err(e) = check(&headers, &ctx.cfg) {
         return e.response(Style::Ollama);
@@ -59,6 +78,7 @@ pub(crate) async fn tags(State(ctx): Shared, headers: HeaderMap) -> Response {
                 "size": m.size,
                 "digest": digest(&m.id, m.size),
                 "details": ollama_details(m),
+                "capabilities": capabilities(m),
             })
         })
         .collect();
@@ -121,18 +141,7 @@ pub(crate) async fn show(State(ctx): Shared, headers: HeaderMap, body: Bytes) ->
         )
         .response(Style::Ollama);
     };
-    let mut caps = vec![if m.embedding {
-        "embedding"
-    } else {
-        "completion"
-    }];
-    if m.tools {
-        caps.push("tools");
-    }
-    if m.vision {
-        caps.push("vision");
-    }
-    let arch = m.family.clone();
+    let arch = m.architecture.as_ref().unwrap_or(&m.family);
     axum::Json(json!({
         "modelfile": "",
         "parameters": "",
@@ -142,7 +151,7 @@ pub(crate) async fn show(State(ctx): Shared, headers: HeaderMap, body: Bytes) ->
             "general.architecture": arch,
             format!("{arch}.context_length"): m.context_length,
         },
-        "capabilities": caps,
+        "capabilities": capabilities(m),
     }))
     .into_response()
 }
@@ -151,14 +160,84 @@ pub(crate) async fn openai_models(State(ctx): Shared, headers: HeaderMap) -> Res
     if let Err(e) = check(&headers, &ctx.cfg) {
         return e.response(Style::OpenAi);
     }
-    let data: Vec<Value> = ctx
-        .backend
-        .models()
-        .await
-        .iter()
-        .map(|m| json!({ "id": m.id, "object": "model", "created": 0, "owned_by": "buro" }))
-        .collect();
+    let models = ctx.backend.models().await;
+    let data: Vec<Value> = models.iter().map(openai_entry).collect();
     axum::Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+fn openai_entry(m: &ModelInfo) -> Value {
+    json!({ "id": m.id, "object": "model", "created": 0, "owned_by": "buro" })
+}
+
+/// `GET /v1/models/{id}`: SDKs check a model with it before using it.
+pub(crate) async fn openai_model(
+    State(ctx): Shared,
+    headers: HeaderMap,
+    Path(requested): Path<String>,
+) -> Response {
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(Style::OpenAi);
+    }
+    let models = ctx.backend.models().await;
+    let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+    match names::resolve(&requested, &ids).and_then(|id| models.iter().find(|m| m.id == id)) {
+        Some(m) => axum::Json(openai_entry(m)).into_response(),
+        None => ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("o modelo \"{requested}\" não está instalado no BURO"),
+        )
+        .response(Style::OpenAi),
+    }
+}
+
+/// The API a path belongs to, by its error format.
+fn style_of(path: &str) -> Style {
+    if path.starts_with("/v1/messages") {
+        Style::Anthropic
+    } else if path.starts_with("/v1/") {
+        Style::OpenAi
+    } else {
+        Style::Ollama
+    }
+}
+
+/// A path BURO does not serve: JSON, as clients parse every error.
+pub(crate) async fn unknown_route(
+    State(ctx): Shared,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    let style = style_of(uri.path());
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(style);
+    }
+    ApiError {
+        code: Some("unknown_url"),
+        ..ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("a API do BURO não tem {method} {}", uri.path()),
+        )
+    }
+    .response(style)
+}
+
+/// A path BURO serves, with another method.
+pub(crate) async fn wrong_method(
+    State(ctx): Shared,
+    headers: HeaderMap,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    let style = style_of(uri.path());
+    if let Err(e) = check(&headers, &ctx.cfg) {
+        return e.response(style);
+    }
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        format!("{} não aceita {method}", uri.path()),
+    )
+    .response(style)
 }
 
 pub(crate) async fn not_here(State(ctx): Shared, headers: HeaderMap) -> Response {

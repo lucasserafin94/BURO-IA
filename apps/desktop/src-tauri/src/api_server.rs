@@ -13,7 +13,10 @@ use buro_api_server::{
 use buro_core::{Capability, RuntimeKind};
 use buro_runtime::RuntimeAdapter;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 
@@ -244,6 +247,56 @@ fn installed_at(state: &AppState, id: &str) -> Option<String> {
     Some(chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
 }
 
+/// What only the model's file tells about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct FileFacts {
+    architecture: Option<String>,
+    thinking: bool,
+    insert: bool,
+}
+
+/// A file's path, size and time: another file in the same place is read
+/// again.
+type FileKey = (PathBuf, u64, Option<SystemTime>);
+
+/// [`FileFacts`] of the installed models. Clients list the models often,
+/// and reading a header takes a moment.
+fn facts_cache() -> &'static Mutex<HashMap<FileKey, FileFacts>> {
+    static CACHE: OnceLock<Mutex<HashMap<FileKey, FileFacts>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn facts_of(file: &Path) -> FileFacts {
+    let Ok(meta) = std::fs::metadata(file) else {
+        return FileFacts::default();
+    };
+    let key = (file.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Some(known) = facts_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return known;
+    }
+    let facts = read_facts(file).unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "model header not read");
+        FileFacts::default()
+    });
+    if let Ok(mut c) = facts_cache().lock() {
+        c.insert(key, facts.clone());
+    }
+    facts
+}
+
+fn read_facts(file: &Path) -> Result<FileFacts, buro_llama::gguf::GgufError> {
+    let meta = buro_llama::gguf::read_metadata(file)?;
+    let text = |k: &str| meta.get(k).and_then(|v| v.as_str());
+    let template = text("tokenizer.chat_template").unwrap_or_default();
+    Ok(FileFacts {
+        architecture: text("general.architecture").map(str::to_string),
+        // A switch in the template, or a template that always thinks.
+        thinking: buro_runtime::effort_from_template(template).is_some()
+            || template.contains("<think>"),
+        insert: buro_llama::gguf::supports_infill(file)?,
+    })
+}
+
 struct BuroBackend {
     app: AppHandle,
 }
@@ -267,6 +320,11 @@ impl Backend for BuroBackend {
                     return None;
                 }
                 let id = m.model.name.strip_prefix(PREFIX)?.to_string();
+                let facts = state
+                    .llamacpp
+                    .model_file(&m.model.name)
+                    .map(|f| tokio::task::block_in_place(|| facts_of(&f)))
+                    .unwrap_or_default();
                 Some(ModelInfo {
                     family: m
                         .model
@@ -281,6 +339,9 @@ impl Backend for BuroBackend {
                     vision: caps.contains(&Capability::Vision),
                     tools: caps.contains(&Capability::Tools),
                     embedding,
+                    thinking: facts.thinking,
+                    insert: facts.insert,
+                    architecture: facts.architecture,
                     size: m.model.size,
                     modified_at: installed_at(&state, &id),
                     id,
@@ -630,6 +691,42 @@ mod tests {
         let old: ApiServerConfig = serde_json::from_str("{\"enabled\":true}").unwrap();
         assert_eq!(old.port, DEFAULT_PORT);
         assert!(!old.lan, "the LAN option is off for saved configurations");
+    }
+
+    /// A GGUF header with text keys only.
+    fn gguf(keys: &[(&str, &str)]) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+        for (k, v) in keys {
+            b.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            b.extend_from_slice(k.as_bytes());
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn what_a_model_can_do_comes_from_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.gguf");
+        let arch = ("general.architecture", "qwen3");
+        let template = "tokenizer.chat_template";
+        std::fs::write(&file, gguf(&[arch, (template, "{{ messages }}")])).unwrap();
+        let plain = facts_of(&file);
+        assert_eq!(plain.architecture.as_deref(), Some("qwen3"));
+        assert!(!plain.thinking && !plain.insert);
+        // Another file in the same place is not answered from the cache.
+        let hybrid = "{% if enable_thinking %}<think>{% endif %}";
+        std::fs::write(&file, gguf(&[arch, (template, hybrid)])).unwrap();
+        assert!(facts_of(&file).thinking);
+        assert_eq!(
+            facts_of(&dir.path().join("sumiu.gguf")),
+            FileFacts::default()
+        );
     }
 
     #[test]

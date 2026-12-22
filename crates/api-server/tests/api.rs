@@ -62,6 +62,9 @@ impl Backend for Fake {
                 vision: true,
                 tools: false,
                 embedding: false,
+                thinking: true,
+                insert: true,
+                architecture: Some("gemma3_text".into()),
                 modified_at: None,
             },
             ModelInfo {
@@ -74,6 +77,9 @@ impl Backend for Fake {
                 vision: false,
                 tools: false,
                 embedding: true,
+                thinking: false,
+                insert: false,
+                architecture: None,
                 modified_at: None,
             },
         ]
@@ -216,11 +222,58 @@ async fn ollama_clients_list_and_chat() {
         .json()
         .await
         .unwrap();
-    assert_eq!(show["model_info"]["gemma3.context_length"], 131_072);
-    assert!(show["capabilities"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("vision")));
+    // The key clients build from the architecture, not from the family.
+    assert_eq!(show["model_info"]["general.architecture"], "gemma3_text");
+    assert_eq!(show["model_info"]["gemma3_text.context_length"], 131_072);
+    let caps = json!(["completion", "insert", "vision", "thinking"]);
+    assert_eq!(show["capabilities"], caps);
+    assert_eq!(tags["models"][0]["capabilities"], caps);
+    assert_eq!(tags["models"][1]["capabilities"], json!(["embedding"]));
+}
+
+#[tokio::test]
+async fn one_model_and_unknown_routes_answer_in_json() {
+    let cfg = Config {
+        api_key: Some("segredo".into()),
+        ..Config::default()
+    };
+    let (base, _mock, fake, _stop) = start(cfg).await;
+    let http = reqwest::Client::new();
+    let ask = |method: reqwest::Method, path: &str, key: &str| {
+        let req = http
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(key);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap())
+        }
+    };
+    use reqwest::Method;
+    for id in ["gemma3-12b/q4_k_m", "gemma3-12b%2Fq4_k_m", "gemma3-12b"] {
+        let (s, v) = ask(Method::GET, &format!("/v1/models/{id}"), "segredo").await;
+        assert_eq!((s, &v["id"]), (200, &json!("gemma3-12b/q4_k_m")), "{id}");
+        assert_eq!(v["object"], "model");
+    }
+    let (s, v) = ask(Method::GET, "/v1/models/gpt-9", "segredo").await;
+    assert_eq!((s, &v["error"]["code"]), (404, &json!("model_not_found")));
+    assert!(fake.loaded.lock().unwrap().is_empty());
+
+    let (s, v) = ask(Method::POST, "/v1/audio/speech", "segredo").await;
+    assert_eq!((s, &v["error"]["code"]), (404, &json!("unknown_url")));
+    let (s, v) = ask(Method::POST, "/v1/messages/batches", "segredo").await;
+    assert_eq!((s, &v["error"]["type"]), (404, &json!("not_found_error")));
+    let (s, v) = ask(Method::GET, "/api/blobs/x", "segredo").await;
+    assert_eq!(s, 404);
+    assert!(v["error"].as_str().unwrap().contains("/api/blobs/x"));
+    let (s, v) = ask(Method::GET, "/v1/chat/completions", "segredo").await;
+    assert_eq!(s, 405);
+    assert_eq!(v["error"]["type"], "invalid_request_error");
+    // Without the key, nothing about the routes is told.
+    for path in ["/v1/models/gemma3-12b", "/v1/nada", "/v1/chat/completions"] {
+        let (s, _) = ask(Method::GET, path, "errada").await;
+        assert_eq!(s, 401, "{path}");
+    }
 }
 
 #[tokio::test]

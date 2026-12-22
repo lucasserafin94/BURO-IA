@@ -1,12 +1,11 @@
 //! OpenAI's chat, completions and Responses APIs.
 
-use super::message_id;
 use crate::engine::{json_of, open, send, Served};
 use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
 use crate::ollama::{self, KeepAlive};
 use crate::stream::{respond, Chunk, Translator};
-use crate::{responses, Ctx, Shared};
+use crate::{responses, unique_id, Ctx, Shared};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -152,7 +151,7 @@ async fn create_response(
     let resp = send(ctx, &up, "/v1/chat/completions", t.body)
         .await
         .inspect_err(|_| served.failed())?;
-    let resp_id = message_id().trim_start_matches("msg_").to_string();
+    let resp_id = unique_id("resp").trim_start_matches("resp_").to_string();
     if t.stream {
         let tr = responses::StreamTranslator::new(&t.model, resp_id);
         return Ok(respond(resp, served, tr, "text/event-stream"));

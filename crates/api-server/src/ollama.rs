@@ -243,27 +243,78 @@ fn model_of(req: &Value) -> Result<String, String> {
         .ok_or_else(|| "o campo \"model\" é obrigatório".to_string())
 }
 
-/// Tool calls from Ollama (arguments as an object) to OpenAI (a string).
-fn tool_calls_to_openai(calls: &Value) -> Value {
-    let list = calls.as_array().cloned().unwrap_or_default();
-    Value::Array(
-        list.iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let f = c.get("function").cloned().unwrap_or_default();
-                let args = match f.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(v) => v.to_string(),
-                    None => "{}".into(),
-                };
-                json!({
-                    "id": format!("call_{i}"),
-                    "type": "function",
-                    "function": { "name": f.get("name").cloned().unwrap_or_default(), "arguments": args },
-                })
-            })
-            .collect(),
-    )
+/// The tool calls of a conversation and the ids they go to the engine
+/// with. Ollama's `id` is optional: chat templates that tie a result to its
+/// call need one that no other call of the conversation has.
+#[derive(Default)]
+struct CallIds {
+    calls: Vec<Call>,
+}
+
+struct Call {
+    /// The client's id, if it sent one.
+    given: Option<String>,
+    /// The id sent to the engine.
+    id: String,
+    name: String,
+    answered: bool,
+}
+
+impl CallIds {
+    /// An assistant's calls, from Ollama's form (arguments as an object) to
+    /// OpenAI's (a string).
+    fn asked(&mut self, calls: &Value) -> Value {
+        let list = calls.as_array().map(Vec::as_slice).unwrap_or_default();
+        let given: Vec<Option<&str>> = list
+            .iter()
+            .map(|c| str_field(c, "id").filter(|id| !id.is_empty()))
+            .collect();
+        let calls = list.iter().zip(&given).map(|(c, given_id)| {
+            let f = c.get("function").cloned().unwrap_or_default();
+            let args = match f.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => "{}".into(),
+            };
+            let taken = |id: &str| self.calls.iter().any(|c| c.id == id);
+            let id = match given_id {
+                Some(id) if !taken(id) => (*id).to_string(),
+                _ => (self.calls.len()..)
+                    .map(|n| format!("call_{n}"))
+                    .find(|id| !taken(id) && !given.contains(&Some(id.as_str())))
+                    .unwrap_or_default(),
+            };
+            let name = str_field(&f, "name").unwrap_or("");
+            self.calls.push(Call {
+                given: given_id.map(str::to_string),
+                id: id.clone(),
+                name: name.to_string(),
+                answered: false,
+            });
+            json!({ "id": id, "type": "function", "function": { "name": name, "arguments": args } })
+        });
+        calls.collect()
+    }
+
+    /// The call a `tool` message answers: by its id, else by the tool's
+    /// name, else the first one still without an answer.
+    fn answered(&mut self, id: Option<&str>, name: Option<&str>) -> Option<&Call> {
+        let by_id = self
+            .calls
+            .iter()
+            .rposition(|c| id.is_some() && c.given.as_deref() == id);
+        let open = |name: Option<&str>| {
+            self.calls
+                .iter()
+                .position(|c| !c.answered && name.is_none_or(|n| n == c.name))
+        };
+        let found = by_id
+            .or_else(|| name.and_then(|n| open(Some(n))))
+            .or_else(|| open(None))?;
+        let call = self.calls.get_mut(found)?;
+        call.answered = true;
+        Some(call)
+    }
 }
 
 pub fn chat_request(req: &Value) -> Result<Translated, String> {
@@ -273,6 +324,7 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut ids = CallIds::default();
     let messages: Vec<Value> = messages
         .iter()
         .map(|m| {
@@ -282,10 +334,16 @@ pub fn chat_request(req: &Value) -> Result<Translated, String> {
                 "content": content(str_field(m, "content").unwrap_or(""), m.get("images")),
             });
             if let Some(calls) = m.get("tool_calls") {
-                out["tool_calls"] = tool_calls_to_openai(calls);
+                out["tool_calls"] = ids.asked(calls);
             }
             if role == "tool" {
-                if let Some(name) = str_field(m, "tool_name").or_else(|| str_field(m, "name")) {
+                let given = str_field(m, "tool_call_id").filter(|id| !id.is_empty());
+                let name = str_field(m, "tool_name").or_else(|| str_field(m, "name"));
+                let call = ids.answered(given, name);
+                if let Some(id) = call.map(|c| c.id.as_str()).or(given) {
+                    out["tool_call_id"] = json!(id);
+                }
+                if let Some(name) = name.or(call.map(|c| c.name.as_str())) {
                     out["name"] = json!(name);
                 }
             }
@@ -376,13 +434,20 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+#[derive(Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 /// Builds Ollama's answer lines from OpenAI's streamed chunks.
 pub struct StreamTranslator {
     kind: Kind,
     model: String,
     started: Instant,
     /// Tool calls arrive in pieces; Ollama sends them whole.
-    calls: Vec<(String, String)>,
+    calls: Vec<PartialCall>,
     done_reason: String,
     prompt_tokens: u64,
     completion_tokens: u64,
@@ -503,14 +568,17 @@ impl StreamTranslator {
             {
                 let i = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 while self.calls.len() <= i {
-                    self.calls.push((String::new(), String::new()));
+                    self.calls.push(PartialCall::default());
+                }
+                if let Some(id) = str_field(&tc, "id").filter(|id| !id.is_empty()) {
+                    self.calls[i].id = id.to_string();
                 }
                 if let Some(f) = tc.get("function") {
                     if let Some(n) = str_field(f, "name") {
-                        self.calls[i].0.push_str(n);
+                        self.calls[i].name.push_str(n);
                     }
                     if let Some(a) = str_field(f, "arguments") {
-                        self.calls[i].1.push_str(a);
+                        self.calls[i].arguments.push_str(a);
                     }
                 }
             }
@@ -531,14 +599,20 @@ impl StreamTranslator {
         let mut out = Vec::new();
         if !self.calls.is_empty() && self.kind == Kind::Chat {
             let mut calls = Vec::new();
-            for (name, args) in &self.calls {
-                match call_arguments(args) {
+            for (i, c) in self.calls.iter().enumerate() {
+                match call_arguments(&c.arguments) {
                     Some(a) => {
-                        calls.push(json!({ "function": { "name": name, "arguments": a } }));
+                        let id = if c.id.is_empty() {
+                            crate::unique_id("call")
+                        } else {
+                            c.id.clone()
+                        };
+                        calls.push(json!({ "id": id,
+                            "function": { "index": i, "name": c.name, "arguments": a } }));
                     }
                     // Cut by the token limit, and `done_reason` says so.
                     None if self.done_reason == "length" => {}
-                    None => return Err(bad_arguments(name)),
+                    None => return Err(bad_arguments(&c.name)),
                 }
             }
             if !calls.is_empty() {
@@ -955,5 +1029,78 @@ mod tests {
         }
         assert!(kwargs(json!("muito")).is_err());
         assert!(kwargs(json!(3)).is_err());
+    }
+
+    /// Two turns with tools: what each call was, and which one a result
+    /// answers, survives with and without ids from the client.
+    #[test]
+    fn every_call_of_a_conversation_has_its_own_id() {
+        let call = |id: Option<&str>, name: &str| {
+            let mut c = json!({ "function": { "name": name, "arguments": {} } });
+            if let Some(id) = id {
+                c["id"] = json!(id);
+            }
+            c
+        };
+        let ids = |messages: Value| -> Vec<Vec<String>> {
+            let t = chat_request(&json!({ "model": "m", "messages": messages })).unwrap();
+            t.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| match m["tool_calls"].as_array() {
+                    Some(calls) => calls
+                        .iter()
+                        .map(|c| c["id"].as_str().unwrap().to_string())
+                        .collect(),
+                    None => m["tool_call_id"]
+                        .as_str()
+                        .map(str::to_string)
+                        .into_iter()
+                        .collect(),
+                })
+                .collect()
+        };
+        // Older clients: no ids. Results come out of order, by name.
+        assert_eq!(
+            ids(json!([
+                { "role": "assistant", "tool_calls": [call(None, "hora"), call(None, "clima")] },
+                { "role": "tool", "tool_name": "clima", "content": "sol" },
+                { "role": "tool", "tool_name": "hora", "content": "10h" },
+                { "role": "assistant", "tool_calls": [call(None, "hora")] },
+                { "role": "tool", "content": "11h" },
+            ])),
+            [
+                vec!["call_0", "call_1"],
+                vec!["call_1"],
+                vec!["call_0"],
+                vec!["call_2"],
+                vec!["call_2"]
+            ]
+        );
+        // The client's ids are kept, and never reused for a call without one.
+        assert_eq!(
+            ids(json!([
+                { "role": "assistant", "tool_calls": [call(None, "hora"), call(Some("call_0"), "hora")] },
+                { "role": "tool", "tool_call_id": "call_0", "tool_name": "hora", "content": "b" },
+                { "role": "tool", "tool_name": "hora", "content": "a" },
+            ])),
+            [vec!["call_1", "call_0"], vec!["call_0"], vec!["call_1"]]
+        );
+        // Ids that restart every turn (BURO's did) are told apart.
+        assert_eq!(
+            ids(json!([
+                { "role": "assistant", "tool_calls": [call(Some("call_0"), "hora")] },
+                { "role": "tool", "tool_call_id": "call_0", "content": "a" },
+                { "role": "assistant", "tool_calls": [call(Some("call_0"), "hora")] },
+                { "role": "tool", "tool_call_id": "call_0", "content": "b" },
+            ])),
+            [
+                vec!["call_0"],
+                vec!["call_0"],
+                vec!["call_1"],
+                vec!["call_1"]
+            ]
+        );
     }
 }

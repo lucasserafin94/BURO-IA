@@ -1,12 +1,11 @@
 //! Anthropic's Messages API.
 
-use super::message_id;
 use crate::engine::{json_of, open, send, Served};
 use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
 use crate::ollama::KeepAlive;
 use crate::stream::{respond, Chunk, Translator};
-use crate::{anthropic, Ctx, Shared, Upstream};
+use crate::{anthropic, unique_id, Ctx, Shared, Upstream};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -66,7 +65,7 @@ async fn messages(ctx: &Arc<Ctx>, headers: &HeaderMap, body: &Bytes) -> Result<R
     let resp = send(ctx, &up, "/v1/chat/completions", t.body)
         .await
         .inspect_err(|_| served.failed())?;
-    let msg_id = message_id();
+    let msg_id = unique_id("msg");
     if t.stream {
         let tr = anthropic::StreamTranslator::new(&t.model, msg_id, t.thinking);
         return Ok(respond(resp, served, tr, "text/event-stream"));

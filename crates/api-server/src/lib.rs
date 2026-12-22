@@ -247,3 +247,28 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         ))
         .with_state(ctx)
 }
+
+/// A fresh `<prefix>_…` id, never repeated.
+fn unique_id(prefix: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let h = Sha256::digest(format!("{nanos}:{n}").as_bytes());
+    let hex: String = h.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}_{hex}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_unique() {
+        assert!(unique_id("msg").starts_with("msg_"));
+        assert_ne!(unique_id("msg"), unique_id("msg"));
+    }
+}

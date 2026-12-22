@@ -1375,6 +1375,73 @@ async fn anthropic_tools_round_trip_like_claude_code() {
     assert_eq!(m["content"][0]["text"], "Diz: olá mundo");
 }
 
+/// A two-turn tool conversation through `/api/chat`: the ids the engine
+/// gave come back to it, and a client that drops them still gets each
+/// result tied to its call.
+#[tokio::test]
+async fn ollama_tool_conversations_keep_their_ids() {
+    let (base, mock, _fake, _stop) = start(Config::default()).await;
+    let call = |i: u64, id: &str, city: &str| {
+        json!({ "index": i, "id": id, "type": "function",
+            "function": { "name": "clima", "arguments": json!({ "cidade": city }).to_string() } })
+    };
+    Mock::given(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "choices": [{
+            "finish_reason": "tool_calls", "message": { "content": null,
+                "tool_calls": [call(0, "xA1", "Recife"), call(1, "xB2", "Natal")] } }] })),
+        )
+        .mount(&mock)
+        .await;
+    let ask = |messages: Value| {
+        let body = json!({ "model": "gemma3-12b", "stream": false, "messages": messages });
+        let base = base.clone();
+        async move {
+            let text = ask(&base, "/api/chat", &body.to_string()).await;
+            serde_json::from_str::<Value>(&text).unwrap()
+        }
+    };
+    let user = json!({ "role": "user", "content": "clima?" });
+    let first = ask(json!([user])).await["message"].clone();
+    assert_eq!(first["tool_calls"][0]["id"], "xA1");
+    assert_eq!(first["tool_calls"][1]["id"], "xB2");
+    assert_eq!(first["tool_calls"][1]["function"]["index"], 1);
+
+    let answer = |id: &str, text: &str| json!({ "role": "tool", "tool_name": "clima", "tool_call_id": id, "content": text });
+    ask(json!([
+        user,
+        first,
+        answer("xB2", "sol"),
+        answer("xA1", "chuva")
+    ]))
+    .await;
+    // The same turn from a client that knows no ids.
+    let mut bare = first.clone();
+    for c in bare["tool_calls"].as_array_mut().unwrap() {
+        c.as_object_mut().unwrap().remove("id");
+    }
+    let by_name = |text: &str| json!({ "role": "tool", "tool_name": "clima", "content": text });
+    ask(json!([user, bare, by_name("chuva"), by_name("sol")])).await;
+
+    let sent: Vec<Value> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["messages"].clone())
+        .collect();
+    assert_eq!(sent[1][1]["tool_calls"][0]["id"], "xA1");
+    assert_eq!(sent[1][2]["tool_call_id"], "xB2");
+    assert_eq!(sent[1][3]["tool_call_id"], "xA1");
+    let ids = [
+        &sent[2][1]["tool_calls"][0]["id"],
+        &sent[2][1]["tool_calls"][1]["id"],
+    ];
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(&sent[2][2]["tool_call_id"], ids[0]);
+    assert_eq!(&sent[2][3]["tool_call_id"], ids[1]);
+}
+
 /// The real Codex CLI against BURO's `/v1/responses`, with a fake engine: a
 /// command call first, then the answer after the command's output. Needs
 /// `codex` installed. The values go without quotes, as BURO's launcher

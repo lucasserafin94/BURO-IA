@@ -22,7 +22,16 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 const DISK_MARGIN: f64 = 1.05;
-const MAX_ATTEMPTS: u32 = 3;
+/// Attempts in a row that brought no new byte before giving up. A drop
+/// after progress starts the count again: a 40 GB download on a bad Wi-Fi
+/// survives any number of them.
+const MAX_STALLED_ATTEMPTS: u32 = 8;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// `DownloadState::phase` while the bytes already on disk are checked
+/// before resuming, and while waiting to try again after a drop. The window
+/// names them.
+const PHASE_CHECKING_PARTIAL: &str = "verifying partial";
+const PHASE_RETRYING: &str = "retrying";
 const EMIT_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, thiserror::Error)]
@@ -68,6 +77,7 @@ pub struct DownloadState {
     pub completed_bytes: u64,
     pub bytes_per_second: f64,
     pub eta_seconds: Option<u64>,
+    /// Attempts made so far, counting the ones that made progress.
     pub attempts: u32,
     pub error: Option<String>,
     pub started_at: DateTime<Utc>,
@@ -278,6 +288,9 @@ impl DownloadManager {
         }
 
         let mut attempt = 0;
+        let mut stalled = 0;
+        // Most bytes seen of each file, over all the attempts.
+        let mut best: HashMap<String, u64> = HashMap::new();
         let result = loop {
             attempt += 1;
             self.update(&id, &sink, |s| {
@@ -285,9 +298,9 @@ impl DownloadManager {
                 s.status = DownloadStatus::Downloading;
                 s.error = None;
             });
-            let tracker = Mutex::new(Tracker::new());
+            let tracker = Arc::new(Mutex::new(Tracker::new()));
             let on_progress = |p: PullProgress| {
-                let mut t = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                let mut t = lock_tracker(&tracker);
                 let changed_phase = t.observe(&p);
                 if !changed_phase && t.last_emit.elapsed() < EMIT_INTERVAL {
                     return;
@@ -310,15 +323,54 @@ impl DownloadManager {
                     }
                 });
             };
-            match adapter.pull(&model_ref, &on_progress, token.clone()).await {
+            let on_check: http::CheckReport = {
+                let (mgr, id, sink, tracker) =
+                    (self.clone(), id.clone(), sink.clone(), tracker.clone());
+                Arc::new(move |checked, size| {
+                    let mut t = lock_tracker(&tracker);
+                    let changed_phase = t.checking();
+                    if !changed_phase && t.last_emit.elapsed() < EMIT_INTERVAL {
+                        return;
+                    }
+                    t.last_emit = Instant::now();
+                    let done = t.completed() + checked;
+                    drop(t);
+                    mgr.update(&id, &sink, |s| {
+                        s.phase = PHASE_CHECKING_PARTIAL.into();
+                        s.status = DownloadStatus::Verifying;
+                        // The bar climbs back to where the download stopped.
+                        if s.total_bytes == 0 {
+                            s.total_bytes = size;
+                        }
+                        s.completed_bytes = done.min(s.total_bytes);
+                        s.bytes_per_second = 0.0;
+                        s.eta_seconds = None;
+                    });
+                })
+            };
+            let pull = adapter.pull(&model_ref, &on_progress, token.clone());
+            match http::with_check_report(on_check, pull).await {
                 Ok(()) => break Ok(()),
                 Err(RuntimeError::Cancelled) => break Err(RuntimeError::Cancelled),
-                Err(e) if e.is_transient() && attempt < MAX_ATTEMPTS => {
-                    tracing::warn!(%model_ref, attempt, error = %e, "download interrupted, retrying");
+                Err(e) if e.is_transient() => {
+                    if lock_tracker(&tracker).record_growth(&mut best) {
+                        stalled = 0;
+                    }
+                    stalled += 1;
+                    if stalled >= MAX_STALLED_ATTEMPTS {
+                        break Err(e);
+                    }
+                    tracing::warn!(%model_ref, attempt, stalled, error = %e, "download interrupted, retrying");
+                    self.update(&id, &sink, |s| {
+                        s.phase = PHASE_RETRYING.into();
+                        s.status = DownloadStatus::Downloading;
+                        s.bytes_per_second = 0.0;
+                        s.eta_seconds = None;
+                    });
                     // The runtime resumes from already downloaded blobs.
                     tokio::select! {
                         _ = token.cancelled() => break Err(RuntimeError::Cancelled),
-                        _ = tokio::time::sleep(backoff(attempt)) => {}
+                        _ = tokio::time::sleep(backoff(stalled)) => {}
                     }
                 }
                 Err(e) => break Err(e),
@@ -350,7 +402,7 @@ impl DownloadManager {
                 tracing::error!(%model_ref, error = %e, "model download failed");
                 self.update(&id, &sink, |s| {
                     s.status = DownloadStatus::Failed;
-                    s.error = Some(e.to_string());
+                    s.error = Some(failure_text(&e));
                     s.bytes_per_second = 0.0;
                     s.eta_seconds = None;
                 });
@@ -359,12 +411,36 @@ impl DownloadManager {
     }
 }
 
-fn backoff(attempt: u32) -> Duration {
+fn lock_tracker(t: &Mutex<Tracker>) -> std::sync::MutexGuard<'_, Tracker> {
+    t.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the person reads when a download gives up.
+fn failure_text(e: &RuntimeError) -> String {
+    if e.is_transient() {
+        // The details (address, socket error) are in the log.
+        "O download parou: a conexão caiu ou o servidor não respondeu, várias vezes seguidas. \
+         Confira a internet e baixe de novo: ele continua de onde parou."
+            .into()
+    } else {
+        e.to_string()
+    }
+}
+
+fn backoff(stalled: u32) -> Duration {
     if cfg!(test) {
         Duration::from_millis(10)
     } else {
-        Duration::from_secs(2u64.pow(attempt.min(4)))
+        // Random bytes of a v4 UUID: enough to spread retries.
+        let random = uuid::Uuid::new_v4().as_bytes()[0];
+        retry_delay(stalled, f64::from(random) / 255.0)
     }
+}
+
+/// 2, 4, 8… up to 60 s, plus or minus a quarter (`random` in 0..=1).
+fn retry_delay(stalled: u32, random: f64) -> Duration {
+    let base = Duration::from_secs(1 << stalled.clamp(1, 6)).min(MAX_RETRY_DELAY);
+    base.mul_f64(0.75 + 0.5 * random).min(MAX_RETRY_DELAY)
 }
 
 fn phase_status(phase: &str) -> Option<DownloadStatus> {
@@ -403,6 +479,32 @@ impl Tracker {
 
     fn completed(&self) -> u64 {
         self.layers.values().map(|(_, c)| *c).sum()
+    }
+
+    /// Keeps the most bytes seen of each file in `best`; true when this
+    /// attempt got further than the ones before it. Per file, because a part
+    /// already installed is not reported again and the sum can go down.
+    fn record_growth(&self, best: &mut HashMap<String, u64>) -> bool {
+        let mut grew = false;
+        for (file, (_, done)) in &self.layers {
+            let seen = best.entry(file.clone()).or_insert(0);
+            if done > seen {
+                *seen = *done;
+                grew = true;
+            }
+        }
+        grew
+    }
+
+    /// A partial file is being checked. Returns true when the phase changed.
+    fn checking(&mut self) -> bool {
+        // The bytes it adds afterwards were not transferred now: they must
+        // not count as speed.
+        self.last_sample = None;
+        self.speed = 0.0;
+        let changed = self.phase != PHASE_CHECKING_PARTIAL;
+        self.phase = PHASE_CHECKING_PARTIAL.into();
+        changed
     }
 
     /// Returns true when the phase changed.
@@ -634,18 +736,177 @@ mod tests {
         assert_eq!(rt.calls.load(Ordering::SeqCst), 3);
     }
 
+    /// Downloads one file from a server that drops the connection after
+    /// every `step` bytes, like the real installers do.
+    struct FilePuller {
+        url: String,
+        dest: std::path::PathBuf,
+        size: u64,
+        sha256: String,
+    }
+
+    #[async_trait]
+    impl Puller for FilePuller {
+        async fn pull(
+            &self,
+            _reference: &str,
+            on_progress: &(dyn Fn(PullProgress) + Send + Sync),
+            cancel: CancellationToken,
+        ) -> RuntimeResult<()> {
+            let progress = |done: u64, _: u64| {
+                on_progress(PullProgress {
+                    status: "pulling f.bin".into(),
+                    digest: Some("f.bin".into()),
+                    total: Some(self.size),
+                    completed: Some(done),
+                })
+            };
+            http::download_file(
+                &http::default_client(),
+                &self.url,
+                &self.dest,
+                Some(self.size),
+                Some(&self.sha256),
+                &progress,
+                &cancel,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn drops_with_progress_never_exhaust_the_attempts() {
+        use sha2::Digest;
+        let body: Vec<u8> = (0..100u8).collect();
+        // 11 drops: more than the attempts allowed without progress.
+        let (url, asked) = http::tests::flaky_server(body.clone(), 9, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        let m = DownloadManager::new();
+        let (sink, seen) = sink();
+        let st = m
+            .start(
+                Arc::new(FilePuller {
+                    url,
+                    dest: dest.clone(),
+                    size: 100,
+                    sha256: http::hex(&sha2::Sha256::digest(&body)),
+                }),
+                DownloadRequest {
+                    size_hint: Some(100),
+                    ..req("f")
+                },
+                sink,
+            )
+            .unwrap();
+        let done = wait_terminal(&m, &st.id).await;
+        assert_eq!(done.status, DownloadStatus::Completed, "{:?}", done.error);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(asked.lock().unwrap().len(), 12);
+        assert_eq!(done.attempts, 12);
+        // The person sees why nothing arrives: the check and the wait.
+        let seen = seen.lock().unwrap();
+        let check = seen
+            .iter()
+            .find(|s| s.phase == PHASE_CHECKING_PARTIAL)
+            .expect("the check of the partial file has no phase");
+        assert_eq!(check.status, DownloadStatus::Verifying);
+        assert_eq!(check.total_bytes, 100);
+        assert!(seen.iter().any(|s| s.phase == PHASE_RETRYING));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_full_partial_file_does_not_use_up_the_attempts() {
+        use sha2::Digest;
+        let body: Vec<u8> = (0..100u8).collect();
+        // The new download drops 11 times too, always with progress.
+        let (url, _) = http::tests::flaky_server(body.clone(), 9, false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f.bin");
+        std::fs::write(dir.path().join("f.bin.part"), [0u8; 100]).unwrap();
+        let m = DownloadManager::new();
+        let (sink, _) = sink();
+        let st = m
+            .start(
+                Arc::new(FilePuller {
+                    url,
+                    dest: dest.clone(),
+                    size: 100,
+                    sha256: http::hex(&sha2::Sha256::digest(&body)),
+                }),
+                req("f"),
+                sink,
+            )
+            .unwrap();
+        let done = wait_terminal(&m, &st.id).await;
+        assert_eq!(done.status, DownloadStatus::Completed, "{:?}", done.error);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
+    #[test]
+    fn growth_is_counted_per_file() {
+        let layer = |file: &str, done: u64| PullProgress {
+            status: "pulling".into(),
+            digest: Some(file.into()),
+            total: Some(1000),
+            completed: Some(done),
+        };
+        let mut best = HashMap::new();
+        let mut first = Tracker::new();
+        first.observe(&layer("engine", 1000));
+        first.observe(&layer("model", 300));
+        assert!(first.record_growth(&mut best));
+        // The engine is installed now and no longer reported.
+        let mut second = Tracker::new();
+        second.observe(&layer("model", 400));
+        assert!(second.record_growth(&mut best));
+        let mut third = Tracker::new();
+        third.observe(&layer("model", 400));
+        assert!(!third.record_growth(&mut best));
+    }
+
+    #[test]
+    fn checked_bytes_are_not_speed() {
+        let mut t = Tracker::new();
+        t.last_sample = Some((Instant::now() - Duration::from_secs(1), 0));
+        t.speed = 5.0;
+        assert!(t.checking());
+        assert!(!t.checking());
+        t.observe(&PullProgress {
+            status: "pulling".into(),
+            digest: Some("model".into()),
+            total: Some(1000),
+            completed: Some(900),
+        });
+        assert_eq!(t.speed, 0.0);
+    }
+
+    #[test]
+    fn retry_delays_grow_to_a_minute_with_jitter() {
+        let mid = |n| retry_delay(n, 0.5).as_secs();
+        assert_eq!(
+            [mid(1), mid(2), mid(5), mid(6), mid(40)],
+            [2, 4, 32, 60, 60]
+        );
+        assert_eq!(retry_delay(1, 0.0), Duration::from_millis(1500));
+        assert_eq!(retry_delay(1, 1.0), Duration::from_millis(2500));
+        assert_eq!(retry_delay(9, 1.0), MAX_RETRY_DELAY);
+    }
+
     #[tokio::test]
     async fn gives_up_after_max_attempts() {
         let m = DownloadManager::new();
         let (sink, _) = sink();
         let rt = Arc::new(FakeRuntime {
-            fail_first: 10,
+            fail_first: 100,
             ..FakeRuntime::ok()
         });
-        let st = m.start(puller(rt), req("a:1b"), sink).unwrap();
+        let st = m.start(puller(rt.clone()), req("a:1b"), sink).unwrap();
         let done = wait_terminal(&m, &st.id).await;
         assert_eq!(done.status, DownloadStatus::Failed);
-        assert!(done.error.is_some());
+        assert!(done.error.unwrap().contains("continua de onde parou"));
+        // The first one reached 400 bytes; the others never got past it.
+        assert_eq!(rt.calls.load(Ordering::SeqCst), MAX_STALLED_ATTEMPTS);
     }
 
     #[tokio::test]

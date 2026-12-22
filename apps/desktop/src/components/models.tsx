@@ -67,11 +67,15 @@ export function DownloadProgress({ d }: { d: DownloadState }) {
   const label =
     d.status === 'queued'
       ? 'Na fila…'
-      : d.status === 'verifying'
-        ? 'Verificando integridade…'
-        : d.totalBytes > 0
-          ? `${formatBytes(d.completedBytes)} de ${formatBytes(d.totalBytes)}`
-          : 'Preparando download…';
+      : d.phase === 'verifying partial'
+        ? `Conferindo o que já foi baixado… ${Math.round(pct)}%`
+        : d.status === 'verifying'
+          ? 'Verificando integridade…'
+          : d.phase === 'retrying'
+            ? 'A conexão caiu. Tentando de novo em instantes…'
+            : d.totalBytes > 0
+              ? `${formatBytes(d.completedBytes)} de ${formatBytes(d.totalBytes)}`
+              : 'Preparando download…';
   return (
     <div className="dl">
       <div className="dl-bar" role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>

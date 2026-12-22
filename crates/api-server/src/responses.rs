@@ -384,6 +384,11 @@ pub fn whole(model: &str, id: &str, resp: &Value) -> Value {
     if !reasoning.is_empty() {
         output.push(reasoning_item(&format!("rs_{id}"), reasoning));
     }
+    let status = if str_field(&choice, "finish_reason") == Some("length") {
+        "incomplete"
+    } else {
+        "completed"
+    };
     let text = str_field(&msg, "content").unwrap_or("");
     let calls = msg
         .get("tool_calls")
@@ -409,11 +414,10 @@ pub fn whole(model: &str, id: &str, resp: &Value) -> Value {
             "completed",
         ));
     }
-    let status = if str_field(&choice, "finish_reason") == Some("length") {
-        "incomplete"
-    } else {
-        "completed"
-    };
+    // The limit cuts the last item (reasoning has no status).
+    if let Some(last) = output.last_mut().filter(|i| i["type"] != "reasoning") {
+        last["status"] = json!(status);
+    }
     let mut usage = Usage::default();
     usage.read(resp);
     response(
@@ -506,6 +510,8 @@ impl StreamTranslator {
         self.event("response.in_progress", json!({ "response": r }))
     }
 
+    /// Ends the open item. The token limit cuts the last one: it is then
+    /// `incomplete`, as a client must not run half a call.
     fn close(&mut self, out: &mut Vec<Event>) {
         let index = self.done.len();
         match self.open.take() {
@@ -514,6 +520,13 @@ impl StreamTranslator {
                     "response.reasoning_text.done",
                     json!({ "item_id": item,
                     "output_index": index, "content_index": 0, "text": text }),
+                );
+                out.push(e);
+                let part = json!({ "type": "reasoning_text", "text": text });
+                let e = self.event(
+                    "response.content_part.done",
+                    json!({ "item_id": item,
+                    "output_index": index, "content_index": 0, "part": part }),
                 );
                 out.push(e);
                 let full = reasoning_item(&item, &text);
@@ -538,7 +551,7 @@ impl StreamTranslator {
                     "output_index": index, "content_index": 0, "part": part }),
                 );
                 out.push(e);
-                let full = message_item(&item, &text, "completed");
+                let full = message_item(&item, &text, self.status);
                 let e = self.event(
                     "response.output_item.done",
                     json!({ "output_index": index, "item": full }),
@@ -559,7 +572,7 @@ impl StreamTranslator {
                     "output_index": index, "arguments": args }),
                 );
                 out.push(e);
-                let full = call_item(&item, &call_id, &name, &args, "completed");
+                let full = call_item(&item, &call_id, &name, &args, self.status);
                 let e = self.event(
                     "response.output_item.done",
                     json!({ "output_index": index, "item": full }),
@@ -580,6 +593,15 @@ impl StreamTranslator {
                 "response.output_item.added",
                 json!({ "output_index": index,
                 "item": { "type": "reasoning", "id": item, "summary": [], "content": [] } }),
+            );
+            out.push(e);
+            // OpenAI's JS SDK adds the text to this part, and throws when
+            // it was not announced.
+            let e = self.event(
+                "response.content_part.added",
+                json!({ "item_id": item,
+                "output_index": index, "content_index": 0,
+                "part": { "type": "reasoning_text", "text": "" } }),
             );
             out.push(e);
             self.open = Some(Open::Reasoning {
@@ -878,6 +900,35 @@ mod tests {
         );
         assert_eq!(cut["status"], "incomplete");
         assert_eq!(cut["incomplete_details"]["reason"], "max_output_tokens");
+        assert_eq!(cut["output"][0]["status"], "incomplete");
+    }
+
+    #[test]
+    fn a_call_the_limit_cut_is_incomplete() {
+        let call = |i: u64, args: &str| {
+            json!({ "index": i, "id": format!("c{i}"),
+                "function": { "name": "exec_command", "arguments": args } })
+        };
+        let calls = [call(0, "{\"cmd\":\"ls\"}"), call(1, "{\"cmd\":\"rm ")];
+        let mut s = StreamTranslator::new("m", "abc");
+        let mut ev = s.chunk(&json!({ "choices": [{ "delta": { "tool_calls": calls } }] }));
+        ev.extend(s.chunk(&json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] })));
+        ev.extend(s.finish());
+        let done: Vec<&Value> = ev
+            .iter()
+            .filter(|e| e.0 == "response.output_item.done")
+            .map(|e| &e.1["item"]["status"])
+            .collect();
+        assert_eq!(done, ["completed", "incomplete"]);
+        assert_eq!(ev.last().unwrap().0, "response.incomplete");
+        let r = whole(
+            "m",
+            "x",
+            &json!({ "choices": [{ "finish_reason": "length",
+            "message": { "content": null, "tool_calls": calls } }] }),
+        );
+        assert_eq!(r["output"][0]["status"], "completed");
+        assert_eq!(r["output"][1]["status"], "incomplete");
     }
 
     #[test]
@@ -955,19 +1006,25 @@ mod tests {
         ev.extend(s.finish());
         let names: Vec<&str> = ev.iter().map(|e| e.0).collect();
         assert_eq!(
-            names[..6],
+            names[..8],
             [
                 "response.output_item.added",
+                "response.content_part.added",
                 "response.reasoning_text.delta",
                 "response.reasoning_text.delta",
                 "response.reasoning_text.done",
+                "response.content_part.done",
                 "response.output_item.done",
                 "response.output_item.added",
             ]
         );
         assert_eq!(ev[0].1["item"]["type"], "reasoning");
         assert_eq!(ev[1].1["content_index"], 0);
-        assert_eq!(ev[5].1["output_index"], 1);
+        assert_eq!(
+            ev[1].1["part"],
+            json!({ "type": "reasoning_text", "text": "" })
+        );
+        assert_eq!(ev[7].1["output_index"], 1);
         let done = &ev.last().unwrap().1["response"];
         assert_eq!(done["output"][0]["content"][0]["text"], "Hmm, 17*23.");
         assert_eq!(done["output"][1]["content"][0]["text"], "391");

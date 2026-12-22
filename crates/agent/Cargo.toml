@@ -15,6 +15,8 @@ buro-documents.workspace = true
 buro-permissions.workspace = true
 buro-runtime.workspace = true
 buro-web.workspace = true
+# Patterns of `fs_grep` and of `.gitignore`; already built for other crates.
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

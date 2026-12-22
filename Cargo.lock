@@ -627,6 +627,7 @@ dependencies = [
  "dirs",
  "encoding_rs",
  "nix",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.11.1",

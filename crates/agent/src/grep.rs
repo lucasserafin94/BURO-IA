@@ -1,6 +1,10 @@
 //! Searching inside files: `fs_grep`.
 
-use crate::tools::{arg, default_root, spec, Intent, Tool, ToolContext, ToolOutput, SKIP_DIRS};
+use crate::globs::{FileGlob, Ignored};
+use crate::tools::{
+    arg, default_root, int_arg, spec, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
+    SKIP_DIRS,
+};
 use async_trait::async_trait;
 use buro_permissions::Permission;
 use buro_runtime::ToolSpec;
@@ -102,25 +106,91 @@ const GREP_LINE_CHARS: usize = 200;
 pub struct GrepReport {
     /// `caminho:linha: trecho`
     pub hits: Vec<String>,
+    /// The hits with the lines around them (`caminho-linha- trecho`), when
+    /// asked for.
+    pub around: Vec<String>,
     pub files_read: usize,
     pub files_with_hits: usize,
     pub skipped_binary: usize,
+    /// Files and folders left out by a `.gitignore`.
+    pub ignored: usize,
     /// Files only in the cloud (OneDrive): reading them would download them.
     pub skipped_cloud: usize,
     /// Why the search stopped early, if it did.
     pub stopped: Option<&'static str>,
 }
 
-/// The line, or about `GREP_LINE_CHARS` characters of it around the match.
-fn snippet(line: &str, lower: &str, q: &str) -> String {
+/// Most lines shown before and after each hit.
+const MAX_CONTEXT: usize = 5;
+
+/// What to look for, and where.
+#[derive(Debug, Clone)]
+pub(crate) struct Search {
+    what: What,
+    glob: Option<FileGlob>,
+    context: usize,
+    include_ignored: bool,
+}
+
+#[derive(Debug, Clone)]
+enum What {
+    /// In lower case.
+    Text(String),
+    Pattern(regex::Regex),
+}
+
+impl Search {
+    fn text(query: &str) -> Self {
+        Self {
+            what: What::Text(query.to_lowercase()),
+            glob: None,
+            context: 0,
+            include_ignored: false,
+        }
+    }
+
+    fn of(args: &Value) -> Result<Self, String> {
+        let q = arg(args, "query")?;
+        let flag = |k: &str| args.get(k).and_then(Value::as_bool) == Some(true);
+        let mut s = Self::text(q);
+        if flag("regex") {
+            let r = regex::RegexBuilder::new(q)
+                .case_insensitive(true)
+                .size_limit(1 << 20)
+                .build()
+                .map_err(|e| format!("expressão regular inválida: {e}"))?;
+            s.what = What::Pattern(r);
+        }
+        s.glob = args
+            .get("glob")
+            .and_then(Value::as_str)
+            .filter(|g| !g.trim().is_empty())
+            .map(FileGlob::new)
+            .transpose()?;
+        s.context = int_arg(args, &["context"]).unwrap_or(0).min(MAX_CONTEXT);
+        s.include_ignored = flag("include_ignored");
+        Ok(s)
+    }
+
+    /// Where in the line it is, in characters.
+    fn find(&self, line: &str) -> Option<usize> {
+        match &self.what {
+            What::Text(q) => {
+                let lower = line.to_lowercase();
+                lower.find(q).map(|b| lower[..b].chars().count())
+            }
+            What::Pattern(r) => r.find(line).map(|m| line[..m.start()].chars().count()),
+        }
+    }
+}
+
+/// The line, or about `GREP_LINE_CHARS` characters of it from a little
+/// before `at`.
+fn snippet(line: &str, at: usize) -> String {
     let chars: Vec<char> = line.chars().collect();
     if chars.len() <= GREP_LINE_CHARS {
-        return line.trim().to_string();
+        return line.trim_end().to_string();
     }
-    let at = lower
-        .find(q)
-        .map(|b| lower[..b].chars().count())
-        .unwrap_or(0);
     let start = at.saturating_sub(60).min(chars.len());
     let end = (start + GREP_LINE_CHARS).min(chars.len());
     let mut s: String = chars[start..end].iter().collect();
@@ -130,10 +200,16 @@ fn snippet(line: &str, lower: &str, q: &str) -> String {
     if end < chars.len() {
         s.push('…');
     }
-    s.trim().to_string()
+    s.trim_end().to_string()
 }
 
-fn grep_file(path: &Path, q: &str, limits: GrepLimits, r: &mut GrepReport, read_bytes: &mut u64) {
+fn grep_file(
+    path: &Path,
+    search: &Search,
+    limits: GrepLimits,
+    r: &mut GrepReport,
+    read_bytes: &mut u64,
+) {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -162,26 +238,45 @@ fn grep_file(path: &Path, q: &str, limits: GrepLimits, r: &mut GrepReport, read_
     };
     *read_bytes += bytes.len() as u64;
     r.files_read += 1;
-    if bytes.iter().take(8192).any(|b| *b == 0) {
+    let Some(text) = crate::text::decode(&bytes) else {
         r.skipped_binary += 1;
         return;
-    }
-    let text = String::from_utf8_lossy(&bytes);
+    };
+    let lines: Vec<&str> = text.text.lines().collect();
+    let file = path.display();
     let mut found = false;
-    for (n, line) in text.lines().enumerate() {
-        let lower = line.to_lowercase();
-        if lower.contains(q) {
-            found = true;
-            r.hits.push(format!(
-                "{}:{}: {}",
-                path.display(),
-                n + 1,
-                snippet(line, &lower, q)
-            ));
-            if r.hits.len() >= limits.results {
-                r.stopped = Some("limite de resultados");
-                break;
+    // Lines already in `around`.
+    let mut shown = 0;
+    for (n, line) in lines.iter().enumerate() {
+        let Some(at) = search.find(line) else {
+            continue;
+        };
+        if search.context > 0 {
+            let from = n.saturating_sub(search.context).max(shown);
+            if !r.around.is_empty() && (!found || from > shown) {
+                r.around.push("--".into());
             }
+            // A hit inside the lines after the one before it.
+            if n < shown {
+                let i = r.around.len() - (shown - n);
+                r.around[i] = format!("{file}:{}: {}", n + 1, snippet(line, at));
+            }
+            let to = (n + search.context + 1).min(lines.len());
+            for (k, l) in lines.iter().enumerate().take(to).skip(from) {
+                r.around.push(if k == n {
+                    format!("{file}:{}: {}", k + 1, snippet(l, at))
+                } else {
+                    format!("{file}-{}- {}", k + 1, snippet(l, 0))
+                });
+            }
+            shown = shown.max(to);
+        }
+        found = true;
+        r.hits
+            .push(format!("{file}:{}: {}", n + 1, snippet(line, at).trim()));
+        if r.hits.len() >= limits.results {
+            r.stopped = Some("limite de resultados");
+            break;
         }
     }
     if found {
@@ -191,7 +286,8 @@ fn grep_file(path: &Path, q: &str, limits: GrepLimits, r: &mut GrepReport, read_
 
 /// Lines containing `query` (literal, case-insensitive) in the text files
 /// under `root`, or in `root` itself when it is a file. Hidden and
-/// protected entries, dependency folders and binaries are skipped.
+/// protected entries, dependency folders, binaries and what a `.gitignore`
+/// leaves out are skipped.
 pub fn grep_tree(
     root: &Path,
     query: &str,
@@ -199,15 +295,34 @@ pub fn grep_tree(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> GrepReport {
-    let q = query.to_lowercase();
+    grep(root, &Search::text(query), limits, deadline, cancel)
+}
+
+fn grep(
+    root: &Path,
+    search: &Search,
+    limits: GrepLimits,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> GrepReport {
     let mut r = GrepReport::default();
     let mut read_bytes = 0u64;
     if root.is_file() {
-        grep_file(root, &q, limits, &mut r, &mut read_bytes);
+        grep_file(root, search, limits, &mut r, &mut read_bytes);
         return r;
     }
-    let mut stack = vec![(root.to_path_buf(), 0u32)];
-    while let Some((dir, depth)) = stack.pop() {
+    let above = if search.include_ignored {
+        Ignored::default()
+    } else {
+        Ignored::above(root)
+    };
+    let mut stack = vec![(root.to_path_buf(), 0u32, above)];
+    while let Some((dir, depth, above)) = stack.pop() {
+        let ignored = if search.include_ignored {
+            above
+        } else {
+            above.entering(&dir)
+        };
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -233,16 +348,29 @@ pub fn grep_tree(
             let Ok(kind) = e.file_type() else {
                 continue;
             };
+            // Dependency folders are never searched, so not counted.
+            let dependency = kind.is_dir() && SKIP_DIRS.contains(&name.as_str());
+            if !dependency && ignored.ignores(&path, kind.is_dir()) {
+                r.ignored += 1;
+                continue;
+            }
             if kind.is_dir() {
-                if depth < 8 && !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push((path, depth + 1));
+                if depth < 8 && !dependency {
+                    stack.push((path, depth + 1, ignored.clone()));
                 }
             } else if kind.is_file() {
+                if search
+                    .glob
+                    .as_ref()
+                    .is_some_and(|g| !g.matches(&path, root))
+                {
+                    continue;
+                }
                 if r.files_read >= limits.files {
                     r.stopped = Some("limite de arquivos lidos");
                     return r;
                 }
-                grep_file(&path, &q, limits, &mut r, &mut read_bytes);
+                grep_file(&path, search, limits, &mut r, &mut read_bytes);
             }
         }
     }
@@ -269,8 +397,15 @@ impl Tool for FsGrep {
             "fs_grep",
             "Procura um texto DENTRO do conteúdo dos arquivos de texto e de código de uma pasta \
              (padrão: pasta do usuário), sem diferenciar maiúsculas. Devolve arquivo, número da \
-             linha e trecho. Não lê binários nem PDF/Office (para esses, use fs_read).",
-            json!({"type":"object","properties":{"query":{"type":"string","description":"Texto exato a procurar"},"root":{"type":"string","description":"Pasta (ou arquivo) onde procurar"}},"required":["query"]}),
+             linha e trecho; para ver mais do arquivo, use fs_read com start_line. Pula o que o \
+             .gitignore exclui. Não lê binários nem PDF/Office (para esses, use fs_read).",
+            json!({"type":"object","properties":{"query":{"type":"string","description":"Texto exato a procurar (ou expressão regular, com regex)"},
+                "root":{"type":"string","description":"Pasta (ou arquivo) onde procurar"},
+                "regex":{"type":"boolean","description":"query é uma expressão regular"},
+                "glob":{"type":"string","description":"Só arquivos com este nome ou caminho, ex.: *.rs, src/**/*.{ts,tsx}"},
+                "context":{"type":"integer","description":"Linhas a mostrar antes e depois de cada ocorrência (até 5)"},
+                "include_ignored":{"type":"boolean","description":"Procurar também no que o .gitignore exclui"}
+            },"required":["query"]}),
         )
     }
     /// The lines found were written by whoever made the files.
@@ -279,6 +414,7 @@ impl Tool for FsGrep {
     }
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
         let q = arg(args, "query")?;
+        let search = Search::of(args)?;
         let root = grep_root(args, ctx)?;
         if !root.exists() {
             return Err(format!("{} não existe", root.display()));
@@ -287,13 +423,21 @@ impl Tool for FsGrep {
             permission: Permission::FilesystemRead,
             target: root.display().to_string(),
             summary: format!(
-                "Procurando o texto \"{q}\" dentro dos arquivos de {}",
+                "Procurando {} \"{q}\" dentro dos arquivos de {}",
+                match search.what {
+                    What::Text(_) => "o texto",
+                    What::Pattern(_) => "o padrão",
+                },
                 root.display()
             ),
         })
     }
     async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
-        let q = arg(args, "query").unwrap_or("").to_string();
+        let search = match Search::of(args) {
+            Ok(s) => s,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let with_context = search.context > 0;
         let root = match grep_root(args, ctx) {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(e),
@@ -301,7 +445,7 @@ impl Tool for FsGrep {
         let deadline = Instant::now() + Duration::from_secs(15);
         let cancel = cancel.clone();
         let r = tokio::task::spawn_blocking(move || {
-            grep_tree(&root, &q, GREP_LIMITS, deadline, &cancel)
+            grep(&root, &search, GREP_LIMITS, deadline, &cancel)
         })
         .await
         .unwrap_or_default();
@@ -320,14 +464,44 @@ impl Tool for FsGrep {
                 r.skipped_cloud
             ));
         }
+        if r.ignored > 0 {
+            head.push_str(&format!(
+                ", {} item(ns) fora por causa do .gitignore",
+                r.ignored
+            ));
+        }
         if let Some(why) = r.stopped {
             head.push_str(&format!(" — a busca parou antes do fim ({why})"));
         }
         let body = if r.hits.is_empty() {
             format!("{head}\nnenhum resultado")
         } else {
-            format!("{head}\n{}", r.hits.join("\n"))
+            let lines = if with_context { &r.around } else { &r.hits };
+            format!("{head}\n{}", fit(lines))
         };
         ToolOutput::ok(format!("{} ocorrência(s)", r.hits.len()), body)
     }
+}
+
+/// The first lines that fit in a tool's output, and how many did not.
+fn fit(lines: &[String]) -> String {
+    let mut left = MAX_TOOL_OUTPUT - 600;
+    let mut n = 0;
+    for l in lines {
+        let chars = l.chars().count() + 1;
+        if chars > left {
+            break;
+        }
+        left -= chars;
+        n += 1;
+    }
+    let mut out = lines[..n].join("\n");
+    if n < lines.len() {
+        out.push_str(&format!(
+            "\n[… mais {} linha(s) não mostrada(s): restrinja a busca com root, glob ou um texto \
+             mais específico]",
+            lines.len() - n
+        ));
+    }
+    out
 }

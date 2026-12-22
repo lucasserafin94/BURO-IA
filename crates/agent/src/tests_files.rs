@@ -428,6 +428,109 @@ fn grep_is_capped() {
     assert_eq!(r.stopped, Some("cancelada"));
 }
 
+#[tokio::test]
+async fn grep_takes_patterns_globs_and_context_and_follows_gitignore() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    std::fs::create_dir_all(h.join("src")).unwrap();
+    std::fs::create_dir_all(h.join("gerado")).unwrap();
+    std::fs::write(h.join(".gitignore"), "/gerado/\n*.log\n").unwrap();
+    let code = "um\n    fn alfa() {}\ntres\nquatro\ncinco\n    fn beta() {}\nsete\n";
+    std::fs::write(h.join("src").join("a.rs"), code).unwrap();
+    std::fs::write(h.join("gerado").join("b.rs"), "fn alfa() {}").unwrap();
+    std::fs::write(h.join("x.log"), "fn alfa() {}").unwrap();
+    std::fs::write(h.join("ansi.txt"), b"fn alfa: op\xE7\xE3o").unwrap();
+    let grep = |args: Value| {
+        let c = &c;
+        async move {
+            tools::FsGrep.intent(&args, c).unwrap();
+            run(&tools::FsGrep, args, c).await.content
+        }
+    };
+    let out = grep(json!({"query": r"fn \w+\(\)", "regex": true})).await;
+    assert!(out.starts_with("2 ocorrência(s) em 1 arquivo(s)"), "{out}");
+    assert!(
+        out.contains("2 item(ns) fora por causa do .gitignore"),
+        "{out}"
+    );
+    let out = grep(json!({"query": "FN ALFA", "include_ignored": true})).await;
+    assert!(out.starts_with("4 ocorrência(s)"), "{out}");
+    let out = grep(json!({"query": "fn alfa", "glob": "*.txt"})).await;
+    assert!(
+        out.starts_with("1 ocorrência(s)") && out.contains("opção"),
+        "{out}"
+    );
+    let out = grep(json!({"query": "fn alfa", "glob": "src/**"})).await;
+    assert!(
+        out.starts_with("1 ocorrência(s)") && out.contains("a.rs"),
+        "{out}"
+    );
+
+    // Lines around, once each, with a mark where the file jumps.
+    let near = |n: usize| json!({"query": "fn ", "glob": "*.rs", "context": n});
+    let short = |out: String| -> Vec<String> {
+        let file = h.join("src").join("a.rs").display().to_string();
+        out.lines().skip(1).map(|l| l.replace(&file, "")).collect()
+    };
+    assert_eq!(
+        short(grep(near(1)).await),
+        [
+            "-1- um",
+            ":2:     fn alfa() {}",
+            "-3- tres",
+            "--",
+            "-5- cinco",
+            ":6:     fn beta() {}",
+            "-7- sete"
+        ]
+    );
+    assert_eq!(
+        short(grep(near(5)).await),
+        [
+            "-1- um",
+            ":2:     fn alfa() {}",
+            "-3- tres",
+            "-4- quatro",
+            "-5- cinco",
+            ":6:     fn beta() {}",
+            "-7- sete"
+        ]
+    );
+    let bad = json!({"query": "(", "regex": true});
+    let e = tools::FsGrep.intent(&bad, &c).unwrap_err();
+    assert!(e.contains("expressão regular inválida"), "{e}");
+    assert!(run(&tools::FsGrep, json!({"query": "("}), &c).await.ok);
+
+    // A search result leads to that part of the file.
+    let read = run(
+        &tools::FsRead,
+        json!({"path": "src/a.rs", "start_line": 6, "max_lines": 1}),
+        &c,
+    )
+    .await;
+    assert!(
+        read.content.contains("6\t    fn beta() {}"),
+        "{}",
+        read.content
+    );
+}
+
+#[tokio::test]
+async fn a_large_search_result_says_what_it_leaves_out() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let text: String = (0..90)
+        .map(|_| format!("alfa {}\n", "x".repeat(170)))
+        .collect();
+    std::fs::write(h.join("a.txt"), text).unwrap();
+    let out = run(&tools::FsGrep, json!({"query": "alfa"}), &c)
+        .await
+        .content;
+    assert!(out.starts_with("90 ocorrência(s)"));
+    assert!(out.contains("não mostrada(s)"), "{out}");
+    assert!(out.chars().count() < 12_000);
+}
+
 // ------------------------------------------------------- fs_read documents
 
 /// Stands for the app's extractors: says which file it read.

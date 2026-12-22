@@ -9,6 +9,7 @@
 pub mod atomic;
 pub mod documents;
 mod edit;
+mod globs;
 mod grep;
 pub mod history;
 mod matching;

@@ -86,10 +86,20 @@ const when = (iso: string) => new Date(iso).toLocaleString('pt-BR', { dateStyle:
 /** "todo dia às 08:00 · próxima: … · rodou 3× · última falhou". */
 function detail(task: TaskView): string {
   const parts = [task.when];
-  if (!task.enabled) parts.push(task.nextRun ? 'pausada' : 'concluída');
+  const endedEarly = task.lastStatus === 'interrompida' || task.lastStatus === 'cancelada';
+  const once =
+    typeof task.schedule === 'object' &&
+    task.schedule !== null &&
+    'kind' in task.schedule &&
+    task.schedule.kind === 'once';
+  if (!task.enabled && !once) parts.push('pausada');
+  else if (!task.enabled && !endedEarly) parts.push('concluída');
   else if (task.nextRun) parts.push(`próxima: ${when(task.nextRun)}`);
   if (task.runCount) parts.push(`rodou ${task.runCount}×`);
   if (task.lastStatus === 'executando') parts.push('rodando agora');
+  else if (task.lastStatus === 'na fila') parts.push('na fila');
+  else if (task.lastStatus === 'interrompida') parts.push('interrompida: o BURO fechou antes de terminar');
+  else if (task.lastStatus === 'cancelada') parts.push('a última foi cancelada');
   else if (task.lastStatus === 'erro' && task.lastRun) parts.push(`a última falhou (${when(task.lastRun)})`);
   else if (task.lastRun) parts.push(`última: ${when(task.lastRun)}`);
   return parts.join(' · ');

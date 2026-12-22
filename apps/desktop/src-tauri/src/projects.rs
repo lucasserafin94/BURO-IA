@@ -99,6 +99,12 @@ pub fn turn_files(state: &AppState, conversation_id: &str, message_id: &str) -> 
     )))
 }
 
+/// Removes the copies older than their limit. They also leave when an answer
+/// changes a file, which may not happen for months.
+pub fn remove_expired_copies(data_dir: PathBuf) {
+    std::thread::spawn(move || FileHistory::remove_expired(&data_dir.join(FILE_HISTORY)));
+}
+
 /// Removes the copies kept for a deleted conversation.
 pub fn forget_conversation(data_dir: &Path, conversation_id: &str) {
     if !safe_id(conversation_id) {
@@ -271,6 +277,20 @@ fn undo_in(
         pending = true;
         let r = buro_agent::project::restore(&dir)
             .map_err(|e| CommandError::internal(format!("não foi possível desfazer: {e}")))?;
+        // Nothing done: not marked, so it can be undone after the answer
+        // that changed the same files later is.
+        if out.files.is_empty() && r.files.is_empty() && !r.changed_later.is_empty() {
+            let files: Vec<String> = r
+                .changed_later
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            return Err(CommandError::invalid(format!(
+                "Nada foi desfeito, porque isto mudou depois desta resposta: {}. Se foi outra \
+                 resposta do BURO que mudou, desfaça essa primeiro.",
+                files.join(", ")
+            )));
+        }
         let kept = serde_json::to_vec(&r.changed_later)
             .map_err(|e| CommandError::internal(e.to_string()))?;
         std::fs::write(dir.join(UNDONE), kept)
@@ -455,10 +475,15 @@ mod tests {
         std::fs::create_dir_all(&answer).unwrap();
         let p = dir.path().join("nota.txt");
         std::fs::write(&p, "da pessoa").unwrap();
-        let saved = serde_json::json!([{ "path": p, "backup": null, "after": "outra coisa" }]);
+        let done = dir.path().join("feito.txt");
+        std::fs::write(&done, "do agente").unwrap();
+        let saved = serde_json::json!([
+            { "path": p, "backup": null, "after": "outra coisa" },
+            { "path": done, "backup": null },
+        ]);
         std::fs::write(answer.join("checkpoint.json"), saved.to_string()).unwrap();
         let r = undo_in(dir.path(), CONV, "m1", false).unwrap();
-        assert!(r.files.is_empty());
+        assert_eq!(r.files, [done]);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "da pessoa");
         let c = changes_in(dir.path(), CONV, None);
         assert!(c[0].undone);
@@ -466,6 +491,39 @@ mod tests {
         // Marked by an earlier version of the app: an empty file.
         std::fs::write(answer.join(UNDONE), b"").unwrap();
         assert!(changes_in(dir.path(), CONV, None)[0].undone);
+    }
+
+    /// Undoing the older of two answers that changed the same file does
+    /// nothing, says so, and still works after the newer one is undone.
+    #[test]
+    fn an_older_answer_can_be_undone_after_the_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("nota.txt");
+        let print = |text: &str| {
+            use sha2::Digest;
+            sha2::Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        for (m, before, after) in [("m1", "zero", "um"), ("m2", "um", "dois")] {
+            let answer = dir.path().join(FILE_HISTORY).join(CONV).join(m);
+            std::fs::create_dir_all(&answer).unwrap();
+            let backup = answer.join("0.bak");
+            std::fs::write(&backup, before).unwrap();
+            let saved = serde_json::json!([
+                { "path": p, "backup": backup, "after": print(after) },
+            ]);
+            std::fs::write(answer.join("checkpoint.json"), saved.to_string()).unwrap();
+        }
+        std::fs::write(&p, "dois").unwrap();
+        let e = undo_in(dir.path(), CONV, "m1", false).unwrap_err();
+        assert!(e.message.contains("nota.txt"), "{}", e.message);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "dois");
+        assert!(changes_in(dir.path(), CONV, None).iter().all(|c| !c.undone));
+        undo_in(dir.path(), CONV, "m2", false).unwrap();
+        undo_in(dir.path(), CONV, "m1", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "zero");
     }
 
     #[test]

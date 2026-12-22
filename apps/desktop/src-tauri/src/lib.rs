@@ -26,6 +26,7 @@ mod escalation;
 mod guru;
 mod help;
 mod image;
+mod instance_lock;
 mod lite_prompt;
 mod longtext;
 mod mcp;
@@ -46,6 +47,7 @@ mod secrets;
 mod settings;
 mod skills;
 mod speech;
+mod startup;
 mod state;
 mod sum_check;
 mod tasks;
@@ -58,16 +60,25 @@ mod voice_keyboard;
 mod web;
 mod whatsapp;
 
-use buro_conversations::Store;
 use buro_model_registry::ModelRegistry;
+use instance_lock::LockError;
+use startup::StartError;
 use state::{AppPaths, AppState};
 use tauri::Manager;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+/// Days of logs kept.
+const LOG_FILES_KEPT: usize = 14;
+
 fn init_logging(log_dir: &std::path::Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let filter = EnvFilter::try_from_env("BURO_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = std::fs::create_dir_all(log_dir);
-    let file = tracing_appender::rolling::daily(log_dir, "buro.log");
+    let file = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("buro.log")
+        .max_log_files(LOG_FILES_KEPT)
+        .build(log_dir)
+        .ok()?;
     let (writer, guard) = tracing_appender::non_blocking(file);
     let res = tracing_subscriber::registry()
         .with(filter)
@@ -80,8 +91,119 @@ fn init_logging(log_dir: &std::path::Path) -> Option<tracing_appender::non_block
     res.ok().map(|_| guard)
 }
 
+/// Longest wait for the lock of the data folder: a BURO that is closing
+/// gives its engine 5 seconds to stop.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// BURO_DATA_DIR runs the app on another data folder (tests, diagnostics)
+/// without touching the user's conversations.
+fn custom_data_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("BURO_DATA_DIR")
+        .filter(|d| !d.is_empty())
+        .map(Into::into)
+}
+
+/// Brings the open window to the front when BURO is opened again.
+fn focus_main(app: &tauri::AppHandle) {
+    if app.try_state::<AppState>().is_none() {
+        // Still starting, maybe asking about a damaged database.
+        return;
+    }
+    tracing::info!("opened again; showing the window that is already open");
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn other(e: impl std::error::Error + 'static) -> StartError {
+    StartError::Other(Box::new(e))
+}
+
+/// Starts every subsystem. An error here is shown by [`startup::fail`].
+fn start(app: &mut tauri::App) -> Result<(), StartError> {
+    let data_dir = match custom_data_dir() {
+        Some(d) => d,
+        None => app.path().app_data_dir().map_err(other)?,
+    };
+    let log_dir = app.path().app_log_dir().map_err(other)?;
+    std::fs::create_dir_all(&data_dir).map_err(LockError::Io)?;
+    if let Some(guard) = init_logging(&log_dir) {
+        // Keep the log writer alive for the process lifetime.
+        app.manage(guard);
+    }
+    let paths = AppPaths {
+        db_path: data_dir.join("buro.db"),
+        registry_cache: data_dir.join("registry").join("models.json"),
+        data_dir,
+        log_dir,
+    };
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), data = %paths.data_dir.display(), "BURO starting");
+    // Panics in background tasks would otherwise vanish: log them.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        tracing::error!(%location, panic = %info, "panic");
+        default_hook(info);
+    }));
+
+    // Before the database: a second BURO must not touch it.
+    app.manage(instance_lock::acquire(&paths.data_dir, LOCK_WAIT)?);
+    let handle = app.handle().clone();
+    let mut asked = false;
+    let store = startup::open_store(&paths.db_path, &mut |damage| {
+        asked = true;
+        startup::ask(&handle, &paths.db_path, damage)
+    })?;
+    let mut registry = ModelRegistry::load(Some(paths.registry_cache.clone())).map_err(other)?;
+    registry.set_custom(custom_models::load(&paths.data_dir));
+    let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let state = AppState::new(paths, store, registry, installed_tx);
+    models_folder::apply(&state);
+    app.manage(state);
+    if asked {
+        startup::show_again(app.handle());
+    }
+    tauri::async_runtime::spawn(startup::housekeeping(app.handle().clone()));
+    models_folder::at_launch(app.handle());
+    tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
+    telegram::start_if_configured(app.handle());
+    whatsapp::start_if_configured(app.handle());
+    remote::start(app.handle());
+    api_server::start_if_configured(app.handle());
+    tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
+    mcp::start_enabled(app.handle());
+    app.manage(updates::PendingUpdate::default());
+    updates::check_at_launch(app.handle());
+    app.manage(voice_keyboard::VoiceKeyboard::default());
+    if app
+        .try_state::<AppState>()
+        .and_then(|s| s.settings().ok())
+        .is_some_and(|s| s.voice_keyboard)
+    {
+        voice_keyboard::apply(app.handle(), true);
+    }
+    preload::at_launch(app.handle());
+    preload::free_gpu_when_idle(app.handle());
+    Ok(())
+}
+
 pub fn run() {
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // First of all plugins: a second BURO ends here, before anything starts.
+    // Its name is per app, not per folder, so a test folder goes without it.
+    if custom_data_dir().is_none() {
+        builder = builder.plugin(
+            tauri_plugin_single_instance::Builder::new()
+                .callback(|app, _args, _cwd| focus_main(app))
+                .build(),
+        );
+    }
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -103,67 +225,9 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            // BURO_DATA_DIR runs the app on another data folder (tests,
-            // diagnostics) without touching the user's conversations.
-            let data_dir = match std::env::var_os("BURO_DATA_DIR") {
-                Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
-                _ => app.path().app_data_dir()?,
-            };
-            let log_dir = app.path().app_log_dir()?;
-            std::fs::create_dir_all(&data_dir)?;
-            if let Some(guard) = init_logging(&log_dir) {
-                // Keep the log writer alive for the process lifetime.
-                app.manage(guard);
+            if let Err(e) = start(app) {
+                startup::fail(app.handle(), &e);
             }
-            let paths = AppPaths {
-                db_path: data_dir.join("buro.db"),
-                registry_cache: data_dir.join("registry").join("models.json"),
-                data_dir,
-                log_dir,
-            };
-            tracing::info!(version = env!("CARGO_PKG_VERSION"), data = %paths.data_dir.display(), "BURO starting");
-            // Panics in background tasks would otherwise vanish: log them.
-            let default_hook = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                let location = info
-                    .location()
-                    .map(|l| format!("{}:{}", l.file(), l.line()))
-                    .unwrap_or_default();
-                tracing::error!(%location, panic = %info, "panic");
-                default_hook(info);
-            }));
-
-            let store = Store::open(&paths.db_path)?;
-            let recovered = store.recover_interrupted()?;
-            if recovered > 0 {
-                tracing::warn!(recovered, "marked interrupted generations as cancelled");
-            }
-            let mut registry = ModelRegistry::load(Some(paths.registry_cache.clone()))?;
-            registry.set_custom(custom_models::load(&paths.data_dir));
-            let (installed_tx, installed_rx) = tokio::sync::mpsc::unbounded_channel();
-            let state = AppState::new(paths, store, registry, installed_tx);
-            models_folder::apply(&state);
-            app.manage(state);
-            models_folder::at_launch(app.handle());
-            tauri::async_runtime::spawn(resume::worker(app.handle().clone(), installed_rx));
-            telegram::start_if_configured(app.handle());
-            whatsapp::start_if_configured(app.handle());
-            remote::start(app.handle());
-            api_server::start_if_configured(app.handle());
-            tauri::async_runtime::spawn(tasks::worker(app.handle().clone()));
-            mcp::start_enabled(app.handle());
-            app.manage(updates::PendingUpdate::default());
-            updates::check_at_launch(app.handle());
-            app.manage(voice_keyboard::VoiceKeyboard::default());
-            if app
-                .try_state::<AppState>()
-                .and_then(|s| s.settings().ok())
-                .is_some_and(|s| s.voice_keyboard)
-            {
-                voice_keyboard::apply(app.handle(), true);
-            }
-            preload::at_launch(app.handle());
-            preload::free_gpu_when_idle(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -351,6 +415,10 @@ pub fn run() {
         }
         if let tauri::RunEvent::Exit = event {
             tracing::info!("BURO exiting");
+            // The window is gone: opening BURO again from here on must start
+            // it, not hand over to this one. The new one waits for the lock
+            // of the data folder, which this process keeps to its end.
+            tauri_plugin_single_instance::destroy(handle);
             // Stop the chat engine (llama-server) with the app, and its
             // embedding server: outside Windows no job object kills them.
             // Bounded: the window is gone, and a process left holding the

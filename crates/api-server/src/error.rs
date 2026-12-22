@@ -36,6 +36,15 @@ pub(crate) struct ApiError {
     pub code: Option<&'static str>,
     /// OpenAI's `param`: the field that was refused.
     pub param: Option<&'static str>,
+    /// The conversation did not fit the context.
+    pub overflow: Option<Overflow>,
+}
+
+/// A request longer than the context, in tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Overflow {
+    pub prompt: u64,
+    pub context: u64,
 }
 
 impl ApiError {
@@ -49,6 +58,7 @@ impl ApiError {
                 _ => None,
             },
             param: None,
+            overflow: None,
         }
     }
 
@@ -70,8 +80,32 @@ impl ApiError {
         }
     }
 
+    /// The conversation did not fit. Coding tools shorten it and go on,
+    /// but only when they recognize the error: by the code, or by these
+    /// words, which their patterns look for.
+    fn too_long(status: StatusCode, overflow: Overflow) -> Self {
+        let Overflow { prompt, context } = overflow;
+        Self {
+            code: Some("context_length_exceeded"),
+            overflow: Some(overflow),
+            ..Self::new(
+                status,
+                format!(
+                    "a conversa tem {prompt} tokens e não cabe no contexto do modelo \
+                 (context length exceeded: maximum context length is {context} tokens)"
+                ),
+            )
+        }
+    }
+
     /// llama-server's error object (`{"message": …}`).
     pub fn from_engine(status: StatusCode, error: &Value) -> Self {
+        let count = |k: &str| error.get(k).and_then(Value::as_u64);
+        if error.get("type").and_then(Value::as_str) == Some("exceed_context_size_error") {
+            if let (Some(prompt), Some(context)) = (count("n_prompt_tokens"), count("n_ctx")) {
+                return Self::too_long(status, Overflow { prompt, context });
+            }
+        }
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -87,7 +121,11 @@ impl ApiError {
             Style::Ollama => json!({ "error": self.message }),
             Style::Anthropic => json!({ "type": "error", "error": {
                 "type": anthropic_error_type(self.status),
-                "message": self.message,
+                // Claude Code compacts the conversation when it reads this.
+                "message": match self.overflow {
+                    Some(o) => format!("prompt is too long: {} tokens > {} maximum", o.prompt, o.context),
+                    None => self.message.clone(),
+                },
             }}),
             Style::OpenAi => json!({ "error": {
                 "message": self.message,
@@ -153,5 +191,32 @@ mod tests {
         assert_eq!(e["error"]["code"], "unsupported_parameter");
         assert_eq!(e["error"]["param"], "conversation");
         assert_eq!(e["error"]["type"], "invalid_request_error");
+    }
+
+    #[test]
+    fn a_context_overflow_is_recognizable_in_every_api() {
+        // llama-server b12007's refusal.
+        let engine = json!({ "code": 400, "type": "exceed_context_size_error",
+            "message": "request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it",
+            "n_prompt_tokens": 9000, "n_ctx": 8192 });
+        let e = ApiError::from_engine(StatusCode::BAD_REQUEST, &engine);
+        let openai = e.body(Style::OpenAi);
+        assert_eq!(openai["error"]["code"], "context_length_exceeded");
+        assert_eq!(openai["error"]["type"], "invalid_request_error");
+        let text = openai["error"]["message"].as_str().unwrap();
+        assert!(text.contains("maximum context length is 8192 tokens"));
+        let anthropic = e.body(Style::Anthropic);
+        assert_eq!(anthropic["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            anthropic["error"]["message"],
+            "prompt is too long: 9000 tokens > 8192 maximum"
+        );
+        // Other refusals keep the engine's words.
+        let other = json!({ "type": "invalid_request_error", "message": "grammar" });
+        let e = ApiError::from_engine(StatusCode::BAD_REQUEST, &other);
+        assert_eq!(
+            (e.code, e.overflow, e.message.as_str()),
+            (None, None, "grammar")
+        );
     }
 }

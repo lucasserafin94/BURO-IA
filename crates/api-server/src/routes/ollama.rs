@@ -5,6 +5,7 @@ use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
 use crate::ollama::{self, Kind, StreamTranslator, Target};
 use crate::stream::{respond, Chunk, Translator};
+use crate::truncate::send_trimmed;
 use crate::{Ctx, Shared};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -64,7 +65,7 @@ async fn pass(
         Kind::Chat => ("/api/chat", ollama::chat_request(&req)),
         Kind::Generate => ("/api/generate", ollama::generate_request(&req)),
     };
-    let t = t.map_err(ApiError::bad_request)?;
+    let mut t = t.map_err(ApiError::bad_request)?;
     if t.load_only && t.unload {
         // Checked before `open`, which would load the model it was asked
         // to free (and could push out the one BURO's chat is using).
@@ -81,7 +82,15 @@ async fn pass(
         return Ok(axum::Json(tr.nothing_said("load")).into_response());
     }
     let mut served = Served::new(ctx, route, id, &up, t.keep_alive);
-    let sent = send(ctx, &up, t.target.path(), t.body).await;
+    let path = t.target.path();
+    // Ollama's own rule: unless told not to, an older part of a chat leaves
+    // rather than failing the request.
+    let trim = kind == Kind::Chat && req.get("truncate") != Some(&Value::Bool(false));
+    let sent = if trim {
+        send_trimmed(ctx, &up, path, &mut t.body).await
+    } else {
+        send(ctx, &up, path, &mut t.body).await
+    };
     // `served` alone holds the model from here.
     drop(up);
     let resp = sent.map_err(|mut e| {

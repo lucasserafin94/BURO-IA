@@ -17,12 +17,12 @@ use std::sync::Arc;
 pub(crate) async fn embed(
     ctx: &Arc<Ctx>,
     requested: &str,
-    body: Value,
+    mut body: Value,
     route: &'static str,
 ) -> Result<(Value, String), ApiError> {
     let (id, up) = open(ctx, requested, true, None).await?;
     let mut served = Served::new(ctx, route, id.clone(), &up, KeepAlive::Default);
-    let answer = async { json_of(send(ctx, &up, "/v1/embeddings", body).await?).await }.await;
+    let answer = async { json_of(send(ctx, &up, "/v1/embeddings", &mut body).await?).await }.await;
     if answer.is_err() {
         served.failed();
     }

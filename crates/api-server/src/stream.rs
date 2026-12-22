@@ -8,7 +8,7 @@ use crate::engine::Served;
 use crate::error::ApiError;
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -213,6 +213,19 @@ pub(crate) fn respond(
         drop(served);
     });
     channel_body(rx, content_type)
+}
+
+/// An answer that failed before it began, told inside the stream (200):
+/// for clients that read some errors only there.
+pub(crate) fn failed_answer(
+    tr: &mut impl Translator,
+    error: &ApiError,
+    content_type: &'static str,
+) -> Response {
+    let mut out = Vec::new();
+    tr.start(&mut out);
+    tr.failed(error, &mut out);
+    ([(header::CONTENT_TYPE, content_type)], out).into_response()
 }
 
 /// A response body fed from a channel.

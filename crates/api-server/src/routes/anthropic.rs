@@ -59,10 +59,10 @@ pub(crate) async fn anthropic_messages(
 }
 
 async fn messages(ctx: &Arc<Ctx>, headers: &HeaderMap, body: &Bytes) -> Result<Response, ApiError> {
-    let t = translated(ctx, headers, body)?;
+    let mut t = translated(ctx, headers, body)?;
     let (id, up) = open(ctx, &t.model, false, None).await?;
     let mut served = Served::new(ctx, "/v1/messages", id, &up, KeepAlive::Default);
-    let resp = send(ctx, &up, "/v1/chat/completions", t.body)
+    let resp = send(ctx, &up, "/v1/chat/completions", &mut t.body)
         .await
         .inspect_err(|_| served.failed())?;
     let msg_id = unique_id("msg");
@@ -107,12 +107,12 @@ async fn count_tokens(ctx: &Ctx, up: &Upstream, mut body: Value) -> Result<u64, 
         o.remove("stream");
         o.remove("stream_options");
     }
-    let v = json_of(send(ctx, up, "/apply-template", body).await?).await?;
+    let v = json_of(send(ctx, up, "/apply-template", &mut body).await?).await?;
     let prompt = v.get("prompt").and_then(Value::as_str).unwrap_or("");
     // The template already wrote BOS and the other special tokens (as text,
     // which /tokenize parses): adding them again counts one too many.
-    let body = json!({ "content": prompt, "add_special": false });
-    let v = json_of(send(ctx, up, "/tokenize", body).await?).await?;
+    let mut body = json!({ "content": prompt, "add_special": false });
+    let v = json_of(send(ctx, up, "/tokenize", &mut body).await?).await?;
     let tokens = v.get("tokens").and_then(Value::as_array);
     Ok(tokens.map_or(0, |t| t.len() as u64))
 }

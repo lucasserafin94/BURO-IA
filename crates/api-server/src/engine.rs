@@ -151,15 +151,16 @@ impl Drop for Served {
     }
 }
 
-/// Posts to the engine. `Err` when it refused or did not answer.
+/// Posts to the engine (`model` in `body` becomes its own name). `Err` when
+/// it refused or did not answer.
 pub(crate) async fn send(
     ctx: &Ctx,
     up: &Upstream,
     path: &str,
-    mut body: Value,
+    body: &mut Value,
 ) -> Result<reqwest::Response, ApiError> {
     body["model"] = json!(up.model);
-    let mut req = ctx.http.post(format!("{}{path}", up.endpoint)).json(&body);
+    let mut req = ctx.http.post(format!("{}{path}", up.endpoint)).json(body);
     if let Some(k) = &up.api_key {
         req = req.bearer_auth(k);
     }

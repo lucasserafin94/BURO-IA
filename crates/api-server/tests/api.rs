@@ -1495,6 +1495,126 @@ async fn ollama_tool_conversations_keep_their_ids() {
     assert_eq!(&sent[2][3]["tool_call_id"], ids[1]);
 }
 
+/// llama-server's refusal of a prompt longer than the context: a plain
+/// 400, also for streams. A character counts as a token here.
+struct SmallContext(usize);
+
+impl wiremock::Respond for SmallContext {
+    fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let n: usize = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"].as_str().unwrap_or("").chars().count())
+            .sum();
+        if n >= self.0 {
+            return ResponseTemplate::new(400).set_body_json(json!({ "error": {
+                "code": 400, "type": "exceed_context_size_error", "message": "exceeds",
+                "n_prompt_tokens": n, "n_ctx": self.0 } }));
+        }
+        ResponseTemplate::new(200).set_body_raw(SSE, "text/event-stream")
+    }
+}
+
+#[tokio::test]
+async fn a_context_overflow_is_told_the_way_each_client_expects() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    Mock::given(path("/v1/chat/completions"))
+        .respond_with(SmallContext(100))
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    let long = "a".repeat(150);
+    let message = json!([{ "role": "user", "content": long }]);
+    let ask = |route: &str, body: Value| {
+        let req = http.post(format!("{base}{route}")).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let m = "gemma3-12b";
+    let (s, text) = ask(
+        "/v1/chat/completions",
+        json!({ "model": m, "stream": true, "messages": message }),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(
+        text.contains("\"code\":\"context_length_exceeded\""),
+        "{text}"
+    );
+    let (s, text) = ask(
+        "/v1/messages",
+        json!({ "model": m, "stream": true, "max_tokens": 9, "messages": message }),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(text.contains("prompt is too long: 150 tokens > 100 maximum"));
+    // Codex reads the code from the event, not from a 400.
+    let (s, text) = ask(
+        "/v1/responses",
+        json!({ "model": m, "stream": true, "input": long }),
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(text.starts_with("event: response.created"), "{text}");
+    assert!(text.contains("event: response.failed"));
+    assert!(text.contains("\"code\":\"context_length_exceeded\""));
+    assert!(!text.contains("response.completed"));
+    let (s, text) = ask("/v1/responses", json!({ "model": m, "input": long })).await;
+    assert_eq!(s, 400);
+    assert!(text.contains("context_length_exceeded"));
+    // One message that alone does not fit: nothing to drop.
+    let (s, text) = ask("/api/chat", json!({ "model": m, "messages": message })).await;
+    assert_eq!(s, 400);
+    assert!(text.contains("maximum context length is 100 tokens"));
+    assert!(fake.records(5).await.iter().all(|(_, ok)| !ok));
+}
+
+#[tokio::test]
+async fn ollama_chats_drop_their_oldest_turns_to_fit() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    Mock::given(path("/v1/chat/completions"))
+        .respond_with(SmallContext(1000))
+        .mount(&mock)
+        .await;
+    let filler = "x".repeat(200);
+    let call = json!([{ "id": "c1", "function": { "name": "ler", "arguments": {} } }]);
+    let mut messages = vec![json!({ "role": "system", "content": "regras" })];
+    for _ in 0..6 {
+        messages.push(json!({ "role": "user", "content": filler }));
+        messages.push(json!({ "role": "assistant", "content": filler }));
+    }
+    messages.push(json!({ "role": "user", "content": "leia" }));
+    messages.push(json!({ "role": "assistant", "content": "", "tool_calls": call }));
+    messages.push(
+        json!({ "role": "tool", "tool_name": "ler", "tool_call_id": "c1", "content": filler }),
+    );
+    let mut body = json!({ "model": "gemma3-12b", "messages": messages });
+    let text = ask(&base, "/api/chat", &body.to_string()).await;
+    assert!(text.contains("\"done\":true"), "{text}");
+    assert!(!text.contains("error"), "{text}");
+    let requests = mock.received_requests().await.unwrap();
+    assert!((2..=5).contains(&requests.len()));
+    let last: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+    let sent = last["messages"].as_array().unwrap();
+    let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles[..2], ["system", "user"]);
+    // Something recent was kept, and the call with its result.
+    assert!(sent.len() > 4 && sent.len() < messages.len(), "{roles:?}");
+    assert_eq!(roles[roles.len() - 3..], ["user", "assistant", "tool"]);
+    assert_eq!(sent[sent.len() - 2]["tool_calls"][0]["id"], "c1");
+    assert_eq!(sent[sent.len() - 1]["tool_call_id"], "c1");
+    assert_eq!(fake.records(1).await, [("/api/chat".into(), true)]);
+
+    // `truncate: false`: the client wants the error.
+    body["truncate"] = json!(false);
+    let text = ask(&base, "/api/chat", &body.to_string()).await;
+    assert!(text.contains("maximum context length is 1000 tokens"));
+}
+
 /// The real Codex CLI against BURO's `/v1/responses`, with a fake engine: a
 /// command call first, then the answer after the command's output. Needs
 /// `codex` installed. The values go without quotes, as BURO's launcher

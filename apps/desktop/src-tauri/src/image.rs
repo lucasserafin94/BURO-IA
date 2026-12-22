@@ -1118,7 +1118,7 @@ async fn resume_group(app: &AppHandle, media: Media, group: VecDeque<PendingExec
         if let Err(e) = &res {
             tracing::error!(error = %e.message, "resumed image request failed");
             emit_everywhere(
-                &app,
+                app,
                 &cid,
                 ChatEvent::Failed {
                     code: e.code.into(),

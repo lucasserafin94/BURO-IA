@@ -12,6 +12,10 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{Stream, StreamExt};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Turns the engine's chunks into one API's bytes. Everything is appended
 /// to `out`; leaving it empty sends nothing.
@@ -24,7 +28,27 @@ pub(crate) trait Translator: Send {
     fn finish(&mut self, out: &mut Vec<u8>) -> Result<(), ApiError>;
     /// The API's own error, instead of an ending.
     fn failed(&mut self, error: &ApiError, out: &mut Vec<u8>);
+    /// Something the API's clients accept at any moment and that says
+    /// nothing. Reading a long prompt takes minutes, and clients give up on
+    /// a connection that stays silent.
+    fn keep_alive(&mut self, _out: &mut Vec<u8>) {}
+    /// Errors this API's clients read inside the stream only.
+    fn failed_inside(&self, _error: &ApiError) -> bool {
+        false
+    }
 }
+
+/// Silence after which [`Translator::keep_alive`] is sent.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// How long a streamed answer waits for the engine before it begins anyway
+/// (loading a model takes longer than some clients wait for the headers).
+/// A failure within this time still has its own HTTP status.
+const HEADERS_WAIT: Duration = Duration::from_secs(5);
+
+/// What comes before an answer: the model is loaded and has accepted the
+/// request.
+pub(crate) type Job =
+    Pin<Box<dyn Future<Output = Result<(reqwest::Response, Served), ApiError>> + Send>>;
 
 /// One `data:` line of the engine.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,12 +152,57 @@ impl Finished {
     }
 }
 
-/// Sends what the translator wrote. `false` when the client went away.
-async fn flush(out: &mut Vec<u8>, tx: &Sender) -> bool {
-    if out.is_empty() {
-        return !tx.is_closed();
+/// The client's end of an answer.
+struct Client {
+    tx: Sender,
+    /// Written by the translator, not sent yet.
+    out: Vec<u8>,
+    /// When something was last sent.
+    last: Instant,
+}
+
+impl Client {
+    fn new(tx: Sender) -> Self {
+        Self {
+            tx,
+            out: Vec::new(),
+            last: Instant::now(),
+        }
     }
-    tx.send(Ok(Bytes::from(std::mem::take(out)))).await.is_ok()
+
+    /// Sends what the translator wrote. `false` when the client went away.
+    async fn flush(&mut self) -> bool {
+        if self.out.is_empty() {
+            return !self.tx.is_closed();
+        }
+        self.last = Instant::now();
+        let bytes = Bytes::from(std::mem::take(&mut self.out));
+        self.tx.send(Ok(bytes)).await.is_ok()
+    }
+
+    /// Waits for `work`, keeping the connection alive. `None` when the
+    /// client went away: watching it matters while nothing is sent, as when
+    /// the model reasons and the client did not ask to see it.
+    async fn wait<T>(
+        &mut self,
+        tr: &mut impl Translator,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let mut work = std::pin::pin!(work);
+        loop {
+            tokio::select! {
+                done = &mut work => return Some(done),
+                () = self.tx.closed() => return None,
+                () = tokio::time::sleep_until(self.last + KEEP_ALIVE) => {
+                    self.last = Instant::now();
+                    tr.keep_alive(&mut self.out);
+                    if !self.flush().await {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn cut() -> ApiError {
@@ -145,17 +214,12 @@ fn cut() -> ApiError {
 async fn pump<E: std::fmt::Display>(
     values: &mut (impl Stream<Item = Result<Received, E>> + Unpin),
     tr: &mut impl Translator,
-    tx: &Sender,
+    client: &mut Client,
 ) -> End {
-    let mut out = Vec::new();
     let mut finished = Finished::default();
     loop {
-        // Watching `tx` matters while nothing is sent, as when the model
-        // reasons and the client did not ask to see it: a failed send would
-        // notice only at the first text.
-        let next = tokio::select! {
-            v = values.next() => v,
-            () = tx.closed() => return End::ClientGone,
+        let Some(next) = client.wait(tr, values.next()).await else {
+            return End::ClientGone;
         };
         let chunk = match next {
             Some(Ok(Received::Chunk(c))) => c,
@@ -172,8 +236,8 @@ async fn pump<E: std::fmt::Display>(
             return End::Failed(ApiError::from_engine(StatusCode::BAD_GATEWAY, e));
         }
         finished.see(&chunk.json);
-        tr.chunk(&chunk, &mut out);
-        if !flush(&mut out, tx).await {
+        tr.chunk(&chunk, &mut client.out);
+        if !client.flush().await {
             return End::ClientGone;
         }
     }
@@ -182,42 +246,69 @@ async fn pump<E: std::fmt::Display>(
 /// Streams the engine's answer to the client in its API's form.
 pub(crate) fn respond(
     resp: reqwest::Response,
-    mut served: Served,
-    mut tr: impl Translator + 'static,
+    served: Served,
+    tr: impl Translator + 'static,
     content_type: &'static str,
 ) -> Response {
+    stream(Box::pin(async { Ok((resp, served)) }), tr, content_type)
+}
+
+/// [`respond`] for a request the engine has not accepted yet: when that
+/// takes long, the answer begins before it.
+pub(crate) async fn respond_soon(
+    mut job: Job,
+    mut tr: impl Translator + 'static,
+    content_type: &'static str,
+) -> Result<Response, ApiError> {
+    match tokio::time::timeout(HEADERS_WAIT, &mut job).await {
+        Ok(Ok((resp, served))) => Ok(respond(resp, served, tr, content_type)),
+        Ok(Err(e)) if tr.failed_inside(&e) => Ok(failed_answer(&mut tr, &e, content_type)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Ok(stream(job, tr, content_type)),
+    }
+}
+
+fn stream(job: Job, mut tr: impl Translator + 'static, content_type: &'static str) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        let mut values = Box::pin(sse_values(resp));
-        let mut out = Vec::new();
-        tr.start(&mut out);
-        let end = if flush(&mut out, &tx).await {
-            pump(&mut values, &mut tr, &tx).await
+        let mut client = Client::new(tx);
+        let mut serving = None;
+        tr.start(&mut client.out);
+        let end = if client.flush().await {
+            match client.wait(&mut tr, job).await {
+                Some(Ok((resp, served))) => {
+                    serving = Some(served);
+                    pump(&mut Box::pin(sse_values(resp)), &mut tr, &mut client).await
+                }
+                Some(Err(e)) => End::Failed(e),
+                None => End::ClientGone,
+            }
         } else {
             End::ClientGone
         };
         let error = match end {
-            End::Complete => tr.finish(&mut out).err(),
+            End::Complete => tr.finish(&mut client.out).err(),
             End::Failed(e) => Some(e),
             End::ClientGone => None,
         };
         if let Some(e) = error {
-            served.failed();
-            out.clear();
-            tr.failed(&e, &mut out);
+            if let Some(s) = &mut serving {
+                s.failed();
+            }
+            client.out.clear();
+            tr.failed(&e, &mut client.out);
         }
-        flush(&mut out, &tx).await;
+        client.flush().await;
         // The answer ends for the client before the model is released.
-        drop(tx);
-        drop(values);
-        drop(served);
+        drop(client);
+        drop(serving);
     });
     channel_body(rx, content_type)
 }
 
 /// An answer that failed before it began, told inside the stream (200):
 /// for clients that read some errors only there.
-pub(crate) fn failed_answer(
+fn failed_answer(
     tr: &mut impl Translator,
     error: &ApiError,
     content_type: &'static str,
@@ -258,6 +349,23 @@ mod tests {
             Ok(())
         }
         fn failed(&mut self, _: &ApiError, _: &mut Vec<u8>) {}
+        fn keep_alive(&mut self, out: &mut Vec<u8>) {
+            out.push(b'~');
+        }
+    }
+
+    /// Hides everything, as when the client did not ask for the reasoning.
+    struct Hidden;
+
+    impl Translator for Hidden {
+        fn chunk(&mut self, _: &Chunk, _: &mut Vec<u8>) {}
+        fn finish(&mut self, _: &mut Vec<u8>) -> Result<(), ApiError> {
+            Ok(())
+        }
+        fn failed(&mut self, _: &ApiError, _: &mut Vec<u8>) {}
+        fn keep_alive(&mut self, out: &mut Vec<u8>) {
+            out.push(b'~');
+        }
     }
 
     type Item = Result<Received, &'static str>;
@@ -271,7 +379,8 @@ mod tests {
 
     async fn end_of(items: Vec<Item>) -> End {
         let (tx, _rx) = tokio::sync::mpsc::channel(32);
-        pump(&mut futures_util::stream::iter(items), &mut Dots, &tx).await
+        let mut items = futures_util::stream::iter(items);
+        pump(&mut items, &mut Dots, &mut Client::new(tx)).await
     }
 
     #[tokio::test]
@@ -316,6 +425,82 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(32);
         drop(rx);
         let mut silent = futures_util::stream::pending::<Item>();
-        assert_eq!(pump(&mut silent, &mut Dots, &tx).await, End::ClientGone);
+        let mut client = Client::new(tx);
+        let end = pump(&mut silent, &mut Dots, &mut client).await;
+        assert_eq!(end, End::ClientGone);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_filled_every_ten_seconds() {
+        // The engine reads the prompt and says nothing.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let began = Instant::now();
+        tokio::spawn(async move {
+            let mut silent = futures_util::stream::pending::<Item>();
+            pump(&mut silent, &mut Dots, &mut Client::new(tx)).await
+        });
+        for n in 1..=3 {
+            assert_eq!(rx.recv().await.unwrap().unwrap(), "~");
+            assert_eq!(began.elapsed().as_secs(), n * 10);
+        }
+
+        // It talks all the time, but nothing of it reaches the client.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let began = Instant::now();
+        tokio::spawn(async move {
+            let mut reasoning = Box::pin(futures_util::stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Some((chunk(json!({ "choices": [] })), ()))
+            }));
+            pump(&mut reasoning, &mut Hidden, &mut Client::new(tx)).await
+        });
+        assert_eq!(rx.recv().await.unwrap().unwrap(), "~");
+        assert_eq!(began.elapsed().as_secs(), 10);
+    }
+
+    async fn text_of(r: Response) -> String {
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    /// A load that takes `seconds` and fails.
+    fn slow_failure(seconds: u64) -> Job {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            Err(ApiError::engine("sem memória"))
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_load_answers_early_and_fails_inside_the_stream() {
+        let sse = "text/event-stream";
+        let tr = || crate::anthropic::StreamTranslator::new("m", "msg_1", false);
+        // Quick: the error has its own status.
+        let e = respond_soon(slow_failure(1), tr(), sse).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_GATEWAY);
+
+        let began = Instant::now();
+        let r = respond_soon(slow_failure(33), tr(), sse).await.unwrap();
+        assert_eq!(
+            (r.status(), began.elapsed()),
+            (StatusCode::OK, HEADERS_WAIT)
+        );
+        let text = text_of(r).await;
+        assert!(text.starts_with("event: message_start"), "{text}");
+        let ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        // One belongs to the start; then the 15th and the 25th second.
+        assert_eq!(text.matches(ping).count(), 3, "{text}");
+        assert!(text.contains("event: error") && text.contains("sem memória"));
+        assert!(!text.contains("message_stop"));
+
+        // Codex counts only events, not comments.
+        let tr = crate::responses::StreamTranslator::new("m", "x");
+        let r = respond_soon(slow_failure(33), tr, sse).await.unwrap();
+        let text = text_of(r).await;
+        assert_eq!(text.matches("event: response.in_progress").count(), 3);
+        assert!(text.contains("event: response.failed"));
+        assert!(!text.contains("response.completed"));
     }
 }

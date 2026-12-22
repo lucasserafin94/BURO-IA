@@ -436,8 +436,15 @@ impl StreamTranslator {
         let r = response(&self.resp_id(), &self.model, "in_progress", vec![], None);
         vec![
             self.event("response.created", json!({ "response": r })),
-            self.event("response.in_progress", json!({ "response": r })),
+            self.in_progress(),
         ]
+    }
+
+    /// `response.in_progress`: also what keeps the connection alive, as
+    /// Codex measures silence between events and does not count comments.
+    pub fn in_progress(&mut self) -> Event {
+        let r = response(&self.resp_id(), &self.model, "in_progress", vec![], None);
+        self.event("response.in_progress", json!({ "response": r }))
     }
 
     fn close(&mut self, out: &mut Vec<Event>) {

@@ -3,6 +3,7 @@
 
 use crate::error::ApiError;
 use crate::ollama::KeepAlive;
+use crate::stream::Job;
 use crate::{names, Ctx, LoadOptions, Upstream};
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -178,6 +179,30 @@ pub(crate) async fn send(
         .and_then(|v| v.get("error").filter(|e| e.is_object()).cloned())
         .unwrap_or_else(|| json!({ "message": text }));
     Err(ApiError::from_engine(status, &error))
+}
+
+/// llama-server's chat route, behind every chat API.
+pub(crate) const CHAT: &str = "/v1/chat/completions";
+
+/// Loads `model` and sends it `body`, for a chat API without options of
+/// its own.
+pub(crate) fn job(
+    ctx: &Arc<Ctx>,
+    route: &'static str,
+    model: String,
+    num_ctx: Option<u32>,
+    path: &'static str,
+    mut body: Value,
+) -> Job {
+    let ctx = ctx.clone();
+    Box::pin(async move {
+        let (id, up) = open(&ctx, &model, false, num_ctx).await?;
+        let mut served = Served::new(&ctx, route, id, &up, KeepAlive::Default);
+        let resp = send(&ctx, &up, path, &mut body)
+            .await
+            .inspect_err(|_| served.failed())?;
+        Ok((resp, served))
+    })
 }
 
 /// The engine's whole (non-streamed) answer.

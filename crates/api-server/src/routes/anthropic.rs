@@ -1,10 +1,10 @@
 //! Anthropic's Messages API.
 
-use crate::engine::{json_of, open, send, Served};
+use crate::engine::{job, json_of, open, send, Served, CHAT};
 use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
 use crate::ollama::KeepAlive;
-use crate::stream::{respond, Chunk, Translator};
+use crate::stream::{respond_soon, Chunk, Translator};
 use crate::{anthropic, unique_id, Ctx, Shared, Upstream};
 use axum::body::Bytes;
 use axum::extract::State;
@@ -38,6 +38,9 @@ impl Translator for anthropic::StreamTranslator {
     fn failed(&mut self, error: &ApiError, out: &mut Vec<u8>) {
         write(&[("error", error.body(Style::Anthropic))], out);
     }
+    fn keep_alive(&mut self, out: &mut Vec<u8>) {
+        write(&[("ping", json!({ "type": "ping" }))], out);
+    }
 }
 
 fn write(events: &[anthropic::Event], out: &mut Vec<u8>) {
@@ -59,17 +62,15 @@ pub(crate) async fn anthropic_messages(
 }
 
 async fn messages(ctx: &Arc<Ctx>, headers: &HeaderMap, body: &Bytes) -> Result<Response, ApiError> {
-    let mut t = translated(ctx, headers, body)?;
-    let (id, up) = open(ctx, &t.model, false, None).await?;
-    let mut served = Served::new(ctx, "/v1/messages", id, &up, KeepAlive::Default);
-    let resp = send(ctx, &up, "/v1/chat/completions", &mut t.body)
-        .await
-        .inspect_err(|_| served.failed())?;
+    let t = translated(ctx, headers, body)?;
+    let route = "/v1/messages";
+    let job = job(ctx, route, t.model.clone(), None, CHAT, t.body);
     let msg_id = unique_id("msg");
     if t.stream {
         let tr = anthropic::StreamTranslator::new(&t.model, msg_id, t.thinking);
-        return Ok(respond(resp, served, tr, "text/event-stream"));
+        return respond_soon(job, tr, "text/event-stream").await;
     }
+    let (resp, mut served) = job.await?;
     let answer = json_of(resp)
         .await
         .and_then(|v| anthropic::whole(&t.model, &msg_id, &v, t.thinking).map_err(ApiError::engine))

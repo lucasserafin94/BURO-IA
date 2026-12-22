@@ -266,13 +266,18 @@ export function ChatView() {
   const showDetails = settings?.showDetails ?? false;
   const cloudChosen = isCloudRef(modelOverride) || (!!settings && !settings.autoMode && isCloudRef(settings.chatModel));
   const empty = rendered.length === 0 && !stream?.pendingUserText;
-  const problem = create.error
-    ? { text: `Não consegui criar a conversa: ${errorMessage(create.error)}`, clear: create.reset }
-    : saveSettings.error
-      ? { text: `Não consegui mudar esta configuração: ${errorMessage(saveSettings.error)}`, clear: saveSettings.reset }
-      : dropError
-        ? { text: dropError, clear: () => setDropError(null) }
-        : null;
+  // Creating only happens (and fails) on the new-chat screen.
+  const problem =
+    !activeId && create.error
+      ? { text: `Não consegui criar a conversa: ${errorMessage(create.error)}`, clear: create.reset }
+      : saveSettings.error
+        ? {
+            text: `Não consegui mudar esta configuração: ${errorMessage(saveSettings.error)}`,
+            clear: saveSettings.reset,
+          }
+        : dropError
+          ? { text: dropError, clear: () => setDropError(null) }
+          : null;
   const assistantInList = stream?.assistantId ? rendered.some((m) => m.id === stream.assistantId) : false;
 
   return (

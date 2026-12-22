@@ -731,6 +731,13 @@ mod tests {
             facts_of(&dir.path().join("sumiu.gguf")),
             FileFacts::default()
         );
+        // A file that could not be read is tried again on the next listing.
+        let broken = dir.path().join("ocupado.gguf");
+        std::fs::write(&broken, b"GG").unwrap();
+        assert_eq!(facts_of(&broken), FileFacts::default());
+        let cache = facts_cache().lock().unwrap();
+        assert!(cache.keys().any(|k| k.0 == file));
+        assert!(!cache.keys().any(|k| k.0 == broken));
     }
 
     #[test]

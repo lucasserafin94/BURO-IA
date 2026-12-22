@@ -11,7 +11,8 @@ use crate::settings::MemoryMode;
 use crate::state::{AppState, RuntimeModel};
 use buro_conversations::{Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
-use buro_llama::{LaunchSettings, LoadOverrides, Tuning, ALL_GPU_LAYERS};
+use buro_llama::prompt_cache::checkpoint_bytes;
+use buro_llama::{LaunchSettings, LoadOverrides, PromptCache, Tuning, ALL_GPU_LAYERS};
 use buro_runtime::{KvCacheType, LoadedModel, RuntimeAdapter};
 use serde::Serialize;
 use std::time::Duration;
@@ -428,6 +429,30 @@ pub fn plan_memory_with(
     plan
 }
 
+/// RAM llama-server may keep prompts in with this plan: sized from what stays
+/// free once the part of the model outside the GPU is loaded, so the two
+/// together never pass `free_ram`. `gpu_layers`: the person's own split.
+pub fn prompt_cache_for(
+    plan: &MemoryPlan,
+    budget: u64,
+    gpu_layers: Option<u32>,
+    total_layers: Option<u32>,
+    free_ram: u64,
+    kv_per_token: Option<u64>,
+    num_ctx: u32,
+) -> PromptCache {
+    // A share that cannot be told counts as all in RAM.
+    let on_gpu = override_vram(plan, gpu_layers, total_layers)
+        .unwrap_or(0)
+        .min(budget);
+    let in_ram = plan.total.saturating_sub(on_gpu);
+    let kv = kv_per_token.map(|kv| plan.tuning.cache.from_f16(kv));
+    PromptCache::sized(
+        free_ram.saturating_sub(in_ram),
+        checkpoint_bytes(kv, num_ctx),
+    )
+}
+
 /// GPU memory a load with `forced_layers` of `total_layers` on the GPU
 /// takes (the plan's own estimate without them). `None` when the share
 /// cannot be told (layer count unknown).
@@ -605,7 +630,7 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
     let base = base_bytes(state, model, kv, mtp);
     let chosen = settings.model_gpu_percent.get(name).copied();
     let forced = load.gpu_layer_count();
-    let plan = plan_memory_with(
+    let mut plan = plan_memory_with(
         base,
         kv,
         num_ctx,
@@ -618,6 +643,15 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
         state.llamacpp.projector_bytes(name),
         load.planned_cache(),
     );
+    plan.tuning.prompt_cache = Some(prompt_cache_for(
+        &plan,
+        budget,
+        forced.or_else(|| Some(layers_for(chosen?, layers?))),
+        layers,
+        ram_free(buro_hardware::live_ram().1, &loaded),
+        kv,
+        num_ctx,
+    ));
     // Load settings that may not fit wait for the first message, which
     // tells the person why.
     let split = match (forced, chosen) {
@@ -725,7 +759,7 @@ async fn measure_and_plan(
     // is chosen for it.
     let chosen = settings.model_gpu_percent.get(name).copied();
     let forced_layers = load.gpu_layer_count();
-    let plan = plan_memory_with(
+    let mut plan = plan_memory_with(
         base,
         kv,
         num_ctx,
@@ -738,6 +772,15 @@ async fn measure_and_plan(
         state.llamacpp.projector_bytes(name),
         load.planned_cache(),
     );
+    plan.tuning.prompt_cache = Some(prompt_cache_for(
+        &plan,
+        budget,
+        forced_layers.or_else(|| Some(layers_for(chosen?, layers?))),
+        layers,
+        ram_free(buro_hardware::live_ram().1, &loaded),
+        kv,
+        num_ctx,
+    ));
     // A server already running this model at this context, with these load
     // settings, keeps its choices: free VRAM moves with what it holds, and
     // a restart costs more than it saves.
@@ -1570,6 +1613,41 @@ mod tests {
         assert!(!fits_the_card(&measured(dense, 21 * GB, None)));
         // A split the user chose is what they asked for.
         assert!(fits_the_card(&measured(dense, 21 * GB, Some(60))));
+    }
+
+    #[test]
+    fn the_prompt_cache_uses_only_the_ram_the_model_leaves() {
+        const GIB: u64 = 1 << 30;
+        let ck = checkpoint_bytes(Some(KV_8B), 8192);
+        // Whole on a 24 GB card: the free RAM of 8, 16, 32 and 64 GB PCs.
+        let fits = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[], 0);
+        let of = |plan: &MemoryPlan, budget, layers, free| {
+            prompt_cache_for(plan, budget, layers, Some(40), free, Some(KV_8B), 8192)
+        };
+        let sizes = [3, 9, 22, 50].map(|gib| of(&fits, 22 * GB, None, gib * GIB).ram_mib);
+        assert_eq!(sizes, [0, 1792, 5120, 8192]);
+        // A MoE model with 14 layers of experts in RAM leaves less.
+        let moe = plan_memory(30 * GB, Some(KV_8B), 8192, 20 * GB, &[GB; 40], 0);
+        let in_ram = moe.total - moe.vram;
+        assert!(in_ram > 10 * GB);
+        for gib in [16, 22, 50] {
+            let free = gib * GIB;
+            let c = of(&moe, 20 * GB, None, free);
+            assert!(c.ram_mib < of(&fits, 22 * GB, None, free).ram_mib || gib == 50);
+            assert!(in_ram + c.bytes(ck) <= free, "{gib} GiB: {c:?}");
+        }
+        // Everything on the CPU: 0 GPU layers, or no GPU at all.
+        for (plan, budget, layers) in [
+            (fits, 22 * GB, Some(0)),
+            (plan_memory(7 * GB, Some(KV_8B), 8192, 0, &[], 0), 0, None),
+        ] {
+            let c = of(&plan, budget, layers, 9 * GIB);
+            assert_eq!(c.ram_mib, 0);
+            assert!(plan.total + c.bytes(ck) <= 9 * GIB);
+        }
+        // Not even room for the model: nothing on top of it.
+        let none = of(&moe, 20 * GB, None, GIB);
+        assert_eq!((none.ram_mib, none.checkpoints), (0, 0));
     }
 
     #[test]

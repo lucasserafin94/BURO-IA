@@ -4,6 +4,7 @@
 
 use crate::builds::{Build, ReleaseAsset, ReleaseCache, Selection};
 use crate::gguf::{flavor_for_tensor_types, read_info, GgufInfo};
+use crate::prompt_cache::{checkpoint_bytes, is_checked_build, PromptCache};
 use crate::release::{
     package_by_id, Flavor, Package, GITHUB_DOWNLOAD, LLAMA_CPP_TAG, PRISM_DOWNLOAD,
 };
@@ -120,6 +121,8 @@ pub struct Tuning {
     pub projector_on_cpu: bool,
     /// The plan puts the whole model on the GPU (enables the direct load).
     pub whole_on_gpu: bool,
+    /// RAM for prompts already read. `None`: the engine sizes it at the start.
+    pub prompt_cache: Option<PromptCache>,
 }
 
 impl Tuning {
@@ -128,8 +131,20 @@ impl Tuning {
         Self {
             cache: KvCacheType::F16,
             big_batch: false,
+            prompt_cache: None,
             ..self
         }
+    }
+
+    /// Whether a server started with `self` serves a plan for `other`. The
+    /// prompt cache does not count: its size follows the RAM free at each
+    /// plan, and loading the model again for it would cost far more.
+    fn same_load(self, other: Self) -> bool {
+        let without = |t: Self| Self {
+            prompt_cache: None,
+            ..t
+        };
+        without(self) == without(other)
     }
 }
 
@@ -243,13 +258,13 @@ impl LaunchSettings {
     ) -> bool {
         gpu_layers.is_none_or(|g| Some(g) == self.gpu_layers)
             && context.is_none_or(|c| c == self.context)
-            && tuning == self.tuning
+            && tuning.same_load(self.tuning)
             && overrides == self.overrides
     }
 
     /// Without the options a build or a GPU may not support (flash
-    /// attention forced on, quantized cache, MTP): the retry after a failed
-    /// start. Layer placement stays, since it is what makes the model fit.
+    /// attention forced on, quantized cache, MTP, the prompt cache's size):
+    /// the retry after a failed start. Layer placement stays, since it is what makes the model fit.
     fn conservative(self) -> Self {
         Self {
             tuning: self.tuning.safe(),
@@ -319,10 +334,14 @@ impl LaunchSettings {
                 if n == 1 { "camada" } else { "camadas" }
             ));
         }
-        match on.as_slice() {
+        let on = match on.as_slice() {
             [] => "Configuração padrão do llama.cpp.".into(),
             [one] => format!("Ligado: {one}."),
             [rest @ .., last] => format!("Ligado: {} e {last}.", rest.join(", ")),
+        };
+        match self.tuning.prompt_cache {
+            Some(c) => format!("{on} {}", c.describe()),
+            None => on,
         }
     }
 
@@ -765,6 +784,41 @@ impl LlamaEngine {
         self.selection()
             .map(|s| s.tag)
             .unwrap_or_else(|| LLAMA_CPP_TAG.to_string())
+    }
+
+    /// The release a model of `flavor` runs on.
+    fn build_tag(&self, flavor: Flavor) -> String {
+        match flavor {
+            Flavor::Official => self.official_tag(),
+            fork => fork.tag().to_string(),
+        }
+    }
+
+    /// The prompt cache of a start: the plan's, or one sized here when no
+    /// plan was made. `None` on a build whose options were not checked.
+    fn prompt_cache_for(&self, reference: &str, settings: &LaunchSettings) -> Option<PromptCache> {
+        let flavor = self.flavor_for(reference)?;
+        if !is_checked_build(&self.build_tag(flavor)) {
+            return None;
+        }
+        settings.tuning.prompt_cache.or_else(|| {
+            // Not planned: count the whole model in RAM unless it is known
+            // to be on the GPU.
+            let in_ram = if settings.tuning.whole_on_gpu {
+                0
+            } else {
+                self.model_size(reference).unwrap_or(0)
+            };
+            let kv = self
+                .gguf_info(reference)
+                .ok()
+                .and_then(|i| i.kv_bytes_per_token)
+                .map(|kv| settings.tuning.cache.from_f16(kv));
+            Some(PromptCache::sized(
+                buro_hardware::live_ram().1.saturating_sub(in_ram),
+                checkpoint_bytes(kv, settings.context),
+            ))
+        })
     }
 
     /// What runs now, as a selection (the pinned build has none saved).
@@ -1594,6 +1648,12 @@ impl LlamaEngine {
                 a.push(settings.tuning.cache.arg().into());
             }
         }
+        if let Some(c) = settings.tuning.prompt_cache {
+            a.push("--cache-ram".into());
+            a.push(c.ram_mib.to_string());
+            a.push("--ctx-checkpoints".into());
+            a.push(c.checkpoints.to_string());
+        }
         if settings.direct_load {
             a.push("--load-mode".into());
             a.push("none".into());
@@ -1715,7 +1775,7 @@ impl LlamaEngine {
         let cuda = self
             .installed_package()
             .is_some_and(|p| p.backend == crate::release::LlamaBackend::Cuda);
-        let settings = LaunchSettings {
+        let mut settings = LaunchSettings {
             gpu_layers,
             context: context
                 .or(keep.map(|k| k.context))
@@ -1731,6 +1791,7 @@ impl LlamaEngine {
                 && tuning.whole_on_gpu,
             overrides,
         };
+        settings.tuning.prompt_cache = self.prompt_cache_for(reference, &settings);
         let settings = if self.needs_safe(reference) {
             settings.conservative()
         } else {
@@ -3052,6 +3113,79 @@ mod tests {
             ..LaunchSettings::basic(None, 8192)
         };
         assert!(!args(none).contains("--n-cpu-moe"));
+    }
+
+    fn with_cache(ram_mib: u32, checkpoints: u32) -> LaunchSettings {
+        LaunchSettings {
+            tuning: Tuning {
+                prompt_cache: Some(PromptCache {
+                    ram_mib,
+                    checkpoints,
+                }),
+                ..Tuning::default()
+            },
+            ..LaunchSettings::basic(None, 8192)
+        }
+    }
+
+    #[test]
+    fn the_prompt_cache_is_always_given_a_size() {
+        assert!(args(with_cache(1792, 8)).contains("--cache-ram 1792 --ctx-checkpoints 8"));
+        // Off is said too: left out, llama-server takes up to 8 GB.
+        assert!(args(with_cache(0, 4)).contains("--cache-ram 0 --ctx-checkpoints 4"));
+        // The retry after a failed start goes without them.
+        let s = with_cache(1792, 8);
+        let retry = s
+            .retry_after("error: invalid argument: --cache-ram")
+            .unwrap();
+        assert!(!args(retry).contains("--cache-ram"));
+        assert!(!args(retry).contains("--ctx-checkpoints"));
+        assert!(s
+            .describe()
+            .ends_with("Conversas guardadas na RAM: até 1,8 GB."));
+    }
+
+    #[test]
+    fn another_size_of_prompt_cache_does_not_reload_the_model() {
+        let running = with_cache(1792, 8);
+        let now = with_cache(512, 4).tuning;
+        assert!(running.serves(None, Some(8192), now, LoadOverrides::default()));
+        assert!(running.serves(
+            None,
+            Some(8192),
+            Tuning::default(),
+            LoadOverrides::default()
+        ));
+        let q8 = Tuning {
+            cache: KvCacheType::Q8_0,
+            ..now
+        };
+        assert!(!running.serves(None, Some(8192), q8, LoadOverrides::default()));
+    }
+
+    #[test]
+    fn a_start_without_a_plan_still_sizes_the_prompt_cache() {
+        let (_dir, engine) = engine();
+        let r = "llamacpp:m/v";
+        let basic = LaunchSettings::basic(None, 8192);
+        assert!(engine.prompt_cache_for(r, &basic).is_some());
+        // The plan's size is used as it is.
+        let planned = with_cache(2048, 9);
+        assert_eq!(
+            engine.prompt_cache_for(r, &planned),
+            planned.tuning.prompt_cache
+        );
+        // A build from before the options were checked gets none of them.
+        let runtime = engine.root.join("runtime");
+        std::fs::create_dir_all(runtime.join("b6000")).unwrap();
+        std::fs::write(runtime.join("b6000").join(server_name()), b"x").unwrap();
+        std::fs::write(
+            runtime.join(SELECTION_FILE),
+            r#"{"tag":"b6000","package":"win-cpu","dir":"b6000"}"#,
+        )
+        .unwrap();
+        assert_eq!(engine.official_tag(), "b6000");
+        assert_eq!(engine.prompt_cache_for(r, &planned), None);
     }
 
     #[test]

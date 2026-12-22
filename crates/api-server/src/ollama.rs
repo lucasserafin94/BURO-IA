@@ -600,7 +600,11 @@ impl StreamTranslator {
         if !self.calls.is_empty() && self.kind == Kind::Chat {
             let mut calls = Vec::new();
             for (i, c) in self.calls.iter().enumerate() {
+                let cut = self.done_reason == "length";
                 match call_arguments(&c.arguments) {
+                    // Cut before its first argument, it reads as a call
+                    // without any.
+                    Some(_) if cut && c.arguments.trim().is_empty() => {}
                     Some(a) => {
                         let id = if c.id.is_empty() {
                             crate::unique_id("call")
@@ -611,7 +615,7 @@ impl StreamTranslator {
                             "function": { "index": i, "name": c.name, "arguments": a } }));
                     }
                     // Cut by the token limit, and `done_reason` says so.
-                    None if self.done_reason == "length" => {}
+                    None if cut => {}
                     None => return Err(bad_arguments(&c.name)),
                 }
             }
@@ -996,6 +1000,11 @@ mod tests {
         let end = s.finish().unwrap();
         assert_eq!(end.len(), 1);
         assert_eq!(end[0]["done_reason"], "length");
+        // Also when nothing of the arguments was written yet.
+        let mut s = StreamTranslator::new(Kind::Chat, "m");
+        s.chunk(&part("", "length"));
+        let end = s.finish().unwrap();
+        assert_eq!(end.len(), 1, "{end:?}");
         // No arguments at all is a valid call.
         let mut s = StreamTranslator::new(Kind::Chat, "m");
         s.chunk(&part("", "tool_calls"));

@@ -407,7 +407,10 @@ pub fn whole(model: &str, id: &str, resp: &Value, thinking: bool) -> Result<Valu
     {
         let field = |p: &str| c.pointer(p).and_then(Value::as_str).unwrap_or("");
         let name = field("/function/name");
-        match call_arguments(field("/function/arguments")) {
+        let args = field("/function/arguments");
+        match call_arguments(args) {
+            // Cut before its first argument, it reads as a call without any.
+            Some(_) if finish == "length" && args.trim().is_empty() => {}
             Some(input) => calls.push((str_field(c, "id"), name, input)),
             // Cut by `max_tokens`, and the stop reason says so.
             None if finish == "length" => {}
@@ -809,15 +812,19 @@ mod tests {
 
     #[test]
     fn broken_arguments_are_an_error_unless_max_tokens_cut_them() {
-        let whole_with = |finish: &str| {
+        let whole_with = |finish: &str, args: &str| {
             let resp = json!({ "choices": [{ "finish_reason": finish, "message": { "content": "Vou ver.",
-                "tool_calls": [{ "id": "c", "function": { "name": "Bash", "arguments": "{\"cmd\":" } }] } }] });
+                "tool_calls": [{ "id": "c", "function": { "name": "Bash", "arguments": args } }] } }] });
             whole("m", "msg_1", &resp, false)
         };
-        assert!(whole_with("tool_calls").unwrap_err().contains("Bash"));
-        let m = whole_with("length").unwrap();
-        assert_eq!(m["stop_reason"], "max_tokens");
-        assert_eq!(m["content"].as_array().map(Vec::len), Some(1));
+        let half = "{\"cmd\":";
+        assert!(whole_with("tool_calls", half).unwrap_err().contains("Bash"));
+        // Cut in the middle of the arguments, or before the first one.
+        for args in [half, ""] {
+            let m = whole_with("length", args).unwrap();
+            assert_eq!(m["stop_reason"], "max_tokens");
+            assert_eq!(m["content"].as_array().map(Vec::len), Some(1));
+        }
 
         let streamed = |finish: &str| {
             let mut s = StreamTranslator::new("m", "msg_1", false);

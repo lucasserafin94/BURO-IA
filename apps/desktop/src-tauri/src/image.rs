@@ -8,7 +8,9 @@ use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use async_trait::async_trait;
 use buro_capability_router::ExecutionPlan;
-use buro_conversations::{Execution, Message, MessageStatus, PendingStatus, Role};
+use buro_conversations::{
+    Execution, Message, MessageStatus, PendingExecution, PendingStatus, Role,
+};
 use buro_core::{Capability, RuntimeKind};
 use buro_hardware::{Backend, HardwareProfile};
 use buro_image::{select_asset, GenerateRequest, ImageBackend, ReleaseAsset, SdCppEngine};
@@ -20,6 +22,7 @@ use buro_runtime::{
 };
 use serde::Serialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -937,8 +940,22 @@ pub async fn run_media(
     Ok(())
 }
 
+/// Requests by conversation, in the order they came.
+fn by_conversation(pending: Vec<PendingExecution>) -> Vec<(String, VecDeque<PendingExecution>)> {
+    let mut groups: Vec<(String, VecDeque<PendingExecution>)> = Vec::new();
+    for p in pending {
+        match groups.iter_mut().find(|(c, _)| *c == p.conversation_id) {
+            Some((_, group)) => group.push_back(p),
+            None => groups.push((p.conversation_id.clone(), VecDeque::from([p]))),
+        }
+    }
+    groups
+}
+
 /// Resumes every request that was waiting for an image (or video) model.
-/// Called when such a model finishes installing.
+/// Called when such a model finishes installing. A conversation still
+/// writing an answer is waited for on the side: the caller goes on with the
+/// other conversations and the next installs.
 pub async fn resume_pending(app: AppHandle, media: Media) {
     let state = app.state::<AppState>();
     let pending = match state
@@ -951,7 +968,39 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             return;
         }
     };
-    for p in pending {
+    for (cid, mut group) in by_conversation(pending) {
+        while !group.is_empty() {
+            if crate::delegate::busy(&state, &cid) {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { resume_group(&app, media, group).await });
+                break;
+            }
+            let next = VecDeque::from_iter(group.pop_front());
+            resume_group(&app, media, next).await;
+        }
+    }
+}
+
+/// The request of a conversation that stayed busy: its card asks again,
+/// and nothing is stopped.
+fn ask_again(
+    state: &AppState,
+    cid: &str,
+    user_message: &Message,
+    media: Media,
+    prompt: String,
+) -> CmdResult<Message> {
+    let offer = crate::media_confirm::Offer {
+        prompt,
+        ..crate::media_confirm::Offer::legacy(media, &user_message.content)
+    };
+    crate::media_confirm::park(state, cid, user_message, &offer)
+}
+
+/// Runs the parked requests of one conversation, one after the other.
+async fn resume_group(app: &AppHandle, media: Media, group: VecDeque<PendingExecution>) {
+    let state = app.state::<AppState>();
+    for p in group {
         tracing::info!(conversation = %p.conversation_id, "resuming image request after install");
         let cid = p.conversation_id.clone();
         let user_message = match state
@@ -981,7 +1030,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                     meta["status"] = json!("resumed");
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
-                        emit_everywhere(&app, &cid, ChatEvent::Notice { message: updated });
+                        emit_everywhere(app, &cid, ChatEvent::Notice { message: updated });
                     }
                 }
             }
@@ -991,7 +1040,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             // started by itself): ask now instead of generating.
             let offer = crate::media_confirm::Offer::legacy(media, &p.text);
             match crate::media_confirm::park(&state, &cid, &user_message, &offer) {
-                Ok(m) => emit_everywhere(&app, &cid, ChatEvent::Notice { message: m }),
+                Ok(m) => emit_everywhere(app, &cid, ChatEvent::Notice { message: m }),
                 Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
             }
             let _ = state
@@ -1000,13 +1049,24 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             continue;
         };
         // The person may have kept chatting during the download: the answer
-        // being written ends first (one that takes too long is stopped).
-        crate::delegate::wait_until(
+        // being written ends first. One that takes too long is not stopped:
+        // the card asks again instead.
+        let free = crate::delegate::wait_until(
             || !crate::delegate::busy(&state, &cid),
             crate::delegate::IDLE_POLL,
             crate::delegate::IDLE_WAIT,
         )
         .await;
+        if !free {
+            match ask_again(&state, &cid, &user_message, confirmed_media, prompt) {
+                Ok(m) => emit_everywhere(app, &cid, ChatEvent::Notice { message: m }),
+                Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
+            }
+            let _ = state
+                .store()
+                .map(|s| s.set_pending_status(&p.id, PendingStatus::Done));
+            continue;
+        }
         // Tell the user in the conversation before starting.
         if let Ok(store) = state.store() {
             if let Ok(m) = store.add_message(
@@ -1018,7 +1078,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 },
                 MessageStatus::Complete,
             ) {
-                emit_everywhere(&app, &cid, ChatEvent::Notice { message: m });
+                emit_everywhere(app, &cid, ChatEvent::Notice { message: m });
             }
         }
         // An edit request keeps its attached photo across the install.
@@ -1074,6 +1134,89 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let paths = crate::state::AppPaths {
+            data_dir: dir.join("data"),
+            log_dir: dir.join("logs"),
+            db_path: dir.join("buro.db"),
+            registry_cache: dir.join("registry.json"),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        AppState::new(
+            paths,
+            buro_conversations::Store::open_in_memory().unwrap(),
+            ModelRegistry::load(None).unwrap(),
+            tx,
+        )
+    }
+
+    /// Requests waiting for a model are run conversation by conversation, so
+    /// a busy one never holds the others.
+    #[test]
+    fn waiting_requests_are_grouped_by_conversation_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        let store = st.store().unwrap();
+        let a = store.create_conversation("a").unwrap().id;
+        let b = store.create_conversation("b").unwrap().id;
+        let mut all = Vec::new();
+        for (cid, text) in [(&a, "a1"), (&b, "b1"), (&a, "a2")] {
+            let m = store
+                .add_message(cid, Role::User, text, MessageStatus::Complete)
+                .unwrap();
+            all.push(
+                store
+                    .add_pending(cid, &m.id, IMAGE_CAPABILITY, text)
+                    .unwrap(),
+            );
+        }
+        let groups: Vec<(String, Vec<String>)> = by_conversation(all)
+            .into_iter()
+            .map(|(c, g)| (c, g.into_iter().map(|p| p.text).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [(a, vec!["a1".into(), "a2".into()]), (b, vec!["b1".into()])]
+        );
+    }
+
+    /// The conversation stayed busy past the limit: the answer being
+    /// written goes on, and the card offers the same request again.
+    #[test]
+    fn a_request_that_waited_too_long_asks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        let cid = st.store().unwrap().create_conversation("t").unwrap().id;
+        let m = st
+            .store()
+            .unwrap()
+            .add_message(
+                &cid,
+                Role::User,
+                "troque o fundo da foto",
+                MessageStatus::Complete,
+            )
+            .unwrap();
+        let turn = crate::turn::TurnGuard::start(&st, &cid);
+        let card = ask_again(&st, &cid, &m, Media::ImageEdit, "fundo de praia".into()).unwrap();
+        assert!(!turn.token().is_cancelled());
+        assert_eq!(
+            card.content,
+            "Quer que eu edite a foto assim: **fundo de praia**?"
+        );
+        let meta = card.meta.unwrap();
+        assert_eq!(meta["type"], "confirmMedia");
+        assert_eq!(meta["status"], "waiting");
+        assert_eq!(meta["prompt"], "fundo de praia");
+        let id = meta["pendingId"].as_str().unwrap();
+        assert!(st
+            .store()
+            .unwrap()
+            .take_pending_by_id(id)
+            .unwrap()
+            .is_some());
+    }
 
     #[test]
     fn a_cancelled_generation_says_why() {

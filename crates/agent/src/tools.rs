@@ -3368,6 +3368,8 @@ pub struct ToolInfo {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+    /// Tools that exist but were not chosen for this request ([`Self::only`]).
+    hidden: Vec<Arc<dyn Tool>>,
 }
 
 impl ToolRegistry {
@@ -3378,7 +3380,7 @@ impl ToolRegistry {
         if !valid_tool_name(&name) {
             return Err(format!("nome de ferramenta inválido: {name}"));
         }
-        if self.get(&name).is_some() {
+        if self.get(&name).is_some() || self.hidden.iter().any(|t| t.name() == name) {
             return Err(format!("já existe uma ferramenta chamada {name}"));
         }
         self.tools.push(tool);
@@ -3407,28 +3409,48 @@ impl ToolRegistry {
     }
 
     pub fn infos(&self) -> Vec<ToolInfo> {
-        self.tools
-            .iter()
-            .map(|t| ToolInfo {
-                name: t.name().to_string(),
-                description: t.spec().description,
-                group: t.group(),
-                source: t.source(),
-            })
-            .collect()
+        self.tools.iter().map(info).collect()
     }
 
     /// The tools named in `names`, in registry order. Only these are
-    /// offered to the model; a call to any other tool is refused.
+    /// offered to the model; a call to any other tool is refused. The rest
+    /// is kept aside, for a model that asks for one by name
+    /// ([`Self::reveal`]).
     pub fn only(&self, names: &[String]) -> ToolRegistry {
+        let (tools, rest): (Vec<_>, Vec<_>) = self
+            .tools
+            .iter()
+            .cloned()
+            .partition(|t| names.iter().any(|n| n == t.name()));
         ToolRegistry {
-            tools: self
-                .tools
-                .iter()
-                .filter(|t| names.iter().any(|n| n == t.name()))
-                .cloned()
+            tools,
+            hidden: rest
+                .into_iter()
+                .chain(self.hidden.iter().cloned())
                 .collect(),
         }
+    }
+
+    /// Puts a tool kept aside by [`Self::only`] on offer. It gains nothing
+    /// else: its calls go through the same permission check. `None`: no such
+    /// tool. `Some(false)`: it does not work at this internet access.
+    pub fn reveal(&mut self, name: &str, internet: InternetLevel) -> Option<bool> {
+        let i = self.hidden.iter().position(|t| t.name() == name)?;
+        if !usable_at(&info(&self.hidden[i]), internet) {
+            return Some(false);
+        }
+        let tool = self.hidden.remove(i);
+        self.tools.push(tool);
+        Some(true)
+    }
+}
+
+fn info(t: &Arc<dyn Tool>) -> ToolInfo {
+    ToolInfo {
+        name: t.name().to_string(),
+        description: t.spec().description,
+        group: t.group(),
+        source: t.source(),
     }
 }
 

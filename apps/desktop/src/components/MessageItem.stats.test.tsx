@@ -106,12 +106,12 @@ describe('an answer cut by the size limit', () => {
 
 describe('details of an answer', () => {
   it('shows the generation speed, not tokens over the whole wait', () => {
-    show({ message: answer(), showDetails: true });
+    show({ message: answer({}, 'Era uma vez '.repeat(30)), showDetails: true });
     expect(screen.getByText('10 tokens/s')).toBeInTheDocument();
   });
 
   it('shows no speed when it was not measured', () => {
-    show({ message: answer({ firstTokenMs: null }), showDetails: true });
+    show({ message: answer({ firstTokenMs: null }, 'Era uma vez '.repeat(30)), showDetails: true });
     expect(screen.queryByText('Velocidade')).not.toBeInTheDocument();
   });
 });

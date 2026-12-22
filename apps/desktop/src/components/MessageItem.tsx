@@ -632,7 +632,7 @@ function ModelLine({
 function Details({ message }: { message: Message }) {
   const e = message.execution;
   if (!e) return null;
-  const speed = speedText(e);
+  const speed = speedText(message, e);
   const { engine } = planExtras(e.plan);
   const route = routeOf(message);
   return (

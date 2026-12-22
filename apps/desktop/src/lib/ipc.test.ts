@@ -44,6 +44,13 @@ describe('file commands send no paths', () => {
   });
 });
 
+it('a link goes to the backend, which checks it and opens the browser', async () => {
+  mocked.mockReset();
+  mocked.mockResolvedValue(null);
+  await api.openExternalUrl('https://a.com/x');
+  expect(mocked).toHaveBeenCalledWith('open_external_url', { url: 'https://a.com/x' });
+});
+
 describe('text sent to the computer', () => {
   beforeEach(() => {
     mocked.mockReset();

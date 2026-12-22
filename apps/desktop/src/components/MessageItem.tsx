@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
 import { formatUsd } from '../lib/cloud';
+import { ExternalLink, webHost } from './ExternalLink';
 import { Markdown } from './Markdown';
 import { Activity, formatElapsed, messageTime } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
@@ -732,14 +733,6 @@ function CompactionLine({
   );
 }
 
-function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '');
-  } catch {
-    return url;
-  }
-}
-
 export function MessageItem({
   message,
   liveText,
@@ -881,8 +874,10 @@ export function MessageItem({
             {meta.sources.map((s) => (
               <li key={s.index} title={s.url}>
                 <span className="source-idx">{s.index}</span>
-                <span className="source-title">{s.title}</span>
-                <span className="source-host">{hostOf(s.url)}</span>
+                <ExternalLink url={s.url} text={s.title} className="source-title">
+                  {s.title}
+                </ExternalLink>
+                <span className="source-host">{webHost(s.url)?.replace(/^www\./, '') ?? s.url}</span>
               </li>
             ))}
           </ol>

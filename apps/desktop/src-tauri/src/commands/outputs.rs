@@ -124,6 +124,82 @@ pub fn open_output_from_phone(
     open_output(app, state, id)
 }
 
+/// Longest web address that opens: beyond this it is no link a person reads.
+const MAX_URL_LEN: usize = 2048;
+
+/// Why a link from an answer was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LinkError {
+    #[error("Este endereço é longo demais para abrir.")]
+    TooLong,
+    #[error("Este endereço não é válido.")]
+    Invalid,
+    #[error("Só links da internet (http e https) podem ser abertos.")]
+    NotWeb,
+    #[error("Este endereço leva um usuário ou senha embutido e não foi aberto.")]
+    Credentials,
+}
+
+impl From<LinkError> for CommandError {
+    fn from(e: LinkError) -> Self {
+        CommandError::invalid(e.to_string())
+    }
+}
+
+/// A web address that may leave BURO for the person's browser, and its
+/// host. The address comes from a model or from a page it read, so only
+/// http and https pass: any other scheme (`file:`, `ms-settings:`,
+/// `javascript:`, a program's own) could act on the computer.
+/// "https://banco.com@outro.site" shows one site and opens another: refused.
+fn web_address(url: &str) -> Result<(reqwest::Url, String), LinkError> {
+    if url.len() > MAX_URL_LEN {
+        return Err(LinkError::TooLong);
+    }
+    // The parser drops tabs and line breaks silently: what opens would not
+    // be what was shown.
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(LinkError::Invalid);
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| LinkError::Invalid)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(LinkError::NotWeb);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LinkError::Credentials);
+    }
+    let host = parsed.host_str().ok_or(LinkError::Invalid)?.to_string();
+    Ok((parsed, host))
+}
+
+/// Opens a link of an answer in the person's own browser, after they
+/// confirmed it in the window (`ExternalLink.tsx`). It is their click, not
+/// the agent's: nothing here is offered to a model, and BURO itself loads
+/// nothing, so it also works with BURO's internet off. The audit log keeps
+/// the site only, never the rest of the address (it may carry a search or a
+/// token).
+#[tauri::command]
+pub fn open_external_url(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> CmdResult<()> {
+    let checked = web_address(&url);
+    let (target, decision) = match &checked {
+        Ok((_, host)) => (Some(host.as_str()), "allow"),
+        Err(_) => (None, "deny"),
+    };
+    state
+        .store()?
+        .audit("user", "link.open", target, decision, None)?;
+    let (parsed, _) = checked?;
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| {
+            tracing::warn!(error = %e, "could not open the browser");
+            CommandError::new("open_failed", "Não consegui abrir o navegador.")
+        })
+}
+
 /// Shows the file selected in the system file manager.
 #[tauri::command]
 pub fn reveal_output(
@@ -431,6 +507,45 @@ mod tests {
         assert!(opens_safely("/a/nota.md"));
         assert!(!is_media("/a/nota.md"));
         assert!(is_media("/a/voz.wav"));
+    }
+
+    #[test]
+    fn only_plain_web_addresses_leave_buro() {
+        for (url, host) in [
+            (
+                "https://pt.wikipedia.org/wiki/Gato?a=1#topo",
+                "pt.wikipedia.org",
+            ),
+            ("http://localhost:3000/", "localhost"),
+            ("HTTPS://Exemplo.COM", "exemplo.com"),
+            // A look-alike name shows its real form.
+            ("https://аpple.com/", "xn--pple-43d.com"),
+        ] {
+            assert_eq!(web_address(url).map(|(_, h)| h), Ok(host.into()), "{url}");
+        }
+        let long = format!("https://a.com/{}", "x".repeat(MAX_URL_LEN));
+        for (url, why) in [
+            ("file:///C:/Windows/System32/calc.exe", LinkError::NotWeb),
+            ("javascript:alert(1)", LinkError::NotWeb),
+            ("data:text/html,<b>oi</b>", LinkError::NotWeb),
+            ("ms-settings:privacy", LinkError::NotWeb),
+            ("mailto:a@b.com", LinkError::NotWeb),
+            ("ftp://a.com/x", LinkError::NotWeb),
+            ("https://banco.com@outro.site/", LinkError::Credentials),
+            ("https://u:s@a.com/", LinkError::Credentials),
+            ("https://a.com/\n--flag", LinkError::Invalid),
+            (" https://a.com", LinkError::Invalid),
+            ("https://a.com/a b", LinkError::Invalid),
+            ("C:\\Windows\\notepad.exe", LinkError::NotWeb),
+            ("\\\\servidor\\pasta", LinkError::Invalid),
+            ("/etc/passwd", LinkError::Invalid),
+            ("www.exemplo.com", LinkError::Invalid),
+            ("https://", LinkError::Invalid),
+            ("", LinkError::Invalid),
+            (long.as_str(), LinkError::TooLong),
+        ] {
+            assert_eq!(web_address(url).map(|(_, h)| h), Err(why), "{url}");
+        }
     }
 
     #[test]

@@ -324,6 +324,8 @@ export const api = {
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
+  /** Only after the person confirmed the site (`ExternalLink`). http and https only, checked again in Rust. */
+  openExternalUrl: (url: string) => invoke<null>('open_external_url', { url }),
   previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
   listCodingTools: () => invoke<CodingToolView[]>('list_coding_tools'),
   engineStatus: () => invoke<EngineView>('engine_status'),

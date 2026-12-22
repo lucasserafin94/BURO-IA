@@ -773,6 +773,50 @@ h3 {
   margin: 0 0 12px;
   background: var(--bg-sunken);
 }
+.opens {
+  cursor: pointer;
+}
+.opens:hover {
+  text-decoration: underline;
+}
+.opens:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.link-dialog {
+  width: min(460px, calc(100vw - 32px));
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 16px 18px;
+  background: var(--bg);
+  color: var(--text);
+}
+.link-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.link-dialog p {
+  margin: 0 0 10px;
+}
+.link-dialog-url {
+  max-height: 120px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  background: var(--bg-sunken);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.link-dialog-warning {
+  color: var(--danger);
+}
+.link-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
 .codeblock-bar {
   display: flex;
   justify-content: space-between;

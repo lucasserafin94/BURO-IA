@@ -1461,6 +1461,51 @@ async fn a_file_open_elsewhere_keeps_its_content() {
     assert_eq!(std::fs::read_dir(&h).unwrap().count(), 1);
 }
 
+/// The line a model gives is the one it read, whatever the edits before it
+/// in the same call moved.
+#[tokio::test]
+async fn a_line_given_with_several_edits_is_the_one_in_the_file_read() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.txt");
+    std::fs::write(&p, "a\nx\ny\na\nz\na\n").unwrap();
+    let args = json!({"path": "a.txt", "edits": [
+        {"old_text": "x\ny", "new_text": "x\n1\n2\n3\n4\n5\n6\ny"},
+        {"old_text": "a", "new_text": "certo", "near_line": 4},
+        {"old_text": "a", "new_text": "último", "near_line": 6},
+    ]});
+    let out = run(&tools::FsEdit, args, &c).await;
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        "a\nx\n1\n2\n3\n4\n5\n6\ny\ncerto\nz\núltimo\n"
+    );
+}
+
+/// A log with one broken character is still UTF-8 text: its accents are
+/// read right, text is added to it as it is, and an edit that would lose
+/// the broken part is refused.
+#[tokio::test]
+async fn utf8_with_a_broken_character_is_not_taken_for_another_encoding() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.log");
+    let old = b"a\xC3\xA7\xC3\xA3o\nquebrado \xC3\nfim\n".to_vec();
+    std::fs::write(&p, &old).unwrap();
+    let out = run(&tools::FsRead, json!({"path": "a.log"}), &c).await;
+    assert!(out.content.contains("ação"), "{}", out.content);
+    let out = run(&tools::FsEdit, edit_args("a.log", "fim", "é"), &c).await;
+    assert!(!out.ok, "{}", out.content);
+    assert_eq!(std::fs::read(&p).unwrap(), old);
+    let args = json!({"path": "a.log", "content": "é\n", "append": true});
+    let out = run(&tools::FsWrite, args, &c).await;
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        [&old[..], "é\n".as_bytes()].concat()
+    );
+}
+
 /// What the card shows is what the edit does, indentation included.
 #[tokio::test]
 async fn the_card_shows_the_change_before_it_is_made() {

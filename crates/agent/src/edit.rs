@@ -1,6 +1,6 @@
 //! Writing and changing text files: `fs_write` and `fs_edit`.
 
-use crate::matching::{apply, Edit, Found};
+use crate::matching::{after_move, apply, apply_at, Edit, Found, Moved};
 use crate::text::{decode, Encoding};
 use crate::tools::{
     arg, int_arg, spec, truncate, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
@@ -174,7 +174,11 @@ fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before
     let Some(d) = decoded else {
         return Err("o arquivo é binário: não dá para acrescentar texto".into());
     };
-    let bytes = encode(d.encoding, &format!("{}{content}", d.text))?;
+    let bytes = if d.encoding == Encoding::BrokenUtf8 {
+        [&old[..], content.as_bytes()].concat()
+    } else {
+        encode(d.encoding, &format!("{}{content}", d.text))?
+    };
     Ok((bytes, Before::Text(d.text, d.encoding)))
 }
 
@@ -389,8 +393,16 @@ fn edits_of(args: &Value) -> Result<Vec<Edit>, String> {
 fn edit_all(text: &str, edits: &[Edit], strict: bool) -> Result<(String, bool), String> {
     let mut now = text.to_string();
     let mut reindented = false;
+    // Lines each edit so far added (or took), and from which line on.
+    let mut moved: Vec<Moved> = Vec::new();
     for (i, e) in edits.iter().enumerate() {
-        let (next, found) = apply(&now, e, strict).map_err(|m| {
+        let e = Edit {
+            near_line: e
+                .near_line
+                .map(|n| moved.iter().fold(n, |n, places| after_move(n, places))),
+            ..e.clone()
+        };
+        let (next, found, places) = apply_at(&now, &e, strict).map_err(|m| {
             if edits.len() == 1 {
                 m
             } else {
@@ -402,6 +414,7 @@ fn edit_all(text: &str, edits: &[Edit], strict: bool) -> Result<(String, bool), 
             }
         })?;
         now = next;
+        moved.push(places);
         reindented |= found == Found::Indentation;
     }
     Ok((now, reindented))
@@ -432,6 +445,13 @@ fn read_text(p: &Path) -> Result<TextFile, String> {
     }
     let bytes = std::fs::read(p).map_err(fail)?;
     let d = decode(&bytes).ok_or("o arquivo é binário")?;
+    if d.encoding == Encoding::BrokenUtf8 {
+        return Err(
+            "o arquivo tem caracteres danificados, que se perderiam na edição; nada foi alterado: \
+             altere-o por um comando no terminal ou reescreva-o inteiro com fs_write"
+                .into(),
+        );
+    }
     Ok(TextFile {
         bytes,
         text: d.text,

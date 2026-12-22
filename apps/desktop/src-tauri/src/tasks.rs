@@ -459,6 +459,28 @@ async fn until_done<T>(
     }
 }
 
+/// How the turn of a task ended. `orchestrate` returns `Ok` also when the
+/// answer failed or was stopped, and says so only in its events.
+#[derive(Debug, PartialEq, Eq)]
+enum TurnEnd {
+    Answered(String),
+    Stopped,
+    Failed(String),
+}
+
+fn turn_end(ev: &ChatEvent) -> Option<TurnEnd> {
+    match ev {
+        ChatEvent::Finished { message } if message.status == MessageStatus::Cancelled => {
+            Some(TurnEnd::Stopped)
+        }
+        ChatEvent::Finished { message } => Some(TurnEnd::Answered(
+            crate::commands::chat::strip_thinking(&message.content),
+        )),
+        ChatEvent::Failed { error, .. } => Some(TurnEnd::Failed(error.clone())),
+        _ => None,
+    }
+}
+
 /// The task's request, answered by the model in its conversation.
 async fn work(
     app: &AppHandle,
@@ -515,11 +537,11 @@ async fn work(
         )?
     };
     let user_id = user.id.clone();
-    let answer = Mutex::new(None::<String>);
+    let ended = Mutex::new(None::<TurnEnd>);
     let send = |ev: ChatEvent| {
-        if let ChatEvent::Finished { message } = &ev {
-            if let Ok(mut a) = answer.lock() {
-                *a = Some(crate::commands::chat::strip_thinking(&message.content));
+        if let Some(end) = turn_end(&ev) {
+            if let Ok(mut e) = ended.lock() {
+                *e = Some(end);
             }
         }
         crate::image::emit_global(app, &conversation_id, ev);
@@ -533,11 +555,14 @@ async fn work(
     if claim.is_cancelled() {
         return Ok(TASK_CANCELLED);
     }
-    let text = answer
-        .lock()
-        .ok()
-        .and_then(|a| a.clone())
-        .unwrap_or_default();
+    let text = match ended.lock().ok().and_then(|mut e| e.take()) {
+        Some(TurnEnd::Answered(text)) => text,
+        // "Parar", or the person sent something else there meanwhile.
+        Some(TurnEnd::Stopped) => return Ok(TASK_CANCELLED),
+        Some(TurnEnd::Failed(why)) => return Err(CommandError::new("turn_failed", why)),
+        // Only notices (a card waiting for a click, a missing model).
+        None => String::new(),
+    };
     notify(
         app,
         &format!("Tarefa concluída: {}", task.title),
@@ -850,6 +875,35 @@ mod tests {
         assert_eq!(home_of(&state, &task).unwrap(), first, "not one per try");
         state.store().unwrap().delete_conversation(&first).unwrap();
         assert_ne!(home_of(&state, &task).unwrap(), first);
+    }
+
+    #[test]
+    fn a_failed_or_stopped_answer_is_not_a_finished_task() {
+        let s = buro_conversations::Store::open_in_memory().unwrap();
+        let c = s.create_conversation("c").unwrap();
+        let finished = |status| ChatEvent::Finished {
+            message: s
+                .add_message(&c.id, Role::Assistant, "As notícias", status)
+                .unwrap(),
+        };
+        assert_eq!(
+            turn_end(&finished(MessageStatus::Complete)),
+            Some(TurnEnd::Answered("As notícias".into()))
+        );
+        assert_eq!(
+            turn_end(&finished(MessageStatus::Cancelled)),
+            Some(TurnEnd::Stopped)
+        );
+        let failed = ChatEvent::Failed {
+            code: "runtime_stopped".into(),
+            error: "O motor de IA parou".into(),
+            message: None,
+        };
+        assert_eq!(
+            turn_end(&failed),
+            Some(TurnEnd::Failed("O motor de IA parou".into()))
+        );
+        assert_eq!(turn_end(&ChatEvent::Delta { text: "x".into() }), None);
     }
 
     #[test]

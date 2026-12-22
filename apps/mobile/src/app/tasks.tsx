@@ -93,7 +93,7 @@ function detail(task: TaskView): string {
     'kind' in task.schedule &&
     task.schedule.kind === 'once';
   if (!task.enabled && !once) parts.push('pausada');
-  else if (!task.enabled && !endedEarly) parts.push('concluída');
+  else if (!task.enabled && !endedEarly) parts.push(task.lastRun ? 'concluída' : 'pausada');
   else if (task.nextRun) parts.push(`próxima: ${when(task.nextRun)}`);
   if (task.runCount) parts.push(`rodou ${task.runCount}×`);
   if (task.lastStatus === 'executando') parts.push('rodando agora');

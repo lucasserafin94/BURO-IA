@@ -47,7 +47,7 @@ ficar minimizado). Também abre pelo botão Tarefas no rodapé da barra lateral.
 
 Se a conversa da tarefa estiver ocupada, a tarefa espera até 30 minutos e depois roda numa conversa
 nova chamada Tarefas. Se o BURO fechar no meio, a tarefa aparece como interrompida: clique em Rodar
-agora para repetir. Desativar ou excluir a tarefa para o que ela estiver fazendo.
+agora para repetir. Desativar ou excluir a tarefa interrompe o que ela estiver fazendo.
 
 ## Configurações → Skills
 

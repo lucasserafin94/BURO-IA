@@ -3,6 +3,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import type { Conversation } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { forgetConversation } from '../lib/conversations';
 import { chatResultLabel, useChat, useUi } from '../store/ui';
 import { hasDraft, useDrafts } from '../store/drafts';
 import { LoadError } from './ErrorBoundary';
@@ -55,13 +56,7 @@ function ConversationRow({
       setMode('view');
       onProblem(`Não consegui excluir a conversa: ${errorMessage(e)}`);
     },
-    onSuccess: () => {
-      for (const f of useDrafts.getState().discard(c.id)) void api.removeAttachment(f.id);
-      if (active) setActive(null);
-      useUi.getState().clearChatResult(c.id);
-      useUi.getState().rememberConversationModel(c.id, null);
-      qc.removeQueries({ queryKey: qk.messages(c.id) });
-    },
+    onSuccess: () => forgetConversation(qc, c.id),
     onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
   });
 

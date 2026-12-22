@@ -174,12 +174,14 @@ export function stage(key: string, files: StagedAttachment[]): boolean {
 
 /** Puts a queued message back in its conversation's box, before what was written after it. */
 function unqueue(q: Queued) {
-  useDrafts.getState().update(q.key, (d) => ({
+  const kept = useDrafts.getState().update(q.key, (d) => ({
     text: [q.text, d.text].filter(Boolean).join('\n\n'),
     files: [...q.files, ...d.files],
     keepWorking: q.keepWorking,
     agentMode: q.agentMode,
   }));
+  // The conversation was deleted: its waiting files go too.
+  if (!kept) for (const f of q.files) void api.removeAttachment(f.id);
 }
 
 export function Composer({

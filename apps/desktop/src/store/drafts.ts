@@ -52,9 +52,11 @@ function readDrafts(): Record<string, Draft> {
 }
 
 function writeDrafts(state: Pick<DraftStore, 'drafts' | 'onDisk'>) {
+  const written = (d: Draft) => Number(d.text.trim() !== '');
   let kept = Object.entries(state.drafts)
     .filter(([id, d]) => state.onDisk[id] && (d.text.trim() || d.keepWorking || d.agentMode !== 'auto'))
-    .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
+    // Something written never leaves to make room for a mode alone.
+    .sort(([, a], [, b]) => written(b) - written(a) || b.updatedAt - a.updatedAt)
     .slice(0, MAX_DRAFTS)
     .map(([id, { text, keepWorking, agentMode, updatedAt }]) => [
       id,

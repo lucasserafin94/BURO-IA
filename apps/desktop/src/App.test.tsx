@@ -7,7 +7,13 @@ vi.mock('@tauri-apps/api/core', () => ({
     onmessage: unknown = null;
   },
 }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
+const events = vi.hoisted(() => new Map<string, (e: { payload: unknown }) => void>());
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (name: string, on: (e: { payload: unknown }) => void) => {
+    events.set(name, on);
+    return () => {};
+  }),
+}));
 vi.mock('@tauri-apps/api/webview', () => ({
   getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }),
 }));
@@ -206,6 +212,21 @@ describe('drafts in the window', () => {
     expect(await box()).toHaveValue('pela metade');
     await deleteA();
     await waitFor(() => expect(useDrafts.getState().drafts.a).toBeUndefined());
+  });
+
+  it('leave the disk when the phone deletes the conversation, which also closes here', async () => {
+    host.list_conversations = () => [conversation('c', 'Conversa C'), conversation('b', 'Conversa B')];
+    show();
+    await userEvent.click(await row('Conversa C'));
+    await waitFor(() => expect(useDrafts.getState().onDisk.c).toBe(true));
+    await userEvent.type(await box(), 'não mandei');
+    window.dispatchEvent(new Event('pagehide'));
+    expect(localStorage.getItem('buro.drafts') ?? '').toContain('não mandei');
+    host.list_conversations = () => [conversation('b', 'Conversa B')];
+    act(() => events.get('buro://conversation-deleted')?.({ payload: 'c' }));
+    expect(localStorage.getItem('buro.drafts') ?? '').not.toContain('não mandei');
+    expect(useUi.getState().activeConversationId).toBeNull();
+    await waitFor(() => expect(screen.queryByText('Conversa C')).toBeNull());
   });
 
   it('of a "só local" conversation is kept only while the window is open', async () => {

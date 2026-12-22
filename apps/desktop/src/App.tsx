@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import type { ChatEventEnvelope, DownloadState, Theme } from '@buro/shared-types';
 import { api, CHAT_EVENT, DOWNLOAD_EVENT, errorMessage, JOB_EVENT } from './lib/ipc';
 import { applyBackgroundEvent, applyJobEvent, qk } from './lib/chat';
+import { useConversationEvents } from './lib/conversations';
 import { useSettingsEvents } from './lib/settings';
 import { useDownloads, useUi } from './store/ui';
 import { Sidebar } from './components/Sidebar';
@@ -113,6 +114,7 @@ export function App() {
   useBackgroundChatEvents();
   useJobEvents();
   useSettingsEvents();
+  useConversationEvents();
 
   if (settings.isLoading) {
     return (

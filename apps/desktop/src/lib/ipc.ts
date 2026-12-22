@@ -428,3 +428,5 @@ export const VOICE_EVENT = 'buro://voice-keyboard';
 export const CHAT_EVENT = 'buro://chat-event';
 /** The settings changed, here or on a paired phone: carries all of them. */
 export const SETTINGS_EVENT = 'buro://settings-changed';
+/** A paired phone deleted a conversation: carries its id. */
+export const CONVERSATION_DELETED_EVENT = 'buro://conversation-deleted';

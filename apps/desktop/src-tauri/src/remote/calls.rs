@@ -11,7 +11,10 @@ use crate::state::AppState;
 use buro_remote_protocol::{RemoteMethod, RemoteScope};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// A phone deleted a conversation: carries its id.
+const CONVERSATION_DELETED_EVENT: &str = "buro://conversation-deleted";
 
 /// Settings a phone may change (others, like the theme, stay per screen).
 const SETTINGS_KEYS: &[&str] = &[
@@ -395,7 +398,13 @@ pub async fn call(
             if !user_verified {
                 return Err(needs_verification());
             }
-            to_value(conv::delete_conversation(s(), arg(args, "id")?))
+            let id: String = arg(args, "id")?;
+            conv::delete_conversation(s(), id.clone())?;
+            // The window keeps an unsent draft and the open conversation.
+            if let Err(e) = app.emit(CONVERSATION_DELETED_EVENT, &id) {
+                tracing::warn!(error = %e, "conversation deleted event");
+            }
+            to_value(Ok(()))
         }
         M::ListTasks => to_value(crate::tasks::list_tasks(s())),
         M::CreateTask => to_value(crate::tasks::create_task(s(), arg(args, "text")?)),

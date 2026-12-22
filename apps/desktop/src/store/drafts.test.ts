@@ -96,6 +96,23 @@ describe('drafts', () => {
     expect(saved().c34?.text).toHaveLength(100_000);
   });
 
+  it('keep an old text on disk before a newer choice of mode alone', async () => {
+    const m = await open();
+    const s = m.useDrafts.getState();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1);
+    s.setLocalOnly('escrito', false);
+    s.update('escrito', { text: 'não mandei' });
+    for (let i = 0; i < 30; i++) {
+      now.mockReturnValue(1000 + i);
+      s.setLocalOnly(`m${i}`, false);
+      s.update(`m${i}`, { agentMode: 'code' });
+    }
+    now.mockRestore();
+    m.flushDrafts();
+    expect(Object.keys(saved())).toHaveLength(30);
+    expect(saved().escrito?.text).toBe('não mandei');
+  });
+
   it('ignore storage that is damaged', async () => {
     localStorage.setItem(KEY, '{nada');
     expect((await open()).useDrafts.getState().drafts).toEqual({});

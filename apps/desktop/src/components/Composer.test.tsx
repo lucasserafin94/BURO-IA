@@ -156,6 +156,24 @@ describe('Composer', () => {
     vi.mocked(invoke).mockReset();
   });
 
+  it('the files of a message waiting in a deleted conversation are dropped', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    vi.mocked(invoke).mockResolvedValue(null);
+    const client = new QueryClient();
+    const show = (key: string | null) => (
+      <QueryClientProvider client={client}>
+        <Composer busy onSend={() => {}} onStop={() => {}} conversationKey={key} />
+      </QueryClientProvider>
+    );
+    useDrafts.getState().addFiles('vai', [file]);
+    const { rerender } = render(show('vai'));
+    await userEvent.type(screen.getByLabelText('Mensagem'), 'na fila{Enter}');
+    useDrafts.getState().discard('vai');
+    rerender(show(null));
+    expect(invoke).toHaveBeenCalledWith('remove_attachment', { id: 'f1' });
+    vi.mocked(invoke).mockReset();
+  });
+
   it('a queued message can be taken back', async () => {
     const onSend = vi.fn();
     wrap(<Composer busy onSend={onSend} onStop={() => {}} />);

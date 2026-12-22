@@ -115,21 +115,29 @@ fn end_grants(state: &AppState, cid: &str) {
 }
 
 /// Marks an answer that will not be written. Its text and the rest of its
-/// card stay.
+/// card stay. An answer already in the store (only what follows it failed,
+/// such as its card or its statistics) keeps its status, and a card still
+/// "running" gets that same status.
 fn fail_answer(state: &AppState, cid: &str, message_id: &str, cancelled: bool) {
-    let (status, name) = if cancelled {
-        (MessageStatus::Cancelled, "cancelled")
-    } else {
-        (MessageStatus::Error, "failed")
-    };
     let marked = (|| -> crate::error::CmdResult<()> {
         let store = state.store()?;
         let m = store.get_message(cid, message_id)?;
-        store.update_message(message_id, &m.content, status)?;
+        let status = match m.status {
+            MessageStatus::Streaming if cancelled => MessageStatus::Cancelled,
+            MessageStatus::Streaming => MessageStatus::Error,
+            written => written,
+        };
+        if m.status == MessageStatus::Streaming {
+            store.update_message(message_id, &m.content, status)?;
+        }
         if let Some(mut meta) = m.meta {
-            if meta.is_object() {
-                meta["status"] = serde_json::json!(name);
-                if !cancelled {
+            if matches!(meta["status"].as_str(), Some("running" | "generating")) {
+                meta["status"] = serde_json::json!(match status {
+                    MessageStatus::Cancelled => "cancelled",
+                    MessageStatus::Error => "failed",
+                    _ => "done",
+                });
+                if status == MessageStatus::Error {
                     meta["error"] = serde_json::json!(NOT_FINISHED);
                 }
                 store.set_message_meta(message_id, &meta)?;
@@ -276,6 +284,25 @@ mod tests {
         assert_eq!(meta["error"], NOT_FINISHED);
         assert_eq!(meta["delegation"]["rounds"], 1);
         assert!(registered(&st, &cid).is_none());
+        // The answer was written and only its card failed: it stays a good
+        // answer, and the card is not left "running".
+        let id = add();
+        {
+            let mut turn = TurnGuard::start(&st, &cid);
+            turn.writes(&id);
+            st.store()
+                .unwrap()
+                .update_message(&id, "pronto", MessageStatus::Complete)
+                .unwrap();
+        }
+        let m = st.store().unwrap().get_message(&cid, &id).unwrap();
+        assert_eq!(
+            (m.status, m.content.as_str()),
+            (MessageStatus::Complete, "pronto")
+        );
+        let meta = m.meta.unwrap();
+        assert_eq!(meta["status"], "done");
+        assert!(meta["error"].is_null());
         // Written in time: untouched.
         let id = add();
         {

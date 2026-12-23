@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import type { OutputView } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { Icon } from './Icon';
+import { Modal } from './Modal';
 
 /** Files BURO shows inside the app: documents and plain text. */
 const PREVIEWABLE = new Set([
@@ -188,52 +189,44 @@ export function DocumentPreview({ output, onClose }: { output: OutputView; onClo
   });
   const [actionError, setActionError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   const run = (p: Promise<unknown>) => {
     setActionError(null);
     p.catch((e: unknown) => setActionError(errorMessage(e)));
   };
 
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="preview-modal" role="dialog" aria-modal="true" aria-label={`Prévia de ${output.fileName}`}>
-        <header className="preview-head">
-          <Icon name="file" size={16} />
-          <span className="preview-name" title={output.path}>
-            {output.fileName}
-          </span>
-          <button type="button" className="ghost-btn small" onClick={() => run(api.openOutput(output.id))}>
-            Abrir
-          </button>
-          <button
-            type="button"
-            className="ghost-btn small"
-            onClick={() => run(api.saveAssetCopy(output.id, output.fileName))}
-          >
-            Baixar
-          </button>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Fechar">
-            <Icon name="x" />
-          </button>
-        </header>
-        <div className="preview-body">
-          {isLoading && <div className="muted small">Lendo o arquivo…</div>}
-          {error && <div className="error-text">{errorMessage(error)}</div>}
-          {data && data.kind === 'sheets' && <Sheets text={data.text} />}
-          {data && data.kind === 'slides' && <Slides text={data.text} />}
-          {data && data.kind === 'text' && <pre className="preview-text">{data.text}</pre>}
-          {data?.truncated && (
-            <div className="muted small preview-cut">A prévia mostra só o começo. Use "Abrir" para ver tudo.</div>
-          )}
-          {actionError && <div className="error-text">{actionError}</div>}
-        </div>
+    <Modal className="preview-modal" label={`Prévia de ${output.fileName}`} closeOnBackdrop onClose={onClose}>
+      <header className="preview-head">
+        <Icon name="file" size={16} />
+        <span className="preview-name" title={output.path}>
+          {output.fileName}
+        </span>
+        <button type="button" className="ghost-btn small" onClick={() => run(api.openOutput(output.id))}>
+          Abrir
+        </button>
+        <button
+          type="button"
+          className="ghost-btn small"
+          onClick={() => run(api.saveAssetCopy(output.id, output.fileName))}
+        >
+          Baixar
+        </button>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="Fechar">
+          <Icon name="x" />
+        </button>
+      </header>
+      <div className="preview-body">
+        {isLoading && <div className="muted small">Lendo o arquivo…</div>}
+        {error && <div className="error-text">{errorMessage(error)}</div>}
+        {data && data.kind === 'sheets' && <Sheets text={data.text} />}
+        {data && data.kind === 'slides' && <Slides text={data.text} />}
+        {data && data.kind === 'text' && <pre className="preview-text">{data.text}</pre>}
+        {data?.truncated && (
+          <div className="muted small preview-cut">A prévia mostra só o começo. Use "Abrir" para ver tudo.</div>
+        )}
+        {actionError && <div className="error-text">{actionError}</div>}
       </div>
-    </div>
+    </Modal>
   );
 }
 

@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { api, errorMessage } from '../lib/ipc';
+import { Modal } from './Modal';
 
 /** The site of a web address, or `null` when it is not one BURO opens. */
 export function webHost(url: string | undefined): string | null {
@@ -36,12 +37,10 @@ function OpenLinkDialog({
   text: string;
   onClose: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [opening, setOpening] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const claimed = claimedHost(text, host);
-  useEffect(() => dialog.current?.showModal(), []);
 
   const open = async () => {
     setOpening(true);
@@ -64,7 +63,7 @@ function OpenLinkDialog({
   };
 
   return (
-    <dialog ref={dialog} className="link-dialog" aria-label={`Abrir ${host}`} onClose={onClose}>
+    <Modal className="link-dialog" label={`Abrir ${host}`} onClose={onClose}>
       <p>
         Abrir <strong>{host}</strong> no navegador?
       </p>
@@ -91,7 +90,7 @@ function OpenLinkDialog({
           Abrir no navegador
         </button>
       </div>
-    </dialog>
+    </Modal>
   );
 }
 

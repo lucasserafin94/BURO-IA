@@ -13,6 +13,7 @@ import { Onboarding } from './components/Onboarding';
 import { SettingsDialog } from './components/Settings';
 import { Logo } from './components/Icon';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AboveDialogs, Modal } from './components/Modal';
 import { InfoPanel } from './components/InfoPanel';
 import { BrowserPanel } from './components/BrowserPanel';
 import { CanvasPanel } from './components/Canvas';
@@ -176,29 +177,31 @@ export function App() {
         <ErrorBoundary
           name="SettingsDialog"
           fallback={() => (
-            <div className="modal-backdrop" role="alert">
-              <div className="empty-card part-error">
-                <p>Não consegui mostrar as configurações.</p>
+            <Modal className="link-dialog" label="Configurações" onClose={closeSettings}>
+              <p role="alert">Não consegui mostrar as configurações.</p>
+              <div className="link-dialog-actions">
                 <button type="button" className="ghost-btn small" onClick={closeSettings}>
                   Fechar
                 </button>
               </div>
-            </div>
+            </Modal>
           )}
         >
           <SettingsDialog settings={settings.data} />
         </ErrorBoundary>
       )}
       {/* Floating notices: the chat and the list show the same requests. */}
-      <ErrorBoundary name="UpdateBanner" fallback={() => null}>
-        <UpdateBanner />
-      </ErrorBoundary>
-      <ErrorBoundary name="ApprovalNotice" fallback={() => null}>
-        <ApprovalNotice />
-      </ErrorBoundary>
-      <ErrorBoundary name="ChatCompletionNotice" fallback={() => null}>
-        <ChatCompletionNotice />
-      </ErrorBoundary>
+      <AboveDialogs>
+        <ErrorBoundary name="UpdateBanner" fallback={() => null}>
+          <UpdateBanner />
+        </ErrorBoundary>
+        <ErrorBoundary name="ApprovalNotice" fallback={() => null}>
+          <ApprovalNotice />
+        </ErrorBoundary>
+        <ErrorBoundary name="ChatCompletionNotice" fallback={() => null}>
+          <ChatCompletionNotice />
+        </ErrorBoundary>
+      </AboveDialogs>
     </div>
   );
 }

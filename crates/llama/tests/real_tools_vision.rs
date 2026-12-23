@@ -271,11 +271,10 @@ async fn real_conversation_with_a_picture_survives_a_restart() {
     let notes: String = (1..=200)
         .map(|n| format!("Anotação {n}: o item {n} foi conferido hoje.\n"))
         .collect();
-    let mut first = AgentMessage::new(
-        "user",
-        format!("{notes}\nQual é a cor desta imagem? Responda com uma palavra."),
-    );
-    first.images = vec![base64::engine::general_purpose::STANDARD.encode(png)];
+    let question = format!("{notes}\nQual é a cor desta imagem? Responda com uma palavra.");
+    let images = vec![base64::engine::general_purpose::STANDARD.encode(png)];
+    let mut first = AgentMessage::new("user", question.clone());
+    first.images.clone_from(&images);
     let mut messages = vec![first];
     let request = |messages: Vec<AgentMessage>| ToolChatRequest {
         model: model.clone(),
@@ -293,8 +292,26 @@ async fn real_conversation_with_a_picture_survives_a_restart() {
     };
     load().await;
     assert_eq!(engine.switch_conversation(&model, "c-picture").await, None);
+    // Asked in the chat, as in the app: only those answers are kept.
     let out = engine
-        .chat_tools(request(messages.clone()), &|_| {}, CancellationToken::new())
+        .chat_stream(
+            ChatRequest {
+                model: model.clone(),
+                messages: vec![ChatMessage {
+                    role: ChatRole::User,
+                    content: question,
+                }],
+                temperature: None,
+                num_ctx: Some(8192),
+                think: Some(false),
+                images,
+                num_gpu: None,
+                effort: None,
+                sampling: Default::default(),
+            },
+            &|_| {},
+            CancellationToken::new(),
+        )
         .await
         .unwrap_or_else(|e| panic!("first turn: {e}"));
     engine.note_conversation_tokens(

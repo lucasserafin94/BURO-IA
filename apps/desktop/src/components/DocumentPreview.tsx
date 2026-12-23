@@ -217,14 +217,22 @@ export function DocumentPreview({ output, onClose }: { output: OutputView; onClo
       </header>
       <div className="preview-body">
         {isLoading && <div className="muted small">Lendo o arquivo…</div>}
-        {error && <div className="error-text">{errorMessage(error)}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {errorMessage(error)}
+          </div>
+        )}
         {data && data.kind === 'sheets' && <Sheets text={data.text} />}
         {data && data.kind === 'slides' && <Slides text={data.text} />}
         {data && data.kind === 'text' && <pre className="preview-text">{data.text}</pre>}
         {data?.truncated && (
           <div className="muted small preview-cut">A prévia mostra só o começo. Use "Abrir" para ver tudo.</div>
         )}
-        {actionError && <div className="error-text">{actionError}</div>}
+        {actionError && (
+          <div className="error-text" role="alert">
+            {actionError}
+          </div>
+        )}
       </div>
     </Modal>
   );

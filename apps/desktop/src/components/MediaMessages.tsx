@@ -234,7 +234,11 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
             {download?.status === 'cancelled' && <div className="muted small">Instalação cancelada.</div>}
           </>
         )}
-        {error && <div className="error-text">{error}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </div>
   );

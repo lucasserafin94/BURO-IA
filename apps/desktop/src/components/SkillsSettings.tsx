@@ -68,7 +68,11 @@ function SkillEditor({ initial, onDone }: { initial: SkillDraft; onDone: () => v
           placeholder="Diga passo a passo o que a IA deve fazer e como deve responder. Instruções claras funcionam até com modelos pequenos."
         />
       </label>
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
       <div className="skill-editor-actions">
         <button type="submit" className="primary-btn small" disabled={save.isPending}>
           Salvar skill
@@ -158,7 +162,11 @@ export function SkillsSettings() {
         funcionam do mesmo jeito com modelos pequenos ou grandes. As automáticas fazem o trabalho pesado (abrir o vídeo,
         ler a página) e a IA só escreve a resposta.
       </p>
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
       {creating ? (
         <SkillEditor initial={EMPTY} onDone={() => setCreating(false)} />
       ) : (

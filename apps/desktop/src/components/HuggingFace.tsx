@@ -128,7 +128,11 @@ export function HuggingFaceBrowser() {
           <Icon name="folder" size={14} /> {importLocal.isPending ? 'Importando…' : 'Importar .gguf do PC'}
         </button>
       </div>
-      {importLocal.error && <div className="error-text">{errorMessage(importLocal.error)}</div>}
+      {importLocal.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(importLocal.error)}
+        </div>
+      )}
       {notice && <div className="notice-card">{notice}</div>}
 
       <section className="hf-curated" aria-label="Modelos sem censura curados">
@@ -258,7 +262,11 @@ function FileRow({ repo, file, mmproj }: { repo: string; file: HfFile; mmproj: s
           {install.isPending ? 'Conferindo o arquivo…' : 'Instalar'}
         </button>
       )}
-      {install.error && <div className="error-text">{errorMessage(install.error)}</div>}
+      {install.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(install.error)}
+        </div>
+      )}
     </div>
   );
 }

@@ -44,7 +44,11 @@ function InstallButton({ version }: { version: string }) {
         {busy ? 'Atualizando…' : `Atualizar para ${version} e reiniciar`}
       </button>
       {busy && progress && <span className="muted small">{progressLabel(progress)}</span>}
-      {install.error && <div className="error-text">{errorMessage(install.error)}</div>}
+      {install.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(install.error)}
+        </div>
+      )}
     </div>
   );
 }
@@ -77,7 +81,11 @@ export function UpdateSettings({ settings }: { settings: AppSettings }) {
         Procura a versão mais nova; se houver, baixa, instala e reinicia o BURO. Suas conversas e modelos ficam como
         estão. Se houver uma resposta ou uma tarefa em andamento, espere terminar.
       </p>
-      {now.error && <div className="error-text">{errorMessage(now.error)}</div>}
+      {now.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(now.error)}
+        </div>
+      )}
       <div className="field">
         <div>
           <div className="field-label">Procurar ao abrir</div>
@@ -112,7 +120,11 @@ export function UpdateSettings({ settings }: { settings: AppSettings }) {
           aria-label="Instalar atualizações sozinho"
         />
       </div>
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
     </div>
   );
 }

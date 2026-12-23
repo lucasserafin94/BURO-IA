@@ -94,7 +94,11 @@ export function ProjectMenu({ conversationId }: { conversationId: string }) {
           </>
         )}
       </Popover>
-      {error && !open && <span className="error-text small">{errorMessage(error)}</span>}
+      {error && !open && (
+        <span className="error-text small" role="alert">
+          {errorMessage(error)}
+        </span>
+      )}
     </>
   );
 }
@@ -158,7 +162,11 @@ function ChangedFiles({
           {undo.isPending ? 'Desfazendo…' : 'Desfazer'}
         </button>
       )}
-      {undo.error && <span className="error-text small">{errorMessage(undo.error)}</span>}
+      {undo.error && (
+        <span className="error-text small" role="alert">
+          {errorMessage(undo.error)}
+        </span>
+      )}
     </div>
   );
 }

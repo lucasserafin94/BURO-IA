@@ -68,9 +68,21 @@ export function MemorySettings() {
           Guardar
         </button>
       </form>
-      {add.error && <div className="error-text">{errorMessage(add.error)}</div>}
-      {error && <div className="error-text">{errorMessage(error)}</div>}
-      {remove.error && <div className="error-text">{errorMessage(remove.error)}</div>}
+      {add.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(add.error)}
+        </div>
+      )}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
+      {remove.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(remove.error)}
+        </div>
+      )}
       {data.length === 0 ? (
         !error && <div className="muted small">Nada guardado ainda.</div>
       ) : (
@@ -189,7 +201,11 @@ export function AgentSettings() {
         </li>
       </ul>
       <h3 className="sub">Atividade recente</h3>
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
       {agent.length === 0 ? (
         !error && <div className="muted small">O agente ainda não fez nada.</div>
       ) : (
@@ -298,7 +314,11 @@ export function AudioSettings() {
             Depois de transcrever, o modelo local já carregado corrige só nomes como Claude Code, ChatGPT ou API. Se ele
             mudar mais do que isso, fica o texto original. Nunca usa a nuvem.
           </p>
-          {setListening.error && <div className="error-text">{errorMessage(setListening.error)}</div>}
+          {setListening.error && (
+            <div className="error-text" role="alert">
+              {errorMessage(setListening.error)}
+            </div>
+          )}
         </>
       )}
       <h3 className="sub">Voz das respostas</h3>
@@ -325,7 +345,11 @@ export function AudioSettings() {
           Voz simples do sistema
         </label>
       </div>
-      {setMode.error && <div className="error-text">{errorMessage(setMode.error)}</div>}
+      {setMode.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(setMode.error)}
+        </div>
+      )}
       <p className="field-help">
         {tts.data?.ready
           ? 'Voz natural instalada.'

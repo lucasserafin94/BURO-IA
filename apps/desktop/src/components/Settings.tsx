@@ -241,7 +241,11 @@ export function InstalledList() {
   if (models.length === 0) return <div className="empty-card">Nenhum modelo instalado. Veja a aba Descobrir.</div>;
   return (
     <div className="installed-list">
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
       {models.map((m) => (
         <div key={`${m.runtime}:${m.name}`} className="installed-row">
           <div>
@@ -348,7 +352,11 @@ function Discover() {
         <div className="muted small">Espaço livre para modelos: {formatBytes(data.freeDisk, 0)}</div>
       )}
       {isLoading && <div className="loading-card">Carregando catálogo…</div>}
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
       {data && entries.length === 0 && (
         <div className="empty-card">Nenhum modelo desta categoria no catálogo ainda.</div>
       )}
@@ -534,7 +542,11 @@ function SearchEngine() {
           </button>
         </form>
       )}
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
     </div>
   );
 }

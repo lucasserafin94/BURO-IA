@@ -23,7 +23,9 @@ if (root) {
         name="App"
         fallback={(retry) => (
           <div className="splash" role="alert">
-            <p className="error-text">Algo falhou nesta janela. Suas conversas continuam guardadas.</p>
+            <p className="error-text" role="alert">
+              Algo falhou nesta janela. Suas conversas continuam guardadas.
+            </p>
             <div className="splash-actions">
               <button type="button" className="ghost-btn" onClick={retry}>
                 Tentar de novo

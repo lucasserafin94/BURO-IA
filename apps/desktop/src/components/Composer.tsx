@@ -380,7 +380,11 @@ export function Composer({
           ))}
         </div>
       )}
-      {fileError && <div className="error-text file-error">{fileError}</div>}
+      {fileError && (
+        <div className="error-text file-error" role="alert">
+          {fileError}
+        </div>
+      )}
       {elsewhere && (
         <div className="muted small file-error" role="status">
           {elsewhere}

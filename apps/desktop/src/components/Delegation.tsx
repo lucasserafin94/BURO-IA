@@ -79,7 +79,11 @@ export function DelegateLocalCard({ message, meta }: { message: Message; meta: D
             {download?.status === 'failed' && <div className="error-text">{download.error}</div>}
           </>
         )}
-        {error && <div className="error-text">{error}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -134,7 +138,11 @@ export function DelegationBadge({ message, delegation }: { message: Message; del
         </button>
       )}
       {redoable && (d.redone || redo.isSuccess) && <div className="muted small">Refazendo com o {d.reviewer}.</div>}
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
     </div>
   );
 }

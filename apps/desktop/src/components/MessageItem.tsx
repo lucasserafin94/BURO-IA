@@ -60,7 +60,11 @@ function AppActionCard({ patch, label }: { patch: SettingsPatch; label: string }
       <button type="button" className="ghost-btn small" disabled={state === 'busy'} onClick={() => setState('no')}>
         Agora não
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -137,7 +141,11 @@ function EscalateCard({
       <button type="button" className="ghost-btn small" onClick={() => setState('no')}>
         Agora não
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -164,7 +172,11 @@ function FixAction({ retry, conversationId }: { retry: string; conversationId: s
       <button type="button" className="primary-btn small" disabled={state !== 'idle'} onClick={() => void go()}>
         {state === 'done' ? 'Internet Total ligada' : 'Ligar internet Total e continuar'}
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -462,7 +474,11 @@ function AnswerActions({
         <Icon name="edit" size={13} /> Canvas
       </button>
       {children}
-      {voice.error && <span className="error-text">{voice.error}</span>}
+      {voice.error && (
+        <span className="error-text" role="alert">
+          {voice.error}
+        </span>
+      )}
     </div>
   );
 }
@@ -757,7 +773,11 @@ function CompactionLine({
           </span>
         )}
       </div>
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
       {open && <pre className="compaction-summary">{meta.summary}</pre>}
     </div>
   );

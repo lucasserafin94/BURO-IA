@@ -128,7 +128,11 @@ function TelegramCard() {
         </>
       )}
       {s?.lastError && <div className="error-text">{s.lastError}</div>}
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
     </div>
   );
 }
@@ -373,7 +377,11 @@ function RemoteCard() {
         </>
       )}
       {s?.lastError && <div className="error-text">{s.lastError}</div>}
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
     </div>
   );
 }
@@ -617,7 +625,11 @@ function WhatsAppCard() {
         </>
       )}
       {s?.lastError && <div className="error-text">{s.lastError}</div>}
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
     </div>
   );
 }

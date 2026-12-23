@@ -148,7 +148,11 @@ function ModelControlRow({
         </button>
       )}
       {entry.cloud && <UsageButton model={entry.model} conversationId={conversationId} />}
-      {error && <span className="error-text small">{error}</span>}
+      {error && (
+        <span className="error-text small" role="alert">
+          {error}
+        </span>
+      )}
     </>
   );
 }
@@ -244,7 +248,11 @@ function UsageButton({ model, conversationId }: { model: string; conversationId:
       button={{ className: 'chip-btn', title: 'Gasto e limites da nuvem', children: '☁ Uso' }}
     >
       {q.isLoading && <div className="muted small">Buscando o uso…</div>}
-      {q.error && <div className="error-text">{errorMessage(q.error)}</div>}
+      {q.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(q.error)}
+        </div>
+      )}
       {q.data && (
         <>
           <div className="menu-title">Limites do BURO</div>

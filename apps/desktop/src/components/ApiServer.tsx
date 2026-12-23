@@ -104,7 +104,11 @@ function CodingTools({ running, models }: { running: boolean; models: string[] }
         ))}
       </div>
       {opened && <div className="muted small">{opened}</div>}
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
     </>
   );
 }
@@ -324,7 +328,11 @@ export function ApiServerSettings() {
       <p className="field-help">
         Ainda não implementado pela API: instalar ou apagar modelos (use Configurações → Modelos).
       </p>
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
     </div>
   );
 }

@@ -173,7 +173,11 @@ export function TeamMenu({ conversationId }: { conversationId: string }) {
         />
         Só local: nada desta conversa vai para modelos na nuvem
       </label>
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
       <div className="team-actions">
         {count > 0 && (
           <button

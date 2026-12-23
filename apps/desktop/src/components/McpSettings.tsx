@@ -52,7 +52,11 @@ function CatalogRow({ item }: { item: McpCatalogItem }) {
         <div className="muted small">
           {item.publisher} · <code>{item.source}</code>
         </div>
-        {add.error && <div className="error-text small">{errorMessage(add.error)}</div>}
+        {add.error && (
+          <div className="error-text small" role="alert">
+            {errorMessage(add.error)}
+          </div>
+        )}
       </div>
       <div className="skill-actions">
         {item.added ? (
@@ -105,7 +109,11 @@ function SecretField({ server, secret }: { server: McpServerView; secret: McpSer
       <button type="submit" className="ghost-btn small" disabled={!value.trim() || save.isPending}>
         Salvar token
       </button>
-      {save.error && <div className="error-text small">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text small" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
     </form>
   );
 }
@@ -124,7 +132,11 @@ function ToolRow({ server, tool }: { server: McpServerView; tool: McpServerView[
         <code>{tool.name}</code> <span className={`badge risk-${tool.risk}`}>{RISK_LABEL[tool.risk]}</span>
         {tool.description && <div className="muted small">{tool.description}</div>}
         {effective && <div className="muted small">{effective}</div>}
-        {change.error && <div className="error-text small">{errorMessage(change.error)}</div>}
+        {change.error && (
+          <div className="error-text small" role="alert">
+            {errorMessage(change.error)}
+          </div>
+        )}
       </div>
       <select
         value={tool.policy}
@@ -175,7 +187,11 @@ function ServerCard({ s }: { s: McpServerView }) {
           ))}
           {s.status.message && <div className="small">{s.status.message}</div>}
           {missingToken && <div className="skill-missing small">Falta o token para conectar.</div>}
-          {err && <div className="error-text small">{errorMessage(err)}</div>}
+          {err && (
+            <div className="error-text small" role="alert">
+              {errorMessage(err)}
+            </div>
+          )}
         </div>
         <div className="skill-actions">
           {s.enabled && !running && s.status.state !== 'installing' && s.status.state !== 'starting' && (
@@ -336,7 +352,11 @@ function ManualForm({ onDone }: { onDone: () => void }) {
           </label>
         </>
       )}
-      {add.error && <div className="error-text">{errorMessage(add.error)}</div>}
+      {add.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(add.error)}
+        </div>
+      )}
       <div className="skill-editor-actions">
         <button type="submit" className="primary-btn small" disabled={!m.name.trim() || add.isPending}>
           Adicionar servidor
@@ -365,7 +385,11 @@ export function McpSettings() {
         pedido o BURO escolhe só as ferramentas que importam, então funciona bem até com modelos pequenos. O que um
         servidor devolve é tratado como dado, nunca como ordem.
       </p>
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
       {data?.catalogError && <div className="error-text">Catálogo recusado: {data.catalogError}</div>}
       <h3 className="sub">Meus servidores</h3>
       {data && data.servers.length === 0 && <p className="muted small">Nenhum servidor ainda.</p>}

@@ -232,7 +232,11 @@ export function CanvasPanel({ conversationId }: { conversationId: string }) {
           )}
         </div>
         {notice && <div className="muted small">{notice}</div>}
-        {error && <div className="error-text">{error}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {error}
+          </div>
+        )}
       </footer>
     </aside>
   );

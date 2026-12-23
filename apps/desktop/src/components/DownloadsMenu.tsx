@@ -109,7 +109,11 @@ export function DownloadsMenu() {
           {d.status === 'failed' && d.error && <div className="dl-error">{d.error}</div>}
         </div>
       ))}
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
     </Popover>
   );
 }

@@ -154,7 +154,11 @@ export function InstallControl({ entry, onInstalled }: { entry: CatalogEntry; on
       </button>
       {download?.status === 'cancelled' && <span className="muted">Download cancelado.</span>}
       {download?.status === 'failed' && <span className="error-text">{download.error}</span>}
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }

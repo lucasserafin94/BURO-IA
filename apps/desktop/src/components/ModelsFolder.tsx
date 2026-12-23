@@ -71,7 +71,11 @@ export function ModelsFolder() {
           </ul>
         </details>
       )}
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
     </div>
   );
 }
@@ -158,7 +162,11 @@ export function RoleModelsSettings({ settings }: { settings: AppSettings }) {
           </div>
         );
       })}
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
     </>
   );
 }

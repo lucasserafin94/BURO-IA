@@ -1,15 +1,17 @@
 //! History controls of a conversation, like other chat apps:
 //! "Regenerar" (answer the last message again), "Editar" (change a message
-//! of yours and answer it again; what came after it is removed) and
-//! "Ramificar daqui" (a new conversation with the messages up to one).
+//! of yours and answer it again), "‹ 2/3 ›" (go back to what there was before
+//! one of these) and "Ramificar daqui" (a new conversation with the messages
+//! up to one).
 //!
 //! The answer runs through the same path as a sent message
 //! ([`chat::answer_turn`]); nothing here talks to a model. Edits and retries
 //! wait for an idle conversation. Branches can copy a stable prefix at any time.
 //!
-//! Files an answer changed never go back by themselves when it is removed:
-//! its copies stay, [`crate::projects::changes`] still lists it, and the
-//! window offers "Desfazer" for it after the last message.
+//! Files an answer changed never go back by themselves when it leaves the
+//! screen: its copies stay, [`crate::projects::changes`] still lists it, and
+//! the window offers "Desfazer" for it after the last message, or under the
+//! answer when that version is shown again.
 
 use crate::commands::chat::{self, ChatEvent};
 use crate::delta_batch::DeltaBatcher;
@@ -17,7 +19,8 @@ use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use crate::turn::TurnMark;
 use buro_conversations::{
-    Conversation, ForkFile, ForkFiles, Message, MessageStatus, RemovedFiles, Role,
+    Conversation, ConversationVersions, ForkFile, ForkFiles, Message, MessageStatus, RemovedFiles,
+    Role,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -205,10 +208,53 @@ fn remove_files(state: &AppState, removed: &RemovedFiles) {
     );
 }
 
-/// "Regenerar": drops the last answer (every message after the last one you
-/// wrote) and answers that message again, with the same files and, unless
-/// `model` picks another, the local model that wrote the answer. A conversation
-/// with a team answers with the team again.
+/// The redone turn is over: with nothing written, the answer before it is
+/// back in the conversation. Kept for the next start when it fails here.
+fn settle_redo(app: &tauri::AppHandle, state: &AppState, conversation_id: &str, message_id: &str) {
+    let settled = state
+        .store()
+        .and_then(|s| Ok(s.settle_redo(conversation_id, message_id)?));
+    match settled {
+        Ok(Some(removed)) => {
+            remove_files(state, &removed);
+            crate::remote::messages_replaced(app, conversation_id);
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e.message, "the answer before could not come back"),
+    }
+}
+
+/// The versions of the questions of a conversation ("‹ 2/3 ›").
+#[tauri::command]
+pub fn get_versions(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> CmdResult<ConversationVersions> {
+    Ok(state.store()?.versions(&conversation_id)?)
+}
+
+/// "‹ 2/3 ›": puts the version `version` of what follows the question
+/// `message_id` on screen. The one that was there is kept.
+#[tauri::command]
+pub fn show_version(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: String,
+    version: u32,
+) -> CmdResult<()> {
+    let _turn = begin_idle(&state, &conversation_id)?;
+    state
+        .store()?
+        .show_version(&conversation_id, &message_id, version)?;
+    crate::remote::messages_replaced(&app, &conversation_id);
+    Ok(())
+}
+
+/// "Regenerar": answers your last message again, with the same files and,
+/// unless `model` picks another, the local model that wrote the answer. The
+/// answer there was becomes another version. A conversation with a team
+/// answers with the team again.
 #[tauri::command]
 pub async fn regenerate_message(
     app: tauri::AppHandle,
@@ -233,7 +279,7 @@ pub async fn regenerate_message(
             None if store.team(&conversation_id)?.is_empty() => regenerate_model(original),
             None => None,
         };
-        let removed = store.delete_messages_after(&conversation_id, &user_message.id)?;
+        let (_, removed) = store.start_redo(&conversation_id, &user_message.id, None)?;
         remove_files(&state, &removed);
         let _ = store.audit(
             "user",
@@ -244,23 +290,40 @@ pub async fn regenerate_message(
         );
         (user_message, model)
     };
+    redo_turn(&app, &state, conversation_id, user_message, model, on_event).await
+}
+
+/// Answers a question whose old answer was just put away, and brings that one
+/// back if there is no new one.
+async fn redo_turn(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    conversation_id: String,
+    user_message: Message,
+    model: Option<String>,
+    on_event: Channel<ChatEvent>,
+) -> CmdResult<()> {
+    crate::remote::messages_replaced(app, &conversation_id);
+    let message_id = user_message.id.clone();
     let events = DeltaBatcher::for_channel(on_event);
     let send = |ev: ChatEvent| events.send(ev);
-    chat::answer_turn(
-        &app,
-        &state,
-        conversation_id,
+    let answered = chat::answer_turn(
+        app,
+        state,
+        conversation_id.clone(),
         user_message,
         model,
         false,
         None,
         &send,
     )
-    .await
+    .await;
+    settle_redo(app, state, &conversation_id, &message_id);
+    answered
 }
 
-/// "Editar": new text for a message you wrote (its files stay); every
-/// message after it is removed and it is answered again.
+/// "Editar": new text for a message you wrote (its files stay), answered
+/// again. The old text and every message after it become another version.
 #[tauri::command]
 pub async fn edit_message(
     app: tauri::AppHandle,
@@ -282,9 +345,8 @@ pub async fn edit_message(
         }
         let has_files = !store.list_attachments(&message_id)?.is_empty();
         let text = chat::message_text(&text, has_files)?;
-        let removed = store.delete_messages_after(&conversation_id, &message_id)?;
+        let (edited, removed) = store.start_redo(&conversation_id, &message_id, Some(&text))?;
         remove_files(&state, &removed);
-        let edited = store.edit_user_message(&conversation_id, &message_id, &text)?;
         let _ = store.audit(
             "user",
             "conversation.edit",
@@ -294,19 +356,7 @@ pub async fn edit_message(
         );
         edited
     };
-    let events = DeltaBatcher::for_channel(on_event);
-    let send = |ev: ChatEvent| events.send(ev);
-    chat::answer_turn(
-        &app,
-        &state,
-        conversation_id,
-        user_message,
-        model,
-        false,
-        None,
-        &send,
-    )
-    .await
+    redo_turn(&app, &state, conversation_id, user_message, model, on_event).await
 }
 
 /// Old path -> copy path.

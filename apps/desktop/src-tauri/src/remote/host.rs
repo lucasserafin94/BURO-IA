@@ -216,10 +216,10 @@ impl Worker {
                     .map(|(k, _)| k.clone())
                     .collect();
                 for peer in ready {
-                    let env = self
+                    let mut env = self
                         .envelope(&peer, message.clone())
-                        .in_conversation(&conversation_id, None)
-                        .with_seq(seq);
+                        .in_conversation(&conversation_id, None);
+                    env.seq = seq;
                     self.send_env(&peer, env);
                 }
             }
@@ -879,7 +879,7 @@ fn list_conversations(app: &AppHandle, query: Option<&str>) -> Message {
     }
 }
 
-fn get_messages(app: &AppHandle, conversation_id: &str) -> Message {
+pub(super) fn get_messages(app: &AppHandle, conversation_id: &str) -> Message {
     let state = app.state::<AppState>();
     let res = state.store().and_then(|s| {
         let items = s

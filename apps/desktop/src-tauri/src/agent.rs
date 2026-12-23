@@ -557,9 +557,13 @@ fn register_images(
 const APP_OPEN: &str = "app_open";
 
 /// One registry: BURO's tools, `app_open` (when the Start menu can be
-/// listed) and the connected MCP servers' tools; with the words that point
+/// listed), `skill_read` (when the person enabled a skill this conversation
+/// can see) and the connected MCP servers' tools; with the words that point
 /// at each server.
-async fn tool_registry(state: &AppState) -> (ToolRegistry, HashMap<String, Vec<String>>) {
+async fn tool_registry(
+    state: &AppState,
+    conversation_id: &str,
+) -> (ToolRegistry, HashMap<String, Vec<String>>) {
     let mut registry = default_tools();
     if let Some(t) = crate::apps::agent_tool().await {
         if let Err(e) = registry.register(Arc::new(t)) {
@@ -570,6 +574,11 @@ async fn tool_registry(state: &AppState) -> (ToolRegistry, HashMap<String, Vec<S
     for t in crate::computer::agent_tools() {
         if let Err(e) = registry.register(t) {
             tracing::warn!(error = %e, "computer tool not registered");
+        }
+    }
+    if let Some(t) = crate::skill_files::agent_tool(state, conversation_id) {
+        if let Err(e) = registry.register(Arc::new(t)) {
+            tracing::warn!(error = %e, "skill_read not registered");
         }
     }
     let (mcp_tools, mcp_words) = crate::mcp::agent_tools(state).await;
@@ -745,7 +754,7 @@ impl<'a> ToolChat<'a> {
         cloud: &'a Arc<CloudAdapter>,
         send: &'a (dyn Fn(ChatEvent) + Send + Sync),
     ) -> Self {
-        let (registry, mcp_words) = tool_registry(state).await;
+        let (registry, mcp_words) = tool_registry(state, conversation_id).await;
         Self {
             state,
             settings,
@@ -1123,7 +1132,7 @@ impl Round<'_> {
         let chosen = self.chosen;
         let send = self.send;
         let home = home_dir();
-        let (registry, mcp_words) = tool_registry(state).await;
+        let (registry, mcp_words) = tool_registry(state, conversation_id).await;
         // Same window as chat, so switching between the two never reloads.
         // A paid cloud model: no larger than the spending limits cover.
         let num_ctx =
@@ -2639,6 +2648,31 @@ mod tests {
         let t = step_template(&st, "c1", "llamacpp/outro", 8192, None).await;
         assert_eq!((t.temperature, t.effort), (None, None));
         assert_eq!(t.sampling, Sampling::default());
+    }
+
+    /// `skill_read` exists only while a skill is enabled; then a local model
+    /// (few tools) and a cloud one (all of them) both get it.
+    #[tokio::test]
+    async fn the_skill_tool_is_offered_only_with_a_skill_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        std::fs::create_dir_all(&st.paths.data_dir).unwrap();
+        let (none, _) = tool_registry(&st, "c1").await;
+        assert!(none.get("skill_read").is_none());
+        crate::skill_files::tests::enabled_skill(&st, "contratos", "Leia as cláusulas.");
+        let (registry, words) = tool_registry(&st, "c1").await;
+        for all in [false, true] {
+            let offered = offered_tools(
+                "liste a pasta Downloads",
+                &registry.infos(),
+                &words,
+                all,
+                InternetLevel::Off,
+                ToolProfile::Auto,
+            );
+            assert!(offered.contains(&"skill_read".to_string()), "{offered:?}");
+            assert!(all || offered.len() <= MAX_TOOLS, "{offered:?}");
+        }
     }
 
     /// Only the retry of a call written as text forces a tool.

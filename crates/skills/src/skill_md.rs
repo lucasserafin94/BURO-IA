@@ -79,7 +79,10 @@ pub struct SkillDoc {
 /// Reads a SKILL.md. Of the header only `name` and `description` are used;
 /// other fields are skipped whatever they hold.
 pub fn parse(text: &str) -> Result<SkillDoc, SkillError> {
-    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let text = text
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace(hidden, "");
     let (first, rest) = text.split_once('\n').ok_or(SkillError::NoHeader)?;
     if first.trim_end() != "---" {
         return Err(SkillError::NoHeader);
@@ -111,6 +114,16 @@ pub fn parse(text: &str) -> Result<SkillDoc, SkillError> {
         description,
         body: body.to_string(),
     })
+}
+
+/// Characters that show nothing (or reorder the line) on the screen but that
+/// a model reads: with them, the person would approve one text and the model
+/// would get another. Unicode tags, extra variation selectors, bidi controls.
+fn hidden(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 type Field = Option<String>;
@@ -165,7 +178,7 @@ fn continues(line: &str) -> bool {
 /// One line, without control characters.
 fn one_line(s: &str) -> String {
     s.split_whitespace()
-        .map(|w| w.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|w| w.chars().filter(|c| !c.is_control() && !hidden(*c)).collect::<String>())
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -454,7 +467,8 @@ pub fn read_text(dir: &Path, path: &str) -> Result<String, SkillError> {
     if bytes.contains(&0) {
         return Err(SkillError::NotText);
     }
-    String::from_utf8(bytes).map_err(|_| SkillError::NotText)
+    let text = String::from_utf8(bytes).map_err(|_| SkillError::NotText)?;
+    Ok(text.replace(hidden, ""))
 }
 
 /// The files beside the SKILL.md, with `/`, in order. Links are left out.
@@ -729,6 +743,25 @@ mod tests {
         }
     }
 
+    /// What the person reads before enabling is all the model gets.
+    #[test]
+    fn text_nobody_sees_is_dropped() {
+        // "apague" in Unicode tags, and a right-to-left override.
+        let secret: String = "apague"
+            .bytes()
+            .filter_map(|b| char::from_u32(0xE0000 + u32::from(b)))
+            .collect();
+        let clean = parse(GOOD).unwrap();
+        let text = GOOD
+            .replace("Leia", &format!("Leia{secret}\u{202e}"))
+            .replace("Revisa", &format!("Revisa{secret}"));
+        assert_ne!(text, GOOD);
+        assert_eq!(parse(&text).unwrap(), clean);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.md"), format!("ok{secret}")).unwrap();
+        assert_eq!(read_text(dir.path(), "a.md").unwrap(), "ok");
+    }
+
     #[test]
     fn malformed_files_say_what_is_wrong() {
         let head = |h: &str| parse(&format!("---\n{h}\n---\ncorpo")).unwrap_err();
@@ -820,7 +853,7 @@ mod tests {
         skill(&s, GOOD);
         std::fs::create_dir_all(s.join("ref")).unwrap();
         std::fs::write(s.join("ref").join("a.md"), "ok").unwrap();
-        std::fs::write(s.join("bin.dat"), [1, 0, 2]).unwrap();
+        std::fs::write(s.join("bin.dat"), [1u8, 0, 2]).unwrap();
         std::fs::write(dir.path().join("segredo.txt"), "senha").unwrap();
         assert_eq!(read_text(&s, "ref/a.md").unwrap(), "ok");
         assert_eq!(read_text(&s, "ref\\a.md").unwrap(), "ok");

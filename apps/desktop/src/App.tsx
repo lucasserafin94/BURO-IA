@@ -20,6 +20,7 @@ import { useCanvas } from './lib/canvas';
 import { ActivityPanel } from './components/ActivityPanel';
 import { UpdateBanner } from './components/Updates';
 import { ApprovalNotice } from './components/ApprovalNotice';
+import { ApiDeleteCard } from './components/ApiDeleteCard';
 import { ChatCompletionNotice } from './components/ChatCompletionNotice';
 
 function useTheme(theme: Theme | undefined) {
@@ -195,6 +196,9 @@ export function App() {
       </ErrorBoundary>
       <ErrorBoundary name="ApprovalNotice" fallback={() => null}>
         <ApprovalNotice />
+      </ErrorBoundary>
+      <ErrorBoundary name="ApiDeleteCard" fallback={() => null}>
+        <ApiDeleteCard />
       </ErrorBoundary>
       <ErrorBoundary name="ChatCompletionNotice" fallback={() => null}>
         <ChatCompletionNotice />

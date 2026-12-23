@@ -4,6 +4,7 @@
 import { Channel, invoke as tauriInvoke, type InvokeArgs } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  ApiDeleteAsk,
   ApiServerStatus,
   ModelPreset,
   ModelLoadInfo,
@@ -396,6 +397,11 @@ export const api = {
     invoke<Conversation>('fork_conversation', { conversationId, messageId, title }),
   // Group B: local API server on the local network
   setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
+  /** Whether other programs may install models, and ask to delete them, through the API. */
+  setApiServerManage: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_manage', { enabled }),
+  listApiDeleteAsks: () => invoke<ApiDeleteAsk[]>('list_api_delete_asks'),
+  /** `false`: the request had already ended (2 minutes, or the program left). */
+  answerApiDelete: (id: string, allow: boolean) => invoke<boolean>('answer_api_delete', { id, allow }),
   // Group D: per-model load settings ("Carregamento")
   getModelLoadInfo: (model: string) => invoke<ModelLoadInfo>('get_model_load_info', { model }),
   // Group L: agent work delegated to a local model, checked by the cloud
@@ -419,6 +425,8 @@ export const api = {
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';
+/** Other programs asking to delete a model: carries the open requests, each time one opens or ends. */
+export const API_DELETE_ASKS_EVENT = 'buro://api-delete-asks';
 export const UPDATE_EVENT = 'buro://update';
 /** Download progress of an engine change. */
 export const ENGINE_EVENT = 'buro://engine-progress';

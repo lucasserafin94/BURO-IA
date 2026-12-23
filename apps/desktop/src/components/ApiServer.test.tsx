@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
@@ -21,6 +21,8 @@ const off = {
   error: null,
   lan: false,
   lanUrls: [] as string[],
+  manage: false,
+  cli: null as string | null,
 };
 
 describe('ApiServerSettings', () => {
@@ -81,6 +83,30 @@ describe('ApiServerSettings', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Abrir numa pasta…' }));
     expect(invoke).toHaveBeenCalledWith('launch_coding_tool', { tool: 'codex', model: 'qwen3-coder/q4_k_m' });
     expect(await screen.findByText(/Codex aberto num terminal/)).toBeInTheDocument();
+    vi.mocked(invoke).mockReset();
+  });
+
+  it('lets other programs install and delete models only when turned on', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === 'api_server_status') return off;
+      if (cmd === 'set_api_server_manage') return { ...off, manage: true, cli: '& "C:\\BURO AI\\buro.exe"' };
+      return [];
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ApiServerSettings />
+      </QueryClientProvider>,
+    );
+    await screen.findByText('Desligado');
+    const box = screen.getByLabelText('Permitir instalar e apagar modelos');
+    expect(box).not.toBeChecked();
+    // Not installed next to the app: no command is shown.
+    expect(screen.queryByText('Comando buro no terminal')).toBeNull();
+    await userEvent.click(box);
+    expect(invoke).toHaveBeenCalledWith('set_api_server_manage', { enabled: true });
+    await waitFor(() => expect(box).toBeChecked());
+    expect(screen.getByText('& "C:\\BURO AI\\buro.exe" --help')).toBeInTheDocument();
     vi.mocked(invoke).mockReset();
   });
 

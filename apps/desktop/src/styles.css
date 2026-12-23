@@ -4464,3 +4464,19 @@ svg.flip {
 .save-error {
   margin-bottom: 12px;
 }
+
+/* Another program asks to delete a model (ApiDeleteCard): above the settings. */
+.api-delete {
+  z-index: 62;
+}
+.api-delete .empty-card {
+  width: min(460px, 100%);
+}
+.api-delete h3 {
+  margin: 0 0 8px;
+  color: var(--text);
+}
+.api-delete .splash-actions {
+  justify-content: flex-end;
+  margin-top: 12px;
+}

@@ -6,11 +6,13 @@
 use crate::commands::chat::{orchestrate, ChatEvent};
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
+use crate::turn::{begin_if_idle, busy};
 use buro_conversations::{Message, MessageStatus, Role, StoreError, Task, TASK_CANCELLED};
 use buro_tasks::{describe, next_run, parse, Parsed, Schedule, TaskKind};
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
@@ -93,6 +95,12 @@ impl Drop for Claim<'_> {
         self.owner.lock().remove(&self.id);
     }
 }
+
+/// A task is running or waiting for its turn.
+pub(crate) fn running() -> bool {
+    !IN_FLIGHT.lock().is_empty()
+}
+
 /// Longest task sentence: it runs as a prompt every time the task fires.
 const MAX_TASK_CHARS: usize = 2000;
 
@@ -267,7 +275,8 @@ fn book(state: &AppState, task: &Task) -> CmdResult<bool> {
     Ok(state.store()?.book_task_run(task, next)?)
 }
 
-/// One booked run. Whatever happens inside, it ends with a final status.
+/// One booked run. Whatever happens inside, it ends with a final status,
+/// unless BURO closes in the middle (see [`finish`]).
 async fn run(app: AppHandle, task: Task, claim: Claim<'static>) {
     let state = app.state::<AppState>();
     tracing::info!(task = %task.id, kind = %task.kind, "running task");
@@ -276,13 +285,29 @@ async fn run(app: AppHandle, task: Task, claim: Claim<'static>) {
     } else {
         work(&app, &state, &task, &claim).await
     };
-    let status = match result {
-        _ if claim.is_cancelled() => TASK_CANCELLED,
-        Ok(status) => status,
+    if let Some(why) = finish(&state, &task, claim.is_cancelled(), result) {
+        notify(&app, &format!("Tarefa falhou: {}", task.title), &why);
+    }
+}
+
+/// Saves how a run ended and returns why it failed, if it did. BURO closing
+/// stops the engine under the run, which then looks like a failure or a stop:
+/// nothing is saved, so the next start finds it still running and marks it as
+/// interrupted.
+fn finish(
+    state: &AppState,
+    task: &Task,
+    cancelled: bool,
+    result: CmdResult<&'static str>,
+) -> Option<String> {
+    let (status, failure) = match result {
+        _ if cancelled => (TASK_CANCELLED, None),
+        Ok(DONE) => (DONE, None),
+        _ if state.closing.load(Ordering::SeqCst) => return None,
+        Ok(status) => (status, None),
         Err(e) => {
             tracing::error!(task = %task.id, code = e.code, "task failed");
-            notify(&app, &format!("Tarefa falhou: {}", task.title), &e.message);
-            FAILED
+            (FAILED, Some(e.message))
         }
     };
     match state.store() {
@@ -294,6 +319,7 @@ async fn run(app: AppHandle, task: Task, claim: Claim<'static>) {
         }
         Err(e) => tracing::error!(error = %e.message, "could not save how the task ended"),
     };
+    failure
 }
 
 /// The conversation the task belongs to; a new one when it has none (made in
@@ -343,20 +369,6 @@ async fn remind(app: &AppHandle, state: &AppState, task: &Task) -> CmdResult<&'s
     crate::telegram::send_to_conversation(app, &conversation_id, &reminder).await;
     crate::whatsapp::send_to_conversation(app, &conversation_id, &reminder).await;
     Ok(DONE)
-}
-
-/// An answer, an image or an agent run is going on in the conversation.
-/// Starting a turn there would cancel it.
-fn busy(state: &AppState, conversation_id: &str) -> bool {
-    let answering = state
-        .generations
-        .lock()
-        .is_ok_and(|g| g.contains_key(conversation_id));
-    answering
-        || state
-            .store()
-            .and_then(|s| Ok(s.list_messages(conversation_id)?))
-            .is_ok_and(|m| crate::commands::history::turn_in_progress(&m))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,10 +486,39 @@ fn turn_end(ev: &ChatEvent) -> Option<TurnEnd> {
             Some(TurnEnd::Stopped)
         }
         ChatEvent::Finished { message } => Some(TurnEnd::Answered(
-            crate::commands::chat::strip_thinking(&message.content),
+            crate::telegram::reply_text(message).unwrap_or_default(),
         )),
         ChatEvent::Failed { error, .. } => Some(TurnEnd::Failed(error.clone())),
         _ => None,
+    }
+}
+
+/// The answer of a run's turn (empty when it only left notices, such as a
+/// card waiting for a click), or `None` when it was stopped: by "Parar", by
+/// something newer the person sent there, or by deleting the conversation. A
+/// turn cannot save its answer in one that is gone and ends as a failure, but
+/// there is nothing to warn about: the person did it.
+fn turn_result(
+    state: &AppState,
+    conversation_id: &str,
+    turn: CmdResult<()>,
+    end: Option<TurnEnd>,
+) -> CmdResult<Option<String>> {
+    let failure = match (turn, end) {
+        (Ok(()), Some(TurnEnd::Answered(text))) => return Ok(Some(text)),
+        (Ok(()), Some(TurnEnd::Stopped)) => return Ok(None),
+        (Ok(()), None) => return Ok(Some(String::new())),
+        (Ok(()), Some(TurnEnd::Failed(why))) => CommandError::new("turn_failed", why),
+        (Err(e), _) => e,
+    };
+    let deleted = matches!(
+        state.store()?.get_conversation(conversation_id),
+        Err(StoreError::NotFound(_))
+    );
+    if deleted {
+        Ok(None)
+    } else {
+        Err(failure)
     }
 }
 
@@ -490,7 +531,7 @@ async fn work(
 ) -> CmdResult<&'static str> {
     let deadline = Instant::now() + BUSY_LIMIT;
     // "Na fila" until both the conversation and the model are free.
-    let (home, home_is_free, _turn) = loop {
+    let (home, mark, _model) = loop {
         let home = home_of(state, task)?;
         let waited =
             wait_until_free(|| busy(state, &home), &claim.cancelled, deadline, BUSY_POLL).await;
@@ -503,16 +544,23 @@ async fn work(
                 turn.map_err(|e| CommandError::internal(e.to_string()))?
             }
         };
+        // BURO closing ended what was in the way. Nothing was done here yet:
+        // the run stays "na fila" (see [`finish`]) and starts over later.
+        if state.closing.load(Ordering::SeqCst) {
+            return Ok(TASK_CANCELLED);
+        }
         // The person may have asked something there, or deleted it, while
         // another task was using the model.
-        let gone = state.store()?.get_conversation(&home).is_err();
-        let busy = busy(state, &home);
-        if gone || (busy && waited == Waited::Free) {
+        if state.store()?.get_conversation(&home).is_err() {
             continue;
         }
-        break (home, !busy, turn);
+        let mark = begin_if_idle(state, &home);
+        if mark.is_none() && waited == Waited::Free {
+            continue;
+        }
+        break (home, mark, turn);
     };
-    let conversation_id = if home_is_free {
+    let conversation_id = if mark.is_some() {
         home.clone()
     } else {
         // A WhatsApp contact's conversation is limited on purpose; another
@@ -538,30 +586,33 @@ async fn work(
     };
     let user_id = user.id.clone();
     let ended = Mutex::new(None::<TurnEnd>);
+    let (app_for_emit, cid_for_emit) = (app.clone(), conversation_id.clone());
+    let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+        crate::image::emit_global(&app_for_emit, &cid_for_emit, ev)
+    });
     let send = |ev: ChatEvent| {
         if let Some(end) = turn_end(&ev) {
             if let Ok(mut e) = ended.lock() {
                 *e = Some(end);
             }
         }
-        crate::image::emit_global(app, &conversation_id, ev);
+        events.send(ev);
     };
-    until_done(
+    let turn = until_done(
         orchestrate(app, state, conversation_id.clone(), user, None, &send),
         &claim.cancelled,
         || stop_turn(state, &conversation_id, &user_id),
     )
-    .await?;
+    .await;
+    // The last text goes before what is told below.
+    drop(events);
+    drop(mark);
     if claim.is_cancelled() {
         return Ok(TASK_CANCELLED);
     }
-    let text = match ended.lock().ok().and_then(|mut e| e.take()) {
-        Some(TurnEnd::Answered(text)) => text,
-        // "Parar", or the person sent something else there meanwhile.
-        Some(TurnEnd::Stopped) => return Ok(TASK_CANCELLED),
-        Some(TurnEnd::Failed(why)) => return Err(CommandError::new("turn_failed", why)),
-        // Only notices (a card waiting for a click, a missing model).
-        None => String::new(),
+    let end = ended.lock().ok().and_then(|mut e| e.take());
+    let Some(text) = turn_result(state, &conversation_id, turn, end)? else {
+        return Ok(TASK_CANCELLED);
     };
     notify(
         app,
@@ -753,6 +804,93 @@ mod tests {
             )
             .unwrap();
         assert!(!busy(&state, &c.id));
+    }
+
+    #[tokio::test]
+    async fn a_turn_still_being_prepared_delays_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let c = state.store().unwrap().create_conversation("c").unwrap();
+        // A team dividing the request: no token and no message yet.
+        let planning = crate::turn::mark(&state, &c.id);
+        assert!(busy(&state, &c.id));
+        let run = CancellationToken::new();
+        let (waited, ()) = tokio::join!(
+            wait_until_free(|| busy(&state, &c.id), &run, soon(), FAST),
+            async {
+                tokio::time::sleep(FAST * 4).await;
+                drop(planning);
+            }
+        );
+        assert_eq!(waited, Waited::Free);
+        // The task that starts keeps the next one out.
+        let task = begin_if_idle(&state, &c.id).expect("free");
+        assert!(begin_if_idle(&state, &c.id).is_none());
+        drop(task);
+        assert!(!busy(&state, &c.id));
+    }
+
+    #[test]
+    fn a_run_cut_by_closing_is_left_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let task = task_in(&state, None);
+        state.store().unwrap().start_task_run(&task.id).unwrap();
+        let status = || {
+            let saved = state.store().unwrap().get_task(&task.id).unwrap();
+            saved.last_status.unwrap()
+        };
+        let stopped = || Err(CommandError::new("turn_failed", "O motor de IA parou"));
+        state.closing.store(true, Ordering::SeqCst);
+        for cut in [stopped(), Ok(TASK_CANCELLED)] {
+            assert_eq!(finish(&state, &task, false, cut), None, "no notification");
+            assert_eq!(status(), buro_conversations::TASK_RUNNING);
+        }
+        // It ended while the conversation was being saved: done is done.
+        assert_eq!(finish(&state, &task, false, Ok(DONE)), None);
+        assert_eq!(status(), DONE);
+        state.closing.store(false, Ordering::SeqCst);
+        let why = finish(&state, &task, false, stopped());
+        assert_eq!(why.as_deref(), Some("O motor de IA parou"));
+        assert_eq!(status(), FAILED);
+    }
+
+    #[test]
+    fn a_run_still_waiting_when_buro_closes_starts_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let task = task_in(&state, None);
+        assert!(book(&state, &task).unwrap());
+        state.closing.store(true, Ordering::SeqCst);
+        assert_eq!(finish(&state, &task, false, Ok(TASK_CANCELLED)), None);
+        let store = state.store().unwrap();
+        assert!(store.due_tasks(Utc::now()).unwrap().is_empty());
+        store.recover_tasks().unwrap();
+        assert_eq!(store.due_tasks(Utc::now()).unwrap()[0].id, task.id);
+    }
+
+    #[test]
+    fn deleting_the_conversation_stops_its_task_without_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let c = state.store().unwrap().create_conversation("c").unwrap();
+        // The answer cannot be saved in a conversation that is gone.
+        let refused = || {
+            Err(CommandError::new(
+                "storage",
+                "FOREIGN KEY constraint failed",
+            ))
+        };
+        let failed = || Some(TurnEnd::Failed("O motor de IA parou".into()));
+        assert!(turn_result(&state, &c.id, refused(), None).is_err());
+        assert!(turn_result(&state, &c.id, Ok(()), failed()).is_err());
+        state.store().unwrap().delete_conversation(&c.id).unwrap();
+        assert_eq!(
+            turn_result(&state, &c.id, refused(), None).unwrap(),
+            None,
+            "a stop, as the person asked"
+        );
+        assert_eq!(turn_result(&state, &c.id, Ok(()), failed()).unwrap(), None);
     }
 
     #[tokio::test]

@@ -1,5 +1,7 @@
 // Same words as the computer's app (apps/desktop/src/lib/format.ts).
+import type { ChatMessage } from '@buro/protocol';
 import type { AnswerPlanExtras, Capability, ContextUsage, Execution, Placement, Rating } from '@buro/shared-types';
+import { visibleText } from './chat';
 
 /** The step of a long job: "42%" while the computer reads the conversation, "passo 3 de 8" for the others. */
 export function progressDetail(p: { label: string; current?: number | null; total?: number | null }): string | null {
@@ -14,6 +16,18 @@ export function progressDetail(p: { label: string; current?: number | null; tota
 export function wasCut(details: unknown): boolean {
   const e = details as Partial<Execution> | null | undefined;
   return (e?.plan as AnswerPlanExtras | null | undefined)?.stopReason === 'length';
+}
+
+/**
+ * Whether a message has a row in the chat. A finished answer without a word
+ * (the computer does not send its reasoning) has none, unless it is a picture
+ * or video (also a failed one) or the size limit cut it: that note is all
+ * there is to read.
+ */
+export function showsInChat(m: ChatMessage, hasAsset: boolean): boolean {
+  if (m.role !== 'assistant' || m.status !== 'complete') return true;
+  const type = (m.meta as { type?: unknown } | null | undefined)?.type;
+  return hasAsset || type === 'image' || type === 'video' || wasCut(m.details) || visibleText(m.content) !== '';
 }
 
 /**

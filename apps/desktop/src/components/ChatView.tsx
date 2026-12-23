@@ -16,7 +16,7 @@ import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
 import { MessageItem } from './MessageItem';
 import { TeamMenu, useTeam } from './TeamMenu';
-import { ProjectMenu, useProject, useTerminal } from './ProjectMenu';
+import { DiscardedChanges, ProjectMenu, useProject, useTerminal } from './ProjectMenu';
 import { ProjectTerminal } from './ProjectTerminal';
 import { useCanvas } from '../lib/canvas';
 import { Icon, Logo } from './Icon';
@@ -460,6 +460,14 @@ export function ChatView() {
                   author={hasTeam ? authorOf(stream.model) : undefined}
                 />
               </ErrorBoundary>
+            )}
+            {/* Only with the messages read: until then every answer would look discarded. */}
+            {activeId && history.data && (
+              <DiscardedChanges
+                conversationId={activeId}
+                answers={[...rendered.map((m) => m.id), stream?.assistantId ?? '']}
+                busy={busy}
+              />
             )}
             {stream?.error && (
               <div className="msg error-banner" role="alert">

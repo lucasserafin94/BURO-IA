@@ -118,8 +118,10 @@ export function applyEvent(s: ConversationState, env: Envelope): ApplyResult {
   }
   switch (env.type) {
     case 'Messages':
+      // The computer's own number, even when it is lower: after an older copy
+      // of its database is restored, the higher one would hide every new event.
       return {
-        state: { ...s, messages: env.payload.items, lastSeq: Math.max(s.lastSeq, env.payload.lastSeq) },
+        state: { ...s, messages: env.payload.items, lastSeq: env.payload.lastSeq },
         gap: false,
       };
     case 'TurnStarted': {

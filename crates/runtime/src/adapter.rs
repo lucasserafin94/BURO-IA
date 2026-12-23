@@ -224,6 +224,10 @@ pub struct ChatOutcome {
     /// Measured by the engine; `None` when it does not report timings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<EngineTimings>,
+    /// The number BURO's own engine gave this request, in the order it took
+    /// them: tells whose text its cache holds now. `None`: another runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_request: Option<u64>,
 }
 
 /// A function the model may call (JSON-schema parameters).

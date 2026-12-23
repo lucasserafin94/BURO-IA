@@ -299,6 +299,7 @@ async fn real_conversation_with_a_picture_survives_a_restart() {
         .unwrap_or_else(|e| panic!("first turn: {e}"));
     engine.note_conversation_tokens(
         out.prompt_tokens.unwrap_or(0) + out.completion_tokens.unwrap_or(0),
+        out.engine_request,
     );
     engine.stop_server().await;
 

@@ -1040,6 +1040,7 @@ impl Tool for HostileTool {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }
@@ -1208,6 +1209,7 @@ impl Tool for HostilePage {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }
@@ -1371,6 +1373,7 @@ impl Tool for Named {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }
@@ -1927,6 +1930,7 @@ impl Tool for Probe {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }

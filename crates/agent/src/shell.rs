@@ -161,7 +161,8 @@ impl Tool for ShellRun {
 
 /// What the model and the card get. Only a program that ran to its end has
 /// an exit code; one that does not exist, was stopped or ran out of time is
-/// a failed step.
+/// a failed step. That a program does not exist, and what one wrote until its
+/// time ended, are still something to answer from.
 fn report(f: &Finished, limit: Duration) -> ToolOutput {
     let failed = |why: String, output: String| {
         let mut out = ToolOutput::err(why);
@@ -175,23 +176,28 @@ fn report(f: &Finished, limit: Duration) -> ToolOutput {
         End::Cancelled => return ToolOutput::err("cancelado"),
         End::TimedOut => {
             let output = both(f);
-            return failed(
+            let evidence = !output.trim().is_empty();
+            let mut out = failed(
                 format!(
                     "o comando passou de {} e foi interrompido, com os programas que ele abriu",
                     in_words(limit)
                 ),
-                if output.is_empty() {
-                    "Ele não tinha escrito nada.".into()
-                } else {
+                if evidence {
                     format!("Saída até ali:\n{output}")
+                } else {
+                    "Ele não tinha escrito nada.".into()
                 },
             );
+            out.evidence = evidence;
+            return out;
         }
         End::Exited(None) => return failed("o comando foi encerrado pelo sistema".into(), both(f)),
         End::Exited(Some(code)) => code,
     };
     if code == NOT_FOUND {
-        return failed("comando não encontrado".into(), both(f));
+        let mut out = failed("comando não encontrado".into(), both(f));
+        out.evidence = true;
+        return out;
     }
     let mut out = ToolOutput::ok_limited(
         if code == 0 {
@@ -864,6 +870,7 @@ mod tests {
         for cmd in ["nao-existe-xyz", "nao-existe-xyz 2>&1"] {
             let out = sh(cmd, cmd).await;
             assert_eq!((out.ok, out.exit_code), (false, None), "{cmd}");
+            assert!(out.evidence, "it answers \"is it installed?\"");
             assert_eq!(out.summary, "comando não encontrado");
             assert!(out.content.contains("nao-existe-xyz"), "{}", out.content);
         }
@@ -898,6 +905,7 @@ mod tests {
         let out = run(dir.path(), json!({"command": cmd, "timeout_s": 5})).await;
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!((out.ok, out.exit_code), (false, None));
+        assert!(out.evidence, "what it wrote may be the answer");
         assert!(
             out.summary.contains("passou de 5 segundos"),
             "{}",

@@ -31,12 +31,27 @@ pub fn chat_message(m: &Message) -> rp::ChatMessage {
             MessageStatus::Cancelled => rp::MessageStatus::Cancelled,
         },
         created_at: m.created_at,
-        meta: m.meta.clone(),
+        meta: m.meta.clone().map(phone_meta),
         details: m
             .execution
             .as_ref()
             .and_then(|e| serde_json::to_value(e).ok()),
     }
+}
+
+/// An answer's meta for the phone, which shows only the summary of each step.
+/// The lines of the files it changed and what its commands printed stay on
+/// this computer (they would also make a long conversation too large to send).
+fn phone_meta(mut meta: serde_json::Value) -> serde_json::Value {
+    let is_agent = meta.get("type").and_then(|t| t.as_str()) == Some("agent");
+    let steps = meta.get_mut("steps").and_then(|s| s.as_array_mut());
+    if let (true, Some(steps)) = (is_agent, steps) {
+        for step in steps.iter_mut().filter_map(|s| s.as_object_mut()) {
+            step.remove("diff");
+            step.remove("detail");
+        }
+    }
+    meta
 }
 
 pub fn tool_kind(tool: &str) -> rp::ToolKind {
@@ -375,6 +390,54 @@ mod tests {
         let out = m.map(&agent(AgentEvent::TextReset), &mut issued, &none);
         assert_eq!(kind_of(&out[0]), "MessageReset");
         assert_eq!(message_id_of(&out[0]), Some("a-1"));
+    }
+
+    /// The diff of a step and the text its command printed stay on this
+    /// computer, whether the answer ended well or not.
+    #[test]
+    fn a_finished_answer_leaves_the_files_lines_here() {
+        let mut m = TurnMapper::default();
+        let none = |_: &str| None;
+        let answer = || {
+            let meta = serde_json::json!({
+                "type": "agent", "status": "done", "durationMs": 5,
+                "steps": [{
+                    "stepId": "s1", "tool": "fs_edit", "summary": "Editou a.env",
+                    "ok": true, "decision": "allowed", "images": ["as-1"],
+                    "detail": "ok: a.env\n1\tsegredo", "diff": "+segredo",
+                }, {
+                    "stepId": "s2", "tool": "shell_run", "ok": false, "exitCode": 1,
+                    "summary": "Comando terminou com código 1", "detail": "segredo",
+                }],
+            });
+            msg("a-1", Role::Assistant, "Pronto", Some(meta))
+        };
+        for ev in [
+            ChatEvent::Finished { message: answer() },
+            ChatEvent::Failed {
+                code: "model".into(),
+                error: "parou".into(),
+                message: Some(answer()),
+            },
+        ] {
+            let out = m.map(&ev, &mut issued, &none);
+            let sent = serde_json::to_value(&out[0]).unwrap();
+            assert!(!sent.to_string().contains("segredo"), "{sent}");
+            let steps = &sent["payload"]["message"]["meta"]["steps"];
+            assert_eq!(
+                steps[0],
+                serde_json::json!({
+                    "stepId": "s1", "tool": "fs_edit", "summary": "Editou a.env",
+                    "ok": true, "decision": "allowed", "images": ["as-1"],
+                })
+            );
+            assert_eq!(steps[1]["exitCode"], 1);
+            assert_eq!(steps[1]["ok"], false);
+        }
+        // The card of another kind of answer goes as it is.
+        let meta = serde_json::json!({"type": "research", "steps": [{"detail": "página"}]});
+        let sent = chat_message(&msg("a-2", Role::Assistant, "x", Some(meta.clone())));
+        assert_eq!(sent.meta, Some(meta));
     }
 
     #[test]

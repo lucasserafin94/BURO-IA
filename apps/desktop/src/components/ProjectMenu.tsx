@@ -107,39 +107,54 @@ function some(files: string[]): string {
   return files.slice(0, 6).join(', ') + (files.length > 6 ? ` e mais ${files.length - 6}` : '');
 }
 
-/** Under an answer that changed files, in a project or not: which, and "Desfazer". */
-export function ProjectChanges({ conversationId, messageId }: { conversationId: string; messageId: string }) {
-  const qc = useQueryClient();
-  const { data } = useQuery({
+/** The answers of the conversation that changed files, newest first. */
+function useChanges(conversationId: string) {
+  return useQuery({
     queryKey: changesKey(conversationId),
     queryFn: () => api.listProjectChanges(conversationId),
   });
+}
+
+/** The files one answer changed, and "Desfazer". */
+function ChangedFiles({
+  conversationId,
+  changes,
+  label = `${changes.files.length} arquivo(s) alterado(s)`,
+  busy = false,
+  onUndone,
+}: {
+  conversationId: string;
+  changes: AnswerChanges;
+  label?: string;
+  /** The conversation is answering, maybe on these same files. */
+  busy?: boolean;
+  onUndone?: () => void;
+}) {
+  const qc = useQueryClient();
   const undo = useMutation({
-    mutationFn: () => api.undoProjectChanges(conversationId, messageId),
+    mutationFn: () => api.undoProjectChanges(conversationId, changes.messageId),
+    onSuccess: onUndone,
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: changesKey(conversationId) });
       void qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
     },
   });
-  const mine: AnswerChanges | undefined = data?.find((c) => c.messageId === messageId);
-  if (!mine || mine.files.length === 0) return null;
-  const back = mine.files.filter((f) => !mine.kept.includes(f));
+  const back = changes.files.filter((f) => !changes.kept.includes(f));
   return (
     <div className="project-changes">
       {back.length > 0 && (
         <span className="muted small">
-          {mine.undone ? 'Mudanças desfeitas: ' : `${mine.files.length} arquivo(s) alterado(s): `}
-          {some(back)}
+          {changes.undone ? 'Mudanças desfeitas' : label}: {some(back)}
         </span>
       )}
-      {mine.kept.length > 0 && (
-        <span className="muted small">Não desfeito, porque mudou depois da resposta: {some(mine.kept)}</span>
+      {changes.kept.length > 0 && (
+        <span className="muted small">Não desfeito, porque mudou depois da resposta: {some(changes.kept)}</span>
       )}
-      {!mine.undone && (
+      {!changes.undone && (
         <button
           type="button"
           className="ghost-btn small"
-          disabled={undo.isPending}
+          disabled={undo.isPending || busy}
           onClick={() => undo.mutate()}
           title="Volta estes arquivos para como estavam antes desta resposta"
         >
@@ -148,5 +163,50 @@ export function ProjectChanges({ conversationId, messageId }: { conversationId: 
       )}
       {undo.error && <span className="error-text small">{errorMessage(undo.error)}</span>}
     </div>
+  );
+}
+
+/** Under an answer that changed files, in a project or not. */
+export function ProjectChanges({ conversationId, messageId }: { conversationId: string; messageId: string }) {
+  const mine = useChanges(conversationId).data?.find((c) => c.messageId === messageId);
+  if (!mine || mine.files.length === 0) return null;
+  return <ChangedFiles conversationId={conversationId} changes={mine} />;
+}
+
+/**
+ * After the last message: what answers no longer in the conversation changed.
+ * "Regenerar" and "Editar" remove messages and never files, so without this
+ * nothing on screen could bring those files back.
+ */
+export function DiscardedChanges({
+  conversationId,
+  answers,
+  busy,
+}: {
+  conversationId: string;
+  /** The messages of the conversation, and the one being written. */
+  answers: string[];
+  busy: boolean;
+}) {
+  const { data } = useChanges(conversationId);
+  // One undone here stays, to say what came back and what did not.
+  const [undone, setUndone] = useState<string[]>([]);
+  const discarded = (data ?? []).filter(
+    (c) => c.files.length > 0 && !answers.includes(c.messageId) && (!c.undone || undone.includes(c.messageId)),
+  );
+  if (discarded.length === 0) return null;
+  return (
+    <section aria-label="Mudanças de respostas descartadas">
+      {discarded.map((c) => (
+        <ChangedFiles
+          key={c.messageId}
+          conversationId={conversationId}
+          changes={c}
+          label="Mudanças de uma resposta descartada"
+          busy={busy}
+          onUndone={() => setUndone((ids) => [...ids, c.messageId])}
+        />
+      ))}
+    </section>
   );
 }

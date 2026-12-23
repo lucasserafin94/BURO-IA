@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// The folder a conversation works in, and the checkpoint of the answer
 /// being written.
@@ -75,6 +76,19 @@ fn lower(p: &Path) -> String {
     }
 }
 
+/// The same text for every way of writing the path of one file.
+pub fn file_key(path: &Path) -> String {
+    lower(&normalized(path))
+}
+
+/// Nanoseconds since 1970; 0 when it is not known.
+fn nanos(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
 /// One file the answer changed: where its old version is kept, or that it
 /// did not exist before.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -88,6 +102,14 @@ pub struct SavedFile {
     /// "Desfazer" never takes away what the person wrote there later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// When the old version was kept, and when the answer last changed the
+    /// file (nanoseconds since 1970). Two conversations can work in the same
+    /// folder at the same time: what one changed after this answer kept its
+    /// copy is not in that copy.
+    #[serde(default)]
+    pub kept_at: u64,
+    #[serde(default)]
+    pub changed_at: u64,
 }
 
 const MANIFEST: &str = "checkpoint.json";
@@ -124,6 +146,8 @@ impl Checkpoint {
             return Ok(());
         }
         std::fs::create_dir_all(&self.dir)?;
+        // Before the copy: what someone writes during it counts as later.
+        let now = nanos(SystemTime::now());
         let backup = if path.is_file() {
             let b = self.dir.join(format!("{}.bak", saved.len()));
             std::fs::copy(path, &b)?;
@@ -135,6 +159,8 @@ impl Checkpoint {
             path: path.to_path_buf(),
             backup,
             after: None,
+            kept_at: now,
+            changed_at: now,
         });
         self.write_manifest(&saved)
     }
@@ -172,15 +198,19 @@ impl Checkpoint {
         }
     }
 
-    /// Records what the answer left in `path`, when it was saved before.
-    pub(crate) fn record_after(&self, path: &Path, fingerprint: &str) {
+    /// Records that the answer has just changed `path`, saved before, and
+    /// what it left there (only for a file outside a project).
+    pub(crate) fn record_change(&self, path: &Path, after: Option<String>) {
         let Ok(mut saved) = self.saved.lock() else {
             return;
         };
         let Some(s) = saved.iter_mut().find(|s| s.path == path) else {
             return;
         };
-        s.after = Some(fingerprint.to_string());
+        if after.is_some() {
+            s.after = after;
+        }
+        s.changed_at = nanos(SystemTime::now());
         if let Err(e) = self.write_manifest(&saved) {
             tracing::warn!(error = %e, "file history not updated");
         }
@@ -194,16 +224,28 @@ impl Checkpoint {
 
 /// The files kept in a checkpoint folder.
 pub fn saved_files(checkpoint_dir: &Path) -> std::io::Result<Vec<SavedFile>> {
-    let text = std::fs::read(checkpoint_dir.join(MANIFEST))?;
-    serde_json::from_slice(&text).map_err(std::io::Error::other)
+    let manifest = checkpoint_dir.join(MANIFEST);
+    let mut saved: Vec<SavedFile> =
+        serde_json::from_slice(&std::fs::read(&manifest)?).map_err(std::io::Error::other)?;
+    // Kept by a version without the times: the manifest's own is the closest.
+    if saved.iter().any(|s| s.kept_at == 0) {
+        let when = std::fs::metadata(&manifest)
+            .and_then(|m| m.modified())
+            .map_or(0, nanos);
+        for s in saved.iter_mut().filter(|s| s.kept_at == 0) {
+            s.kept_at = when;
+            s.changed_at = when;
+        }
+    }
+    Ok(saved)
 }
 
 /// What [`restore`] did.
 #[derive(Debug, Default)]
 pub struct Restored {
     pub files: Vec<PathBuf>,
-    /// Changed after the answer by someone else (files outside a project):
-    /// left as they are.
+    /// Changed after the answer by someone else (files outside a project), or
+    /// by an answer of another conversation: left as they are.
     pub changed_later: Vec<PathBuf>,
 }
 
@@ -212,11 +254,20 @@ pub struct Restored {
 /// cannot be put back does not stop the others; the error names it, and
 /// running it again is safe.
 pub fn restore(checkpoint_dir: &Path) -> std::io::Result<Restored> {
+    restore_except(checkpoint_dir, &|_| false)
+}
+
+/// Like [`restore`], leaving alone the files `taken` names: another
+/// conversation changed them later, and its work would be lost.
+pub fn restore_except(
+    checkpoint_dir: &Path,
+    taken: &dyn Fn(&SavedFile) -> bool,
+) -> std::io::Result<Restored> {
     let saved = saved_files(checkpoint_dir)?;
     let mut out = Restored::default();
     let mut failed = Vec::new();
     for s in saved.iter().rev() {
-        if someone_else_changed(s) {
+        if taken(s) || someone_else_changed(s) {
             out.changed_later.push(s.path.clone());
             continue;
         }
@@ -347,6 +398,34 @@ mod tests {
         assert!(e.contains("b.txt") && !e.contains("a.txt"), "{e}");
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "antes");
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "depois", "untouched");
+    }
+
+    /// The time of the last change tells whether another conversation wrote
+    /// after this one kept its copy, however the two took turns.
+    #[test]
+    fn a_checkpoint_says_when_a_file_was_kept_and_last_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.txt");
+        std::fs::write(&p, "um").unwrap();
+        let (a, b) = (dir.path().join("cp-a"), dir.path().join("cp-b"));
+        let (first, second) = (Checkpoint::new(a.clone()), Checkpoint::new(b.clone()));
+        first.save_before(&p).unwrap();
+        second.save_before(&p).unwrap();
+        let of = |dir: &Path| saved_files(dir).unwrap().remove(0);
+        assert!(of(&a).changed_at < of(&b).kept_at);
+        // The first one goes on working in the file.
+        first.record_change(&p, None);
+        assert!(of(&a).changed_at > of(&b).kept_at);
+        assert!(of(&a).kept_at < of(&b).kept_at && of(&a).after.is_none());
+
+        // An answer of an earlier version of the app has no times in it.
+        let old = serde_json::json!([{ "path": p, "backup": null }]);
+        std::fs::write(a.join(MANIFEST), old.to_string()).unwrap();
+        assert!(of(&a).kept_at > 0 && of(&a).changed_at > 0);
+        // Undone, except for what the caller says is taken.
+        let r = restore_except(&a, &|s| s.path == p).unwrap();
+        assert!(r.files.is_empty() && r.changed_later == [p.clone()]);
+        assert!(p.exists());
     }
 
     #[test]

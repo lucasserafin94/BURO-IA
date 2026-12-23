@@ -31,12 +31,22 @@ const MESSAGE_TOKENS: f64 = 8.0;
 /// A picture in a result, in tokens (vision models: roughly 600 to 1600).
 const IMAGE_TOKENS: f64 = 1200.0;
 /// A result cut to fit still shows this much of its start and end.
-const MIN_EXCERPT: usize = 600;
+const MIN_EXCERPT: usize = 500;
+/// Room for the note left where a result was cut; the one of a file's page
+/// also says how to read the rest.
+const CUT_NOTE: usize = 80;
+const PAGE_NOTE: usize = 240;
 /// Arguments longer than this (a whole file in `fs_write`) can be taken out
 /// of a call that already ran.
 const LONG_ARGUMENT: usize = 1000;
 /// Longest description of one step in the list.
 const LINE_CHARS: usize = 160;
+
+/// Most characters of one page of a file for this window: a quarter of it, so
+/// a page read now fits whole beside the prompt, the tools and the answer.
+pub(crate) fn page_chars(window: u32) -> usize {
+    (f64::from(window) * CHARS_PER_TOKEN / 4.0) as usize
+}
 
 /// The parts of a call's outcome worth telling after its result is gone.
 #[derive(Debug, Clone)]
@@ -257,10 +267,11 @@ impl ContextKeeper {
         }
         // 5. What is left is one step that alone is too much: its results
         //    lose their middle, and its call the text it already delivered.
-        let mut largest = usize::MAX;
-        while size(messages) > limits.hard && largest > MIN_EXCERPT {
+        while size(messages) > limits.hard {
             let over = (size(messages) - limits.hard) / ratio * CHARS_PER_TOKEN;
-            largest = self.cut_largest_result(messages, over.ceil() as usize);
+            if !self.cut_largest_result(messages, over.ceil() as usize) {
+                break;
+            }
         }
         if size(messages) > limits.hard {
             self.cut_arguments(messages);
@@ -485,34 +496,50 @@ impl ContextKeeper {
     }
 
     /// Takes `over` characters out of the middle of the largest result.
-    /// Returns the size it had.
-    fn cut_largest_result(&self, messages: &mut [AgentMessage], over: usize) -> usize {
-        let Some(m) = messages
+    /// `false`: there was nothing left to take.
+    fn cut_largest_result(&mut self, messages: &mut [AgentMessage], over: usize) -> bool {
+        let Some((n, m)) = messages
             .iter_mut()
             .skip(self.head)
             .filter(|m| m.role == "tool")
-            .max_by_key(|m| m.content.chars().count() + m.images.len() * 4000)
+            .enumerate()
+            .max_by_key(|(_, m)| m.content.chars().count() + m.images.len() * 4000)
         else {
-            return 0;
+            return false;
         };
+        // `None`: the list of the steps taken out.
+        let step = self.results.get(n).filter(|s| !s.stub);
+        let is_page = step.is_some_and(|s| s.tool == "fs_read");
         if !m.images.is_empty() {
             m.images.clear();
-            return usize::MAX;
+        } else {
+            let note = if is_page { PAGE_NOTE } else { CUT_NOTE };
+            let len = m.content.chars().count();
+            // One already cut to the least is a little larger than it.
+            if len <= MIN_EXCERPT + note + 20 {
+                return false;
+            }
+            let keep = len.saturating_sub(over + note).max(MIN_EXCERPT);
+            // The end has the error of a build and closes the untrusted text.
+            let tail = keep / 3;
+            let head: String = m.content.chars().take(keep - tail).collect();
+            let end: String = m.content.chars().skip(len - tail).collect();
+            let how = if is_page {
+                how_to_read_the_rest(&head, &end)
+            } else {
+                String::new()
+            };
+            m.content = format!(
+                "{head}\n[… {} caracteres retirados para caber na memória do \
+                 modelo{how} …]\n{end}",
+                len - keep
+            );
         }
-        let len = m.content.chars().count();
-        if len <= MIN_EXCERPT {
-            return len;
+        // What it had is no longer all "above": the same call is not a repeat.
+        if let Some(s) = step {
+            self.removed.push((s.tool.clone(), s.args.clone()));
         }
-        let keep = len.saturating_sub(over + 80).max(MIN_EXCERPT - 100);
-        // The end has the error of a build and closes the untrusted text.
-        let tail = keep / 3;
-        let head: String = m.content.chars().take(keep - tail).collect();
-        let end: String = m.content.chars().skip(len - tail).collect();
-        m.content = format!(
-            "{head}\n[… {} caracteres retirados para caber na memória do modelo …]\n{end}",
-            len - keep
-        );
-        len
+        true
     }
 
     fn cut_arguments(&self, messages: &mut [AgentMessage]) {
@@ -520,6 +547,30 @@ impl ContextKeeper {
             m.tool_calls.iter_mut().for_each(without_long_arguments);
         }
     }
+}
+
+/// What the model is told in the middle of a page of `fs_read` that was cut:
+/// its first line still announces every line, and the same call would only be
+/// cut again. The line numbers around the cut tell which ones are missing.
+fn how_to_read_the_rest(head: &str, end: &str) -> String {
+    // The end starts in the middle of a line.
+    let first = head.lines().rev().find_map(line_number);
+    let next = end.lines().skip(1).find_map(line_number);
+    match (first, next) {
+        (Some(first), Some(next)) if next > first => format!(
+            ": faltam as linhas {first} a {}. Para vê-las, chame fs_read com start_line={first} e \
+             um max_lines menor",
+            next - 1
+        ),
+        _ => ": a página está incompleta. Para ver o que falta, chame fs_read com start_line e \
+              um max_lines menor"
+            .into(),
+    }
+}
+
+/// The number before a line of `fs_read`; `None` when it was cut too.
+fn line_number(line: &str) -> Option<usize> {
+    line.split_once('\t')?.0.parse().ok()
 }
 
 /// Takes long texts out of a call that already ran. The argument is removed,
@@ -624,6 +675,7 @@ mod tests {
             images: Vec::new(),
             diff: None,
             exit_code,
+            evidence: false,
             file: None,
         }
     }
@@ -873,6 +925,57 @@ mod tests {
             cut.starts_with("<<<INÍCIO") && cut.ends_with(">>>"),
             "{cut}"
         );
+    }
+
+    /// A page that loses its middle says which lines are missing and how to
+    /// read them, and the same call is no longer "above".
+    #[test]
+    fn a_cut_page_says_how_to_read_the_lines_it_lost() {
+        let page = |lines: usize| {
+            let text: String = (1..=lines)
+                .map(|n| format!("{n}\t{}\n", "x".repeat(76)))
+                .collect();
+            format!(
+                "linhas 1-{lines} de 900; continue com start_line={}\n{text}",
+                lines + 1
+            )
+        };
+        let args = json!({"path": "a.rs"});
+        let mut t = Talk::new(2048, 0);
+        t.step(
+            call("fs_read", args.clone()),
+            &record(true, None, ""),
+            &page(250),
+        );
+        t.keeper.fit(&mut t.messages, &[], 0.0);
+        t.check();
+        assert!(estimate(&t.messages) <= 2048.0 * 0.875);
+        assert_eq!(t.keeper.take_removed(), [("fs_read".to_string(), args)]);
+        let cut = t.messages.last().unwrap().content.clone();
+        let (head, rest) = cut.split_once("\n[… ").unwrap();
+        let (note, end) = rest.split_once(" …]\n").unwrap();
+        // Every line is in one of the two parts or named as missing.
+        let first = head.lines().rev().find_map(line_number).unwrap();
+        let next = end.lines().skip(1).find_map(line_number).unwrap();
+        assert!(first < next, "{first} {next}");
+        assert!(
+            note.contains(&format!("faltam as linhas {first} a {}", next - 1)),
+            "{note}"
+        );
+        assert!(note.contains(&format!("start_line={first}")), "{note}");
+        assert!(note.chars().count() + 8 <= PAGE_NOTE, "{note}");
+
+        // With no room at all it still ends, at the least it shows.
+        let mut t = Talk::new(300, 0);
+        t.step(
+            call("fs_read", json!({"path": "a.rs"})),
+            &record(true, None, ""),
+            &page(250),
+        );
+        t.keeper.fit(&mut t.messages, &[], 0.0);
+        let cut = &t.messages.last().unwrap().content;
+        assert!(cut.chars().count() <= MIN_EXCERPT + PAGE_NOTE + 20);
+        assert!(cut.contains("chame fs_read com start_line="), "{cut}");
     }
 
     #[test]

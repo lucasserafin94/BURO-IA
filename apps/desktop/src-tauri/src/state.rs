@@ -11,6 +11,7 @@ use buro_runtime::{InstalledModel, RuntimeAdapter};
 use buro_speech::WhisperEngine;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
@@ -45,6 +46,10 @@ pub struct AppState {
     pub downloads: DownloadManager,
     /// Cancellation tokens of in-flight generations, by conversation id.
     pub generations: Mutex<HashMap<String, CancellationToken>>,
+    /// Turns going on, from their first step to their last.
+    pub turns: Arc<crate::turn::Turns>,
+    /// BURO is closing: what fails from here on failed because of that.
+    pub closing: AtomicBool,
     pub http: reqwest::Client,
     /// Install references of models that just finished installing; the
     /// resume worker resumes requests that were waiting for them.
@@ -162,6 +167,8 @@ impl AppState {
             llamacpp,
             downloads: DownloadManager::new(),
             generations: Mutex::new(HashMap::new()),
+            turns: Default::default(),
+            closing: AtomicBool::new(false),
             staged: Mutex::new(HashMap::new()),
             permissions: Mutex::new(default_permissions()),
             approvals: Default::default(),

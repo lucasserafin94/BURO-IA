@@ -7,11 +7,14 @@
 //! when the person chooses it, with its date in front of them.
 
 use crate::instance_lock::LockError;
+use crate::settings::{AgentPermissions, AppSettings, SETTINGS_KEY};
 use crate::state::AppState;
-use buro_conversations::backup::{self, BackupFile};
-use buro_conversations::{Store, StoreError, AUDIT_KEPT_DAYS};
+use buro_conversations::backup::{self, BackupFile, DAMAGED_KEPT_DAYS};
+use buro_conversations::{Store, StoreError, AUDIT_KEPT_DAYS, TASK_INTERRUPTED};
+use buro_tasks::{next_run, Schedule};
 use chrono::{DateTime, Local, Utc};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -49,19 +52,76 @@ pub enum Choice {
 /// `anyway`: the person chose to open a damaged file. That tidying reads
 /// everything, so it may fail there, and must not keep the rest closed.
 fn open(db: &Path, anyway: bool) -> Result<Store, StoreError> {
-    if !anyway {
+    let store = if anyway {
+        let store = Store::open_damaged(db)?;
+        if let Err(e) = tidy(&store) {
+            tracing::warn!(error = %e, "the damaged database could not be tidied up");
+        }
+        store
+    } else {
         let store = Store::open(db)?;
         tidy(&store)?;
-        return Ok(store);
-    }
-    let store = Store::open_damaged(db)?;
-    if let Err(e) = tidy(&store) {
-        tracing::warn!(error = %e, "the damaged database could not be tidied up");
+        store
+    };
+    // Asked of the file, not remembered from the click: BURO may have closed
+    // between the restore and this.
+    if backup::just_restored(db) {
+        settle_restored(&store, Local::now())?;
+        backup::clear_restored(db);
     }
     Ok(store)
 }
 
+/// What an older copy brings back and no longer holds. A phone or a chat the
+/// person removed since is in its lists again, so nothing connects until they
+/// look at them. A permission they took back is given again. A task of that
+/// day already ran, and one that writes or sends must not do it twice. And a
+/// phone that stayed open knows events this copy never had.
+fn settle_restored(store: &Store, now: DateTime<Local>) -> Result<(), StoreError> {
+    for key in [
+        crate::remote::CONFIG_KEY,
+        crate::telegram::CONFIG_KEY,
+        crate::whatsapp::CONFIG_KEY,
+    ] {
+        let config = setting::<serde_json::Map<String, serde_json::Value>>(store, key)?;
+        if let Some(mut config) = config {
+            config.insert("enabled".into(), false.into());
+            store.set_setting(key, &config)?;
+        }
+    }
+    // Nothing else holds the settings yet: there is no `AppState`.
+    if let Some(mut settings) = setting::<AppSettings>(store, SETTINGS_KEY)? {
+        settings.agent_permissions = AgentPermissions::Ask;
+        store.set_setting(SETTINGS_KEY, &settings)?;
+    }
+    for task in store.due_tasks(now.with_timezone(&Utc))? {
+        let next = serde_json::from_value::<Schedule>(task.schedule)
+            .ok()
+            .and_then(|s| next_run(&s, now))
+            .map(|t| t.with_timezone(&Utc));
+        store.set_task_enabled(&task.id, next.is_some(), next)?;
+        if next.is_none() {
+            store.finish_task_status(&task.id, TASK_INTERRUPTED)?;
+        }
+    }
+    // One number per streamed piece: milliseconds always run ahead of them.
+    store.start_events_at(now.timestamp_millis())
+}
+
+/// A setting of the copy. One that cannot be read turns nothing on where it
+/// is used, so it is no reason to keep BURO closed at every start.
+fn setting<T: DeserializeOwned>(store: &Store, key: &str) -> Result<Option<T>, StoreError> {
+    match store.get_setting(key) {
+        Err(StoreError::Json(_)) => {
+            tracing::warn!(key, "a setting of the restored copy cannot be read");
+            Ok(None)
+        }
+        read => read,
+    }
+}
+
 fn tidy(store: &Store) -> Result<(), StoreError> {
+    crate::resume::settle_cut(store)?;
     let recovered = store.recover_interrupted()?;
     if recovered > 0 {
         tracing::warn!(recovered, "marked interrupted generations as cancelled");
@@ -140,7 +200,10 @@ fn damage_dialog(damage: &Damage, db: &Path) -> (String, Vec<(&'static str, Choi
     if let Some(copy) = &damage.copy {
         text.push_str(&format!(
             "\n\nExiste uma cópia boa, de {}. Ao restaurar, o que foi feito depois dessa data não \
-             aparece mais no BURO.",
+             aparece mais no BURO.\n\nPor segurança, ela volta com o celular, o Telegram e o \
+             WhatsApp desligados: antes de ligar, veja em Configurações → Conexões quem pode usar \
+             o BURO. O agente volta a perguntar antes de agir, e as tarefas que já passaram do \
+             horário não rodam sozinhas.",
             day_and_time(copy.taken_at)
         ));
         buttons.push(("Restaurar a cópia", Choice::Restore));
@@ -156,7 +219,8 @@ fn damage_dialog(damage: &Damage, db: &Path) -> (String, Vec<(&'static str, Choi
     }
     buttons.push(("Fechar", Choice::Close));
     text.push_str(&format!(
-        "\n\nNada é apagado: o arquivo com defeito fica guardado em {}.",
+        "\n\nNada é apagado agora: o arquivo com defeito fica guardado por pelo menos \
+         {DAMAGED_KEPT_DAYS} dias em {}.",
         backup::damaged_dir(db).display()
     ));
     (text, buttons)
@@ -388,6 +452,126 @@ mod tests {
         assert_eq!(kept.len(), 1);
     }
 
+    /// What the person took away after the copy was made does not come back
+    /// with it, and what was already done is not done again.
+    #[test]
+    fn a_restored_copy_gives_nothing_back_that_was_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("buro.db");
+        let hour = chrono::Duration::hours(1);
+        let keys = [
+            crate::remote::CONFIG_KEY,
+            crate::telegram::CONFIG_KEY,
+            crate::whatsapp::CONFIG_KEY,
+        ];
+        let event = serde_json::json!({ "type": "TurnStarted" });
+        let (cid, once, daily, later) = {
+            let s = Store::open(&db).unwrap();
+            for key in keys {
+                let config = serde_json::json!({ "enabled": true, "devices": ["perdido"] });
+                s.set_setting(key, &config).unwrap();
+            }
+            let settings = AppSettings {
+                agent_permissions: AgentPermissions::AllowAll,
+                ..Default::default()
+            };
+            s.set_setting(SETTINGS_KEY, &settings).unwrap();
+            let task = |schedule: Schedule, next: DateTime<Local>| {
+                s.add_task(
+                    "Arquivos antigos",
+                    "apague os arquivos antigos",
+                    "prompt",
+                    &serde_json::to_value(schedule).unwrap(),
+                    Some(next.with_timezone(&Utc)),
+                    None,
+                )
+                .unwrap()
+                .id
+            };
+            let now = Local::now();
+            let once = task(Schedule::Once { at: now - hour }, now - hour);
+            let daily = task(Schedule::Daily { hour: 8, minute: 0 }, now - hour);
+            let later = task(Schedule::Once { at: now + hour }, now + hour);
+            let cid = s.create_conversation("Viagem").unwrap().id;
+            s.append_event(&cid, "TurnStarted", None, &event).unwrap();
+            (cid, once, daily, later)
+        };
+        backup::daily(&db).unwrap().unwrap();
+        // The phone applied more events than the copy knows of.
+        let known = {
+            let s = Store::open(&db).unwrap();
+            (0..20)
+                .map(|_| s.append_event(&cid, "TurnStarted", None, &event).unwrap())
+                .max()
+                .unwrap()
+        };
+        std::fs::write(&db, "not a database, sorry").unwrap();
+
+        let s = open_store(&db, &mut |_| Choice::Restore).unwrap();
+        for key in keys {
+            let config: serde_json::Value = s.get_setting(key).unwrap().unwrap();
+            assert_eq!(config["enabled"], false, "{key}");
+            assert_eq!(
+                config["devices"][0], "perdido",
+                "the list is there to check"
+            );
+        }
+        let settings: AppSettings = s.get_setting(SETTINGS_KEY).unwrap().unwrap();
+        assert_eq!(settings.agent_permissions, AgentPermissions::Ask);
+        assert!(s.due_tasks(Utc::now()).unwrap().is_empty());
+        let once = s.get_task(&once).unwrap();
+        assert!(!once.enabled);
+        assert_eq!(once.last_status.as_deref(), Some(TASK_INTERRUPTED));
+        let daily = s.get_task(&daily).unwrap();
+        assert!(daily.enabled && daily.next_run > Some(Utc::now()));
+        assert!(s.get_task(&later).unwrap().enabled, "it never ran");
+        assert!(s.append_event(&cid, "TurnStarted", None, &event).unwrap() > known);
+
+        // Once: what the person turns on again stays on.
+        let on = serde_json::json!({ "enabled": true });
+        s.set_setting(keys[0], &on).unwrap();
+        drop(s);
+        let s = open_store(&db, &mut |d| panic!("asked: {d:?}")).unwrap();
+        let config: serde_json::Value = s.get_setting(keys[0]).unwrap().unwrap();
+        assert_eq!(config["enabled"], true);
+    }
+
+    #[test]
+    fn a_setting_that_cannot_be_read_does_not_keep_a_restored_copy_closed() {
+        let s = Store::open_in_memory().unwrap();
+        s.set_setting(SETTINGS_KEY, &"x").unwrap();
+        s.set_setting(crate::remote::CONFIG_KEY, &"x").unwrap();
+        let on = serde_json::json!({ "enabled": true });
+        s.set_setting(crate::telegram::CONFIG_KEY, &on).unwrap();
+        settle_restored(&s, Local::now()).unwrap();
+        let config: serde_json::Value =
+            s.get_setting(crate::telegram::CONFIG_KEY).unwrap().unwrap();
+        assert_eq!(config["enabled"], false);
+    }
+
+    #[test]
+    fn opening_the_damaged_file_anyway_turns_nothing_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        backup::daily(&db).unwrap().unwrap();
+        let on = serde_json::json!({ "enabled": true });
+        Store::open(&db)
+            .unwrap()
+            .set_setting(crate::remote::CONFIG_KEY, &on)
+            .unwrap();
+        // The daily check says it is damaged, and it still opens.
+        let mut bytes = std::fs::read(&db).unwrap();
+        let end = bytes.len();
+        bytes[end - 4096..].fill(0xAA);
+        std::fs::write(&db, bytes).unwrap();
+        std::fs::write(backup::dir(&db).join("defeito-encontrado"), "").unwrap();
+        let s = open_store(&db, &mut |_| Choice::OpenAnyway).unwrap();
+        assert!(!backup::just_restored(&db));
+        if let Ok(Some(config)) = s.get_setting::<serde_json::Value>(crate::remote::CONFIG_KEY) {
+            assert_eq!(config["enabled"], true);
+        }
+    }
+
     #[test]
     fn without_a_copy_the_person_may_start_empty() {
         let dir = tempfile::tempdir().unwrap();
@@ -510,5 +694,10 @@ mod tests {
         assert!(text.contains(&day_and_time(copy.taken_at)), "{text}");
         assert!(text.contains("depois dessa data"), "{text}");
         assert!(text.contains("damaged"), "{text}");
+        assert!(text.contains("30 dias"), "{text}");
+        // What comes back turned off, before the click that does it.
+        for what in ["celular", "Telegram", "WhatsApp", "tarefas"] {
+            assert!(text.contains(what), "{what}: {text}");
+        }
     }
 }

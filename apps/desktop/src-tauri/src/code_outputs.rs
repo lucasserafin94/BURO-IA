@@ -2,7 +2,7 @@
 //! ready to open or save, like the files of ChatGPT or Claude.
 
 use crate::state::AppState;
-use buro_agent::StepRecord;
+use buro_agent::{StepRecord, Wrote};
 
 /// A block shorter than this is an example in the text, not a file.
 const MIN_LINES: usize = 3;
@@ -134,10 +134,12 @@ pub fn save_code(state: &AppState, conversation_id: &str, message_id: &str, answ
         .count()
 }
 
-/// Files the agent created, replaced or added to that are still there.
+/// Files the agent created, replaced or added to that are still there. One it
+/// only edited is the person's, not something the answer made.
 pub fn written_files<'a>(steps: impl IntoIterator<Item = &'a StepRecord>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for f in steps.into_iter().filter_map(|s| s.file.as_ref()) {
+    let saved = steps.into_iter().filter_map(|s| s.file.as_ref());
+    for f in saved.filter(|f| !matches!(f.how, Wrote::Edited { .. })) {
         let path = f.path.display().to_string();
         if f.path.is_file() && !out.contains(&path) {
             out.push(path);
@@ -200,7 +202,7 @@ mod tests {
         let (a, x) = (dir.path().join("a.txt"), dir.path().join("vendas.xlsx"));
         std::fs::write(&a, "x").unwrap();
         std::fs::write(&x, "PK").unwrap();
-        let step = |path: Option<&Path>| StepRecord {
+        let wrote = |path: Option<&Path>, how: Wrote| StepRecord {
             step_id: "s".into(),
             tool: "fs_write".into(),
             // Written for people, and shorter inside a project.
@@ -211,13 +213,20 @@ mod tests {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: path.map(|p| buro_agent::FileWritten {
                 path: p.to_path_buf(),
-                whole: true,
+                how,
+                after: String::new(),
             }),
         };
+        let step = |path: Option<&Path>| wrote(path, Wrote::Whole);
         let gone = dir.path().join("apagado.txt");
+        let edited = dir.path().join("da-pessoa.txt");
+        std::fs::write(&edited, "x").unwrap();
+        let before = String::new();
         let steps = [
+            wrote(Some(&edited), Wrote::Edited { before }),
             step(Some(&a)),
             step(None),
             step(Some(&gone)),

@@ -248,6 +248,10 @@ pub const TASK_INTERRUPTED: &str = "interrompida";
 /// Paused or deleted by the person during the run.
 pub const TASK_CANCELLED: &str = "cancelada";
 
+/// Setting with the lowest number of a new event; see
+/// [`Store::start_events_at`].
+const FIRST_EVENT_KEY: &str = "events.first";
+
 /// Audit rows stay in the database this long; see [`Store::archive_audit`].
 pub const AUDIT_KEPT_DAYS: i64 = 180;
 
@@ -846,6 +850,32 @@ impl Store {
         Ok(())
     }
 
+    fn row_pending(r: &Row<'_>) -> rusqlite::Result<PendingExecution> {
+        Ok(PendingExecution {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            user_message_id: r.get(2)?,
+            notice_message_id: r.get(3)?,
+            capability: r.get(4)?,
+            text: r.get(5)?,
+            status: PendingStatus::parse(&r.get::<_, String>(6)?),
+            created_at: ts(r.get(7)?),
+        })
+    }
+
+    /// Requests taken from the queue and not finished, oldest first. At
+    /// startup: the ones the last close cut.
+    pub fn running_pending(&self) -> StoreResult<Vec<PendingExecution>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, conversation_id, user_message_id, notice_message_id, capability, text,
+                    status, created_at
+             FROM pending_executions WHERE status = 'running'
+             ORDER BY created_at ASC",
+        )?;
+        let rows = st.query_map([], Self::row_pending)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Takes one waiting request by id (marks it running).
     pub fn take_pending_by_id(&self, id: &str) -> StoreResult<Option<PendingExecution>> {
         let p = self
@@ -855,18 +885,7 @@ impl Store {
                         status, created_at
                  FROM pending_executions WHERE id = ?1 AND status = 'waiting'",
                 [id],
-                |r| {
-                    Ok(PendingExecution {
-                        id: r.get(0)?,
-                        conversation_id: r.get(1)?,
-                        user_message_id: r.get(2)?,
-                        notice_message_id: r.get(3)?,
-                        capability: r.get(4)?,
-                        text: r.get(5)?,
-                        status: PendingStatus::parse(&r.get::<_, String>(6)?),
-                        created_at: ts(r.get(7)?),
-                    })
-                },
+                Self::row_pending,
             )
             .optional()?;
         if p.is_some() {
@@ -888,18 +907,7 @@ impl Store {
                  WHERE capability = ?1 AND status = 'waiting'
                  ORDER BY created_at ASC",
             )?;
-            let rows = st.query_map([capability], |r| {
-                Ok(PendingExecution {
-                    id: r.get(0)?,
-                    conversation_id: r.get(1)?,
-                    user_message_id: r.get(2)?,
-                    notice_message_id: r.get(3)?,
-                    capability: r.get(4)?,
-                    text: r.get(5)?,
-                    status: PendingStatus::parse(&r.get::<_, String>(6)?),
-                    created_at: ts(r.get(7)?),
-                })
-            })?;
+            let rows = st.query_map([capability], Self::row_pending)?;
             rows.collect::<Result<_, _>>()?
         };
         tx.execute(
@@ -934,13 +942,15 @@ impl Store {
                AND json_extract(meta, '$.status') IN ('generating', 'running')",
             [],
         )?;
-        // A confirmation card whose job was cut goes back to its buttons
-        // (its pending row goes back to waiting just below).
+        // A card with buttons whose job was cut goes back to them (its
+        // pending row goes back to waiting just below).
         self.conn.execute(
             "UPDATE messages SET meta = json_set(meta, '$.status', 'waiting')
              WHERE meta IS NOT NULL AND json_valid(meta)
-               AND json_extract(meta, '$.type') = 'confirmMedia'
-               AND json_extract(meta, '$.status') IN ('accepted', 'answered')
+               AND ((json_extract(meta, '$.type') = 'confirmMedia'
+                     AND json_extract(meta, '$.status') IN ('accepted', 'answered'))
+                 OR (json_extract(meta, '$.type') = 'delegateLocal'
+                     AND json_extract(meta, '$.status') IN ('resumed', 'cloud')))
                AND json_extract(meta, '$.pendingId') IN
                    (SELECT id FROM pending_executions WHERE status = 'running')",
             [],
@@ -1236,7 +1246,8 @@ impl Store {
     // ------------------------------------------------------------------ events
 
     /// Appends an event to a conversation's ordered log; returns its `seq`
-    /// (1, 2, 3… per conversation). `body` is opaque to the store.
+    /// (1, 2, 3… per conversation, or from [`Store::start_events_at`]).
+    /// `body` is opaque to the store.
     pub fn append_event(
         &self,
         conversation_id: &str,
@@ -1246,13 +1257,30 @@ impl Store {
     ) -> StoreResult<u64> {
         let seq: i64 = self.conn.query_row(
             "INSERT INTO conversation_events (conversation_id, seq, kind, message_id, body, created_at)
-             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_events WHERE conversation_id = ?1),
+             VALUES (?1,
+                     (SELECT MAX(COALESCE(MAX(seq), 0) + 1,
+                                 COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?6), 1))
+                      FROM conversation_events WHERE conversation_id = ?1),
                      ?2, ?3, ?4, ?5)
              RETURNING seq",
-            params![conversation_id, kind, message_id, body.to_string(), now()],
+            params![
+                conversation_id,
+                kind,
+                message_id,
+                body.to_string(),
+                now(),
+                FIRST_EVENT_KEY
+            ],
             |r| r.get(0),
         )?;
         Ok(seq as u64)
+    }
+
+    /// From now on no new event is numbered below `first`. An older copy put
+    /// back in place of the database knows fewer events than a phone that
+    /// stayed open already applied, and the phone drops the numbers it knows.
+    pub fn start_events_at(&self, first: i64) -> StoreResult<()> {
+        self.set_setting(FIRST_EVENT_KEY, &first)
     }
 
     /// Events after `after_seq`, oldest first, at most `limit`.
@@ -1733,6 +1761,23 @@ mod tests {
     }
 
     #[test]
+    fn new_events_can_start_above_the_old_ones() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("a").unwrap();
+        let b = s.create_conversation("b").unwrap();
+        let v = serde_json::json!({"type": "TurnStarted"});
+        let add = |id: &str| s.append_event(id, "TurnStarted", None, &v).unwrap();
+        assert_eq!(add(&a.id), 1);
+        // Milliseconds since 1970, as after a restore.
+        s.start_events_at(1_790_000_000_000).unwrap();
+        assert_eq!(add(&a.id), 1_790_000_000_000);
+        assert_eq!(add(&a.id), 1_790_000_000_001);
+        assert_eq!(add(&b.id), 1_790_000_000_000);
+        // A phone that had applied 5000 of them gets the new ones.
+        assert_eq!(s.events_after(&a.id, 5000, 10).unwrap().len(), 2);
+    }
+
+    #[test]
     fn files_of_a_conversation_are_listed_before_delete() {
         let s = Store::open_in_memory().unwrap();
         let a = s.create_conversation("a").unwrap();
@@ -1960,6 +2005,39 @@ mod tests {
             s.list_messages(&c.id).unwrap()[0].status,
             MessageStatus::Cancelled
         );
+    }
+
+    #[test]
+    fn a_delegated_request_cut_by_closing_gets_its_buttons_back() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        let ask = s
+            .add_message(
+                &c.id,
+                Role::User,
+                "organize a pasta",
+                MessageStatus::Complete,
+            )
+            .unwrap();
+        let p = s
+            .add_pending(&c.id, &ask.id, "DELEGATE_LOCAL", "organize a pasta")
+            .unwrap();
+        let card = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Notice,
+                "Rodar no modelo local?",
+                MessageStatus::Complete,
+                Some(serde_json::json!({ "type": "delegateLocal", "status": "resumed", "pendingId": p.id })),
+            )
+            .unwrap();
+        s.set_pending_notice(&p.id, &card.id).unwrap();
+        s.take_pending_by_id(&p.id).unwrap().expect("taken");
+        assert_eq!(s.running_pending().unwrap()[0].id, p.id);
+        s.recover_interrupted().unwrap();
+        let meta = s.get_message(&c.id, &card.id).unwrap().meta.unwrap();
+        assert_eq!(meta["status"], "waiting");
+        assert!(s.take_pending_by_id(&p.id).unwrap().is_some());
     }
 
     #[test]

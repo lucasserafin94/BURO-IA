@@ -23,7 +23,7 @@ async function until(check, label) {
     const settings = await app.invoke('get_settings');
     assert.equal(settings.cloud.enabled, false);
     assert.equal(settings.cloud.imageModel, null);
-    await app.invoke('update_settings', { settings: { ...settings, onboardingCompleted: true } });
+    await app.invoke('patch_settings', { patch: { onboardingCompleted: true } });
     await app.evaluate('location.reload()');
     await until(() => app.evaluate('!!document.querySelector(\'button[title="Configurações"]\')'), 'settings button');
     await app.evaluate('document.querySelector(\'button[title="Configurações"]\').click()');

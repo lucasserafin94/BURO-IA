@@ -39,8 +39,8 @@ Sem esse segredo, a geração da Release falha (o build pede a chave para assina
   Configurações → Atualizações, o BURO pergunta ao GitHub se há versão nova. É a única
   chamada de rede automática do app; desligada, nada sai.
 - Achou: aparece um aviso no topo com o botão de atualizar. Com "Instalar sozinho"
-  ligado (desligado por padrão), o BURO já instala e reinicia, a não ser que uma
-  resposta esteja sendo escrita (aí só avisa).
+  ligado (desligado por padrão), o BURO baixa e, quando não há resposta nem tarefa em
+  andamento, instala e reinicia.
 - Sem nenhuma versão publicada (só rascunhos), o app diz "Ainda não há uma versão do
   BURO publicada para baixar".
 - O pacote baixado é conferido pela assinatura antes de instalar; assinatura errada =

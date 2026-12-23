@@ -91,6 +91,7 @@ impl Tool for Page {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }
@@ -230,6 +231,7 @@ impl Tool for Shot {
             images: vec![self.0.clone()],
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }

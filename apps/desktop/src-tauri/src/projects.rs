@@ -8,8 +8,9 @@
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use buro_agent::history::{FileHistory, TurnFiles};
-use buro_agent::project::{Project, Restored};
+use buro_agent::project::{file_key, saved_files, Project, Restored, SavedFile};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
@@ -241,6 +242,49 @@ fn shown(path: &Path, root: Option<&Path>) -> String {
     }
 }
 
+/// The files "Desfazer" left as they were in an answer it undid. `None`: the
+/// answer was not undone.
+fn undo_mark(answer: &Path) -> Option<Vec<PathBuf>> {
+    let mark = std::fs::read(answer.join(UNDONE)).ok()?;
+    // Marked by an earlier version of the app: an empty file.
+    Some(serde_json::from_slice(&mark).unwrap_or_default())
+}
+
+fn folders(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// When the answers of the other conversations last changed each file, by
+/// [`file_key`]. Branches work in the folder of the conversation they came
+/// from, at the same time as it. What was already undone does not count.
+fn changed_by_others(data_dir: &Path, conversation_id: &str) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let conversations = [CHECKPOINTS, FILE_HISTORY]
+        .into_iter()
+        .flat_map(|kind| folders(&data_dir.join(kind)))
+        .filter(|c| c.file_name().is_none_or(|n| n != conversation_id));
+    for answer in conversations.flat_map(|c| folders(&c)) {
+        let Ok(saved) = saved_files(&answer) else {
+            continue;
+        };
+        let undone = undo_mark(&answer);
+        for s in saved {
+            if undone.as_ref().is_some_and(|kept| !kept.contains(&s.path)) {
+                continue;
+            }
+            let last = out.entry(file_key(&s.path)).or_insert(0);
+            *last = s.changed_at.max(*last);
+        }
+    }
+    out
+}
+
 /// Without `root` (no project open), what was changed in a project is not
 /// offered: it belongs to a folder the conversation no longer works in.
 fn changes_in(data_dir: &Path, conversation_id: &str, root: Option<&Path>) -> Vec<AnswerChanges> {
@@ -254,20 +298,16 @@ fn changes_in(data_dir: &Path, conversation_id: &str, root: Option<&Path>) -> Ve
         };
         for e in rd.flatten() {
             let id = e.file_name().to_string_lossy().to_string();
-            let Ok(saved) = buro_agent::project::saved_files(&e.path()) else {
+            let Ok(saved) = saved_files(&e.path()) else {
                 continue;
             };
             let when = e
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(std::time::UNIX_EPOCH);
-            let mark = std::fs::read(e.path().join(UNDONE));
-            let kept: Vec<PathBuf> = mark
-                .as_deref()
-                .ok()
-                .and_then(|b| serde_json::from_slice(b).ok())
-                .unwrap_or_default();
-            let undone = mark.is_ok();
+            let mark = undo_mark(&e.path());
+            let undone = mark.is_some();
+            let kept = mark.unwrap_or_default();
             let files = saved.iter().map(|s| shown(&s.path, root));
             let kept = kept.iter().map(|p| shown(p, root));
             // One answer may have changed files in and out of the project.
@@ -295,7 +335,9 @@ fn changes_in(data_dir: &Path, conversation_id: &str, root: Option<&Path>) -> Ve
 
 /// Puts back what an answer changed, in the project (when one is open) and
 /// outside it. Each part is marked when done, so trying again after a
-/// failure only repeats what is missing.
+/// failure only repeats what is missing. A file that an answer of another
+/// conversation changed after this one kept its copy stays as it is: that
+/// work is not in the copy, and nothing would bring it back.
 fn undo_in(
     data_dir: &Path,
     conversation_id: &str,
@@ -305,6 +347,12 @@ fn undo_in(
     let mut out = Restored::default();
     let mut found = false;
     let mut pending = false;
+    let others = changed_by_others(data_dir, conversation_id);
+    let taken = |s: &SavedFile| {
+        others
+            .get(&file_key(&s.path))
+            .is_some_and(|last| *last >= s.kept_at)
+    };
     for kind in [CHECKPOINTS, FILE_HISTORY] {
         let dir = data_dir.join(kind).join(conversation_id).join(message_id);
         if (kind == CHECKPOINTS && !with_project) || !dir.is_dir() {
@@ -315,7 +363,7 @@ fn undo_in(
             continue;
         }
         pending = true;
-        let r = buro_agent::project::restore(&dir)
+        let r = buro_agent::project::restore_except(&dir, &taken)
             .map_err(|e| CommandError::internal(format!("não foi possível desfazer: {e}")))?;
         // Nothing done: not marked, so it can be undone after the answer
         // that changed the same files later is.
@@ -327,7 +375,7 @@ fn undo_in(
                 .collect();
             return Err(CommandError::invalid(format!(
                 "Nada foi desfeito, porque isto mudou depois desta resposta: {}. Se foi outra \
-                 resposta do BURO que mudou, desfaça essa primeiro.",
+                 resposta do BURO que mudou, nesta ou em outra conversa, desfaça essa primeiro.",
                 files.join(", ")
             )));
         }
@@ -592,6 +640,61 @@ mod tests {
         undo_in(dir.path(), CONV, "m2", false).unwrap();
         undo_in(dir.path(), CONV, "m1", false).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "zero");
+    }
+
+    /// Branches work in the same folder: undoing an answer of one never takes
+    /// away what the other did later, and says which files stayed.
+    #[test]
+    fn undo_leaves_what_another_conversation_changed_later() {
+        use buro_agent::project::Checkpoint;
+        const BRANCH: &str = "7d1a3b52-90c4-4e0f-8a6d-abcdef012345";
+        let dir = tempfile::tempdir().unwrap();
+        let (data, root) = (dir.path().join("dados"), dir.path().join("projeto"));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |name: &str| root.join(name);
+        let write = |conversation: &str, m: &str, name: &str, text: &str| {
+            let answer = data.join(CHECKPOINTS).join(conversation).join(m);
+            Checkpoint::new(answer).save_before(&file(name)).unwrap();
+            std::fs::write(file(name), text).unwrap();
+        };
+        let text = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+
+        // The other one changed a file this one created.
+        write(CONV, "m1", "a.txt", "um");
+        write(CONV, "m1", "b.txt", "só desta conversa");
+        write(BRANCH, "r1", "a.txt", "um\ndois");
+        let r = undo_in(&data, CONV, "m1", true).unwrap();
+        assert_eq!(r.changed_later, [file("a.txt")]);
+        assert_eq!(r.files, [file("b.txt")]);
+        assert_eq!(text("a.txt"), "um\ndois");
+        assert!(!file("b.txt").exists());
+        let changes = changes_in(&data, CONV, Some(&root));
+        assert!(changes[0].undone);
+        assert_eq!(changes[0].kept, ["a.txt"]);
+
+        // Only that file: nothing is undone, until the other answer is.
+        write(CONV, "m2", "c.txt", "um");
+        write(BRANCH, "r2", "c.txt", "dois");
+        let e = undo_in(&data, CONV, "m2", true).unwrap_err();
+        assert!(e.message.contains("c.txt"), "{}", e.message);
+        assert_eq!(text("c.txt"), "dois");
+        undo_in(&data, BRANCH, "r2", true).unwrap();
+        assert_eq!(text("c.txt"), "um");
+        undo_in(&data, CONV, "m2", true).unwrap();
+        assert!(!file("c.txt").exists());
+
+        // Changed there before: the copy has that work.
+        write(BRANCH, "r3", "d.txt", "dela");
+        write(CONV, "m3", "d.txt", "desta");
+        undo_in(&data, CONV, "m3", true).unwrap();
+        assert_eq!(text("d.txt"), "dela");
+
+        // In one conversation, the folder goes back to before the answer
+        // whatever came after it.
+        write(CONV, "m4", "e.txt", "um");
+        write(CONV, "m5", "e.txt", "dois");
+        undo_in(&data, CONV, "m4", true).unwrap();
+        assert!(!file("e.txt").exists());
     }
 
     #[test]

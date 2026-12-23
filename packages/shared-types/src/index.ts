@@ -534,6 +534,8 @@ export interface AppInfo {
   registryModels: number;
   /** Build has a signing key and can fetch the signed official catalog. */
   registryRemoteEnabled: boolean;
+  /** Running on another data folder (BURO_DATA_DIR), which the window's own storage does not follow. */
+  customDataDir: boolean;
 }
 
 // ---------------------------------------------------------------- conversations

@@ -7,7 +7,9 @@
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use serde::Serialize;
+use std::future::Future;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -16,7 +18,12 @@ pub const UPDATE_EVENT: &str = "buro://update";
 /// A newer version was found by the check at launch.
 pub const UPDATE_AVAILABLE_EVENT: &str = "buro://update-available";
 /// Wait after launch, so the check never competes with the first message.
-const LAUNCH_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+const LAUNCH_DELAY: Duration = Duration::from_secs(20);
+/// How often an automatic update, already downloaded, looks whether BURO is
+/// free.
+const FREE_POLL: Duration = Duration::from_secs(5);
+/// Longest wait for the open conversation's cache to be written to disk.
+const SAVE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The update found by the last check, kept for `install_update`.
 #[derive(Default)]
@@ -115,7 +122,7 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdRe
         .try_state::<PendingUpdate>()
         .and_then(|p| p.0.lock().ok().and_then(|mut s| s.take()))
         .ok_or_else(|| CommandError::invalid("Procure a atualização de novo antes de instalar."))?;
-    install(&app, &state, update).await
+    install(&app, &state, update, By::Person).await
 }
 
 /// "Atualizar agora" (Configurações → Atualizações): looks for the latest
@@ -131,38 +138,81 @@ pub async fn update_now(app: AppHandle, state: State<'_, AppState>) -> CmdResult
         .try_state::<PendingUpdate>()
         .and_then(|p| p.0.lock().ok().and_then(|mut s| s.take()))
         .ok_or_else(|| CommandError::internal("atualização encontrada sumiu"))?;
-    install(&app, &state, update).await?;
+    install(&app, &state, update, By::Person).await?;
     Ok(view)
 }
 
-/// Whether a reply is being written (the app must not close for the
-/// installer then).
-fn busy(state: &AppState) -> bool {
-    state
-        .generations
-        .lock()
-        .map(|g| !g.is_empty())
-        .unwrap_or(false)
+/// Who asked for the update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Person,
+    /// "Instalar sozinho", at launch.
+    Itself,
 }
 
-async fn install(app: &AppHandle, state: &AppState, update: Update) -> CmdResult<()> {
-    // Nothing may be writing a reply when the app closes for the installer.
-    if busy(state) {
-        if let Some(pending) = app.try_state::<PendingUpdate>() {
-            if let Ok(mut slot) = pending.0.lock() {
-                *slot = Some(update);
+/// Whether an answer, a task or an image would be cut if the app closed for
+/// the installer now.
+fn busy(state: &AppState) -> bool {
+    state.turns.any()
+        || state.generations.lock().is_ok_and(|g| !g.is_empty())
+        || crate::tasks::running()
+}
+
+/// The update, back to where "Atualizar" takes it from, and why not now.
+fn not_now(app: &AppHandle, update: Update) -> CommandError {
+    if let Some(pending) = app.try_state::<PendingUpdate>() {
+        if let Ok(mut slot) = pending.0.lock() {
+            *slot = Some(update);
+        }
+    }
+    CommandError::invalid(
+        "Espere a resposta ou a tarefa em andamento terminar (ou pare-a) antes de atualizar.",
+    )
+}
+
+/// Whether BURO may close for the installer. Asked after the download, which
+/// takes minutes: an answer or a task may have started in them. An automatic
+/// update waits for it to end; the person who clicked hears about it.
+async fn may_close<F: Future<Output = ()>>(
+    by: By,
+    busy: impl Fn() -> bool,
+    save: impl Fn() -> F,
+    poll: Duration,
+) -> bool {
+    loop {
+        if !busy() {
+            save().await;
+            // Saving takes a moment: something may have started in it.
+            if !busy() {
+                return true;
             }
         }
-        return Err(CommandError::invalid(
-            "Espere a resposta em andamento terminar (ou pare-a) antes de atualizar.",
-        ));
+        if by == By::Person {
+            return false;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+async fn install(app: &AppHandle, state: &AppState, update: Update, by: By) -> CmdResult<()> {
+    if by == By::Person && busy(state) {
+        return Err(not_now(app, update));
     }
     let done = std::sync::atomic::AtomicU64::new(0);
     let emit = |p: UpdateProgress| {
         let _ = app.emit(UPDATE_EVENT, p);
     };
-    let result = update
-        .download_and_install(
+    let failed = |err: CommandError| {
+        emit(UpdateProgress {
+            done: 0,
+            total: None,
+            status: "failed",
+            error: Some(err.message.clone()),
+        });
+        err
+    };
+    let bytes = update
+        .download(
             |chunk, total| {
                 let now = done.fetch_add(chunk as u64, std::sync::atomic::Ordering::Relaxed)
                     + chunk as u64;
@@ -173,37 +223,33 @@ async fn install(app: &AppHandle, state: &AppState, update: Update) -> CmdResult
                     error: None,
                 });
             },
-            || {
-                emit(UpdateProgress {
-                    done: done.load(std::sync::atomic::Ordering::Relaxed),
-                    total: None,
-                    status: "installing",
-                    error: None,
-                })
-            },
+            || {},
         )
-        .await;
-    match result {
-        Ok(()) => {
-            tracing::info!(version = %update.version, "update installed; restarting");
-            app.restart()
-        }
-        Err(e) => {
-            let err = friendly(e);
-            emit(UpdateProgress {
-                done: 0,
-                total: None,
-                status: "failed",
-                error: Some(err.message.clone()),
-            });
-            Err(err)
-        }
+        .await
+        .map_err(|e| failed(friendly(e)))?;
+    // On Windows the installer ends BURO at once, without the exit steps that
+    // save the conversation's cache.
+    let save = || async move {
+        let saving = state.llamacpp.save_if_idle(Duration::ZERO);
+        let _ = tokio::time::timeout(SAVE_LIMIT, saving).await;
+    };
+    if !may_close(by, || busy(state), save, FREE_POLL).await {
+        return Err(failed(not_now(app, update)));
     }
+    emit(UpdateProgress {
+        done: done.load(std::sync::atomic::Ordering::Relaxed),
+        total: None,
+        status: "installing",
+        error: None,
+    });
+    update.install(bytes).map_err(|e| failed(friendly(e)))?;
+    tracing::info!(version = %update.version, "update installed; restarting");
+    app.restart()
 }
 
 /// The check at launch, when the person keeps "Procurar atualizações" on.
-/// With "Instalar sozinho" on, a version found is installed right away
-/// (unless a reply is being written: then the banner asks, as without it).
+/// With "Instalar sozinho" on, a version found is downloaded right away and
+/// installed as soon as nothing is being answered.
 /// Quiet on any failure: being offline is normal for a local-first app.
 pub fn check_at_launch(app: &AppHandle) {
     let app = app.clone();
@@ -219,11 +265,12 @@ pub fn check_at_launch(app: &AppHandle) {
                 let _ = app.emit(UPDATE_AVAILABLE_EVENT, view);
                 if settings.install_updates {
                     let state = app.state::<AppState>();
+                    // Not taken: the button of the banner works meanwhile.
                     let update = app
                         .try_state::<PendingUpdate>()
-                        .and_then(|p| p.0.lock().ok().and_then(|mut s| s.take()));
+                        .and_then(|p| p.0.lock().ok().and_then(|s| s.clone()));
                     if let Some(update) = update {
-                        if let Err(e) = install(&app, &state, update).await {
+                        if let Err(e) = install(&app, &state, update, By::Itself).await {
                             tracing::info!(code = e.code, "automatic update not installed");
                         }
                     }
@@ -244,5 +291,54 @@ mod tests {
         let e = friendly(tauri_plugin_updater::Error::ReleaseNotFound);
         assert_eq!(e.code, "update_unpublished");
         assert!(e.message.contains("Ainda não há uma versão"));
+    }
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let paths = crate::state::AppPaths {
+            data_dir: dir.join("data"),
+            log_dir: dir.join("logs"),
+            db_path: dir.join("buro.db"),
+            registry_cache: dir.join("registry.json"),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        AppState::new(
+            paths,
+            buro_conversations::Store::open_in_memory().unwrap(),
+            buro_model_registry::ModelRegistry::load(None).unwrap(),
+            tx,
+        )
+    }
+
+    #[tokio::test]
+    async fn what_starts_during_the_download_is_not_cut_by_the_installer() {
+        const POLL: Duration = Duration::from_millis(2);
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        assert!(may_close(By::Person, || busy(&st), || async {}, POLL).await);
+
+        // A team dividing the request: no token yet.
+        let answer = crate::turn::mark(&st, "c1");
+        assert!(busy(&st));
+        assert!(!may_close(By::Person, || busy(&st), || async {}, POLL).await);
+        let ended = std::sync::atomic::AtomicBool::new(false);
+        let (closes, ()) = tokio::join!(
+            may_close(By::Itself, || busy(&st), || async {}, POLL),
+            async {
+                tokio::time::sleep(POLL * 10).await;
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(answer);
+            }
+        );
+        assert!(closes && ended.load(std::sync::atomic::Ordering::SeqCst));
+
+        // An image of a team, beside the chat.
+        let image = crate::turn::mark_background(&st);
+        assert!(busy(&st));
+        drop(image);
+
+        // Something starts while the cache is being saved.
+        let started = std::cell::Cell::new(false);
+        let save = || async { started.set(true) };
+        assert!(!may_close(By::Person, || started.get(), save, POLL).await);
     }
 }

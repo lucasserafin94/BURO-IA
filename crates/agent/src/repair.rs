@@ -74,15 +74,35 @@ pub fn arguments(
     let mut args = unwrapped(args, properties);
     // The names of an external server's parameters are its own business.
     let ours = *source == ToolSource::BuiltIn;
-    if ours {
-        map_aliases(&mut args, properties);
-    }
+    fix_values(&mut args, properties, ours)?;
     let required: Vec<&str> = spec
         .parameters
         .get("required")
         .and_then(Value::as_array)
         .map(|r| r.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    if ours {
+        if let Some(missing) = required.iter().find(|r| !args.contains_key(**r)) {
+            return Err(format!(
+                "parâmetro obrigatório ausente: {missing}. {}",
+                signature(spec)
+            ));
+        }
+    }
+    Ok(Value::Object(args))
+}
+
+/// Gives the values the names and the types of the schema. `ours`: a tool of
+/// BURO, where a value that cannot be read is refused, and the objects of a
+/// list (the `edits` of `fs_edit`) are repaired like the call itself.
+fn fix_values(
+    args: &mut Map<String, Value>,
+    properties: &Map<String, Value>,
+    ours: bool,
+) -> Result<(), String> {
+    if ours {
+        map_aliases(args, properties);
+    }
     for (name, schema) in properties {
         let Some(value) = args.get_mut(name) else {
             continue;
@@ -97,18 +117,28 @@ pub fn arguments(
             } else if ours && types(schema).any(|t| t == "boolean") {
                 // Read as "false" otherwise, which is not what was asked.
                 return Err(format!("o parâmetro {name} precisa ser true ou false"));
+            } else if ours
+                && (value.is_object() || value.is_array())
+                && types(schema).any(|t| t == "string")
+            {
+                // Read as "" otherwise: a JSON file sent as an object would
+                // be saved empty.
+                return Err(format!(
+                    "o parâmetro {name} precisa ser texto, não um objeto nem uma lista"
+                ));
+            }
+        }
+        let of_items = schema
+            .get("items")
+            .and_then(|i| i.get("properties"))
+            .and_then(Value::as_object);
+        if let (true, Some(of_items), Some(items)) = (ours, of_items, value.as_array_mut()) {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                fix_values(item, of_items, ours)?;
             }
         }
     }
-    if ours {
-        if let Some(missing) = required.iter().find(|r| !args.contains_key(**r)) {
-            return Err(format!(
-                "parâmetro obrigatório ausente: {missing}. {}",
-                signature(spec)
-            ));
-        }
-    }
-    Ok(Value::Object(args))
+    Ok(())
 }
 
 /// `fs_write recebe path (texto, obrigatório), content (…)`: what a call must
@@ -492,6 +522,18 @@ mod tests {
                 json!({"command": "x", "cwd": null}),
                 json!({"command": "x"}),
             ),
+            // Inside a list too.
+            (
+                "fs_edit",
+                json!({"path": "a", "edits": [
+                    {"old_string": "x", "new_string": "y", "replace_all": "true"},
+                    {"old_text": "z", "new_str": ""},
+                ]}),
+                json!({"path": "a", "edits": [
+                    {"old_text": "x", "new_text": "y", "replace_all": true},
+                    {"old_text": "z", "new_text": ""},
+                ]}),
+            ),
         ] {
             assert_eq!(fix(tool, given.clone()).unwrap(), wanted, "{tool} {given}");
         }
@@ -515,6 +557,48 @@ mod tests {
         assert!(e.contains("append precisa ser true ou false"), "{e}");
         // Writing with no content would empty the file.
         assert!(fix("fs_write", json!({"path": "a"})).is_err());
+        // Another name for the new text is not guessed: it stays unread.
+        let given = json!({"path": "a", "edits": [{"old_text": "x", "replacement": "y"}]});
+        assert_eq!(fix("fs_edit", given.clone()).unwrap(), given);
+    }
+
+    /// A JSON file sent as an object, a text sent as its lines: read as "",
+    /// they would empty the file or erase the passage.
+    #[test]
+    fn a_text_sent_as_an_object_or_a_list_is_refused() {
+        for (tool, given, name) in [
+            (
+                "fs_write",
+                json!({"path": "package.json", "content": {"name": "x"}}),
+                "content",
+            ),
+            (
+                "fs_write",
+                json!({"path": "a", "content": ["um", "dois"]}),
+                "content",
+            ),
+            (
+                "fs_document",
+                json!({"path": "a.docx", "content": {"title": "x"}}),
+                "content",
+            ),
+            (
+                "fs_edit",
+                json!({"path": "a", "old_text": "x", "new_text": {}}),
+                "new_text",
+            ),
+            (
+                "fs_edit",
+                json!({"path": "a", "edits": [{"old_text": "x", "new_text": ["y"]}]}),
+                "new_text",
+            ),
+        ] {
+            let e = fix(tool, given.clone()).unwrap_err();
+            assert!(
+                e.contains(&format!("{name} precisa ser texto")),
+                "{given}: {e}"
+            );
+        }
     }
 
     #[test]

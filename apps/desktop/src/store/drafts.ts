@@ -97,6 +97,8 @@ interface DraftStore {
 
 /** Deleted conversations: what still arrives for them (a slow file, a dictation) is dropped. */
 const deleted = new Set<string>();
+/** Whether the conversation was deleted while this window was open. */
+export const isForgotten = (id: string): boolean => deleted.has(id);
 /** The conversations the new chat became, in order. */
 const newChats: string[] = [];
 
@@ -120,7 +122,7 @@ export const useDrafts = create<DraftStore>((set, get) => ({
   drafts: restored,
   onDisk: { ...Object.fromEntries(Object.keys(restored).map((id) => [id, true])), [NEW_CHAT]: true },
   update: (id, change) => {
-    if (deleted.has(id)) return false;
+    if (isForgotten(id)) return false;
     set((s) => {
       const cur = s.drafts[id] ?? EMPTY_DRAFT;
       const next = { ...cur, ...(typeof change === 'function' ? change(cur) : change), updatedAt: Date.now() };

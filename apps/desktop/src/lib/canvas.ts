@@ -91,6 +91,30 @@ function load(conversationId: string): CanvasDoc | null {
   }
 }
 
+/** The conversations with a canvas text kept on this computer. */
+function savedCanvases(): string[] {
+  try {
+    return Object.keys(localStorage)
+      .filter((k) => k.startsWith(STORAGE_PREFIX))
+      .map((k) => k.slice(STORAGE_PREFIX.length));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Removes the canvas texts of conversations that no longer exist. `existing`
+ * gives their ids, or `null` when they could not be read: then nothing goes.
+ */
+export async function removeOrphanCanvases(existing: () => Promise<string[] | null>): Promise<void> {
+  // Before asking: a conversation created meanwhile is not in the answer.
+  const saved = savedCanvases();
+  if (saved.length === 0) return;
+  const ids = await existing();
+  if (!ids) return;
+  for (const id of saved) if (!ids.includes(id)) useCanvas.getState().discard(id);
+}
+
 function save(conversationId: string, doc: CanvasDoc | null) {
   try {
     if (doc)

@@ -83,7 +83,11 @@ export function InstallCard({ meta }: { meta: InstallMeta }) {
   return (
     <View style={[styles.card, { borderColor: t.accent, backgroundColor: t.bgElev }]}>
       {done ? (
-        <Text style={{ color: t.ok }}>Instalado. O computador está fazendo o seu pedido agora.</Text>
+        <Text style={{ color: t.ok }}>
+          {meta.status === 'resumed'
+            ? 'Instalado. O computador está fazendo o seu pedido agora.'
+            : 'Instalado. O computador faz o seu pedido assim que esta conversa estiver livre.'}
+        </Text>
       ) : active && download ? (
         <View style={{ gap: 6 }}>
           <Text style={{ color: t.text }}>Instalando no computador…</Text>

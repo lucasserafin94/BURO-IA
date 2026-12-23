@@ -8,7 +8,7 @@
 //! cloud limits, compaction and the loading steps work as for one model.
 //! "Só local" conversations never reach a cloud model.
 
-use crate::commands::chat::{orchestrate_with, ChatEvent, TurnOptions};
+use crate::commands::chat::{orchestrate_with, ChatEvent, GenerationGuard, TurnOptions};
 use crate::error::{CmdResult, CommandError};
 use crate::image::Media;
 use crate::settings::AppSettings;
@@ -395,10 +395,10 @@ async fn ask(
     model: &RuntimeModel,
     system: &str,
     user: &str,
+    cancel: &CancellationToken,
 ) -> Option<String> {
-    let cancel = CancellationToken::new();
     if model.runtime != buro_core::RuntimeKind::Cloud {
-        return crate::longtext::ask(state, settings, model, system, user, &cancel).await;
+        return crate::longtext::ask(state, settings, model, system, user, cancel).await;
     }
     let adapter =
         crate::cloud::adapter_for(state, settings, &model.model.name, conversation_id).ok()?;
@@ -424,7 +424,7 @@ async fn ask(
     };
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        adapter.chat_stream(req, &|_| {}, cancel),
+        adapter.chat_stream(req, &|_| {}, cancel.clone()),
     )
     .await
     .ok()?
@@ -502,6 +502,7 @@ pub async fn plan_branch_tasks(
          Escreva tarefas distintas, independentes e verificáveis, na ordem. \
          Devolva somente um array JSON de strings, com exatamente a quantidade pedida.",
         &prompt,
+        &CancellationToken::new(),
     )
     .await
     .ok_or_else(|| CommandError::invalid("O modelo principal não devolveu um plano."))?;
@@ -663,6 +664,17 @@ pub async fn run_team_image(
     Ok(())
 }
 
+/// The plan was stopped ("Parar", or a newer message): kept as a cancelled
+/// answer, as when a turn stops before its first word.
+fn stopped_plan(state: &AppState, conversation_id: &str) -> CmdResult<Message> {
+    Ok(state.store()?.add_message(
+        conversation_id,
+        Role::Assistant,
+        "",
+        MessageStatus::Cancelled,
+    )?)
+}
+
 /// Whether the person pressed "Parar" during the last step: its answer was
 /// kept as cancelled. The rest of the team's turn does not run then.
 fn stopped(state: &AppState, conversation_id: &str) -> bool {
@@ -687,6 +699,9 @@ pub async fn run_turn(
     if team.is_empty() {
         return None;
     }
+    // One turn from the plan to the last stage: between two of them there is
+    // no token, and a task started there would cut the team's work.
+    let _turn = crate::turn::mark(state, conversation_id);
     Some(team_turn(app, state, conversation_id, user_message, &team, emit).await)
 }
 
@@ -782,6 +797,9 @@ async fn team_turn(
                 current: None,
                 total: None,
             });
+            // The plan takes up to a minute and a half: "Parar" and a newer
+            // message stop it too.
+            let plan = GenerationGuard::start(&state.generations, cid);
             let answer = ask(
                 state,
                 &settings,
@@ -789,9 +807,16 @@ async fn team_turn(
                 &rm,
                 &plan_prompt(state, team),
                 &user_message.content,
+                plan.token(),
             )
             .await
             .unwrap_or_default();
+            if plan.token().is_cancelled() {
+                say(ChatEvent::Finished {
+                    message: stopped_plan(state, cid)?,
+                });
+                return Ok(());
+            }
             parse_plan(&answer, team)
         }
         None => Vec::new(),

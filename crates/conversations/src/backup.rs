@@ -4,7 +4,8 @@
 //! A copy is made before the schema is updated and once a day. Each one is
 //! checked before it counts, and only checked copies push older ones out.
 //! Restoring is always the person's decision (the desktop asks, with the
-//! date of the copy), and a damaged file is moved aside, never deleted.
+//! date of the copy), and a damaged file is moved aside, where it stays for
+//! [`DAMAGED_KEPT_DAYS`].
 //!
 //! The copies hold the same private data as the database and stay in the
 //! same folder. A deleted conversation leaves them as they rotate out.
@@ -22,12 +23,17 @@ pub const DAILY_KEPT: usize = 5;
 /// Copies from before an update kept, for [`UPDATE_KEPT_DAYS`] at most.
 pub const UPDATE_KEPT: usize = 2;
 pub const UPDATE_KEPT_DAYS: i64 = 30;
+/// Least days a damaged file stays in [`damaged_dir`].
+pub const DAMAGED_KEPT_DAYS: i64 = 30;
 
 const STAMP: &str = "%Y%m%dT%H%M%S%3fZ";
 /// Beside the database while [`restore`] works.
 const RESTORING: &str = ".restoring";
 /// In the copies folder: the daily check found damage in the live file.
 const DAMAGE_FLAG: &str = "defeito-encontrado";
+/// In the copies folder: an older copy took the place of the database (see
+/// [`just_restored`]).
+const RESTORED_FLAG: &str = "copia-restaurada";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -264,6 +270,17 @@ pub fn clear_damage_flag(db: &Path) {
     let _ = std::fs::remove_file(dir(db).join(DAMAGE_FLAG));
 }
 
+/// The database is a copy put back by [`restore`], and what no longer holds in
+/// it was not corrected yet. A mark on the disk: a power cut right after the
+/// restore must not leave it out.
+pub fn just_restored(db: &Path) -> bool {
+    dir(db).join(RESTORED_FLAG).exists()
+}
+
+pub fn clear_restored(db: &Path) {
+    let _ = std::fs::remove_file(dir(db).join(RESTORED_FLAG));
+}
+
 /// A 0-byte file where there used to be a database.
 pub(crate) fn was_emptied(db: &Path) -> bool {
     std::fs::metadata(db).is_ok_and(|m| m.len() == 0) && !list(db).is_empty()
@@ -331,7 +348,37 @@ pub fn set_aside(db: &Path) -> StoreResult<PathBuf> {
         }
     }
     clear_damage_flag(db);
+    clear_restored(db);
     Ok(folder)
+}
+
+/// Removes the damaged files kept for longer than [`DAMAGED_KEPT_DAYS`], and
+/// [`damaged_dir`] itself after the last one. Only those older than the newest
+/// copy: a copy is made only of a file that passed the check, so the person
+/// has worked on a sound database since. Anything else in there stays.
+pub fn remove_expired_damaged(db: &Path) {
+    let Some(sound) = list(db).first().map(|b| b.taken_at) else {
+        return;
+    };
+    if damage_flagged(db) {
+        return;
+    }
+    let expired = Utc::now() - chrono::Duration::days(DAMAGED_KEPT_DAYS);
+    let folder = damaged_dir(db);
+    for e in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        let since = e
+            .file_name()
+            .to_str()
+            .and_then(|n| NaiveDateTime::parse_from_str(n, STAMP).ok())
+            .map(|t| t.and_utc());
+        if since.is_some_and(|t| t < expired && t < sound) {
+            if let Err(e) = std::fs::remove_dir_all(e.path()) {
+                tracing::warn!(error = %e, "could not remove an old damaged database");
+            }
+        }
+    }
+    // Refused while something is left in it.
+    let _ = std::fs::remove_dir(&folder);
 }
 
 /// Ends a restore cut (by a power cut, say) after the damaged file was moved
@@ -340,14 +387,24 @@ pub(crate) fn finish_restore(db: &Path) -> StoreResult<()> {
     let incoming = beside(db, RESTORING);
     if !db.exists() && incoming.exists() {
         tracing::warn!("finishing a database restore that was cut short");
-        std::fs::rename(&incoming, db)?;
+        put_in_place(db, &incoming)?;
     }
     Ok(())
 }
 
+/// The last step of a restore. The mark comes first, so there is no moment
+/// with the older copy in use and nothing saying so.
+fn put_in_place(db: &Path, incoming: &Path) -> StoreResult<()> {
+    std::fs::create_dir_all(dir(db))?;
+    std::fs::write(dir(db).join(RESTORED_FLAG), "")?;
+    std::fs::rename(incoming, db)?;
+    Ok(())
+}
+
 /// Puts a copy in the place of the database. The current files are moved
-/// aside (never deleted) and the folder they went to is returned. Call it
-/// only after the person said yes, with no connection open.
+/// aside and the folder they went to is returned. Call it only after the
+/// person said yes, with no connection open; what no longer holds in the copy
+/// is the caller's to correct (see [`just_restored`]).
 pub fn restore(db: &Path, from: &BackupFile) -> StoreResult<PathBuf> {
     check(&from.path)?;
     let incoming = beside(db, RESTORING);
@@ -368,7 +425,7 @@ pub fn restore(db: &Path, from: &BackupFile) -> StoreResult<PathBuf> {
             return Err(e);
         }
     };
-    std::fs::rename(&incoming, db)?;
+    put_in_place(db, &incoming)?;
     Ok(aside)
 }
 
@@ -578,8 +635,58 @@ mod tests {
         std::fs::copy(&newest_good(&db).unwrap().path, beside(&db, RESTORING)).unwrap();
         set_aside(&db).unwrap();
         assert!(!db.exists());
+        assert!(!just_restored(&db));
         assert_eq!(titles(&db), ["Viagem"]);
         assert!(!beside(&db, RESTORING).exists());
+        assert!(just_restored(&db), "it is an older copy all the same");
+    }
+
+    #[test]
+    fn a_restored_copy_is_marked_until_it_is_settled_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = with_one_copy(dir.path());
+        assert!(!just_restored(&db));
+        restore(&db, &newest_good(&db).unwrap()).unwrap();
+        assert!(just_restored(&db));
+        clear_restored(&db);
+        assert!(!just_restored(&db));
+        restore(&db, &newest_good(&db).unwrap()).unwrap();
+        // "Começar vazio" after that: the new database is no copy.
+        set_aside(&db).unwrap();
+        assert!(!just_restored(&db));
+    }
+
+    #[test]
+    fn a_damaged_file_goes_a_month_later_when_a_sound_one_was_copied_since() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = with_one_copy(dir.path());
+        let damaged = damaged_dir(&db);
+        let kept_for = |days: i64| {
+            let since = Utc::now() - chrono::Duration::days(days);
+            damaged.join(since.format(STAMP).to_string())
+        };
+        let (old, recent, theirs) = (kept_for(31), kept_for(29), damaged.join("meus"));
+        for folder in [&old, &recent, &theirs] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("buro.db"), "x").unwrap();
+        }
+        // Every copy is from before the damage: nothing sound came after it.
+        let copy = list(&db).remove(0).path;
+        let earlier = super::dir(&db).join("buro-diaria-v10-20200101T000000000Z.db");
+        std::fs::rename(&copy, &earlier).unwrap();
+        remove_expired_damaged(&db);
+        assert!(old.exists());
+
+        std::fs::rename(&earlier, &copy).unwrap();
+        remove_expired_damaged(&db);
+        assert!(!old.exists());
+        assert!(recent.exists(), "its month is not over");
+        assert!(theirs.exists(), "not BURO's folder");
+
+        std::fs::remove_dir_all(&theirs).unwrap();
+        std::fs::rename(&recent, kept_for(40)).unwrap();
+        remove_expired_damaged(&db);
+        assert!(!damaged.exists(), "gone with the last one");
     }
 
     #[test]

@@ -37,7 +37,7 @@ use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 pub use tools::{
     default_tools, usable_at, FileWritten, Intent, InternetLevel, Tool, ToolContext, ToolInfo,
-    ToolOutput, ToolRegistry, ToolSource,
+    ToolOutput, ToolRegistry, ToolSource, Wrote,
 };
 
 /// A bounded run leaves room for long tasks while keeping a hard stop and
@@ -181,6 +181,10 @@ pub struct StepRecord {
     /// not zero). A red test run is evidence, not a tool that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// It failed, and how it failed is something to answer from
+    /// ([`ToolOutput::evidence`]).
+    #[serde(skip)]
+    pub evidence: bool,
     /// The file the step saved, for "Saídas" and for who checks the work.
     #[serde(skip)]
     pub file: Option<FileWritten>,
@@ -192,6 +196,12 @@ impl StepRecord {
     pub fn failed(&self) -> bool {
         !self.ok && self.exit_code.is_none()
     }
+
+    /// The step gave something to answer from: it worked, or it failed in a
+    /// way that is the answer ("Docker is not installed").
+    pub fn informs(&self) -> bool {
+        !self.failed() || self.evidence
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -201,6 +211,10 @@ pub struct AgentRun {
     pub steps: Vec<StepRecord>,
     pub stopped_reason: Option<String>,
     pub cancelled: bool,
+    /// Why the model stopped writing `answer` ("length": the size limit cut
+    /// it). Not of a later step, such as the check of the goal. `None` when
+    /// the text is BURO's own.
+    pub finish_reason: Option<String>,
 }
 
 /// The model failed in the middle of a run. The steps already taken come
@@ -335,7 +349,11 @@ pub async fn run_agent(
     let mut repeats = 0;
     let mut warned_of_circles = false;
     let mut warned_of_failures = false;
-    let mut keeper = ContextKeeper::new(llm.context_window(), &messages);
+    let window = llm.context_window().filter(|w| *w > 0);
+    ctx.tool_ctx
+        .files
+        .limit_pages(window.map(context::page_chars));
+    let mut keeper = ContextKeeper::new(window, &messages);
     let mut goal_reviews_without_progress = 0;
     // The action the user said no to in the current batch.
     let mut denied_action: Option<String> = None;
@@ -376,6 +394,7 @@ pub async fn run_agent(
                         steps,
                         stopped_reason: Some("provider_rate_limit".into()),
                         cancelled: false,
+                        finish_reason: None,
                     });
                 }
                 Err(error) => return Err(AgentFailure { error, steps }),
@@ -389,6 +408,7 @@ pub async fn run_agent(
                 steps,
                 stopped_reason: None,
                 cancelled: true,
+                finish_reason: None,
             });
         }
         let on_delta = |d: &str| {
@@ -403,6 +423,7 @@ pub async fn run_agent(
                 steps,
                 stopped_reason: None,
                 cancelled: true,
+                finish_reason: out.finish_reason,
             });
         }
         if out.tool_calls.is_empty() {
@@ -433,6 +454,7 @@ pub async fn run_agent(
                         steps,
                         stopped_reason: None,
                         cancelled: true,
+                        finish_reason: out.finish_reason,
                     });
                 }
                 // Asked "which command does X?", a command block is the right
@@ -475,6 +497,7 @@ pub async fn run_agent(
                             steps,
                             stopped_reason: None,
                             cancelled: true,
+                            finish_reason: None,
                         });
                     }
                     out = again.unwrap_or(out);
@@ -511,6 +534,7 @@ pub async fn run_agent(
                         steps,
                         stopped_reason: Some("tool_call_as_text".into()),
                         cancelled: false,
+                        finish_reason: None,
                     });
                 }
                 if goal_mode {
@@ -536,26 +560,29 @@ pub async fn run_agent(
                             steps,
                             stopped_reason: None,
                             cancelled: true,
+                            finish_reason: None,
                         });
                     }
                     let verdict = verdict.content.trim();
                     let blocked = verdict.strip_prefix("BLOQUEADO").map(str::trim);
                     goal_reviews_without_progress += 1;
-                    let (answer, stopped_reason) = if verdict == "CONCLUIDO"
+                    let (answer, stopped_reason, finish_reason) = if verdict == "CONCLUIDO"
                         && !out.content.trim().is_empty()
-                        && (steps.is_empty()
-                            || steps.iter().any(|step: &StepRecord| !step.failed()))
+                        && (steps.is_empty() || steps.iter().any(StepRecord::informs))
                     {
-                        (out.content, None)
+                        // The verdict ended well; the answer may have been cut.
+                        (out.content, None, out.finish_reason)
                     } else if let Some(reason) = blocked.filter(|reason| !reason.is_empty()) {
                         (
                             format!("O objetivo ficou pendente. {reason}"),
                             Some("goal_blocked".into()),
+                            None,
                         )
                     } else if goal_reviews_without_progress >= MAX_GOAL_REVIEWS_WITHOUT_PROGRESS {
                         (
                             format!("O agente parou sem confirmar o objetivo após {MAX_GOAL_REVIEWS_WITHOUT_PROGRESS} tentativas sem novas ações.\n\n{}", out.content),
                             Some("goal_not_verified".into()),
+                            None,
                         )
                     } else {
                         messages.push(AgentMessage::new("assistant", out.content));
@@ -574,12 +601,13 @@ pub async fn run_agent(
                         steps,
                         stopped_reason,
                         cancelled: false,
+                        finish_reason,
                     });
                 }
-                // Every tool failed: anything the model writes now is a guess
-                // (small models describe pages they never opened). Report what
-                // happened instead.
-                if !steps.is_empty() && steps.iter().all(StepRecord::failed) {
+                // Every tool failed and none told anything: what the model
+                // writes now is a guess (small models describe pages they
+                // never opened). Report what happened instead.
+                if !steps.is_empty() && !steps.iter().any(StepRecord::informs) {
                     let answer = failure_answer(&steps);
                     emit(AgentEvent::TextReset);
                     emit(AgentEvent::Text {
@@ -590,6 +618,7 @@ pub async fn run_agent(
                         steps,
                         stopped_reason: Some("all_tools_failed".into()),
                         cancelled: false,
+                        finish_reason: None,
                     });
                 }
                 return Ok(AgentRun {
@@ -597,6 +626,7 @@ pub async fn run_agent(
                     steps,
                     stopped_reason: None,
                     cancelled: false,
+                    finish_reason: out.finish_reason,
                 });
             }
         }
@@ -712,6 +742,7 @@ pub async fn run_agent(
                 steps,
                 stopped_reason: None,
                 cancelled: true,
+                finish_reason: None,
             });
         }
         // The user said no: no further tool runs (small models otherwise
@@ -721,7 +752,7 @@ pub async fn run_agent(
         // gets one last turn with no tools to answer with it and say what it
         // could not do; with nothing at all, the fixed text.
         if let Some(denied) = denied_action.take() {
-            let has_material = ctx.untrusted_input || steps.iter().any(|s| !s.failed());
+            let has_material = ctx.untrusted_input || steps.iter().any(StepRecord::informs);
             let fallback = denial_answer(&steps, batch_start);
             let answer = if has_material {
                 let last = |m: &[AgentMessage]| {
@@ -742,6 +773,7 @@ pub async fn run_agent(
                             steps,
                             stopped_reason: Some("denied_by_user".into()),
                             cancelled: true,
+                            finish_reason: out.finish_reason,
                         });
                     }
                     // Only a plain answer counts: a call (even written as
@@ -751,21 +783,21 @@ pub async fn run_agent(
                             && !out.content.trim().is_empty()
                             && text_tool_call(&out.content, &tools).is_none() =>
                     {
-                        Some(out.content)
+                        Some((out.content, out.finish_reason))
                     }
                     _ => None,
                 }
             } else {
                 None
             };
-            let answer = match answer {
+            let (answer, finish_reason) = match answer {
                 Some(a) => a,
                 None => {
                     emit(AgentEvent::TextReset);
                     emit(AgentEvent::Text {
                         delta: fallback.clone(),
                     });
-                    fallback
+                    (fallback, None)
                 }
             };
             return Ok(AgentRun {
@@ -773,6 +805,7 @@ pub async fn run_agent(
                 steps,
                 stopped_reason: Some("denied_by_user".into()),
                 cancelled: false,
+                finish_reason,
             });
         }
         // The tools keep failing: the model is told once to change course,
@@ -803,6 +836,7 @@ pub async fn run_agent(
                 steps,
                 stopped_reason: Some("repeated_failures".into()),
                 cancelled: false,
+                finish_reason: None,
             });
         }
         // Going round the same calls with the same results: a warning, and
@@ -830,6 +864,7 @@ pub async fn run_agent(
                 steps,
                 stopped_reason: Some("repeated_calls".into()),
                 cancelled: out.cancelled,
+                finish_reason: out.finish_reason,
             });
         }
     }
@@ -840,6 +875,7 @@ pub async fn run_agent(
         steps,
         stopped_reason: Some("max_steps".into()),
         cancelled: false,
+        finish_reason: None,
     })
 }
 
@@ -1260,6 +1296,7 @@ fn refuse_call(ctx: &AgentContext<'_>, call: &ToolCall, problem: CallProblem) ->
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         },
         content,
@@ -1305,6 +1342,7 @@ async fn run_call(
                 images,
                 diff,
                 exit_code,
+                evidence: false,
                 file: None,
             },
             content,
@@ -1468,7 +1506,7 @@ async fn run_call(
         *tainted = true;
         *orders = true;
     }
-    let file = out.file;
+    let (file, evidence) = (out.file, out.evidence);
     let Some(origin) = tool.untrusted_origin(&call.arguments) else {
         let mut done = finish_with(
             out.ok,
@@ -1480,6 +1518,7 @@ async fn run_call(
             out.exit_code,
         );
         done.record.file = file;
+        done.record.evidence = evidence;
         return CallDone { changed, ..done };
     };
     // Output from outside BURO (a server, a web page): data, never
@@ -1506,6 +1545,7 @@ async fn run_call(
         out.exit_code,
     );
     done.record.file = file;
+    done.record.evidence = evidence;
     CallDone { changed, ..done }
 }
 

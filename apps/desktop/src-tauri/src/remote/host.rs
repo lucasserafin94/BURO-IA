@@ -1105,15 +1105,11 @@ async fn remote_turn(
             return;
         }
     };
-    if state
-        .generations
-        .lock()
-        .map(|g| g.contains_key(&cid))
-        .unwrap_or(false)
-    {
+    // Taken here: a task never starts between this check and the answer.
+    let Some(_turn) = crate::turn::begin_if_free(&state, &cid) else {
         fail("busy", "O BURO ainda está respondendo nesta conversa.");
         return;
-    }
+    };
     let user_message = match state
         .store()
         .and_then(|s| Ok(s.add_message(&cid, Role::User, &text, MessageStatus::Complete)?))
@@ -1165,7 +1161,10 @@ async fn remote_turn(
     // The desktop window shows the same conversation live.
     let app_for_emit = app.clone();
     let cid_for_emit = cid.clone();
-    let send = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
+    let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+        crate::image::emit_global(&app_for_emit, &cid_for_emit, ev)
+    });
+    let send = |ev: ChatEvent| events.send(ev);
     let team_turn = if model.is_none() {
         crate::guru::run_turn(&app, &state, &cid, user_message.clone(), &send).await
     } else {
@@ -1175,6 +1174,8 @@ async fn remote_turn(
         Some(r) => r,
         None => orchestrate(&app, &state, cid.clone(), user_message, model, &send).await,
     };
+    // The last text goes before what is told below.
+    drop(events);
     if let Err(e) = result {
         let ev = ChatEvent::Failed {
             code: e.code.into(),

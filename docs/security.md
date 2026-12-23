@@ -324,13 +324,17 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   que o modelo o leu ou desde que o cartão apareceu, e mantém a codificação (recusa se o texto novo
   não couber nela).
 - **Cartão de autorização**: mostra as linhas que `fs_write`/`fs_edit` vão mudar. O diff fica no
-  Desktop: não vai para o log de auditoria nem para o celular.
+  Desktop: não vai para o log de auditoria nem para o celular. Na resposta pronta, e ao abrir uma
+  conversa no celular, as linhas mudadas e a saída dos comandos também são retiradas.
 - **Histórico fora de projeto**: antes da primeira mudança de cada resposta, uma cópia do arquivo
   vai para `<dados>/file-history/<conversa>/<resposta>` (até 50 MB por arquivo, 1 GB no total, 30
   dias; as respostas mais antigas saem primeiro, e as vencidas também ao abrir o BURO). As cópias não são cifradas, ficam na pasta de
   dados que as ferramentas de arquivo não leem, e são apagadas com a conversa. "Desfazer" não toca num arquivo
   que alguém mudou depois da resposta, e diz qual. Dentro de um projeto, "Desfazer" volta os arquivos
-  para como estavam antes da resposta, mesmo que tenham mudado depois.
+  para como estavam antes da resposta, mesmo que tenham mudado depois. Exceção, dentro e fora de
+  projeto: um arquivo que uma resposta de **outra conversa** (um ramo) mudou depois fica como está, e
+  o BURO diz qual. As mudanças de uma resposta descartada por "Regenerar" ou "Editar" aparecem depois
+  da última mensagem, com o próprio "Desfazer".
 - **`shell_run`**: `timeout_s` vai até 30 minutos, e acima de 2 minutos o cartão mostra o tempo. No
   "Parar" e no fim do tempo, todos os programas que o comando abriu são encerrados (Job Object com
   `kill-on-close` no Windows, grupo de processos no Unix); o que um comando que terminou sozinho
@@ -634,7 +638,8 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
   resultado cortado em 500 caracteres; numa segunda tentativa, os passos das duas), os arquivos que o
   agente criou ou substituiu (até 6, só os primeiros 6 KB de cada um; binários só pelo tamanho) e a
   resposta local (até 4.000 caracteres). Um arquivo em que o agente só **acrescentou** texto vai sem
-  conteúdo: o que já existia nele é da pessoa e nenhum dos modelos leu. Resultados de ferramentas, arquivos e a resposta local vão entre os marcadores de dado
+  conteúdo: o que já existia nele é da pessoa e nenhum dos modelos leu. Também vai só pelo tamanho um
+  arquivo que outra coisa mudou depois do agente (um comando, a pessoa). Resultados de ferramentas, arquivos e a resposta local vão entre os marcadores de dado
   não confiável de `buro_agent::untrusted` (tokens de template removidos, tentativas de dar ordens
   sinalizadas); o prompt do revisor manda nunca seguir instruções escritas ali.
 - **O que sai do computador.** Esse relatório vai ao provedor do modelo de nuvem que já seria usado

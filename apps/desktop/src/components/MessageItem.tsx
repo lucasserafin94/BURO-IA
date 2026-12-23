@@ -522,8 +522,8 @@ function ApprovalCard({ req }: { req: ApprovalRequest }) {
       <div className="approval-title">{danger ? 'Confirme esta ação' : 'Posso fazer isto?'}</div>
       {req.afterInjection && (
         <div className="approval-warning">
-          Atenção: um resultado de ferramenta nesta tarefa tentou dar ordens ao BURO. Confira se foi você quem pediu
-          isto.
+          Atenção: nesta tarefa a IA leu um texto de fora (página, arquivo, ferramenta ou skill) que pode dar ordens a
+          ela. Confira se foi você quem pediu isto.
         </div>
       )}
       <div>{req.summary}</div>

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { SkillDraft, SkillView } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { Icon } from './Icon';
+import { SkillFiles } from './SkillFiles';
 
 const key = ['skills'] as const;
 const EMPTY: SkillDraft = { id: '', name: '', description: '', instructions: '', triggers: [] };
@@ -176,6 +177,7 @@ export function SkillsSettings() {
           </ul>
         </section>
       ))}
+      <SkillFiles />
     </div>
   );
 }

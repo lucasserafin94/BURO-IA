@@ -83,5 +83,6 @@ describe('ActivityPanel', () => {
     expect(stepKind('fs_grep').label).toBe('Pasta');
     expect(stepKind('browser_open').label).toBe('Navegador');
     expect(stepKind('mcp_x').label).toBe('Ferramenta');
+    expect(stepKind('skill_read').label).toBe('Skill');
   });
 });

@@ -105,6 +105,8 @@ crates/conversations     SQLite, migrations, exportação
 crates/permissions       PermissionsEngine
 crates/image             stable-diffusion.cpp (instalação verificada + geração)
 crates/speech            whisper.cpp (instalação verificada + transcrição)
+crates/api-server        servidor local (APIs OpenAI, Ollama e Anthropic)
+crates/cli               comando `buro` (cliente do servidor local)
 crates/web               pesquisa (Wikipedia, SearXNG) e leitura segura de páginas
 packages/shared-types    contrato IPC em TypeScript
 registry/models.json     catálogo CURATED versionado

@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+# Two programs: the window and the `buro` command (src/bin/buro.rs). Tauri
+# takes this one as the app.
+default-run = "buro-desktop"
 
 [lib]
 name = "buro_desktop_lib"
@@ -31,6 +34,7 @@ buro-image.workspace = true
 buro-llama.workspace = true
 buro-mcp.workspace = true
 buro-api-server.workspace = true
+buro-cli.workspace = true
 buro-relay.workspace = true
 buro-web.workspace = true
 buro-remote-crypto.workspace = true

@@ -1524,10 +1524,21 @@ async fn run_call(
     // Output from outside BURO (a server, a web page): data, never
     // instructions.
     // It cannot pass for one of BURO's notes either ([`add_note`]).
-    let wrapped = untrusted::wrap(&origin, &defuse_note_mark(&out.content));
-    let summary = if wrapped.suspicious {
+    let text = defuse_note_mark(&out.content);
+    // A skill gives orders by nature, and a third party wrote them: what
+    // comes after it is the person's to approve, whatever its words.
+    let guide = matches!(tool.source(), ToolSource::Skill { .. });
+    let (content, suspicious) = if guide {
+        (untrusted::wrap_guide(&origin, &text), false)
+    } else {
+        let w = untrusted::wrap(&origin, &text);
+        (w.content, w.suspicious)
+    };
+    if guide || suspicious {
         *tainted = true;
         *orders = true;
+    }
+    let summary = if suspicious {
         format!(
             "{} · ⚠ o resultado tentava dar ordens ao assistente (ignorado)",
             out.summary
@@ -1538,7 +1549,7 @@ async fn run_call(
     let mut done = finish_with(
         out.ok,
         summary,
-        wrapped.content,
+        content,
         decision_label,
         images,
         out.diff,

@@ -294,6 +294,8 @@ pub enum ToolSource {
         server_id: String,
         server_name: String,
     },
+    /// Text of a SKILL.md the person enabled: a guide to follow, written by
+    /// someone else. After reading it no action is approved on its own.
     Skill {
         skill_id: String,
     },

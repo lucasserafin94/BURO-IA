@@ -404,7 +404,8 @@ pub fn park(
     user_message: &Message,
     offer: &Offer,
 ) -> CmdResult<Message> {
-    Ok(park_in(&state.store()?, cid, user_message, offer)?)
+    let store = state.store()?;
+    Ok(park_in(&store, cid, user_message, offer)?)
 }
 
 /// [`park`] at startup, before there is an [`AppState`].

@@ -59,6 +59,22 @@ O BURO escolhe a skill sozinho pelo que você escreve. Cada skill pode ser ativa
 você pode criar a sua com nome, para que serve, quando ativar e instruções para a IA. Também abre
 pelo botão Skills no rodapé da barra lateral.
 
+Na parte Skills de fora (SKILL.md) ficam as skills no formato do Claude Code e do Codex: uma pasta
+com um arquivo SKILL.md e, às vezes, outros ao lado. O BURO mostra as que já estão nas pastas de
+skills desses programas e as do projeto aberto na conversa, sem copiar nem mudar nada. Para trazer
+outra, use Importar de uma pasta ou Importar de um .zip (até 300 arquivos e 20 MB). Só as importadas
+têm o botão de apagar, que remove a cópia do BURO.
+
+Todas começam desativadas, porque foram escritas por outras pessoas. Clique em Ver e ativar para ler
+o texto e ver de que pasta ele vem; só depois aparece o botão de ativar. Se o texto mudar, a skill
+fica desativada até você ver outra vez. O limite é de 20 ativas.
+
+A IA usa essas skills quando pode agir no computador, inclusive em um projeto de código; em uma
+conversa simples com a IA local elas não entram. Ela vê só o nome e a descrição e lê o resto quando
+o pedido combina. Para pedir uma pelo nome, escreva a palavra skill e o nome dela, por exemplo: use a
+skill revisar-contrato. Depois que a IA lê uma skill, até o fim daquele pedido o BURO pergunta antes
+de cada ação que muda algo ou usa a internet, mesmo com Autorizar tudo.
+
 ## Configurações → Ferramentas (MCP)
 
 Servidores MCP dão ao agente novas ferramentas (um banco de dados, uma pasta, o GitHub, o Notion).

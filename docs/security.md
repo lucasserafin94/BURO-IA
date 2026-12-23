@@ -461,6 +461,36 @@ Um servidor MCP é código de terceiros que o agente pode acionar. Controles:
 - **Caminhos só pelo diálogo nativo.** A pasta/arquivo de um servidor do catálogo e o
   programa de um servidor manual vêm do diálogo do sistema aberto pelo backend.
 
+### Skills de fora (SKILL.md)
+
+Uma skill no formato SKILL.md (`crates/skills/src/skill_md.rs`, `skill_files.rs` no desktop) é um
+texto de terceiros feito para dar instruções à IA. Regras:
+
+- **Nenhuma fica ativa sozinha.** As encontradas em `~/.claude/skills`, `~/.agents/skills` e no
+  projeto da conversa (`.claude/skills`, `.agents/skills`) e as importadas começam desativadas. As
+  dos outros programas e do projeto são lidas onde estão, nunca copiadas nem alteradas.
+- **O sim vale para um texto.** Ativar exige o sha256 do SKILL.md que a pessoa viu; se o arquivo
+  mudar (um `git pull`, uma atualização), a skill volta a ficar desativada até ela ver de novo. O
+  id é o da pasta: ativar em um projeto não ativa a mesma skill em outro. O texto entregue ao
+  modelo é o mesmo que foi conferido. Os arquivos ao lado não entram no sha256.
+- **O texto não autoriza nada.** A ferramenta `skill_read` só existe com uma skill ativa e só lê
+  (`filesystem.read`, alvo `skill:<nome>/<arquivo>`; o conteúdo não vai para a auditoria). O que
+  ela devolve vai entre marcadores que o texto não consegue fechar e conta sempre como texto que
+  dá ordens, tenha ou não palavras suspeitas: até o fim do pedido, nenhuma ação que muda algo ou
+  usa a internet é aprovada pelo modo ("Autorizar tudo") nem por uma concessão anterior.
+- **A descrição vai em todo pedido ao agente**, fora dos marcadores; por isso perde os tokens de
+  template, é cortada em 500 caracteres e, se parecer dar ordens à IA, é omitida.
+- **Nada sai da pasta da skill.** Caminhos com `..`, absolutos, com unidade, com fluxo alternativo
+  (`a:b`) ou com nome de dispositivo são recusados, e o caminho real (links resolvidos) precisa
+  estar dentro da pasta. Uma pasta de skills que é um link para fora não é lida.
+- **Importação** só pelo diálogo nativo, com até 300 arquivos e 20 MB contados ao descompactar
+  (não pelo tamanho que o .zip declara). Um link ou um caminho inseguro recusa o pacote inteiro, e
+  uma cópia que para no meio não vira skill. Nunca substitui uma já importada.
+- O celular não lista nem ativa essas skills. Contatos convidados do WhatsApp não as usam.
+
+Limites: links físicos (hard links) não são percebidos, e a proteção não impede que um modelo siga
+um conselho ruim de uma skill em ações que só leem.
+
 ### Catálogo MCP assinado
 
 `registry/mcp-servers.json` vai embutido no binário com `registry/mcp-servers.json.minisig`,

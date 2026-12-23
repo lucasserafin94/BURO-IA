@@ -16,7 +16,7 @@ Princípio: **defense-in-depth, local-first, nada silencioso.**
 | Exportação | Path traversal | O diálogo nativo é aberto pelo backend; o caminho escolhido ainda precisa ser absoluto, sem `..` e com a extensão do formato |
 | Banco local | Vazamento de segredos | Nenhum segredo no SQLite. Segredos futuros vão para o keychain do SO |
 | Conversas salvas do motor | Texto da conversa no disco fora do banco | O cache KV salvo para retomar conversas (`<dados>/llama/slots`) fica na pasta de dados do app, com nome validado (só o id da conversa e um hash); até 4 GB; apagar a conversa apaga o arquivo |
-| Servidor local (API, `crates/api-server`) | Outro programa ou uma página da web usar os modelos | **Desligado por padrão**. Escuta só em 127.0.0.1 (salvo a opção "Permitir acesso na rede local", ver [Servidor local na rede local](#servidor-local-na-rede-local)); APIs OpenAI, Ollama e Anthropic (`/v1/messages`, chave também em `x-api-key`; ferramentas recusadas com 400); recusa `Host` que não seja local (DNS rebinding) e `Origin` de site (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`; `null` é recusado); chave opcional no cofre do sistema (comparada em tempo constante). Só conversa: não chega ao agente, a arquivos nem ao terminal; instalar/apagar modelos respondem 501; embeddings rodam num segundo llama-server só local, com chave própria e no mesmo Job Object. Cada pedido vai ao audit log (rota e modelo, nunca o conteúdo) |
+| Servidor local (API, `crates/api-server`) | Outro programa ou uma página da web usar os modelos | **Desligado por padrão**. Escuta só em 127.0.0.1 (salvo a opção "Permitir acesso na rede local", ver [Servidor local na rede local](#servidor-local-na-rede-local)); APIs OpenAI, Ollama e Anthropic (`/v1/messages`, chave também em `x-api-key`; ferramentas recusadas com 400); recusa `Host` que não seja local (DNS rebinding) e `Origin` de site (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`; `null` é recusado); chave opcional no cofre do sistema (comparada em tempo constante). Não chega ao agente, a arquivos nem ao terminal; instalar/apagar modelos só com opção própria (ver [Instalar e apagar modelos pela API](#instalar-e-apagar-modelos-pela-api)); embeddings rodam num segundo llama-server só local, com chave própria e no mesmo Job Object. Cada pedido vai ao audit log (rota e modelo, nunca o conteúdo) |
 | Agentes (Fase 3) | Ações destrutivas pedidas pelo LLM | `PermissionsEngine` (abaixo) |
 
 ## PermissionsEngine
@@ -393,13 +393,33 @@ aparelhos da rede usarem os modelos.
 | DNS rebinding (um site faz o navegador da vítima, na mesma rede, falar com o BURO) | O `Host` continua verificado: além dos nomes locais, só aceita um IPv4 **literal** privado (RFC 1918) ou link-local, ou o nome deste computador (o nome DNS completo e o `COMPUTERNAME`, cada um sozinho, com `.local` e com os sufixos DNS do computador e do roteador, como `.lan`). Rebinding precisa de um nome controlado pelo atacante; estes vêm do próprio sistema, e um sufixo dado pelo roteador só vale para quem já controla a rede local. O navegador ainda precisaria da chave |
 | Uma página da web aberta em outro aparelho da rede usar a API | `Origin` de site continua recusado (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`); um `Origin` `http://192.168.x.x` também é recusado e não recebe CORS |
 | Alguém na mesma rede ler as perguntas, as respostas ou a chave | **Não mitigado**: a conexão é HTTP sem TLS. A tela avisa para usar só em redes de confiança. Trocar a chave ("Gerar outra") corta quem a copiou |
-| Acesso ao resto do BURO pela rede | O servidor só conversa e gera embeddings: não chega ao agente, a arquivos, ao terminal, ao MCP nem às configurações; instalar/apagar modelos responde 501. O `llama-server` continua só em 127.0.0.1 com chave própria |
+| Acesso ao resto do BURO pela rede | O servidor conversa e gera embeddings: não chega ao agente, a arquivos, ao terminal, ao MCP nem às configurações; instalar/apagar modelos responde 403 até a opção própria ser ligada, e apagar pede confirmação na janela. O `llama-server` continua só em 127.0.0.1 com chave própria |
 | Uso escondido | Cada pedido continua no audit log (rota e modelo, nunca o conteúdo); ligar/desligar a opção também (`api.server.lan`). A tela mostra os endereços da rede enquanto está ligado |
 | Esgotar a memória (pedidos com `num_ctx` enorme) | `num_ctx` é limitado ao máximo do modelo (e a um mínimo), e o plano de memória (cache, especialistas em RAM, "só placa de vídeo") é feito com o contexto pedido: se o modelo não cabe na placa mais a RAM livre agora, ou só na placa no modo "só placa de vídeo", o pedido é recusado (503) antes de carregar; corpo limitado a 64 MB |
 
 O Firewall do Windows pode perguntar se libera a porta; negar mantém o servidor só local na prática.
 Não há descoberta automática (mDNS) nem abertura de porta no roteador (UPnP): o acesso de fora da
 rede local não é objetivo desta opção.
+
+## Instalar e apagar modelos pela API
+
+Opção "Permitir instalar e apagar modelos" (Configurações → Servidor local), **desligada por
+padrão**: `/api/pull` e `/api/delete` respondem 403. Ligada, valem as mesmas regras de `Host`,
+`Origin` e chave das outras rotas.
+
+| Ameaça | Controle |
+|---|---|
+| Um programa baixar um arquivo qualquer | Só nomes do catálogo ou de modelos que a pessoa já adicionou; o pedido nunca leva endereço. É o mesmo download da janela (tamanho e sha256 fixados) e aparece nela |
+| Baixar com a internet desligada | Recusado (403) quando o acesso à internet está desligado |
+| Encher o disco | O espaço livre é conferido antes; se o programa desiste, o download que ele pediu para |
+| Apagar sem a pessoa querer | `PermissionsEngine` (`filesystem.delete`) e um cartão na janela **toda vez**, qualquer que seja o modo de permissões do agente. O botão em foco é "Não apagar"; 2 minutos sem resposta, ou o programa saindo, é não. Um cartão por modelo |
+| Apagar arquivos de outro programa | Modelos ligados de uma pasta de outro programa são recusados antes de perguntar |
+
+O comando `buro` (`crates/cli`) é só um cliente HTTP dessa API: não abre o banco nem o cofre. O BURO
+deixa em `api-server.json`, na pasta de dados, o endereço do servidor enquanto ele está ligado,
+nunca a chave. A chave vem de `BURO_API_KEY` ou `--key` e só é enviada depois que o endereço responde
+como BURO (na mesma porta pode estar o Ollama). O texto dos modelos perde os caracteres de controle
+antes de ir para o terminal.
 
 ## Ferramentas e servidores MCP (`crates/mcp`)
 

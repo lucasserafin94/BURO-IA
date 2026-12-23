@@ -70,8 +70,8 @@ o texto e ver de que pasta ele vem; só depois aparece o botão de ativar. Se o 
 fica desativada até você ver outra vez. O limite é de 20 ativas.
 
 A IA usa essas skills quando pode agir no computador, inclusive em um projeto de código; em uma
-conversa simples com a IA local elas não entram. Ela vê só o nome e a descrição e lê o resto quando
-o pedido combina. Para pedir uma pelo nome, escreva a palavra skill e o nome dela, por exemplo: use a
+conversa simples com a IA local, com ou sem arquivo anexado, elas não entram. Ela vê só o nome e a
+descrição e lê o resto quando o pedido combina. Para pedir uma pelo nome, escreva a palavra skill e o nome dela, por exemplo: use a
 skill revisar-contrato. Depois que a IA lê uma skill, até o fim daquele pedido o BURO pergunta antes
 de cada ação que muda algo ou usa a internet, mesmo com Autorizar tudo.
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react';
 import type { AgentPermissions, InternetAccess, StagedAttachment } from '@buro/shared-types';
 import { Icon } from './Icon';
+import { Menu } from './Menu';
 import { MicButton, Waveform, useVoice } from './MicButton';
 import { api, errorMessage } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
@@ -23,46 +24,31 @@ const INTERNET_OPTIONS: { value: InternetAccess; label: string; help: string }[]
 ];
 
 function InternetControl({ value, onChange }: { value: InternetAccess; onChange: (v: InternetAccess) => void }) {
-  const [open, setOpen] = useState(false);
   const current = INTERNET_OPTIONS.find((o) => o.value === value) ?? INTERNET_OPTIONS[0];
   return (
-    <div className="menu-wrap">
-      <button
-        type="button"
-        className={`icon-btn internet-btn${value !== 'off' ? ' on' : ''}`}
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="menu"
-        aria-label={`Internet: ${current?.label}`}
-        title={`Internet: ${current?.label}`}
-      >
-        <Icon name="globe" />
-        {value !== 'off' && <span className="internet-label">{current?.label}</span>}
-      </button>
-      {open && (
-        <div className="menu up" role="menu" onMouseLeave={() => setOpen(false)}>
-          <div className="menu-title">Acesso à internet</div>
-          {INTERNET_OPTIONS.map((o) => (
-            <button
-              key={o.value}
-              type="button"
-              role="menuitemradio"
-              aria-checked={o.value === value}
-              className={o.value === value ? 'checked' : ''}
-              onClick={() => {
-                onChange(o.value);
-                setOpen(false);
-              }}
-            >
-              <span className="menu-check">{o.value === value && <Icon name="check" size={14} />}</span>
-              <span>
-                <strong>{o.label}</strong>
-                <small>{o.help}</small>
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+    <Menu
+      label="Acesso à internet"
+      heading
+      className="up"
+      button={{
+        className: `icon-btn internet-btn${value !== 'off' ? ' on' : ''}`,
+        'aria-label': `Internet: ${current?.label}`,
+        title: `Internet: ${current?.label}`,
+        children: (
+          <>
+            <Icon name="globe" />
+            {value !== 'off' && <span className="internet-label">{current?.label}</span>}
+          </>
+        ),
+      }}
+      items={INTERNET_OPTIONS.map((o) => ({
+        id: o.value,
+        label: o.label,
+        help: o.help,
+        checked: o.value === value,
+        onSelect: () => onChange(o.value),
+      }))}
+    />
   );
 }
 
@@ -81,50 +67,32 @@ const PERMISSION_OPTIONS: { value: AgentPermissions; label: string; help: string
 ];
 
 function PermissionsControl({ value, onChange }: { value: AgentPermissions; onChange: (v: AgentPermissions) => void }) {
-  const [open, setOpen] = useState(false);
   const current = PERMISSION_OPTIONS.find((o) => o.value === value) ?? PERMISSION_OPTIONS[0];
   return (
-    <div className="menu-wrap">
-      <button
-        type="button"
-        className={`icon-btn internet-btn${value !== 'ask' ? ' on warn' : ''}`}
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="menu"
-        aria-label={`Permissões: ${current?.label}`}
-        title={`Permissões do agente: ${current?.label}`}
-      >
-        <Icon name="lock" />
-        {value !== 'ask' && <span className="internet-label">{current?.label}</span>}
-      </button>
-      {open && (
-        <div className="menu up" role="menu" onMouseLeave={() => setOpen(false)}>
-          <div className="menu-title">Ações no computador</div>
-          {PERMISSION_OPTIONS.map((o) => (
-            <button
-              key={o.value}
-              type="button"
-              role="menuitemradio"
-              aria-checked={o.value === value}
-              className={o.value === value ? 'checked' : ''}
-              onClick={() => {
-                onChange(o.value);
-                setOpen(false);
-              }}
-            >
-              <span className="menu-check">{o.value === value && <Icon name="check" size={14} />}</span>
-              <span>
-                <strong>{o.label}</strong>
-                <small>{o.help}</small>
-              </span>
-            </button>
-          ))}
-          <div className="menu-foot">
-            Pastas do sistema, senhas e as pastas principais inteiras (Documentos, Área de Trabalho…) ficam protegidas
-            em qualquer modo. Tudo fica na auditoria.
-          </div>
-        </div>
-      )}
-    </div>
+    <Menu
+      label="Ações no computador"
+      heading
+      className="up"
+      button={{
+        className: `icon-btn internet-btn${value !== 'ask' ? ' on warn' : ''}`,
+        'aria-label': `Permissões: ${current?.label}`,
+        title: `Permissões do agente: ${current?.label}`,
+        children: (
+          <>
+            <Icon name="lock" />
+            {value !== 'ask' && <span className="internet-label">{current?.label}</span>}
+          </>
+        ),
+      }}
+      items={PERMISSION_OPTIONS.map((o) => ({
+        id: o.value,
+        label: o.label,
+        help: o.help,
+        checked: o.value === value,
+        onSelect: () => onChange(o.value),
+      }))}
+      foot="Pastas do sistema, senhas e as pastas principais inteiras (Documentos, Área de Trabalho…) ficam protegidas em qualquer modo. Tudo fica na auditoria."
+    />
   );
 }
 
@@ -208,7 +176,6 @@ export function Composer({
   const [fileError, setFileError] = useState<string | null>(null);
   /** Something that got ready for another conversation went there. */
   const [elsewhere, setElsewhere] = useState<string | null>(null);
-  const [agentMenuOpen, setAgentMenuOpen] = useState(false);
   const onScreen = useRef(key);
   useEffect(() => {
     onScreen.current = key;
@@ -413,7 +380,11 @@ export function Composer({
           ))}
         </div>
       )}
-      {fileError && <div className="error-text file-error">{fileError}</div>}
+      {fileError && (
+        <div className="error-text file-error" role="alert">
+          {fileError}
+        </div>
+      )}
       {elsewhere && (
         <div className="muted small file-error" role="status">
           {elsewhere}
@@ -462,46 +433,31 @@ export function Composer({
           {permissions && onPermissionsChange && (
             <PermissionsControl value={permissions} onChange={onPermissionsChange} />
           )}
-          <div className="menu-wrap">
-            <button
-              type="button"
-              className={`icon-btn internet-btn${agentMode !== 'auto' ? ' on' : ''}`}
-              onClick={() => setAgentMenuOpen((open) => !open)}
-              aria-haspopup="menu"
-              aria-expanded={agentMenuOpen}
-              aria-label={`Agente: ${AGENT_MODES.find((mode) => mode.value === agentMode)?.label}`}
-              title="Escolher quem executa esta mensagem"
-            >
-              <Icon name={agentMode === 'code' ? 'file' : agentMode === 'computer' ? 'bolt' : 'chip'} size={15} />
-              <span className="internet-label">
-                {agentMode === 'auto' ? 'Agente: Auto' : agentMode === 'code' ? 'Agente: Código' : 'Agente: PC'}
-              </span>
-            </button>
-            {agentMenuOpen && (
-              <div className="menu up" role="menu" onMouseLeave={() => setAgentMenuOpen(false)}>
-                <div className="menu-title">Agente desta mensagem</div>
-                {AGENT_MODES.map((mode) => (
-                  <button
-                    key={mode.value}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={mode.value === agentMode}
-                    className={mode.value === agentMode ? 'checked' : ''}
-                    onClick={() => {
-                      update(key, { agentMode: mode.value });
-                      setAgentMenuOpen(false);
-                    }}
-                  >
-                    <span className="menu-check">{mode.value === agentMode && <Icon name="check" size={14} />}</span>
-                    <span>
-                      <strong>{mode.label}</strong>
-                      <small>{mode.help}</small>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          <Menu
+            label="Agente desta mensagem"
+            heading
+            className="up"
+            button={{
+              className: `icon-btn internet-btn${agentMode !== 'auto' ? ' on' : ''}`,
+              'aria-label': `Agente: ${AGENT_MODES.find((mode) => mode.value === agentMode)?.label}`,
+              title: 'Escolher quem executa esta mensagem',
+              children: (
+                <>
+                  <Icon name={agentMode === 'code' ? 'file' : agentMode === 'computer' ? 'bolt' : 'chip'} size={15} />
+                  <span className="internet-label">
+                    {agentMode === 'auto' ? 'Agente: Auto' : agentMode === 'code' ? 'Agente: Código' : 'Agente: PC'}
+                  </span>
+                </>
+              ),
+            }}
+            items={AGENT_MODES.map((mode) => ({
+              id: mode.value,
+              label: mode.label,
+              help: mode.help,
+              checked: mode.value === agentMode,
+              onSelect: () => update(key, { agentMode: mode.value }),
+            }))}
+          />
           <button
             type="button"
             className={`icon-btn internet-btn${keepWorking ? ' on' : ''}`}

@@ -197,7 +197,11 @@ function Compacted({ u, conversationId }: { u: ContextUsage; conversationId: str
             {undo.isPending ? 'Desfazendo…' : 'Desfazer'}
           </button>
         </div>
-        {undo.error && <div className="error-text">{errorMessage(undo.error)}</div>}
+        {undo.error && (
+          <div className="error-text" role="alert">
+            {errorMessage(undo.error)}
+          </div>
+        )}
       </div>
     );
   }
@@ -220,7 +224,11 @@ function Compacted({ u, conversationId }: { u: ContextUsage; conversationId: str
           {undo.isPending ? 'Desfazendo…' : 'Desfazer'}
         </button>
       </div>
-      {undo.error && <div className="error-text">{errorMessage(undo.error)}</div>}
+      {undo.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(undo.error)}
+        </div>
+      )}
       {open && <pre className="ip-summary">{c.summary}</pre>}
     </div>
   );
@@ -348,7 +356,9 @@ function Context() {
   if (error)
     return (
       <Section title="Contexto">
-        <div className="error-text">{errorMessage(error)}</div>
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
       </Section>
     );
   if (!data)
@@ -385,7 +395,11 @@ function Context() {
           onCompact={() => compact.mutate(u.member)}
         />
       ))}
-      {compact.error && <div className="error-text">{errorMessage(compact.error)}</div>}
+      {compact.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(compact.error)}
+        </div>
+      )}
     </Section>
   );
 }
@@ -692,7 +706,11 @@ function Outputs() {
           )}
         </>
       )}
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
       {preview && <DocumentPreview output={preview} onClose={() => setPreview(null)} />}
     </Section>
   );

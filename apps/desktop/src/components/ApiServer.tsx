@@ -104,7 +104,11 @@ function CodingTools({ running, models }: { running: boolean; models: string[] }
         ))}
       </div>
       {opened && <div className="muted small">{opened}</div>}
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
     </>
   );
 }
@@ -352,7 +356,11 @@ export function ApiServerSettings() {
         Rodam num motor separado e pequeno: o modelo de conversa continua carregado. OpenAI: <code>/v1/embeddings</code>
         ; Ollama: <code>/api/embed</code>.
       </p>
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
     </div>
   );
 }

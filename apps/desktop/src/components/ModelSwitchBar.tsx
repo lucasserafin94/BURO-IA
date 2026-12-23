@@ -139,7 +139,11 @@ export function ModelSwitchBar({
           Manter tudo
         </button>
       </div>
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
     </div>
   );
 }

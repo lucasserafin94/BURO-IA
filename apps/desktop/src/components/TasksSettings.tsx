@@ -106,7 +106,11 @@ export function TasksSettings() {
           </button>
         ))}
       </div>
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
       {data.length === 0 ? (
         <div className="muted small">Nenhuma tarefa ainda.</div>
       ) : (

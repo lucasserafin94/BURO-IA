@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AppSettings, Capability, InstalledModelView, Theme } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
@@ -8,6 +8,7 @@ import { CAPABILITY_LABEL, formatBytes, formatMemory } from '../lib/format';
 import { useUi, type SettingsSection } from '../store/ui';
 import { HardwareCard, ModelCard } from './models';
 import { Icon } from './Icon';
+import { Modal } from './Modal';
 import { ErrorBoundary, LoadError } from './ErrorBoundary';
 import { AgentSettings, AudioSettings, MemorySettings } from './SettingsExtra';
 import { ConnectionsSettings } from './Connections';
@@ -240,7 +241,11 @@ export function InstalledList() {
   if (models.length === 0) return <div className="empty-card">Nenhum modelo instalado. Veja a aba Descobrir.</div>;
   return (
     <div className="installed-list">
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
       {models.map((m) => (
         <div key={`${m.runtime}:${m.name}`} className="installed-row">
           <div>
@@ -347,7 +352,11 @@ function Discover() {
         <div className="muted small">Espaço livre para modelos: {formatBytes(data.freeDisk, 0)}</div>
       )}
       {isLoading && <div className="loading-card">Carregando catálogo…</div>}
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
       {data && entries.length === 0 && (
         <div className="empty-card">Nenhum modelo desta categoria no catálogo ainda.</div>
       )}
@@ -533,7 +542,11 @@ function SearchEngine() {
           </button>
         </form>
       )}
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
     </div>
   );
 }
@@ -726,45 +739,43 @@ export function SettingsDialog({ settings }: { settings: AppSettings }) {
   const open = useUi((s) => s.openSettings);
   const close = useUi((s) => s.closeSettings);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [close]);
-
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label="Configurações">
-        <nav className="settings-nav">
-          <div className="settings-nav-title">Configurações</div>
-          {SECTIONS.map((s) => (
-            <button key={s.id} type="button" className={s.id === section ? 'active' : ''} onClick={() => open(s.id)}>
-              {s.label}
-            </button>
-          ))}
-        </nav>
-        <div className="settings-content">
-          <button type="button" className="icon-btn modal-close" onClick={close} aria-label="Fechar">
-            <Icon name="x" />
+    <Modal className="modal" label="Configurações" closeOnBackdrop onClose={close}>
+      <nav className="settings-nav" aria-label="Seções">
+        <div className="settings-nav-title">Configurações</div>
+        {SECTIONS.map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            className={s.id === section ? 'active' : ''}
+            aria-current={s.id === section ? 'page' : undefined}
+            onClick={() => open(s.id)}
+          >
+            {s.label}
           </button>
-          <ErrorBoundary key={section} name={`Settings:${section}`}>
-            {section === 'general' && <General settings={settings} />}
-            {section === 'models' && <Models settings={settings} />}
-            {section === 'cloud' && <CloudSettings settings={settings} />}
-            {section === 'tasks' && <TasksSettings />}
-            {section === 'skills' && <SkillsSettings />}
-            {section === 'tools' && <McpSettings />}
-            {section === 'memory' && <MemorySettings />}
-            {section === 'agents' && <AgentSettings />}
-            {section === 'connections' && <ConnectionsSettings />}
-            {section === 'api' && <ApiServerSettings />}
-            {section === 'audio' && <AudioSettings />}
-            {section === 'privacy' && <Privacy settings={settings} />}
-            {section === 'updates' && <UpdateSettings settings={settings} />}
-            {section === 'advanced' && <Advanced settings={settings} />}
-          </ErrorBoundary>
-        </div>
+        ))}
+      </nav>
+      <div className="settings-content">
+        <button type="button" className="icon-btn modal-close" onClick={close} aria-label="Fechar">
+          <Icon name="x" />
+        </button>
+        <ErrorBoundary key={section} name={`Settings:${section}`}>
+          {section === 'general' && <General settings={settings} />}
+          {section === 'models' && <Models settings={settings} />}
+          {section === 'cloud' && <CloudSettings settings={settings} />}
+          {section === 'tasks' && <TasksSettings />}
+          {section === 'skills' && <SkillsSettings />}
+          {section === 'tools' && <McpSettings />}
+          {section === 'memory' && <MemorySettings />}
+          {section === 'agents' && <AgentSettings />}
+          {section === 'connections' && <ConnectionsSettings />}
+          {section === 'api' && <ApiServerSettings />}
+          {section === 'audio' && <AudioSettings />}
+          {section === 'privacy' && <Privacy settings={settings} />}
+          {section === 'updates' && <UpdateSettings settings={settings} />}
+          {section === 'advanced' && <Advanced settings={settings} />}
+        </ErrorBoundary>
       </div>
-    </div>
+    </Modal>
   );
 }

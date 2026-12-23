@@ -66,7 +66,11 @@ export function MediaConfirmCard({ message, meta, busy }: { message: Message; me
             {busy && <div className="muted small">Espere a resposta atual terminar para escolher.</div>}
           </>
         )}
-        {error && <div className="error-text">{error}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -114,7 +118,11 @@ export function AnswerInsteadButton({
       >
         Responder à mensagem
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }

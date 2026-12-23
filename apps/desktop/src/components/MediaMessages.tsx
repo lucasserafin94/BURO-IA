@@ -71,7 +71,7 @@ function GeneratingCard({
     hint = 'Vídeos levam alguns minutos.';
   }
   return (
-    <div className={`gen-card${video ? ' video' : ''}`} role="status" aria-live="polite">
+    <div className={`gen-card${video ? ' video' : ''}`}>
       <div className="gen-head">
         <span className="activity-mark" aria-hidden="true">
           <i />
@@ -79,7 +79,10 @@ function GeneratingCard({
           <i />
           <i />
         </span>
-        <span className="gen-title">{video ? 'Criando seu vídeo' : 'Criando sua imagem'}</span>
+        {/* Only this is announced: the clock and the steps change all the time. */}
+        <span className="gen-title" role="status">
+          {video ? 'Criando seu vídeo' : 'Criando sua imagem'}
+        </span>
         {elapsed !== null && <span className="gen-time">{formatElapsed(elapsed)}</span>}
       </div>
       {request && <div className="gen-request">“{request}”</div>}
@@ -231,7 +234,11 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
             {download?.status === 'cancelled' && <div className="muted small">Instalação cancelada.</div>}
           </>
         )}
-        {error && <div className="error-text">{error}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </div>
   );

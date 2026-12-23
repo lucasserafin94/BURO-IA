@@ -303,7 +303,11 @@ export function ModelPresets() {
           </div>
         </>
       )}
-      {(save.error ?? preset.error) && <div className="error-text">{errorMessage(save.error ?? preset.error)}</div>}
+      {(save.error ?? preset.error) && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error ?? preset.error)}
+        </div>
+      )}
     </div>
   );
 }

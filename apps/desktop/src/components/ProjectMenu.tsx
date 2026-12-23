@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { create } from 'zustand';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AnswerChanges } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { Icon } from './Icon';
+import { Popover } from './Menu';
 
 /** Whether the project terminal is shown under the chat. */
 export const useTerminal = create<{ open: boolean; setOpen: (open: boolean) => void }>((set) => ({
@@ -29,20 +30,6 @@ export function ProjectMenu({ conversationId }: { conversationId: string }) {
   const qc = useQueryClient();
   const project = useProject(conversationId).data ?? null;
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: projectKey(conversationId) });
     void qc.invalidateQueries({ queryKey: changesKey(conversationId) });
@@ -51,54 +38,68 @@ export function ProjectMenu({ conversationId }: { conversationId: string }) {
   const close = useMutation({ mutationFn: () => api.closeProject(conversationId), onSuccess: refresh });
   const error = choose.error ?? close.error;
   return (
-    <div className="menu-wrap" ref={ref}>
-      <button
-        type="button"
-        className={`icon-btn project-btn${project ? ' active' : ''}`}
-        onClick={() => (project ? setOpen((o) => !o) : choose.mutate())}
-        aria-label={project ? `Projeto: ${project.name}` : 'Abrir uma pasta como projeto de código'}
-        title={project ? `Projeto: ${project.folder}` : 'Abrir uma pasta como projeto de código'}
-        disabled={choose.isPending}
+    <>
+      <Popover
+        open={open && !!project}
+        onOpenChange={(next) => (next && !project ? choose.mutate() : setOpen(next))}
+        label="Projeto"
+        className="project-menu"
+        button={{
+          className: `icon-btn project-btn${project ? ' active' : ''}`,
+          'aria-label': project ? `Projeto: ${project.name}` : 'Abrir uma pasta como projeto de código',
+          title: project ? `Projeto: ${project.folder}` : 'Abrir uma pasta como projeto de código',
+          disabled: choose.isPending,
+          // Without a project the button opens the folder picker, not a panel.
+          ...(project ? {} : { 'aria-haspopup': undefined, 'aria-expanded': undefined }),
+          children: (
+            <>
+              <Icon name="folder" size={16} />
+              {project && <span className="project-name">{project.name}</span>}
+            </>
+          ),
+        }}
       >
-        <Icon name="folder" size={16} />
-        {project && <span className="project-name">{project.name}</span>}
-      </button>
-      {open && project && (
-        <div className="menu project-menu" role="dialog" aria-label="Projeto">
-          <div className="team-head">
-            <strong>{project.name}</strong>
-            <span className="muted small">{project.folder}</span>
-            <span className="muted small">
-              O BURO lê e altera os arquivos desta pasta. Cada resposta que muda arquivos mostra as mudanças e pode ser
-              desfeita.
-            </span>
-          </div>
-          <div className="team-actions">
-            <button
-              type="button"
-              className="ghost-btn small"
-              onClick={() => {
-                useTerminal.getState().setOpen(!useTerminal.getState().open);
-                setOpen(false);
-              }}
-            >
-              Terminal
-            </button>
-            <button type="button" className="ghost-btn small" onClick={() => choose.mutate()}>
-              Trocar pasta
-            </button>
-            <button
-              type="button"
-              className="ghost-btn small"
-              onClick={() => close.mutate(undefined, { onSuccess: () => setOpen(false) })}
-            >
-              Fechar projeto
-            </button>
-          </div>
-        </div>
+        {project && (
+          <>
+            <div className="team-head">
+              <strong>{project.name}</strong>
+              <span className="muted small">{project.folder}</span>
+              <span className="muted small">
+                O BURO lê e altera os arquivos desta pasta. Cada resposta que muda arquivos mostra as mudanças e pode
+                ser desfeita.
+              </span>
+            </div>
+            <div className="team-actions">
+              <button
+                type="button"
+                className="ghost-btn small"
+                onClick={() => {
+                  useTerminal.getState().setOpen(!useTerminal.getState().open);
+                  setOpen(false);
+                }}
+              >
+                Terminal
+              </button>
+              <button type="button" className="ghost-btn small" onClick={() => choose.mutate()}>
+                Trocar pasta
+              </button>
+              <button
+                type="button"
+                className="ghost-btn small"
+                onClick={() => close.mutate(undefined, { onSuccess: () => setOpen(false) })}
+              >
+                Fechar projeto
+              </button>
+            </div>
+          </>
+        )}
+      </Popover>
+      {error && !open && (
+        <span className="error-text small" role="alert">
+          {errorMessage(error)}
+        </span>
       )}
-      {error && !open && <span className="error-text small">{errorMessage(error)}</span>}
-    </div>
+    </>
   );
 }
 
@@ -161,7 +162,11 @@ function ChangedFiles({
           {undo.isPending ? 'Desfazendo…' : 'Desfazer'}
         </button>
       )}
-      {undo.error && <span className="error-text small">{errorMessage(undo.error)}</span>}
+      {undo.error && (
+        <span className="error-text small" role="alert">
+          {errorMessage(undo.error)}
+        </span>
+      )}
     </div>
   );
 }

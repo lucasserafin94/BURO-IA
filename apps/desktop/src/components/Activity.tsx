@@ -66,8 +66,17 @@ export function Activity({
         <i />
       </span>
       <span className="activity-label">{label}</span>
-      {percent !== null && <span className="activity-time">{percent}%</span>}
-      {since !== null && <span className="activity-time">{formatElapsed(now - since)}</span>}
+      {/* They change all the time: a screen reader hears the step, not the clock. */}
+      {percent !== null && (
+        <span className="activity-time" aria-hidden="true">
+          {percent}%
+        </span>
+      )}
+      {since !== null && (
+        <span className="activity-time" aria-hidden="true">
+          {formatElapsed(now - since)}
+        </span>
+      )}
     </span>
   );
 }

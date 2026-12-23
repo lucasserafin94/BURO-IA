@@ -176,6 +176,10 @@ Abra **Ramificações da conversa** no topo para copiar a conversa até aqui, ou
 
 Quando aparecer "A resposta foi cortada pelo limite de tamanho", clique em **Continuar** para receber o resto. Clicar num link ou numa fonte de uma resposta mostra o site e pergunta antes de abrir no seu navegador.
 
+Fórmulas aparecem desenhadas e o código fica colorido quando a resposta termina, tudo sem internet. Linguagens que o BURO não conhece e códigos muito longos continuam sem cor. Os botões Copiar e Baixar entregam sempre o código original.
+
+Os menus e as janelas funcionam pelo teclado: setas, Início e Fim, ou a primeira letra para escolher num menu; Esc fecha e volta para o botão de onde você saiu.
+
 ## Atalhos do teclado
 
 - **Ctrl+K** (⌘K no Mac): abre uma caixa com conversas, comandos e configurações. Escreva para

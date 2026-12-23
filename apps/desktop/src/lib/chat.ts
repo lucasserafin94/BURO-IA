@@ -3,7 +3,7 @@ import type { ChatEvent, Message, TeamView } from '@buro/shared-types';
 import { isCloudRef } from './cloud';
 import { api, errorMessage } from './ipc';
 import { isForgotten, useDrafts } from '../store/drafts';
-import { useChat, useJobs, useUi } from '../store/ui';
+import { useChat, useJobs, useUi, type ChatResult } from '../store/ui';
 
 export const qk = {
   conversations: (q = '') => ['conversations', q] as const,
@@ -52,16 +52,14 @@ function patchMessages(qc: QueryClient, conversationId: string, m: Message) {
   if (reading) void rereadMessages(qc, conversationId);
 }
 
+/** How a finished answer ended. */
+export function messageResult(message: Message): ChatResult {
+  if (message.status === 'cancelled' || message.status === 'error') return message.status;
+  return message.meta?.type === 'agent' && message.meta.stoppedReason ? 'pending' : 'complete';
+}
+
 function notifyFinished(conversationId: string, message: Message) {
-  const result =
-    message.status === 'cancelled'
-      ? 'cancelled'
-      : message.status === 'error'
-        ? 'error'
-        : message.meta?.type === 'agent' && message.meta.stoppedReason
-          ? 'pending'
-          : 'complete';
-  useUi.getState().notifyChatResult(conversationId, result);
+  useUi.getState().notifyChatResult(conversationId, messageResult(message));
 }
 
 /**

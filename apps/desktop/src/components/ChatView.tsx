@@ -1,20 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
-import { editChat, lastAnswerId, qk, regenerateChat, sendChat, showVersion, sideEffectsAfter } from '../lib/chat';
+import { lastAnswerId, messageResult, qk, sendChat, showVersion, sideEffectsAfter } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { ModelSwitchBar } from './ModelSwitchBar';
-import { useChat, useJobs, useUi } from '../store/ui';
+import { chatResultLabel, useChat, useUi } from '../store/ui';
 import { draftTarget, NEW_CHAT, useDrafts, type AgentMode, type Draft } from '../store/drafts';
 import { useSettingsPatch } from '../lib/settings';
-import { ErrorBoundary, LoadError } from './ErrorBoundary';
+import { LoadError } from './ErrorBoundary';
 import { Composer, stage } from './Composer';
 import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
-import { MessageItem } from './MessageItem';
+import { Menu } from './Menu';
+import { MessageRow } from './MessageRow';
 import { switcherPlaces, VersionSwitcher } from './VersionSwitcher';
 import { TeamMenu, useTeam } from './TeamMenu';
 import { DiscardedChanges, ProjectMenu, useProject, useTerminal } from './ProjectMenu';
@@ -32,10 +34,8 @@ const SUGGESTIONS = [
 
 function ExportMenu({ conversationId }: { conversationId: string }) {
   const qc = useQueryClient();
-  const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const doExport = async (format: ExportFormat) => {
-    setOpen(false);
     try {
       if (!(await api.exportConversation(conversationId, format))) return;
       setStatus('Exportado');
@@ -46,25 +46,23 @@ function ExportMenu({ conversationId }: { conversationId: string }) {
     setTimeout(() => setStatus(null), 2500);
   };
   return (
-    <div className="menu-wrap">
-      <button type="button" className="ghost-btn" onClick={() => setOpen((v) => !v)} aria-haspopup="menu">
-        <Icon name="share" size={15} />
-        {status ?? 'Exportar'}
-      </button>
-      {open && (
-        <div className="menu" role="menu" onMouseLeave={() => setOpen(false)}>
-          <button type="button" role="menuitem" onClick={() => doExport('markdown')}>
-            Markdown (.md)
-          </button>
-          <button type="button" role="menuitem" onClick={() => doExport('html')}>
-            Página web (.html)
-          </button>
-          <button type="button" role="menuitem" onClick={() => doExport('json')}>
-            Dados (.json)
-          </button>
-        </div>
-      )}
-    </div>
+    <Menu
+      label="Exportar a conversa"
+      button={{
+        className: 'ghost-btn',
+        children: (
+          <>
+            <Icon name="share" size={15} />
+            {status ?? 'Exportar'}
+          </>
+        ),
+      }}
+      items={[
+        { id: 'markdown', label: 'Markdown (.md)', onSelect: () => void doExport('markdown') },
+        { id: 'html', label: 'Página web (.html)', onSelect: () => void doExport('html') },
+        { id: 'json', label: 'Dados (.json)', onSelect: () => void doExport('json') },
+      ]}
+    />
   );
 }
 
@@ -131,26 +129,18 @@ function useFoundMessage(activeId: string | null, messages: Message[] | undefine
   return found;
 }
 
-/** A message that cannot be drawn: its text can still be copied, and the others stay. */
-function MessageError({ text, onRetry }: { text: string; onRetry: () => void }) {
-  const [status, setStatus] = useState<string | null>(null);
-  const copy = () =>
-    navigator.clipboard.writeText(text).then(
-      () => setStatus('Copiado'),
-      () => setStatus('Não consegui copiar'),
-    );
+/** Says once, to screen readers, how the answer on screen ended (its text is never read piece by piece). */
+function AnswerEnd({ assistantId, messages }: { assistantId: string | null; messages: Message[] }) {
+  const [current, setCurrent] = useState(assistantId);
+  const [ended, setEnded] = useState<string | null>(null);
+  if (assistantId !== current) {
+    setCurrent(assistantId);
+    setEnded(assistantId ? null : current);
+  }
+  const answer = ended ? messages.find((m) => m.id === ended) : undefined;
   return (
-    <div className="msg error-banner" role="alert">
-      <Icon name="alert" size={16} />
-      <span>Não consegui mostrar esta mensagem.</span>
-      {text && (
-        <button type="button" className="ghost-btn small" onClick={() => void copy()}>
-          {status ?? 'Copiar texto'}
-        </button>
-      )}
-      <button type="button" className="ghost-btn small" onClick={onRetry}>
-        Tentar de novo
-      </button>
+    <div className="sr-only" role="status">
+      {answer && answer.status !== 'streaming' ? chatResultLabel[messageResult(answer)] : ''}
     </div>
   );
 }
@@ -160,9 +150,23 @@ export function ChatView() {
   const activeId = useUi((s) => s.activeConversationId);
   const startConversation = useUi((s) => s.startConversation);
   const openSettings = useUi((s) => s.openSettings);
-  const stream = useChat((s) => (activeId ? s.streams[activeId] : undefined));
+  // Without its text: a piece of the answer draws only the answer (`MessageRow`), not the whole chat.
+  const stream = useChat(
+    useShallow((s) => {
+      const st = activeId ? s.streams[activeId] : undefined;
+      return (
+        st && {
+          pendingUserText: st.pendingUserText,
+          assistantId: st.assistantId,
+          startedAt: st.startedAt,
+          model: st.model,
+          media: st.media,
+          error: st.error,
+        }
+      );
+    }),
+  );
   const clearError = useChat((s) => s.clearError);
-  const jobs = useJobs((s) => s.jobs);
   const modelOverride = useUi((s) => s.modelOverride);
   const setModelOverride = useUi((s) => s.setModelOverride);
   const browserOpen = useUi((s) => s.browserOpen);
@@ -261,6 +265,10 @@ export function ChatView() {
   const lastAnswer = lastAnswerId(rendered);
   const [dragging, setDragging] = useState(false);
   const [branchFrom, setBranchFrom] = useState<{ conversationId: string; messageId: string | null } | null>(null);
+  const fork = useCallback(
+    (messageId: string) => activeId && setBranchFrom({ conversationId: activeId, messageId }),
+    [activeId],
+  );
 
   // Drag & drop files from the OS onto the chat. The webview event only
   // drives the hint; the backend records the dropped paths from the native
@@ -393,6 +401,7 @@ export function ChatView() {
         </div>
       </header>
 
+      <AnswerEnd key={`end-${activeId}`} assistantId={stream?.assistantId ?? null} messages={messages} />
       <FollowLatest
         key={activeId ?? 'draft'}
         label="Mensagens da conversa"
@@ -424,64 +433,44 @@ export function ChatView() {
           </div>
         ) : (
           <div className="messages">
-            {rendered.flatMap((m, index) => {
-              const live = stream?.assistantId === m.id;
-              const job = jobs[m.id];
-              const item = (
-                <div
-                  key={m.id}
-                  id={`msg-${m.id}`}
-                  className={`msg-slot${found === m.id ? ' found' : ''}`}
-                  tabIndex={-1}
-                >
-                  <ErrorBoundary
-                    name="MessageItem"
-                    resetKey={m}
-                    fallback={(retry) => <MessageError text={m.content} onRetry={retry} />}
+            {activeId &&
+              rendered.flatMap((m, index) => {
+                const item = (
+                  <div
+                    key={m.id}
+                    id={`msg-${m.id}`}
+                    className={`msg-slot${found === m.id ? ' found' : ''}`}
+                    tabIndex={-1}
                   >
-                    <MessageItem
+                    <MessageRow
+                      conversationId={activeId}
                       message={m}
-                      liveText={live ? stream.text : undefined}
-                      streaming={live}
+                      live={stream?.assistantId === m.id}
                       showDetails={showDetails}
-                      stream={job ?? stream}
                       author={hasTeam ? authorOf(m.execution?.model) : undefined}
-                      historyBusy={busy}
-                      onRegenerate={
-                        activeId && m.id === lastAnswer
-                          ? () => void regenerateChat(qc, activeId, m.id, modelOverride)
-                          : undefined
-                      }
-                      onEdit={
-                        activeId && m.role === 'user'
-                          ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
-                          : undefined
-                      }
+                      busy={busy}
+                      canRegenerate={m.id === lastAnswer}
+                      canEdit={m.role === 'user'}
                       editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
-                      onFork={
-                        activeId && index < branchEnd
-                          ? () => setBranchFrom({ conversationId: activeId, messageId: m.id })
-                          : undefined
-                      }
+                      onFork={index < branchEnd ? fork : undefined}
                     />
-                  </ErrorBoundary>
-                </div>
-              );
-              const of = m.role === 'user' ? 'question' : 'answer';
-              const turn = (of === 'question' ? switchers.questions : switchers.answers).get(m.id);
-              if (!activeId || !turn) return [item];
-              // Its key is the question's: the answers change beside it, and the keyboard stays on the button.
-              return [
-                item,
-                <VersionSwitcher
-                  key={`${of}-${turn.messageId}`}
-                  turn={turn}
-                  of={of}
-                  busy={busy}
-                  onShow={(version) => void showVersion(qc, activeId, turn.messageId, version)}
-                />,
-              ];
-            })}
+                  </div>
+                );
+                const of = m.role === 'user' ? 'question' : 'answer';
+                const turn = (of === 'question' ? switchers.questions : switchers.answers).get(m.id);
+                if (!turn) return [item];
+                // Its key is the question's: the answers change beside it, and the keyboard stays on the button.
+                return [
+                  item,
+                  <VersionSwitcher
+                    key={`${of}-${turn.messageId}`}
+                    turn={turn}
+                    of={of}
+                    busy={busy}
+                    onShow={(version) => void showVersion(qc, activeId, turn.messageId, version)}
+                  />,
+                ];
+              })}
             {stream?.pendingUserText && (
               <div className="msg user pending">
                 <div className="bubble">{stream.pendingUserText}</div>
@@ -492,30 +481,24 @@ export function ChatView() {
                 <Activity label="Pensando" since={stream.startedAt} />
               </div>
             )}
-            {stream?.assistantId && !assistantInList && (
-              <ErrorBoundary
-                name="MessageItem"
-                resetKey={stream.assistantId}
-                fallback={(retry) => <MessageError text={stream.text} onRetry={retry} />}
-              >
-                <MessageItem
-                  message={{
-                    id: stream.assistantId,
-                    conversationId: activeId ?? '',
-                    role: 'assistant',
-                    content: '',
-                    status: 'streaming',
-                    createdAt: new Date().toISOString(),
-                    execution: null,
-                    meta: stream.media ? { type: stream.media, status: 'generating' } : null,
-                  }}
-                  liveText={stream.text}
-                  streaming
-                  showDetails={false}
-                  stream={stream}
-                  author={hasTeam ? authorOf(stream.model) : undefined}
-                />
-              </ErrorBoundary>
+            {activeId && stream?.assistantId && !assistantInList && (
+              <MessageRow
+                conversationId={activeId}
+                message={{
+                  id: stream.assistantId,
+                  conversationId: activeId,
+                  role: 'assistant',
+                  content: '',
+                  status: 'streaming',
+                  createdAt: new Date().toISOString(),
+                  execution: null,
+                  meta: stream.media ? { type: stream.media, status: 'generating' } : null,
+                }}
+                live
+                showDetails={false}
+                author={hasTeam ? authorOf(stream.model) : undefined}
+                busy={busy}
+              />
             )}
             {/* Only with the messages read: until then every answer would look discarded. */}
             {activeId && history.data && (

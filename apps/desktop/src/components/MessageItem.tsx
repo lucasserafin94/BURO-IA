@@ -60,7 +60,11 @@ function AppActionCard({ patch, label }: { patch: SettingsPatch; label: string }
       <button type="button" className="ghost-btn small" disabled={state === 'busy'} onClick={() => setState('no')}>
         Agora não
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -137,7 +141,11 @@ function EscalateCard({
       <button type="button" className="ghost-btn small" onClick={() => setState('no')}>
         Agora não
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -164,7 +172,11 @@ function FixAction({ retry, conversationId }: { retry: string; conversationId: s
       <button type="button" className="primary-btn small" disabled={state !== 'idle'} onClick={() => void go()}>
         {state === 'done' ? 'Internet Total ligada' : 'Ligar internet Total e continuar'}
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -462,7 +474,11 @@ function AnswerActions({
         <Icon name="edit" size={13} /> Canvas
       </button>
       {children}
-      {voice.error && <span className="error-text">{voice.error}</span>}
+      {voice.error && (
+        <span className="error-text" role="alert">
+          {voice.error}
+        </span>
+      )}
     </div>
   );
 }
@@ -579,7 +595,7 @@ function Thinking({ text, open }: { text: string; open: boolean }) {
   if (!text) return null;
   return (
     <div className="thinking">
-      <button type="button" className="thinking-toggle" onClick={() => setExpanded((v) => !v)}>
+      <button type="button" className="thinking-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
         <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={14} />
         {open ? 'Pensando…' : 'Raciocínio'}
       </button>
@@ -757,7 +773,11 @@ function CompactionLine({
           </span>
         )}
       </div>
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
       {open && <pre className="compaction-summary">{meta.summary}</pre>}
     </div>
   );
@@ -885,7 +905,7 @@ export function MessageItem({
           percent={progressPercent(stream)}
         />
       )}
-      {answer && <Markdown text={answer} />}
+      {answer && <Markdown text={answer} live={streaming} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
       {!streaming && message.status === 'complete' && wasCut(message.execution) && (
         // Without a word of answer (it was all reasoning) there is nothing

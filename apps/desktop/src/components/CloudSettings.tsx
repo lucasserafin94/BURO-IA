@@ -193,7 +193,11 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
       </div>
 
       <Limits settings={settings} onSave={set} />
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
 
       <h3 className="sub">Provedores</h3>
       {status.error && <div className="error-text">{errorMessage(status.error)}</div>}
@@ -444,7 +448,9 @@ function ProviderRow({
       )}
       {cancelNote && connect.isPending && <div className="field-help">{cancelNote}</div>}
       {(saveKey.error ?? refresh.error ?? connectError) && (
-        <div className="error-text">{errorMessage(saveKey.error ?? refresh.error ?? connectError)}</div>
+        <div className="error-text" role="alert">
+          {errorMessage(saveKey.error ?? refresh.error ?? connectError)}
+        </div>
       )}
     </div>
   );

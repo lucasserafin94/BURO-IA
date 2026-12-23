@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { Conversation } from '@buro/shared-types';
 import { sendChat } from '../lib/chat';
@@ -6,6 +6,7 @@ import { api, errorMessage } from '../lib/ipc';
 import { isCloudRef } from '../lib/cloud';
 import { useUi } from '../store/ui';
 import { Icon } from './Icon';
+import { Modal } from './Modal';
 import { ModelPicker } from './ModelControls';
 
 type Agent = 'auto' | 'computer' | 'code';
@@ -63,7 +64,6 @@ export function BranchDialog({
   onClose: () => void;
 }) {
   const qc = useQueryClient();
-  const dialog = useRef<HTMLDialogElement>(null);
   const nextKey = useRef(2);
   const defaultModel = localOnly && isCloudRef(model) ? null : model;
   const [drafts, setDrafts] = useState<Draft[]>(() => [draftFor(1, defaultModel)]);
@@ -73,8 +73,6 @@ export function BranchDialog({
   const [planError, setPlanError] = useState<string | null>(null);
   const working = creating || planning;
   const uncreated = drafts.filter((draft) => !draft.created);
-
-  useEffect(() => dialog.current?.showModal(), []);
 
   const update = (key: number, fields: Partial<Draft>) =>
     setDrafts((all) => all.map((draft) => (draft.key === key ? { ...draft, ...fields } : draft)));
@@ -129,15 +127,7 @@ export function BranchDialog({
   };
 
   return (
-    <dialog
-      ref={dialog}
-      className="branch-dialog"
-      aria-label="Ramificações da conversa"
-      onCancel={(e) => {
-        e.preventDefault();
-        if (!working) onClose();
-      }}
-    >
+    <Modal className="branch-dialog" label="Ramificações da conversa" busy={working} onClose={onClose}>
       <header className="branch-dialog-head">
         <strong>Ramificações</strong>
         <button
@@ -305,6 +295,6 @@ export function BranchDialog({
           </div>
         </form>
       </div>
-    </dialog>
+    </Modal>
   );
 }

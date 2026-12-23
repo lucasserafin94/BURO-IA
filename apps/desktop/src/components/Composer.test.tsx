@@ -202,6 +202,15 @@ describe('Composer', () => {
     expect(screen.getByLabelText('Anexar arquivos')).toBeEnabled();
   });
 
+  it('says out loud why a file was not attached', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    wrap(<Composer busy={false} onSend={() => {}} onStop={() => {}} />);
+    vi.mocked(invoke).mockRejectedValueOnce({ code: 'storage', message: 'disco cheio' });
+    await userEvent.click(screen.getByLabelText('Anexar arquivos'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('disco cheio');
+    vi.mocked(invoke).mockReset();
+  });
+
   it('offers voice input', () => {
     wrap(<Composer busy={false} onSend={() => {}} onStop={() => {}} />);
     expect(screen.getByRole('button', { name: /Falar/ })).toBeEnabled();

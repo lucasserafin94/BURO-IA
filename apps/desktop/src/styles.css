@@ -8,17 +8,20 @@
   --border-strong: #cfc5b6;
   --text: #1d1a16;
   --text-soft: #5d554b;
-  --text-faint: #8d8477;
+  --text-faint: #6b6358;
   --accent: #d9921f;
   --accent-strong: #b8760c;
+  /* Amber as text, icon or focus ring: darker, so it reads on paper. */
+  --accent-ink: #8a5600;
   --accent-soft: #f6e6c8;
   --accent-text: #1d1405;
   --ok: #3b3936;
   --ok-soft: #e7e4df;
-  --warn: #a8620a;
+  --warn: #8a5207;
   --warn-soft: #f8e7cc;
   --danger: #b3372b;
   --danger-soft: #f6dcd8;
+  --code-string: #94391f;
   --user-bubble: #ebe4d9;
   --logo-bg: #16130f;
   --logo-dot: #f7ebd6;
@@ -39,9 +42,10 @@
     --border-strong: #3d362f;
     --text: #efe9e0;
     --text-soft: #b5ab9d;
-    --text-faint: #7d7468;
+    --text-faint: #a69c8e;
     --accent: #f2b544;
     --accent-strong: #ffc65e;
+    --accent-ink: #ffc65e;
     --accent-soft: #3a2c13;
     --accent-text: #1d1405;
     --ok: #d4d0ca;
@@ -50,6 +54,7 @@
     --warn-soft: #3a2a12;
     --danger: #f07f72;
     --danger-soft: #3c1d19;
+    --code-string: #e9a48f;
     --user-bubble: #2a2520;
     --logo-bg: #0b0a08;
     --shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 10px 30px rgb(0 0 0 / 35%);
@@ -66,9 +71,10 @@
   --border-strong: #3d362f;
   --text: #efe9e0;
   --text-soft: #b5ab9d;
-  --text-faint: #7d7468;
+  --text-faint: #a69c8e;
   --accent: #f2b544;
   --accent-strong: #ffc65e;
+  --accent-ink: #ffc65e;
   --accent-soft: #3a2c13;
   --accent-text: #1d1405;
   --ok: #d4d0ca;
@@ -77,6 +83,7 @@
   --warn-soft: #3a2a12;
   --danger: #f07f72;
   --danger-soft: #3c1d19;
+  --code-string: #e9a48f;
   --user-bubble: #2a2520;
   --logo-bg: #0b0a08;
   --shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 10px 30px rgb(0 0 0 / 35%);
@@ -121,8 +128,35 @@ button:disabled {
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
+}
+/* Inside something that clips, the ring is drawn on the inner side. */
+.menu button:focus-visible,
+.codeblock :focus-visible,
+.markdown-table-scroll:focus-visible,
+.settings-nav button:focus-visible,
+.conv-list button:focus-visible,
+.chat-scroll:focus-visible,
+.canvas-text:focus-visible {
+  outline-offset: -2px;
+}
+/* A field with no border of its own: the box around it shows the focus. */
+.search:focus-within,
+.pt-input:focus-within {
+  box-shadow: inset 0 0 0 2px var(--accent-ink);
+}
+
+/* Read by screen readers, not shown. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 h1,
@@ -484,7 +518,7 @@ h3 {
   background: var(--bg-elev);
 }
 .model-picker:focus-within {
-  outline: 1px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
 }
 .uncensored-badge {
@@ -496,7 +530,7 @@ h3 {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   background: var(--accent-soft);
 }
 
@@ -525,7 +559,8 @@ h3 {
   padding: 7px 10px;
   border-radius: 7px;
 }
-.menu button:hover {
+.menu button:hover,
+.menu button[role^='menuitem']:focus-visible {
   background: var(--bg-sunken);
 }
 
@@ -632,7 +667,7 @@ h3 {
 .msg.notice > svg {
   margin-top: 3px;
   flex-shrink: 0;
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 .msg.notice .markdown p {
   margin: 0;
@@ -771,7 +806,7 @@ h3 {
   color: var(--text-soft);
 }
 .md-link {
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   text-decoration: underline dotted;
 }
 .opens {
@@ -781,7 +816,7 @@ h3 {
   text-decoration: underline;
 }
 .opens:focus-visible {
-  outline: 2px solid var(--accent-strong);
+  outline: 2px solid var(--accent-ink);
   outline-offset: 2px;
   border-radius: 3px;
 }
@@ -793,8 +828,8 @@ h3 {
   background: var(--bg);
   color: var(--text);
 }
-.link-dialog::backdrop {
-  background: rgb(0 0 0 / 45%);
+dialog::backdrop {
+  background: rgb(10 8 5 / 45%);
 }
 .link-dialog p {
   margin: 0 0 10px;
@@ -858,6 +893,59 @@ h3 {
   overflow-x: auto;
 }
 
+/* Code colours: the app's amber, ink and brick, never green. */
+.hljs-keyword,
+.hljs-built_in,
+.hljs-literal,
+.hljs-selector-tag,
+.hljs-meta,
+.hljs-name,
+.hljs-addition {
+  color: var(--accent-ink);
+}
+.hljs-keyword,
+.hljs-title,
+.hljs-section,
+.hljs-strong {
+  font-weight: 600;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-number,
+.hljs-symbol,
+.hljs-link {
+  color: var(--code-string);
+}
+.hljs-deletion {
+  color: var(--danger);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-type,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-params {
+  color: var(--text-soft);
+}
+.hljs-comment,
+.hljs-quote {
+  color: var(--text-faint);
+  font-style: italic;
+}
+.hljs-subst {
+  color: var(--text);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+
+.math-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
 /* ------------------------------------------------------------ composer */
 
 .composer-wrap {
@@ -878,6 +966,10 @@ h3 {
 }
 .composer:focus-within {
   border-color: var(--accent);
+}
+.composer:has(textarea:focus-visible) {
+  border-color: var(--accent-ink);
+  box-shadow: 0 0 0 1px var(--accent-ink);
 }
 .composer textarea {
   width: 100%;
@@ -1182,7 +1274,7 @@ h3 {
 }
 .rating-compatible {
   background: var(--accent-soft);
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 .rating-slow,
 .rating-notRecommended {
@@ -1242,7 +1334,7 @@ h3 {
   position: relative;
 }
 .dl-btn.busy {
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 .dl-ring {
   position: absolute;
@@ -1329,19 +1421,13 @@ h3 {
 
 /* ------------------------------------------------------------ settings */
 
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgb(10 8 5 / 45%);
-  display: grid;
-  place-items: center;
-  z-index: 50;
-  animation: fade 0.15s ease;
-  padding: 24px;
-}
 .modal {
-  width: min(960px, 100%);
-  height: min(680px, 100%);
+  width: min(960px, calc(100vw - 48px));
+  max-width: none;
+  height: min(680px, calc(100vh - 48px));
+  max-height: none;
+  padding: 0;
+  color: var(--text);
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 18px;
@@ -1572,6 +1658,7 @@ h3 {
   *::after {
     animation: none !important;
     transition: none !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -1681,7 +1768,7 @@ h3 {
   background: transparent;
   padding: 0;
   font-size: 12.5px;
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -1836,7 +1923,7 @@ h3 {
   cursor: pointer;
 }
 .ip-file-name:hover:not(:disabled) {
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   text-decoration: underline;
 }
 .ip-file.missing .ip-label {
@@ -2097,7 +2184,7 @@ h3 {
   display: inline-flex;
 }
 .internet-btn.on {
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   background: var(--accent-soft);
 }
 .internet-btn.on.warn {
@@ -2145,7 +2232,7 @@ h3 {
   width: 14px;
   flex-shrink: 0;
   padding-top: 3px;
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 .progress-line {
   display: inline-flex;
@@ -2185,7 +2272,7 @@ h3 {
 }
 .source-idx {
   font-variant-numeric: tabular-nums;
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   font-weight: 700;
   min-width: 14px;
 }
@@ -2225,7 +2312,7 @@ h3 {
 }
 .mic-btn.installing {
   background: var(--accent-soft);
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 .mic-time {
   font-size: 12px;
@@ -2303,7 +2390,7 @@ h3 {
 }
 .file-chip.kind-image svg,
 .file-chip.kind-pdf svg {
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 .file-chip-name {
   overflow: hidden;
@@ -2799,7 +2886,7 @@ body {
   display: flex;
   gap: 6px;
   margin-top: 6px;
-  opacity: 0.7;
+  opacity: 0.85;
 }
 .answer-actions:hover,
 .answer-actions:focus-within {
@@ -2906,7 +2993,7 @@ body {
   background: var(--bg-sunken);
 }
 .browser-view:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--accent);
+  box-shadow: inset 0 0 0 2px var(--accent-ink);
 }
 .browser-view img {
   display: block;
@@ -3238,14 +3325,14 @@ svg.flip {
   opacity: 0.8;
 }
 .badge.risk-write {
-  color: var(--warning, #b7791f);
+  color: var(--warn);
 }
 .badge.risk-destructive,
 .badge.danger-badge {
   color: var(--danger, #c0392b);
 }
 .badge.ok-badge {
-  color: var(--ok, #2f855a);
+  color: var(--ok);
 }
 .toggle-row {
   display: flex;
@@ -3257,7 +3344,7 @@ svg.flip {
 
 .badge.cloud {
   background: var(--accent-soft);
-  color: var(--accent-text);
+  color: var(--text);
 }
 .cloud-confirm {
   border: 1px solid var(--warn);
@@ -3313,7 +3400,7 @@ svg.flip {
 }
 .model-picker.cloud {
   border-color: var(--accent);
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 
 /* ------------------------------------------------- controls under the message box */
@@ -3350,7 +3437,7 @@ svg.flip {
 .chip-btn.on {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent-text);
+  color: var(--text);
 }
 /* Menus of the chips at the right end of the message box open to the
    left, so they never slide under the side panel. */
@@ -3473,7 +3560,7 @@ svg.flip {
   width: auto;
   height: auto;
   display: inline-flex;
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   background: transparent;
   animation: none;
 }
@@ -3503,9 +3590,6 @@ svg.flip {
   color: var(--text);
   box-shadow: var(--shadow);
   overflow: auto;
-}
-.branch-dialog::backdrop {
-  background: rgb(10 8 5 / 45%);
 }
 .branch-dialog-head,
 .branch-footer,
@@ -3620,7 +3704,7 @@ svg.flip {
   display: inline-flex;
   align-items: center;
   font-weight: 600;
-  color: var(--accent-strong);
+  color: var(--accent-ink);
 }
 .team-alias input {
   width: 9ch;
@@ -3654,7 +3738,7 @@ svg.flip {
 .mention-chip {
   border: 1px solid var(--border);
   background: var(--bg-sunken);
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   border-radius: 999px;
   padding: 2px 10px;
   font-size: 12.5px;
@@ -3669,7 +3753,7 @@ svg.flip {
   margin-bottom: 2px;
 }
 .msg-author strong {
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 
@@ -3760,7 +3844,7 @@ svg.flip {
 .activity-resize:hover,
 .activity-resize:focus-visible {
   background: var(--accent-soft);
-  outline: 1px solid var(--accent);
+  outline: 2px solid var(--accent-ink);
 }
 .activity-actions {
   display: flex;
@@ -4033,7 +4117,7 @@ svg.flip {
   padding: 0;
 }
 .diff-add {
-  color: #2f855a;
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .diff-del {
@@ -4137,7 +4221,7 @@ svg.flip {
   word-break: break-word;
 }
 .pt-cmd {
-  color: var(--accent-strong);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .pt-err {
@@ -4214,8 +4298,12 @@ svg.flip {
 
 /* Document preview ("Ver") */
 .preview-modal {
-  width: min(980px, 100%);
-  height: min(720px, 100%);
+  width: min(980px, calc(100vw - 48px));
+  max-width: none;
+  height: min(720px, calc(100vh - 48px));
+  max-height: none;
+  padding: 0;
+  color: var(--text);
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -4292,7 +4380,7 @@ svg.flip {
   text-align: left;
 }
 .preview-grid th {
-  color: var(--muted, #888);
+  color: var(--text-faint);
   font-weight: 400;
   background: var(--bg-soft, transparent);
   width: 1%;
@@ -4320,7 +4408,7 @@ svg.flip {
   right: 10px;
   bottom: 8px;
   font-size: 11px;
-  color: var(--muted, #888);
+  color: var(--text-faint);
 }
 .preview-slide-title {
   font-weight: 700;
@@ -4357,9 +4445,11 @@ svg.flip {
   padding: 4px 6px;
   border-radius: 6px;
 }
-.canvas-title:hover,
-.canvas-title:focus {
+.canvas-title:hover {
   border-color: var(--border);
+}
+.canvas-title:focus {
+  border-color: var(--accent-ink);
   outline: none;
 }
 .canvas-body {
@@ -4372,7 +4462,6 @@ svg.flip {
   min-height: 100%;
   resize: none;
   border: 0;
-  outline: none;
   background: transparent;
   color: inherit;
   font: inherit;

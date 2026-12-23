@@ -33,6 +33,7 @@ buro-remote-protocol = { path = "crates/remote-protocol" }
 buro-remote-crypto = { path = "crates/remote-crypto" }
 buro-mcp = { path = "crates/mcp" }
 buro-api-server = { path = "crates/api-server" }
+buro-cli = { path = "crates/cli" }
 buro-agents = { path = "crates/agents" }
 buro-computer = { path = "crates/computer" }
 buro-documents = { path = "crates/documents" }

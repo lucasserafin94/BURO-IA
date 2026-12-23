@@ -1299,6 +1299,19 @@ export interface ApiServerStatus {
   lan: boolean;
   /** http://<LAN address>:<port> while running with `lan`. */
   lanUrls: string[];
+  /** "Permitir instalar e apagar modelos" (`/api/pull`, `/api/delete`). */
+  manage: boolean;
+  /** How to run the `buro` command, ready to paste in a terminal; null when it is not installed. */
+  cli: string | null;
+}
+
+/** Another program asks, through the local API, to delete a model. */
+export interface ApiDeleteAsk {
+  id: string;
+  /** BURO id, e.g. `gemma3-12b/q4_k_m`. */
+  model: string;
+  /** Bytes on disk. */
+  size: number;
 }
 
 export interface TelegramStatus {

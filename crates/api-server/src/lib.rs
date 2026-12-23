@@ -5,8 +5,9 @@
 //! `/api/generate`, `/api/show`, `/api/version`, `/api/ps`) and
 //! Anthropic-compatible (`/v1/messages`, `/v1/messages/count_tokens`).
 //!
-//! Only chat: no tools of BURO, files, terminal or agent are reachable
-//! from here. The server listens on 127.0.0.1, refuses requests whose
+//! No tools of BURO, files, terminal or agent are reachable from here.
+//! Installing and deleting models (`/api/pull`, `/api/delete`) is off
+//! until [`Config::manage`]. The server listens on 127.0.0.1, refuses requests whose
 //! `Host` is not local (DNS rebinding) and whose `Origin` is a web site, so
 //! a page in the browser cannot use the models. A key can be required.
 //! With [`Config::lan`] it listens on every interface; the key is then
@@ -34,6 +35,7 @@ use routes::catalog::{
     wrong_method,
 };
 use routes::embeddings::{ollama_embed, ollama_embeddings_legacy, openai_embeddings};
+use routes::manage::{delete, pull};
 use routes::ollama::{ollama_chat, ollama_generate};
 use routes::openai::{openai_chat, openai_completions, openai_responses};
 use serde::Serialize;
@@ -87,6 +89,18 @@ pub struct Upstream {
 pub enum BackendError {
     #[error("{0}")]
     Unavailable(String),
+    /// A setting, or the person, said no.
+    #[error("{0}")]
+    Refused(String),
+}
+
+/// How the installation of a model is going (`/api/pull`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullStep {
+    /// Accepted; no byte yet.
+    Preparing,
+    Downloading { total: u64, completed: u64 },
+    Verifying,
 }
 
 /// What a request asks of the load, beyond BURO's settings.
@@ -131,6 +145,30 @@ pub trait Backend: Send + Sync {
     async fn loaded(&self) -> Vec<LoadedModel> {
         Vec::new()
     }
+    /// What `/api/pull` may install: ids of the catalog and of models the
+    /// person added, for each family the best variant for this computer
+    /// first.
+    async fn installable(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Installs `id` (one of [`Backend::installable`]). A refusal comes
+    /// before the first `on_step`. Dropping the future stops the download.
+    async fn pull(
+        &self,
+        _id: &str,
+        _on_step: &(dyn Fn(PullStep) + Send + Sync),
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unavailable(
+            "este servidor não instala modelos".into(),
+        ))
+    }
+    /// Deletes `id` (one of [`Backend::models`]) after the person agrees,
+    /// asked every time. Files of other programs are never deleted.
+    async fn delete(&self, _id: &str) -> Result<(), BackendError> {
+        Err(BackendError::Unavailable(
+            "este servidor não apaga modelos".into(),
+        ))
+    }
     /// One request served (for the audit log; never the content).
     fn record(&self, _route: &str, _model: &str, _ok: bool) {}
 }
@@ -147,6 +185,9 @@ pub struct Config {
     /// This computer's names (`meu-pc`, `meu-pc.local`), accepted in `Host`
     /// when `lan` is on.
     pub host_names: Vec<String>,
+    /// "Permitir instalar e apagar modelos": `/api/pull` and
+    /// `/api/delete` answer 403 without it.
+    pub manage: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -244,9 +285,9 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/v1/models/{*id}", get(openai_model))
         .route("/v1/chat/completions", post(openai_chat))
         .route("/v1/completions", post(openai_completions))
-        .route("/api/pull", post(not_here))
+        .route("/api/pull", post(pull))
         .route("/api/push", post(not_here))
-        .route("/api/delete", axum::routing::delete(not_here))
+        .route("/api/delete", axum::routing::delete(delete))
         .route("/api/create", post(not_here))
         .route("/api/copy", post(not_here))
         .route("/api/embed", post(ollama_embed))

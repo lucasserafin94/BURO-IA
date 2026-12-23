@@ -235,7 +235,7 @@ pub(crate) fn thinking_kwargs(effort: &str) -> Value {
     json!({ "enable_thinking": true, "reasoning_effort": effort })
 }
 
-fn model_of(req: &Value) -> Result<String, String> {
+pub(crate) fn model_of(req: &Value) -> Result<String, String> {
     str_field(req, "model")
         .or_else(|| str_field(req, "name"))
         .filter(|m| !m.trim().is_empty())

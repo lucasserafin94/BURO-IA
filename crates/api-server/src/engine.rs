@@ -87,11 +87,7 @@ pub(crate) async fn open(
             .filter(|_| !embedding)
             .map(|c| clamp_context(c, model_max)),
     };
-    let up = ctx
-        .backend
-        .load_with(&id, &opts)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    let up = ctx.backend.load_with(&id, &opts).await?;
     Ok((id, up))
 }
 

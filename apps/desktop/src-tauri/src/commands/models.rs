@@ -383,26 +383,31 @@ pub async fn delete_model(
     runtime: RuntimeKind,
     name: String,
 ) -> CmdResult<()> {
+    remove_model(&state, runtime, &name).await
+}
+
+/// Deletes a model's files, after the person agreed.
+pub async fn remove_model(state: &AppState, runtime: RuntimeKind, name: &str) -> CmdResult<()> {
     if runtime == RuntimeKind::Piper {
-        let (m, v) = crate::tts::parse_piper_ref(&name)
+        let (m, v) = crate::tts::parse_piper_ref(name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.tts.remove_voice(&m, &v)?;
     } else if runtime == RuntimeKind::WhisperCpp {
-        let (m, v) = crate::speech::parse_whisper_ref(&name)
+        let (m, v) = crate::speech::parse_whisper_ref(name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.speech.remove_model(&m, &v)?;
     } else if runtime == RuntimeKind::SdCpp {
-        let (m, v) = crate::image::parse_sd_ref(&name)
+        let (m, v) = crate::image::parse_sd_ref(name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.image.remove_model(&m, &v)?;
     } else {
-        state.adapter(runtime)?.delete_model(&name).await?;
+        state.adapter(runtime)?.delete_model(name).await?;
     }
     // Forget the selection if the user removed the chosen model.
-    state.update_settings(|s| s.forget_model(&name))?;
+    state.update_settings(|s| s.forget_model(name))?;
     state
         .store()?
-        .audit("user", "model.delete", Some(&name), "allowed", None)?;
+        .audit("user", "model.delete", Some(name), "allowed", None)?;
     Ok(())
 }
 

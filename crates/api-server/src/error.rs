@@ -1,5 +1,6 @@
 //! Errors in the shape each API's clients read.
 
+use crate::BackendError;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -138,6 +139,16 @@ impl ApiError {
 
     pub fn response(&self, style: Style) -> Response {
         (self.status, axum::Json(self.body(style))).into_response()
+    }
+}
+
+impl From<BackendError> for ApiError {
+    fn from(e: BackendError) -> Self {
+        let status = match e {
+            BackendError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            BackendError::Refused(_) => StatusCode::FORBIDDEN,
+        };
+        Self::new(status, e.to_string())
     }
 }
 

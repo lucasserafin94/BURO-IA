@@ -105,6 +105,7 @@ beforeEach(() => {
     get_team: () => ({ members: [], localOnly: false }),
     list_downloads: () => [],
     list_installed_models: () => [],
+    list_api_delete_asks: () => [],
   };
   vi.mocked(invoke).mockClear();
   vi.mocked(invoke).mockImplementation(async (cmd: string) => host[cmd]?.() ?? null);

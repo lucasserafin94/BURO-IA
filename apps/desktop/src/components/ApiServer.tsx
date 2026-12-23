@@ -122,12 +122,13 @@ export function ApiServerSettings() {
   });
   const rotate = useMutation({ mutationFn: api.newApiServerKey, onSuccess: set });
   const lan = useMutation({ mutationFn: api.setApiServerLan, onSuccess: set });
+  const manage = useMutation({ mutationFn: api.setApiServerManage, onSuccess: set });
   const s = status.data;
   const [port, setPort] = useState('');
   useEffect(() => {
     if (s) setPort(String(s.port));
   }, [s?.port]); // eslint-disable-line react-hooks/exhaustive-deps
-  const err = save.error ?? rotate.error ?? lan.error ?? status.error;
+  const err = save.error ?? rotate.error ?? lan.error ?? manage.error ?? status.error;
   const local = (models.data ?? []).filter((m) => m.runtime === 'llamaCpp');
   const ids = local.filter((m) => m.capabilities.includes('CHAT')).map((m) => m.name.replace(/^llamacpp:/, ''));
   const embeds = local
@@ -155,7 +156,10 @@ export function ApiServerSettings() {
             : 'Só este computador acessa (127.0.0.1).'}{' '}
           Páginas da web abertas no navegador são recusadas, para nenhum site usar seus modelos.
         </li>
-        <li>Só conversa: a API não chega ao agente, aos arquivos nem ao terminal. Cada pedido fica na auditoria.</li>
+        <li>
+          A API não chega ao agente, aos arquivos nem ao terminal. Instalar e apagar modelos só com a opção abaixo. Cada
+          pedido fica na auditoria.
+        </li>
         <li>O modelo pedido é carregado sozinho, com as mesmas otimizações de velocidade do chat do BURO.</li>
         <li>
           Programas em Docker neste computador usam <code>{base.replace('127.0.0.1', 'host.docker.internal')}</code>.
@@ -230,6 +234,21 @@ export function ApiServerSettings() {
           (HTTP), então quem estiver na mesma rede pode ver as perguntas e a chave. O Firewall do Windows pode pedir
           permissão.
         </p>
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={!!s?.manage}
+            disabled={!s || manage.isPending}
+            onChange={(e) => manage.mutate(e.target.checked)}
+          />
+          Permitir instalar e apagar modelos
+        </label>
+        <p className="field-help">
+          Deixa outros programas e o comando <code>buro</code> baixarem modelos do catálogo do BURO e dos que você
+          adicionou, com o acesso à internet ligado em Privacidade. Para apagar, o BURO pergunta nesta janela toda vez;
+          sem resposta em 2 minutos, nada é apagado.
+          {s?.lan ? ' Vale também para os aparelhos da rede local que têm a chave.' : ''}
+        </p>
         {s?.lan && s.running && (
           <div className="api-lan">
             {s.lanUrls.length === 0 ? (
@@ -289,6 +308,18 @@ export function ApiServerSettings() {
         label="Teste no terminal"
         value={`curl ${base}/v1/chat/completions -H "Content-Type: application/json"${s?.requireKey && s.key ? ` -H "Authorization: Bearer ${s.key}"` : ''} -d "{\\"model\\":\\"${sample}\\",\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"oi\\"}]}"`}
       />
+      {s?.cli && (
+        <>
+          <h3 className="sub">Comando buro no terminal</h3>
+          <Line label="Abrir a ajuda" value={`${s.cli} --help`} />
+          <p className="field-help">
+            Conversa com os modelos, mostra os instalados e os carregados, instala e apaga. Troque <code>--help</code>{' '}
+            por, por exemplo, <code>run {sample}</code>.
+            {s.cli.startsWith('&') ? ' Use o PowerShell: no Prompt de Comando, tire o & do começo.' : ''}
+            {s.requireKey ? ' Com a chave ligada, ponha-a na variável BURO_API_KEY do terminal.' : ''}
+          </p>
+        </>
+      )}
       <CodingTools running={!!s?.running} models={ids} />
       <h3 className="sub">Modelos disponíveis na API</h3>
       {ids.length === 0 ? (
@@ -320,9 +351,6 @@ export function ApiServerSettings() {
       <p className="field-help">
         Rodam num motor separado e pequeno: o modelo de conversa continua carregado. OpenAI: <code>/v1/embeddings</code>
         ; Ollama: <code>/api/embed</code>.
-      </p>
-      <p className="field-help">
-        Ainda não implementado pela API: instalar ou apagar modelos (use Configurações → Modelos).
       </p>
       {err && <div className="error-text">{errorMessage(err)}</div>}
     </div>

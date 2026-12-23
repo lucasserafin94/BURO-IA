@@ -110,8 +110,10 @@ existe.
 Deixa outros programas deste computador (VS Code com Continue ou Cline, Cursor, Open WebUI, scripts)
 usarem os modelos locais do BURO. Ligue em Ligar o servidor local; a porta padrão é 11434 (a mesma
 do Ollama) e pode ser trocada em Salvar porta. A API é compatível com OpenAI, Ollama e a API de
-mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. É só
-conversa: a API não usa o agente, os arquivos nem o terminal. Em Usar com Claude Code, Codex e
+mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. A API não usa
+o agente, os arquivos nem o terminal. Permitir instalar e apagar modelos (desligado) deixa outros
+programas baixarem modelos do catálogo, com a internet ligada em Privacidade; para apagar, o BURO
+pergunta na janela toda vez e, sem resposta em 2 minutos, não apaga. Em Usar com Claude Code, Codex e
 OpenCode, escolha o modelo e clique em Abrir numa pasta: o BURO abre o agente de código num
 terminal, já usando o modelo deste computador.
 
@@ -211,3 +213,11 @@ Aparelhos conectados → Conectar um aparelho.
 Configurações → Servidor local (API) → Ligar o servidor local. O endereço padrão é
 http://127.0.0.1:11434, compatível com OpenAI, Ollama e Anthropic. Em Como conectar há o endereço e
 a chave para copiar no VS Code, no Cursor ou no Open WebUI.
+
+## Comando buro no terminal
+
+O BURO vem com o comando buro, que usa o servidor local: ligue-o em Configurações → Servidor local
+(API) e copie o comando pronto em Comando buro no terminal. Exemplos: buro list (modelos), buro run
+<modelo> (conversa; Ctrl+C para a resposta, /sair termina), buro run <modelo> "pergunta", buro ps
+(na memória), buro stop <modelo>, buro status e buro --help. buro pull e buro rm precisam de
+Permitir instalar e apagar modelos. Com a chave ligada, ponha-a na variável BURO_API_KEY.

@@ -72,13 +72,14 @@ async fn pass(
         let id = resolve_any(ctx, &t.model).await?;
         let freed = ctx.backend.unload(&id).await;
         ctx.backend.record(route, &id, freed.is_ok());
-        freed.map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+        freed?;
         let tr = StreamTranslator::new(kind, &t.model).timed(started, Duration::ZERO);
         return Ok(axum::Json(tr.nothing_said("unload")).into_response());
     }
     let (id, up) = open(ctx, &t.model, false, t.num_ctx).await?;
     let tr = StreamTranslator::new(kind, &t.model).timed(started, started.elapsed());
     if t.load_only {
+        ctx.backend.record(route, &id, true);
         return Ok(axum::Json(tr.nothing_said("load")).into_response());
     }
     let mut served = Served::new(ctx, route, id, &up, t.keep_alive);

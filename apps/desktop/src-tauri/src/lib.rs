@@ -3,6 +3,7 @@
 
 mod agent;
 mod answer_stats;
+mod api_manage;
 mod api_server;
 mod app_actions;
 mod apps;
@@ -398,6 +399,9 @@ pub fn run() {
             commands::history::fork_conversation,
             // Group B: local API server on the local network
             api_server::set_api_server_lan,
+            api_server::set_api_server_manage,
+            api_manage::list_api_delete_asks,
+            api_manage::answer_api_delete,
             // Group D: per-model load settings.
             model_presets::get_model_load_info,
             // Group L: agent work delegated to a local model, checked by the cloud.

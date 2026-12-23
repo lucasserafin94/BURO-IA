@@ -333,8 +333,12 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   que alguém mudou depois da resposta, e diz qual. Dentro de um projeto, "Desfazer" volta os arquivos
   para como estavam antes da resposta, mesmo que tenham mudado depois. Exceção, dentro e fora de
   projeto: um arquivo que uma resposta de **outra conversa** (um ramo) mudou depois fica como está, e
-  o BURO diz qual. As mudanças de uma resposta descartada por "Regenerar" ou "Editar" aparecem depois
-  da última mensagem, com o próprio "Desfazer".
+  o BURO diz qual. As mudanças de uma resposta que saiu da tela por "Regenerar", "Editar" ou troca de
+  versão aparecem depois da última mensagem, com o próprio "Desfazer".
+- **Versões e busca**: a resposta que "Regenerar" ou "Editar" tira da tela fica guardada no banco, com
+  os anexos e arquivos dela, e não entra em prompt, busca, exportação, ramo nem celular. O índice da
+  busca fica no mesmo banco, com o texto das mensagens. Excluir a conversa apaga as versões, os
+  arquivos delas e o índice; nada disso vai para logs ou auditoria.
 - **`shell_run`**: `timeout_s` vai até 30 minutos, e acima de 2 minutos o cartão mostra o tempo. No
   "Parar" e no fim do tempo, todos os programas que o comando abriu são encerrados (Job Object com
   `kill-on-close` no Windows, grupo de processos no Unix); o que um comando que terminou sozinho

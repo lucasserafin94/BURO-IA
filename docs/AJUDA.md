@@ -138,7 +138,8 @@ vídeo), Janela de contexto, Mostrar detalhes técnicos nas respostas e Hardware
 
 ## Barra lateral e painel à direita
 
-Barra lateral: Nova conversa, Buscar conversas, o histórico (renomear e excluir em cada conversa) e,
+Barra lateral: Nova conversa, Buscar conversas (procura nos títulos e no texto das mensagens, com ou
+sem acento; clique num trecho encontrado para abrir a conversa naquela mensagem), o histórico (renomear e excluir em cada conversa) e,
 no rodapé, os botões Tarefas, Skills e Configurações. Painel à direita: Ambiente, Contexto (quanto
 da janela de contexto está em uso), memória de vídeo e RAM, e Saídas (código, arquivos, imagens,
 vídeos e áudios da conversa, com botão para baixar).
@@ -151,7 +152,17 @@ O que você escreve e anexa fica na conversa em que começou. A palavra Rascunho
 
 Abra **Ramificações da conversa** no topo para copiar a conversa até aqui, ou clique em **Ramificar daqui** numa mensagem para escolher o ponto de origem. Adicione os ramos e defina um modelo, um agente e uma tarefa inicial opcional para cada um. **Dividir com o modelo principal** preenche sugestões de tarefas pelo modelo selecionado ou pelo coordenador do Guru. Revise as sugestões e clique em **Criar ramificações** para iniciar. Os ramos continuam separados e podem ser reabertos pelo mesmo menu. Diferentes modelos no motor local podem aguardar a vez.
 
+**Regenerar** responde de novo à sua última mensagem e **Editar** muda uma mensagem sua. O que havia antes não se perde: use as setas **‹ 2/3 ›** embaixo da resposta para ver as outras versões. O que veio depois vai junto com cada versão, e só a versão na tela conta para o BURO, para a busca e para o celular. Se a nova resposta falhar sem escrever nada, a anterior volta sozinha; o texto que você editou vai para a caixa de mensagem. Excluir a conversa apaga todas as versões.
+
 Quando aparecer "A resposta foi cortada pelo limite de tamanho", clique em **Continuar** para receber o resto. Clicar num link ou numa fonte de uma resposta mostra o site e pergunta antes de abrir no seu navegador.
+
+## Atalhos do teclado
+
+- **Ctrl+K** (⌘K no Mac): abre uma caixa com conversas, comandos e configurações. Escreva para
+  procurar, use as setas para escolher, Enter para abrir e Esc para fechar.
+- **Enter** envia a mensagem; **Shift+Enter** pula uma linha.
+- **Ctrl+Enter** (⌘Enter no Mac) envia uma mensagem que você está editando; **Esc** cancela.
+- **Tab** passa de um botão para o outro, e **Enter** aperta o botão.
 
 ## Controles da caixa de mensagem
 

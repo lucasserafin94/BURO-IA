@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
-import { editChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter } from '../lib/chat';
+import { editChat, lastAnswerId, qk, regenerateChat, sendChat, showVersion, sideEffectsAfter } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { ModelSwitchBar } from './ModelSwitchBar';
@@ -15,6 +15,7 @@ import { Composer, stage } from './Composer';
 import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
 import { MessageItem } from './MessageItem';
+import { switcherPlaces, VersionSwitcher } from './VersionSwitcher';
 import { TeamMenu, useTeam } from './TeamMenu';
 import { DiscardedChanges, ProjectMenu, useProject, useTerminal } from './ProjectMenu';
 import { ProjectTerminal } from './ProjectTerminal';
@@ -101,6 +102,34 @@ function CanvasButton({ conversationId }: { conversationId: string }) {
 }
 
 const NO_MESSAGES: Message[] = [];
+/** How long a message opened from a search stays marked. */
+const FOUND_MS = 2500;
+
+/** Brings the message a search found into view once its conversation is read; returns the one to mark. */
+function useFoundMessage(activeId: string | null, messages: Message[] | undefined, reading: boolean) {
+  const focus = useUi((s) => s.focusMessage);
+  const clear = useUi((s) => s.clearFocusMessage);
+  const [found, setFound] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus || focus.conversationId !== activeId || !messages) return;
+    if (messages.some((m) => m.id === focus.messageId)) {
+      const el = document.getElementById(`msg-${focus.messageId}`);
+      el?.scrollIntoView({ block: 'center' });
+      el?.focus({ preventScroll: true });
+      setFound(focus.messageId);
+    } else if (reading) {
+      // The list in memory is from before that message.
+      return;
+    }
+    clear();
+  }, [focus, activeId, messages, reading, clear]);
+  useEffect(() => {
+    if (!found) return;
+    const timer = setTimeout(() => setFound(null), FOUND_MS);
+    return () => clearTimeout(timer);
+  }, [found]);
+  return found;
+}
 
 /** A message that cannot be drawn: its text can still be copied, and the others stay. */
 function MessageError({ text, onRetry }: { text: string; onRetry: () => void }) {
@@ -158,6 +187,13 @@ export function ChatView() {
   // Not read yet, or it failed: not the same as an empty conversation.
   const historyFailed = !!activeId && !history.data && history.isError;
   const historyLoading = !!activeId && !history.data && !history.isError;
+  const found = useFoundMessage(activeId, history.data, history.isFetching);
+  const { data: versions } = useQuery({
+    queryKey: qk.versions(activeId ?? ''),
+    queryFn: () => api.getVersions(activeId ?? ''),
+    enabled: !!activeId,
+  });
+  const switchers = useMemo(() => switcherPlaces(messages, versions?.turns ?? []), [messages, versions]);
   const conversation = conversations.find((c) => c.id === activeId);
   // Guru: the team of this conversation, its @aliases and who wrote what.
   const team = useTeam(conversation ? (activeId ?? null) : null);
@@ -388,43 +424,63 @@ export function ChatView() {
           </div>
         ) : (
           <div className="messages">
-            {rendered.map((m, index) => {
+            {rendered.flatMap((m, index) => {
               const live = stream?.assistantId === m.id;
               const job = jobs[m.id];
-              return (
-                <ErrorBoundary
+              const item = (
+                <div
                   key={m.id}
-                  name="MessageItem"
-                  resetKey={m}
-                  fallback={(retry) => <MessageError text={m.content} onRetry={retry} />}
+                  id={`msg-${m.id}`}
+                  className={`msg-slot${found === m.id ? ' found' : ''}`}
+                  tabIndex={-1}
                 >
-                  <MessageItem
-                    message={m}
-                    liveText={live ? stream.text : undefined}
-                    streaming={live}
-                    showDetails={showDetails}
-                    stream={job ?? stream}
-                    author={hasTeam ? authorOf(m.execution?.model) : undefined}
-                    historyBusy={busy}
-                    onRegenerate={
-                      activeId && m.id === lastAnswer
-                        ? () => void regenerateChat(qc, activeId, m.id, modelOverride)
-                        : undefined
-                    }
-                    onEdit={
-                      activeId && m.role === 'user'
-                        ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
-                        : undefined
-                    }
-                    editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
-                    onFork={
-                      activeId && index < branchEnd
-                        ? () => setBranchFrom({ conversationId: activeId, messageId: m.id })
-                        : undefined
-                    }
-                  />
-                </ErrorBoundary>
+                  <ErrorBoundary
+                    name="MessageItem"
+                    resetKey={m}
+                    fallback={(retry) => <MessageError text={m.content} onRetry={retry} />}
+                  >
+                    <MessageItem
+                      message={m}
+                      liveText={live ? stream.text : undefined}
+                      streaming={live}
+                      showDetails={showDetails}
+                      stream={job ?? stream}
+                      author={hasTeam ? authorOf(m.execution?.model) : undefined}
+                      historyBusy={busy}
+                      onRegenerate={
+                        activeId && m.id === lastAnswer
+                          ? () => void regenerateChat(qc, activeId, m.id, modelOverride)
+                          : undefined
+                      }
+                      onEdit={
+                        activeId && m.role === 'user'
+                          ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
+                          : undefined
+                      }
+                      editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
+                      onFork={
+                        activeId && index < branchEnd
+                          ? () => setBranchFrom({ conversationId: activeId, messageId: m.id })
+                          : undefined
+                      }
+                    />
+                  </ErrorBoundary>
+                </div>
               );
+              const of = m.role === 'user' ? 'question' : 'answer';
+              const turn = (of === 'question' ? switchers.questions : switchers.answers).get(m.id);
+              if (!activeId || !turn) return [item];
+              // Its key is the question's: the answers change beside it, and the keyboard stays on the button.
+              return [
+                item,
+                <VersionSwitcher
+                  key={`${of}-${turn.messageId}`}
+                  turn={turn}
+                  of={of}
+                  busy={busy}
+                  onShow={(version) => void showVersion(qc, activeId, turn.messageId, version)}
+                />,
+              ];
             })}
             {stream?.pendingUserText && (
               <div className="msg user pending">
@@ -466,6 +522,7 @@ export function ChatView() {
               <DiscardedChanges
                 conversationId={activeId}
                 answers={[...rendered.map((m) => m.id), stream?.assistantId ?? '']}
+                archived={versions?.archived}
                 busy={busy}
               />
             )}

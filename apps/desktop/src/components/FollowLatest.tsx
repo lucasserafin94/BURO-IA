@@ -35,6 +35,7 @@ export function FollowLatest({
       <div
         className="chat-scroll"
         ref={scroller}
+        role="region"
         tabIndex={0}
         aria-label={label}
         onScroll={({ currentTarget: el }) => {

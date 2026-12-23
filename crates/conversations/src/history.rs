@@ -1,27 +1,10 @@
-//! History controls: redo a turn ("Regenerar", "Editar") and branch a
-//! conversation ("Ramificar daqui").
-//!
-//! Redoing a turn deletes every message after the one it starts from, with
-//! what hangs off them (executions, attachments, generated files, waiting
-//! requests, compactions that summarized them). The store only drops rows;
-//! the files left without a row are returned for the caller to delete.
-//! Cloud spending is never removed: the daily limit still counts it.
+//! "Ramificar daqui": a new conversation with a copy of the messages up to
+//! one. ("Regenerar" and "Editar" are in [`super::versions`].)
 
-use super::{
-    new_id, now, Conversation, Message, MessageStatus, Role, Store, StoreError, StoreResult,
-};
+use super::{new_id, Conversation, Message, MessageStatus, Store, StoreError, StoreResult};
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use std::collections::{HashMap, HashSet};
-
-/// Files no row points to any more after a history change.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RemovedFiles {
-    /// Attachment copies (`attachments/<uuid>/<name>`).
-    pub attachments: Vec<String>,
-    /// Generated files (images, audio, code outputs).
-    pub assets: Vec<String>,
-}
 
 /// A file of the conversation being branched. The caller copies it and
 /// returns the copy's path, or `None` to share the original.
@@ -88,21 +71,6 @@ fn detach_waiting_request(meta: &mut serde_json::Value) {
     }
 }
 
-/// Ids of the messages of a conversation, in display order.
-fn ordered_ids(store: &Store, conversation_id: &str) -> StoreResult<Vec<String>> {
-    let mut st = store.conn.prepare(
-        "SELECT id FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
-    )?;
-    let rows = st.query_map([conversation_id], |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-fn position(ids: &[String], message_id: &str) -> StoreResult<usize> {
-    ids.iter()
-        .position(|id| id == message_id)
-        .ok_or_else(|| StoreError::NotFound(format!("message {message_id}")))
-}
-
 /// Replaces every string equal to an old asset id (uuids, so no false
 /// match) by the new one: image cards, audio, answer files, agent shots.
 fn remap_asset_ids(v: &mut serde_json::Value, map: &HashMap<String, String>) {
@@ -119,112 +87,6 @@ fn remap_asset_ids(v: &mut serde_json::Value, map: &HashMap<String, String>) {
 }
 
 impl Store {
-    /// Deletes every message after `message_id` (it stays) and the waiting
-    /// requests of `message_id` itself, whose turn is about to run again.
-    /// Returns the files that lost their last row.
-    pub fn delete_messages_after(
-        &self,
-        conversation_id: &str,
-        message_id: &str,
-    ) -> StoreResult<RemovedFiles> {
-        let ids = ordered_ids(self, conversation_id)?;
-        let at = position(&ids, message_id)?;
-        let doomed = &ids[at + 1..];
-        let tx = self.conn.unchecked_transaction()?;
-        let mut attachments = Vec::new();
-        let mut assets = Vec::new();
-        for id in doomed {
-            {
-                let mut st = tx.prepare("SELECT path FROM attachments WHERE message_id = ?1")?;
-                let rows = st.query_map([id], |r| r.get::<_, String>(0))?;
-                for p in rows {
-                    attachments.push(p?);
-                }
-                let mut st = tx.prepare(
-                    "SELECT path FROM generated_assets WHERE conversation_id = ?1 AND message_id = ?2",
-                )?;
-                let rows = st.query_map(params![conversation_id, id], |r| r.get::<_, String>(0))?;
-                for p in rows {
-                    assets.push(p?);
-                }
-            }
-            tx.execute(
-                "DELETE FROM generated_assets WHERE conversation_id = ?1 AND message_id = ?2",
-                params![conversation_id, id],
-            )?;
-            // A summary of messages that are gone (or whose line is gone)
-            // must not feed the prompt any more.
-            tx.execute(
-                "DELETE FROM context_compactions WHERE conversation_id = ?1
-                   AND (through_message_id = ?2 OR notice_message_id = ?2)",
-                params![conversation_id, id],
-            )?;
-            // Attachments, executions and waiting requests go by cascade.
-            tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
-        }
-        tx.execute(
-            "DELETE FROM pending_executions WHERE user_message_id = ?1 AND status != 'running'",
-            [message_id],
-        )?;
-        // A file another row still uses (a branch that shares it) stays.
-        let still_attached = |p: &str| -> rusqlite::Result<bool> {
-            tx.query_row("SELECT 1 FROM attachments WHERE path = ?1", [p], |_| Ok(()))
-                .optional()
-                .map(|r| r.is_some())
-        };
-        let mut kept_attachments = Vec::new();
-        for p in attachments {
-            if !still_attached(&p)? && !kept_attachments.contains(&p) {
-                kept_attachments.push(p);
-            }
-        }
-        let mut kept_assets = Vec::new();
-        for p in assets {
-            let used = tx
-                .query_row(
-                    "SELECT 1 FROM generated_assets WHERE path = ?1",
-                    [&p],
-                    |_| Ok(()),
-                )
-                .optional()?
-                .is_some();
-            if !used && !kept_assets.contains(&p) {
-                kept_assets.push(p);
-            }
-        }
-        tx.execute(
-            "UPDATE conversations SET updated_at = ?2 WHERE id = ?1",
-            params![conversation_id, now()],
-        )?;
-        tx.commit()?;
-        Ok(RemovedFiles {
-            attachments: kept_attachments,
-            assets: kept_assets,
-        })
-    }
-
-    /// New text for a message the person wrote ("Editar"). Its attachments
-    /// stay. Only user messages can be edited.
-    pub fn edit_user_message(
-        &self,
-        conversation_id: &str,
-        message_id: &str,
-        content: &str,
-    ) -> StoreResult<super::Message> {
-        let m = self.get_message(conversation_id, message_id)?;
-        if m.role != Role::User {
-            return Err(StoreError::Invalid(
-                "só mensagens suas podem ser editadas".into(),
-            ));
-        }
-        self.conn.execute(
-            "UPDATE messages SET content = ?2 WHERE id = ?1",
-            params![message_id, content],
-        )?;
-        self.touch(conversation_id)?;
-        self.get_message(conversation_id, message_id)
-    }
-
     /// The files [`Store::fork_conversation`] would hand to `copy_file`
     /// for a branch through `through_message_id`.
     pub fn fork_files(
@@ -466,7 +328,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Execution, PendingStatus, TeamMember, MAIN_MEMBER};
+    use crate::{Execution, Role, TeamMember, MAIN_MEMBER};
 
     fn add(s: &Store, c: &str, role: Role, text: &str) -> crate::Message {
         s.add_message(c, role, text, MessageStatus::Complete)
@@ -479,122 +341,6 @@ mod tests {
             .into_iter()
             .map(|m| m.content)
             .collect()
-    }
-
-    #[test]
-    fn delete_after_keeps_the_anchor_and_everything_before() {
-        let s = Store::open_in_memory().unwrap();
-        let c = s.create_conversation("c").unwrap();
-        let other = s.create_conversation("o").unwrap();
-        add(&s, &c.id, Role::User, "1");
-        add(&s, &c.id, Role::Assistant, "2");
-        let u = add(&s, &c.id, Role::User, "3");
-        let a = add(&s, &c.id, Role::Assistant, "4");
-        let n = add(&s, &c.id, Role::Notice, "5");
-        add(&s, &other.id, Role::User, "x");
-        s.add_attachment(&a.id, "image", "/d/attachments/a/x.png", None, 1)
-            .unwrap();
-        s.add_attachment(&u.id, "pdf", "/d/attachments/u/y.pdf", None, 1)
-            .unwrap();
-        s.add_asset(&c.id, Some(&a.id), "image", "/d/assets/c/a.png")
-            .unwrap();
-        s.add_asset(&c.id, None, "export.markdown", "/tmp/e.md")
-            .unwrap();
-        s.record_execution(&Execution {
-            id: "e".into(),
-            message_id: a.id.clone(),
-            plan: serde_json::json!({}),
-            model: Some("m".into()),
-            runtime: None,
-            locality: "LOCAL".into(),
-            prompt_tokens: None,
-            completion_tokens: None,
-            latency_ms: None,
-            first_token_ms: None,
-            error: None,
-            created_at: Utc::now(),
-            cost_usd: None,
-        })
-        .unwrap();
-        let p = s.add_pending(&c.id, &u.id, "VISION", "3").unwrap();
-        s.set_pending_notice(&p.id, &n.id).unwrap();
-        s.add_compaction(&c.id, MAIN_MEMBER, None, &a.id, 4, "r", 10, 2, false)
-            .unwrap();
-        let kept = s
-            .add_compaction(&c.id, MAIN_MEMBER, None, &u.id, 3, "r0", 9, 2, false)
-            .unwrap();
-        s.set_compaction_notice(&kept.id, &n.id).unwrap();
-
-        let removed = s.delete_messages_after(&c.id, &u.id).unwrap();
-        assert_eq!(contents(&s, &c.id), vec!["1", "2", "3"]);
-        assert_eq!(removed.attachments, vec!["/d/attachments/a/x.png"]);
-        assert_eq!(removed.assets, vec!["/d/assets/c/a.png"]);
-        // The anchor keeps its files; exports and other conversations stay.
-        assert_eq!(s.list_attachments(&u.id).unwrap().len(), 1);
-        assert_eq!(s.list_assets(Some(&c.id)).unwrap().len(), 1);
-        assert_eq!(contents(&s, &other.id), vec!["x"]);
-        // The waiting request of the redone turn and summaries of gone
-        // messages (or whose line is gone) are dropped.
-        assert_eq!(s.pending_count_for_message(&u.id).unwrap(), 0);
-        assert!(s.list_compactions(&c.id).unwrap().is_empty());
-        // Deleting after the last message is a no-op.
-        let none = s.delete_messages_after(&c.id, &u.id).unwrap();
-        assert_eq!(none, RemovedFiles::default());
-        assert!(matches!(
-            s.delete_messages_after(&c.id, "nada"),
-            Err(StoreError::NotFound(_))
-        ));
-    }
-
-    #[test]
-    fn delete_after_follows_display_order_not_insert_time() {
-        let s = Store::open_in_memory().unwrap();
-        let c = s.create_conversation("c").unwrap();
-        let a = add(&s, &c.id, Role::User, "a");
-        let b = add(&s, &c.id, Role::Assistant, "b");
-        add(&s, &c.id, Role::User, "c");
-        // Same timestamp for all: insertion order (rowid) decides.
-        s.conn
-            .execute(
-                "UPDATE messages SET created_at = ?2 WHERE conversation_id = ?1",
-                params![c.id, "2026-01-01T00:00:00+00:00"],
-            )
-            .unwrap();
-        s.delete_messages_after(&c.id, &b.id).unwrap();
-        assert_eq!(contents(&s, &c.id), vec!["a", "b"]);
-        s.delete_messages_after(&c.id, &a.id).unwrap();
-        assert_eq!(contents(&s, &c.id), vec!["a"]);
-    }
-
-    #[test]
-    fn a_running_request_is_not_dropped() {
-        let s = Store::open_in_memory().unwrap();
-        let c = s.create_conversation("c").unwrap();
-        let u = add(&s, &c.id, Role::User, "a");
-        let p = s.add_pending(&c.id, &u.id, "VISION", "a").unwrap();
-        s.set_pending_status(&p.id, PendingStatus::Running).unwrap();
-        s.delete_messages_after(&c.id, &u.id).unwrap();
-        assert_eq!(s.pending_count_for_message(&u.id).unwrap(), 1);
-    }
-
-    #[test]
-    fn edit_changes_only_user_messages() {
-        let s = Store::open_in_memory().unwrap();
-        let c = s.create_conversation("c").unwrap();
-        let u = add(&s, &c.id, Role::User, "antes");
-        let a = add(&s, &c.id, Role::Assistant, "resposta");
-        let m = s.edit_user_message(&c.id, &u.id, "depois").unwrap();
-        assert_eq!(m.content, "depois");
-        assert_eq!(m.id, u.id);
-        assert!(matches!(
-            s.edit_user_message(&c.id, &a.id, "x"),
-            Err(StoreError::Invalid(_))
-        ));
-        let other = s.create_conversation("o").unwrap();
-        assert!(matches!(
-            s.edit_user_message(&other.id, &u.id, "x"),
-            Err(StoreError::NotFound(_))
-        ));
     }
 
     #[test]
@@ -737,7 +483,6 @@ mod tests {
     fn a_shared_file_is_not_reported_while_a_branch_uses_it() {
         let s = Store::open_in_memory().unwrap();
         let c = s.create_conversation("c").unwrap();
-        let u = add(&s, &c.id, Role::User, "1");
         let a = add(&s, &c.id, Role::User, "2");
         s.add_attachment(&a.id, "pdf", "/d/attachments/a/x.pdf", None, 1)
             .unwrap();
@@ -750,8 +495,6 @@ mod tests {
         // Deleting the original would not take the shared files either.
         assert!(s.conversation_attachment_paths(&c.id).unwrap().is_empty());
         assert!(s.conversation_asset_paths(&c.id).unwrap().is_empty());
-        let removed = s.delete_messages_after(&c.id, &u.id).unwrap();
-        assert!(removed.attachments.is_empty(), "the branch still uses it");
     }
 
     #[test]

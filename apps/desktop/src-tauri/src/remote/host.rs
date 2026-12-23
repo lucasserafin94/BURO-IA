@@ -216,10 +216,10 @@ impl Worker {
                     .map(|(k, _)| k.clone())
                     .collect();
                 for peer in ready {
-                    let env = self
+                    let mut env = self
                         .envelope(&peer, message.clone())
-                        .in_conversation(&conversation_id, None)
-                        .with_seq(seq);
+                        .in_conversation(&conversation_id, None);
+                    env.seq = seq;
                     self.send_env(&peer, env);
                 }
             }
@@ -569,14 +569,20 @@ impl Worker {
                             .ok()
                     })
                     .unwrap_or_default();
-                for (seq, body) in events {
-                    if let Ok(m) = serde_json::from_value::<Message>(body) {
-                        let env = self
-                            .envelope(peer, m)
-                            .in_conversation(&conversation_id, None)
-                            .with_seq(seq);
-                        self.send_env(peer, env);
-                    }
+                let (events, replaced) = replay(events);
+                for (seq, m) in events {
+                    let env = self
+                        .envelope(peer, m)
+                        .in_conversation(&conversation_id, None)
+                        .with_seq(seq);
+                    self.send_env(peer, env);
+                }
+                if replaced {
+                    let reply = get_messages(&self.app, &conversation_id);
+                    let env = self
+                        .envelope(peer, reply)
+                        .in_conversation(&conversation_id, None);
+                    self.send_env(peer, env);
                 }
             }
             Message::TurnRequest {
@@ -879,7 +885,22 @@ fn list_conversations(app: &AppHandle, query: Option<&str>) -> Message {
     }
 }
 
-fn get_messages(app: &AppHandle, conversation_id: &str) -> Message {
+/// The events a phone missed, and whether messages also left the conversation
+/// or came back meanwhile: then it needs the whole conversation after them.
+fn replay(events: Vec<(u64, serde_json::Value)>) -> (Vec<(u64, Message)>, bool) {
+    let mut replaced = false;
+    let mut missed = Vec::new();
+    for (seq, body) in events {
+        if body["type"] == super::REPLACED {
+            replaced = true;
+        } else if let Ok(m) = serde_json::from_value(body) {
+            missed.push((seq, m));
+        }
+    }
+    (missed, replaced)
+}
+
+pub(super) fn get_messages(app: &AppHandle, conversation_id: &str) -> Message {
     let state = app.state::<AppState>();
     let res = state.store().and_then(|s| {
         let items = s
@@ -1204,6 +1225,25 @@ mod tests {
         assert!(!may_start_turn(&c, "d_b"));
         c.enabled = false;
         assert!(!may_start_turn(&c, "d_a"));
+    }
+
+    #[test]
+    fn a_phone_that_was_away_is_told_that_messages_were_replaced() {
+        let delta = |text: &str| Message::MessageDelta {
+            message_id: "a".into(),
+            text: text.into(),
+        };
+        let log = |seq, m: &Message| (seq, serde_json::to_value(m).unwrap());
+        let (one, two) = (delta("um"), delta("dois"));
+        assert_eq!(
+            replay(vec![log(1, &one), log(2, &two)]),
+            (vec![(1, one.clone()), (2, two.clone())], false)
+        );
+        let mark = serde_json::json!({ "type": super::super::REPLACED });
+        assert_eq!(
+            replay(vec![log(1, &one), (2, mark), log(3, &two)]),
+            (vec![(1, one), (3, two)], true)
+        );
     }
 
     #[test]

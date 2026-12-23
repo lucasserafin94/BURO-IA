@@ -282,6 +282,7 @@ pub fn run() {
             commands::models::get_loaded_models,
             commands::models::unload_model,
             commands::conversations::list_conversations,
+            commands::conversations::search_conversations,
             commands::conversations::create_conversation,
             commands::conversations::rename_conversation,
             commands::conversations::delete_conversation,
@@ -393,7 +394,9 @@ pub fn run() {
             mcp::mcp_set_tool_policy,
             mcp::mcp_set_secret,
             mcp::mcp_remove,
-            // Group A: chat history controls (Regenerar, Editar, Ramificar daqui)
+            // Group A: chat history controls (Regenerar, Editar, versions, Ramificar daqui)
+            commands::history::get_versions,
+            commands::history::show_version,
             commands::history::regenerate_message,
             commands::history::edit_message,
             commands::history::fork_conversation,

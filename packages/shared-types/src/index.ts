@@ -551,6 +551,41 @@ export interface Conversation {
   parentId?: string;
 }
 
+/** A piece of the text around a match; `hit`: it is what was searched for. */
+export interface SnippetPart {
+  text: string;
+  hit: boolean;
+}
+
+export interface MessageHit {
+  messageId: string;
+  role: Role;
+  snippet: SnippetPart[];
+}
+
+/** A conversation found by its title, by its messages (the newest ones) or both. */
+export interface SearchHit {
+  conversation: Conversation;
+  messages: MessageHit[];
+}
+
+/** A question on screen with more than one version of what follows ("Regenerar", "Editar"). */
+export interface TurnVersions {
+  /** The question. */
+  messageId: string;
+  /** The one on screen, from 1. */
+  active: number;
+  total: number;
+  /** The question is not the same in all of them. */
+  edited: boolean;
+}
+
+export interface ConversationVersions {
+  turns: TurnVersions[];
+  /** Messages in the versions that are not on screen. */
+  archived: string[];
+}
+
 export interface Execution {
   id: string;
   messageId: string;

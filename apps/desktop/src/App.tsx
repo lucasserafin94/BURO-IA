@@ -22,6 +22,7 @@ import { UpdateBanner } from './components/Updates';
 import { ApprovalNotice } from './components/ApprovalNotice';
 import { ApiDeleteCard } from './components/ApiDeleteCard';
 import { ChatCompletionNotice } from './components/ChatCompletionNotice';
+import { CommandPalette } from './components/CommandPalette';
 
 function useTheme(theme: Theme | undefined) {
   useEffect(() => {
@@ -190,6 +191,9 @@ export function App() {
           <SettingsDialog settings={settings.data} />
         </ErrorBoundary>
       )}
+      <ErrorBoundary name="CommandPalette" fallback={() => null}>
+        <CommandPalette />
+      </ErrorBoundary>
       {/* Floating notices: the chat and the list show the same requests. */}
       <ErrorBoundary name="UpdateBanner" fallback={() => null}>
         <UpdateBanner />

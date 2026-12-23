@@ -32,7 +32,7 @@ describe('MessageItem history actions', () => {
     wrap(<MessageItem message={msg('user', 'antes')} showDetails={false} onEdit={onEdit} onFork={() => {}} />);
     await userEvent.click(screen.getByRole('button', { name: /Editar/ }));
     const box = screen.getByLabelText('Editar mensagem');
-    expect(screen.getByText('As mensagens depois desta serão apagadas.')).toBeInTheDocument();
+    expect(screen.getByText('O texto de agora e as respostas ficam guardados em outra versão.')).toBeInTheDocument();
     await userEvent.clear(box);
     await userEvent.type(box, 'depois');
     await userEvent.click(screen.getByRole('button', { name: 'Enviar' }));

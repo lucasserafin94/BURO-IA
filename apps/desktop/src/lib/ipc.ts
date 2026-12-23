@@ -28,6 +28,8 @@ import type {
   ContextUsage,
   ConversationContext,
   Conversation,
+  ConversationVersions,
+  SearchHit,
   DownloadState,
   ExportFormat,
   HardwareView,
@@ -192,7 +194,9 @@ export const api = {
   unloadModel: (name: string) => invoke<null>('unload_model', { name }),
 
   // conversations
-  listConversations: (query?: string) => invoke<Conversation[]>('list_conversations', { query: query ?? null }),
+  listConversations: () => invoke<Conversation[]>('list_conversations'),
+  /** By title and by the text of the messages, without accents. */
+  searchConversations: (query: string) => invoke<SearchHit[]>('search_conversations', { query }),
   createConversation: () => invoke<Conversation>('create_conversation'),
   renameConversation: (id: string, title: string) => invoke<null>('rename_conversation', { id, title }),
   deleteConversation: (id: string) => invoke<null>('delete_conversation', { id }),
@@ -393,7 +397,11 @@ export const api = {
     channel.onmessage = onEvent;
     return invoke<null>('regenerate_message', { conversationId, messageId, model, onEvent: channel });
   },
-  /** New text for a message of yours; what came after it is removed and it is answered again. */
+  getVersions: (conversationId: string) => invoke<ConversationVersions>('get_versions', { conversationId }),
+  /** Puts another version of what follows the question `messageId` on screen. */
+  showVersion: (conversationId: string, messageId: string, version: number) =>
+    invoke<null>('show_version', { conversationId, messageId, version }),
+  /** New text for a message of yours, answered again; what there was becomes another version. */
   editMessage: (
     conversationId: string,
     messageId: string,

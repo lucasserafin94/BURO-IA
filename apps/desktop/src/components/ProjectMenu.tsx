@@ -174,18 +174,21 @@ export function ProjectChanges({ conversationId, messageId }: { conversationId: 
 }
 
 /**
- * After the last message: what answers no longer in the conversation changed.
- * "Regenerar" and "Editar" remove messages and never files, so without this
- * nothing on screen could bring those files back.
+ * After the last message: what answers not on screen changed. "Regenerar",
+ * "Editar" and changing versions take messages away and never files, so
+ * without this nothing on screen would say those files are still changed.
  */
 export function DiscardedChanges({
   conversationId,
   answers,
+  archived = [],
   busy,
 }: {
   conversationId: string;
   /** The messages of the conversation, and the one being written. */
   answers: string[];
+  /** The messages of the versions not on screen: still there, not discarded. */
+  archived?: string[];
   busy: boolean;
 }) {
   const { data } = useChanges(conversationId);
@@ -196,13 +199,17 @@ export function DiscardedChanges({
   );
   if (discarded.length === 0) return null;
   return (
-    <section aria-label="Mudanças de respostas descartadas">
+    <section aria-label="Mudanças de respostas fora da tela">
       {discarded.map((c) => (
         <ChangedFiles
           key={c.messageId}
           conversationId={conversationId}
           changes={c}
-          label="Mudanças de uma resposta descartada"
+          label={
+            archived.includes(c.messageId)
+              ? 'Mudanças de outra versão da resposta'
+              : 'Mudanças de uma resposta descartada'
+          }
           busy={busy}
           onUndone={() => setUndone((ids) => [...ids, c.messageId])}
         />

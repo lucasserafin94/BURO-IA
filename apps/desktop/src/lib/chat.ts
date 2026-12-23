@@ -2,12 +2,14 @@ import type { QueryClient } from '@tanstack/react-query';
 import type { ChatEvent, Message, TeamView } from '@buro/shared-types';
 import { isCloudRef } from './cloud';
 import { api, errorMessage } from './ipc';
-import { isForgotten } from '../store/drafts';
+import { isForgotten, useDrafts } from '../store/drafts';
 import { useChat, useJobs, useUi } from '../store/ui';
 
 export const qk = {
   conversations: (q = '') => ['conversations', q] as const,
+  search: (q: string) => ['conversations', 'search', q] as const,
   messages: (id: string) => ['messages', id] as const,
+  versions: (id: string) => ['versions', id] as const,
   installed: ['installed-models'] as const,
   settings: ['settings'] as const,
   hardware: ['hardware'] as const,
@@ -157,6 +159,7 @@ function turnFailed(conversationId: string, err: unknown) {
 async function afterTurn(qc: QueryClient, conversationId: string) {
   useChat.getState().end(conversationId);
   await qc.invalidateQueries({ queryKey: qk.messages(conversationId) });
+  await qc.invalidateQueries({ queryKey: qk.versions(conversationId) });
   await qc.invalidateQueries({ queryKey: ['conversations'] });
   await qc.invalidateQueries({ queryKey: ['context'] });
   await qc.invalidateQueries({ queryKey: ['loaded-models'] });
@@ -252,7 +255,11 @@ async function redo(
   chat.beginRedo(conversationId);
   qc.setQueryData<Message[]>(qk.messages(conversationId), (old) => (old ? keep(old) : undefined));
   try {
-    await call((e) => applyChatEvent(qc, conversationId, e));
+    await call((e) => {
+      // The answer there was is another version from here on.
+      if (e.event === 'started') void qc.invalidateQueries({ queryKey: qk.versions(conversationId) });
+      applyChatEvent(qc, conversationId, e);
+    });
   } catch (err) {
     turnFailed(conversationId, err);
   } finally {
@@ -260,7 +267,7 @@ async function redo(
   }
 }
 
-/** "Regenerar": drops the last answer and answers your last message again. */
+/** "Regenerar": answers your last message again; the answer there was becomes another version. */
 export function regenerateChat(qc: QueryClient, conversationId: string, messageId: string, model: string | null) {
   return redo(
     qc,
@@ -273,20 +280,43 @@ export function regenerateChat(qc: QueryClient, conversationId: string, messageI
   );
 }
 
-/** "Editar": new text for a message of yours; what came after it goes and it is answered again. */
-export function editChat(
+/**
+ * "Editar": new text for a message of yours, answered again; what there was becomes another version. When there
+ * is no new answer, the old text is back in the conversation and what was written goes to the message box.
+ */
+export async function editChat(
   qc: QueryClient,
   conversationId: string,
   messageId: string,
   text: string,
   model: string | null,
 ) {
-  return redo(
+  await redo(
     qc,
     conversationId,
     (list) => messagesThrough(list, messageId).map((m) => (m.id === messageId ? { ...m, content: text.trim() } : m)),
     (onEvent) => api.editMessage(conversationId, messageId, text, model, onEvent),
   );
+  const written = text.trim();
+  const now = (await api.getMessages(conversationId).catch(() => null))?.find((m) => m.id === messageId);
+  if (!written || !now || now.content === written) return;
+  useDrafts.getState().update(conversationId, (d) => ({ text: [written, d.text].filter(Boolean).join('\n\n') }));
+}
+
+/** "‹ 2/3 ›": another version of what follows the question `messageId` takes the place of the one on screen. */
+export async function showVersion(qc: QueryClient, conversationId: string, messageId: string, version: number) {
+  try {
+    await api.showVersion(conversationId, messageId, version);
+    // What went wrong was about the version that left.
+    useChat.getState().clearError(conversationId);
+  } catch (err) {
+    useChat.getState().fail(conversationId, errorMessage(err));
+  }
+  void qc.invalidateQueries({ queryKey: qk.versions(conversationId) });
+  await rereadMessages(qc, conversationId);
+  void qc.invalidateQueries({ queryKey: ['project-changes', conversationId] });
+  void qc.invalidateQueries({ queryKey: ['context'] });
+  void qc.invalidateQueries({ queryKey: ['outputs'] });
 }
 
 /** "Ramificar daqui": a new conversation with the messages up to this one, opened right away. */

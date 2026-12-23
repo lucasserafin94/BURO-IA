@@ -20,6 +20,7 @@ const PATHS = {
   check: 'M5 12.5l4.5 4.5L19 7.5',
   chevronDown: 'M6 9l6 6 6-6',
   chevronRight: 'M9 6l6 6-6 6',
+  chevronLeft: 'M15 6l-6 6 6 6',
   chip: 'M8 8h8v8H8zM9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3',
   share: 'M12 15V4M8 8l4-4 4 4M5 13v6h14v-6',
   copy: 'M9 9h10v10H9zM5 15V5h10',

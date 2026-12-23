@@ -354,3 +354,111 @@ describe('drafts in the window', () => {
     expect(await box()).toHaveValue('ideia');
   });
 });
+
+describe('versions of an answer', () => {
+  it('are changed under it, and the keyboard stays on the button', async () => {
+    let active = 2;
+    host.get_messages = () => [message('u1', 'user', 'pergunta'), message(`a${active}`, 'assistant', `texto ${active}`)];
+    host.get_versions = () => ({
+      turns: [{ messageId: 'u1', active, total: 2, edited: false }],
+      archived: [`a${3 - active}`],
+    });
+    host.list_project_changes = () => [{ messageId: 'a1', files: ['nota.txt'], undone: false, kept: [] }];
+    host.show_version = () => {
+      active = 1;
+    };
+    useUi.setState({ activeConversationId: 'a' });
+    show();
+    expect(await screen.findByText('texto 2')).toBeInTheDocument();
+    expect(await screen.findByText('Mudanças de outra versão da resposta: nota.txt')).toBeInTheDocument();
+    const before = await screen.findByRole('button', { name: 'Versão anterior' });
+    await userEvent.click(before);
+    expect(calls('show_version')).toEqual([{ conversationId: 'a', messageId: 'u1', version: 1 }]);
+    expect(await screen.findByText('texto 1')).toBeInTheDocument();
+    expect(screen.queryByText('texto 2')).toBeNull();
+    await waitFor(() => expect(before).toHaveAttribute('aria-disabled', 'true'));
+    expect(before).toHaveFocus();
+    // Its files are its own again.
+    expect(screen.queryByText(/Mudanças de outra versão/)).toBeNull();
+  });
+});
+
+describe('finding a message', () => {
+  const scrolled = vi.fn();
+  const hits = [
+    {
+      conversation: conversation('b', 'Conversa B'),
+      messages: [
+        {
+          messageId: 'm2',
+          role: 'user',
+          snippet: [
+            { text: 'Marque a ', hit: false },
+            { text: 'AÇÃO', hit: true },
+          ],
+        },
+      ],
+    },
+  ];
+
+  beforeEach(() => {
+    scrolled.mockClear();
+    Element.prototype.scrollIntoView = function () {
+      scrolled(this.id);
+    };
+    useUi.setState({ focusMessage: null, paletteOpen: false });
+    host.search_conversations = () => hits;
+    host.get_messages = () => [message('m1', 'user', 'primeira'), message('m2', 'user', 'Marque a AÇÃO hoje')];
+  });
+
+  it('in the sidebar shows where it is and opens the conversation there', async () => {
+    show();
+    await row('Conversa A');
+    await userEvent.type(screen.getByLabelText('Buscar conversas'), 'acao');
+    expect(await screen.findByText('AÇÃO', { selector: 'mark' })).toBeInTheDocument();
+    expect(calls('search_conversations').at(-1)).toEqual({ query: 'acao' });
+    expect(screen.getByText('1 conversa encontrada')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /Marque a AÇÃO/ }));
+    expect(await screen.findByText('Marque a AÇÃO hoje')).toBeInTheDocument();
+    expect(useUi.getState().activeConversationId).toBe('b');
+    await waitFor(() => expect(scrolled).toHaveBeenCalledWith('msg-m2'));
+    expect(document.getElementById('msg-m2')).toHaveFocus();
+    expect(useUi.getState().focusMessage).toBeNull();
+  });
+
+  it('or a command with Ctrl+K needs only the keyboard', async () => {
+    show();
+    await row('Conversa A');
+    await userEvent.keyboard('{Control>}k{/Control}');
+    const input = await screen.findByRole('combobox', { name: /Buscar conversas, comandos/ });
+    await userEvent.type(input, 'ocultar lista');
+    const palette = within(screen.getByRole('dialog', { name: 'Comandos e conversas' }));
+    expect(await palette.findByRole('option', { selected: true })).toHaveTextContent('Ocultar a lista de conversas');
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Comandos e conversas' })).toBeNull());
+    expect(useUi.getState().sidebarOpen).toBe(false);
+
+    host.list_conversations = () => [];
+    await userEvent.keyboard('{Control>}k{/Control}');
+    await userEvent.type(await screen.findByRole('combobox', { name: /Buscar conversas, comandos/ }), 'acao');
+    const found = await screen.findByRole('option', { name: /Conversa B/ });
+    expect(found).toHaveTextContent('Marque a AÇÃO');
+    await userEvent.keyboard('{Enter}');
+    await waitFor(() => expect(scrolled).toHaveBeenCalledWith('msg-m2'));
+
+    await userEvent.keyboard('{Control>}k{/Control}');
+    await screen.findByRole('dialog', { name: 'Comandos e conversas' });
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: 'Comandos e conversas' })).toBeNull();
+  });
+
+  it('a command that fails says why and stays', async () => {
+    host.create_conversation = fail('disco cheio');
+    show();
+    await row('Conversa A');
+    await userEvent.click(screen.getByRole('button', { name: /Abrir comandos/ }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Nova conversa' }));
+    expect(await screen.findByText('disco cheio')).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Comandos e conversas' })).toBeInTheDocument();
+  });
+});

@@ -10,10 +10,14 @@ mod compaction;
 mod export;
 mod history;
 mod migrations;
+mod search;
+mod versions;
 
 pub use compaction::{Compaction, MAIN_MEMBER};
 pub use export::{export_conversation, ExportFormat};
-pub use history::{ForkFile, ForkFiles, RemovedFiles};
+pub use history::{ForkFile, ForkFiles};
+pub use search::{MessageHit, SearchHit, SnippetPart};
+pub use versions::{ConversationVersions, RemovedFiles, TurnVersions};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -252,6 +256,9 @@ pub const TASK_CANCELLED: &str = "cancelada";
 /// [`Store::start_events_at`].
 const FIRST_EVENT_KEY: &str = "events.first";
 
+/// Setting: [`Store::index_messages`] was done.
+const INDEXED_KEY: &str = "search.indexed";
+
 /// Audit rows stay in the database this long; see [`Store::archive_audit`].
 pub const AUDIT_KEPT_DAYS: i64 = 180;
 
@@ -386,6 +393,13 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Read with [`Store::row_message`].
+const SELECT_MESSAGES: &str =
+    "SELECT m.id, m.conversation_id, m.role, m.content, m.status, m.created_at,
+            e.id, e.plan, e.model, e.runtime, e.locality, e.prompt_tokens, e.completion_tokens,
+            e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta, e.cost_usd
+     FROM messages m LEFT JOIN executions e ON e.message_id = m.id";
+
 /// The schema this build writes.
 const LATEST_SCHEMA: i64 = migrations::MIGRATIONS.len() as i64;
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -465,6 +479,9 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let mut store = Self { conn };
         store.migrate()?;
+        if let Err(e) = store.index_messages() {
+            tracing::warn!(error = %e, "the search has no older messages yet");
+        }
         Ok(store)
     }
 
@@ -488,6 +505,20 @@ impl Store {
             tx.commit()?;
             tracing::info!(version = i + 1, "applied database migration");
         }
+        Ok(())
+    }
+
+    /// The part of migration 12 that reads every message. Apart from it, and
+    /// tried again at the next start when it fails, because a damaged file
+    /// the person chose to open must not stay closed for the search.
+    fn index_messages(&self) -> StoreResult<()> {
+        if self.get_setting::<bool>(INDEXED_KEY)? == Some(true) {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(migrations::INDEX_MESSAGES)?;
+        self.set_setting(INDEXED_KEY, &true)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -539,27 +570,6 @@ impl Store {
             "SELECT id, title, created_at, updated_at, parent_id FROM conversations ORDER BY updated_at DESC",
         )?;
         let rows = st.query_map([], Self::row_conversation)?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// Matches titles and message content (case-insensitive).
-    pub fn search_conversations(&self, query: &str) -> StoreResult<Vec<Conversation>> {
-        let q = query.trim();
-        if q.is_empty() {
-            return self.list_conversations();
-        }
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
-        let mut st = self.conn.prepare(
-            "SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at, c.parent_id
-             FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
-             WHERE c.title LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'
-             ORDER BY c.updated_at DESC",
-        )?;
-        let rows = st.query_map([pattern], Self::row_conversation)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -728,6 +738,13 @@ impl Store {
             execution: None,
             meta,
         };
+        self.put_message(&m)?;
+        self.touch(conversation_id)?;
+        Ok(m)
+    }
+
+    /// The row of `m`, without its execution.
+    fn put_message(&self, m: &Message) -> StoreResult<()> {
         let meta_json = m.meta.as_ref().map(serde_json::to_string).transpose()?;
         self.conn.execute(
             "INSERT INTO messages (id, conversation_id, role, content, status, created_at, meta)
@@ -735,15 +752,14 @@ impl Store {
             params![
                 m.id,
                 m.conversation_id,
-                role.as_str(),
+                m.role.as_str(),
                 m.content,
-                status.as_str(),
+                m.status.as_str(),
                 m.created_at.to_rfc3339(),
                 meta_json
             ],
         )?;
-        self.touch(conversation_id)?;
-        Ok(m)
+        Ok(())
     }
 
     pub fn update_message(
@@ -768,9 +784,13 @@ impl Store {
     }
 
     pub fn get_message(&self, conversation_id: &str, id: &str) -> StoreResult<Message> {
-        self.list_messages(conversation_id)?
-            .into_iter()
-            .find(|m| m.id == id)
+        self.conn
+            .query_row(
+                &format!("{SELECT_MESSAGES} WHERE m.id = ?1 AND m.conversation_id = ?2"),
+                [id, conversation_id],
+                Self::row_message,
+            )
+            .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
     }
 
@@ -793,21 +813,28 @@ impl Store {
             status: PendingStatus::Waiting,
             created_at: Utc::now(),
         };
+        self.put_pending(&p)?;
+        Ok(p)
+    }
+
+    fn put_pending(&self, p: &PendingExecution) -> StoreResult<()> {
         self.conn.execute(
             "INSERT INTO pending_executions
-                (id, conversation_id, user_message_id, capability, text, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (id, conversation_id, user_message_id, notice_message_id, capability, text,
+                 status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 p.id,
                 p.conversation_id,
                 p.user_message_id,
+                p.notice_message_id,
                 p.capability,
                 p.text,
                 p.status.as_str(),
                 p.created_at.to_rfc3339()
             ],
         )?;
-        Ok(p)
+        Ok(())
     }
 
     /// How many times this message already waited for an install. A
@@ -943,10 +970,12 @@ impl Store {
             [],
         )?;
         // A card with buttons whose job was cut goes back to them (its
-        // pending row goes back to waiting just below).
+        // pending row goes back to waiting just below). The list of every
+        // status there is only for the index.
         self.conn.execute(
             "UPDATE messages SET meta = json_set(meta, '$.status', 'waiting')
              WHERE meta IS NOT NULL AND json_valid(meta)
+               AND json_extract(meta, '$.status') IN ('accepted', 'answered', 'resumed', 'cloud')
                AND ((json_extract(meta, '$.type') = 'confirmMedia'
                      AND json_extract(meta, '$.status') IN ('accepted', 'answered'))
                  OR (json_extract(meta, '$.type') = 'delegateLocal'
@@ -959,6 +988,9 @@ impl Store {
             "UPDATE pending_executions SET status = 'waiting' WHERE status = 'running'",
             [],
         )?;
+        if let Err(e) = self.settle_cut_redos() {
+            tracing::warn!(error = %e, "an answer being redone was not settled");
+        }
         Ok(messages + pending)
     }
 
@@ -1043,51 +1075,49 @@ impl Store {
     }
 
     pub fn list_messages(&self, conversation_id: &str) -> StoreResult<Vec<Message>> {
-        let mut st = self.conn.prepare(
-            "SELECT m.id, m.conversation_id, m.role, m.content, m.status, m.created_at,
-                    e.id, e.plan, e.model, e.runtime, e.locality, e.prompt_tokens, e.completion_tokens,
-                    e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta, e.cost_usd
-             FROM messages m LEFT JOIN executions e ON e.message_id = m.id
-             WHERE m.conversation_id = ?1
-             ORDER BY m.created_at ASC, m.rowid ASC",
-        )?;
-        let rows = st.query_map([conversation_id], |r| {
-            let exec_id: Option<String> = r.get(6)?;
-            let execution = match exec_id {
-                Some(id) => {
-                    let plan: String = r.get(7)?;
-                    Some(Execution {
-                        id,
-                        message_id: r.get(0)?,
-                        plan: serde_json::from_str(&plan).unwrap_or(serde_json::Value::Null),
-                        model: r.get(8)?,
-                        runtime: r.get(9)?,
-                        locality: r.get(10)?,
-                        prompt_tokens: r.get(11)?,
-                        completion_tokens: r.get(12)?,
-                        latency_ms: r.get(13)?,
-                        first_token_ms: r.get(14)?,
-                        error: r.get(15)?,
-                        created_at: ts(r.get(16)?),
-                        cost_usd: r.get(18)?,
-                    })
-                }
-                None => None,
-            };
-            Ok(Message {
-                id: r.get(0)?,
-                conversation_id: r.get(1)?,
-                role: Role::parse(&r.get::<_, String>(2)?),
-                content: r.get(3)?,
-                status: MessageStatus::parse(&r.get::<_, String>(4)?),
-                created_at: ts(r.get(5)?),
-                execution,
-                meta: r
-                    .get::<_, Option<String>>(17)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-            })
-        })?;
+        let mut st = self.conn.prepare(&format!(
+            "{SELECT_MESSAGES} WHERE m.conversation_id = ?1 ORDER BY m.created_at ASC, m.rowid ASC"
+        ))?;
+        let rows = st.query_map([conversation_id], Self::row_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A row of [`SELECT_MESSAGES`].
+    fn row_message(r: &Row<'_>) -> rusqlite::Result<Message> {
+        let exec_id: Option<String> = r.get(6)?;
+        let execution = match exec_id {
+            Some(id) => {
+                let plan: String = r.get(7)?;
+                Some(Execution {
+                    id,
+                    message_id: r.get(0)?,
+                    plan: serde_json::from_str(&plan).unwrap_or(serde_json::Value::Null),
+                    model: r.get(8)?,
+                    runtime: r.get(9)?,
+                    locality: r.get(10)?,
+                    prompt_tokens: r.get(11)?,
+                    completion_tokens: r.get(12)?,
+                    latency_ms: r.get(13)?,
+                    first_token_ms: r.get(14)?,
+                    error: r.get(15)?,
+                    created_at: ts(r.get(16)?),
+                    cost_usd: r.get(18)?,
+                })
+            }
+            None => None,
+        };
+        Ok(Message {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            role: Role::parse(&r.get::<_, String>(2)?),
+            content: r.get(3)?,
+            status: MessageStatus::parse(&r.get::<_, String>(4)?),
+            created_at: ts(r.get(5)?),
+            execution,
+            meta: r
+                .get::<_, Option<String>>(17)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        })
     }
 
     // ----------------------------------------------------------------- settings
@@ -1145,23 +1175,51 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Attachment paths of a conversation. Read before deleting it: the
-    /// cascade removes the rows, never the files. A file another
-    /// conversation still uses (a branch that shares it) is left out.
+    /// Attachment paths of a conversation, those of its other versions
+    /// included. Read before deleting it: the cascade removes the rows, never
+    /// the files. A file another conversation still uses (a branch that
+    /// shares it) is left out.
     pub fn conversation_attachment_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
-        let mut st = self.conn.prepare(
-            "SELECT a.path FROM attachments a JOIN messages m ON m.id = a.message_id
-             WHERE m.conversation_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM attachments b JOIN messages n ON n.id = b.message_id
-                               WHERE b.path = a.path AND n.conversation_id != ?1)",
-        )?;
-        let rows = st.query_map([conversation_id], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.own_files(conversation_id, "attachment")
+    }
+
+    fn own_files(&self, conversation_id: &str, kind: &str) -> StoreResult<Vec<String>> {
+        let paths: Vec<String> = {
+            let mut st = self.conn.prepare(
+                "SELECT DISTINCT path FROM conversation_files
+                 WHERE conversation_id = ?1 AND kind = ?2",
+            )?;
+            let rows = st.query_map([conversation_id, kind], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut own = Vec::new();
+        for path in paths {
+            if !self.file_in_use(kind, &path, Some(conversation_id))? {
+                own.push(path);
+            }
+        }
+        Ok(own)
+    }
+
+    /// Whether a conversation (other than `except`) still needs the file.
+    fn file_in_use(&self, kind: &str, path: &str, except: Option<&str>) -> StoreResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM conversation_files
+                 WHERE path = ?1 AND kind = ?2 AND conversation_id IS NOT ?3 LIMIT 1",
+                params![path, kind, except],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Every attachment path still referenced, to find abandoned copies.
     pub fn all_attachment_paths(&self) -> StoreResult<Vec<String>> {
-        let mut st = self.conn.prepare("SELECT path FROM attachments")?;
+        let mut st = self
+            .conn
+            .prepare("SELECT path FROM conversation_files WHERE kind = 'attachment'")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1184,6 +1242,11 @@ impl Store {
             path: path.to_string(),
             created_at: Utc::now(),
         };
+        self.put_asset(&a)?;
+        Ok(a)
+    }
+
+    fn put_asset(&self, a: &Asset) -> StoreResult<()> {
         self.conn.execute(
             "INSERT INTO generated_assets (id, conversation_id, message_id, kind, path, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1196,7 +1259,7 @@ impl Store {
                 a.created_at.to_rfc3339()
             ],
         )?;
-        Ok(a)
+        Ok(())
     }
 
     fn row_asset(r: &Row<'_>) -> rusqlite::Result<Asset> {
@@ -1212,24 +1275,21 @@ impl Store {
 
     /// Assets of one conversation, or of all conversations, newest first.
     pub fn list_assets(&self, conversation_id: Option<&str>) -> StoreResult<Vec<Asset>> {
-        let mut st = self.conn.prepare(
+        // One text each: "?1 IS NULL OR …" would read every row.
+        let filter = conversation_id.map_or("", |_| "WHERE conversation_id = ?1");
+        let mut st = self.conn.prepare(&format!(
             "SELECT id, conversation_id, message_id, kind, path, created_at FROM generated_assets
-             WHERE ?1 IS NULL OR conversation_id = ?1 ORDER BY created_at DESC LIMIT 200",
-        )?;
-        let rows = st.query_map([conversation_id], Self::row_asset)?;
+             {filter} ORDER BY created_at DESC LIMIT 200"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(conversation_id), Self::row_asset)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Every asset path of a conversation (no limit, unlike `list_assets`),
-    /// except files another conversation still uses (a branch).
+    /// those of its other versions included, except files another
+    /// conversation still uses (a branch).
     pub fn conversation_asset_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
-        let mut st = self.conn.prepare(
-            "SELECT path FROM generated_assets g WHERE conversation_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM generated_assets h
-                               WHERE h.path = g.path AND h.conversation_id != ?1)",
-        )?;
-        let rows = st.query_map([conversation_id], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.own_files(conversation_id, "asset")
     }
 
     pub fn get_asset(&self, id: &str) -> StoreResult<Asset> {

@@ -141,6 +141,32 @@ impl Store {
         self.get_compaction(&id)
     }
 
+    /// Puts back a compaction read before, as it was.
+    pub(crate) fn put_compaction(&self, c: &Compaction) -> StoreResult<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT INTO context_compactions ({COLUMNS}) VALUES
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+            ),
+            params![
+                c.id,
+                c.conversation_id,
+                c.member,
+                c.model,
+                c.through_message_id,
+                c.message_count,
+                c.summary,
+                c.tokens_before,
+                c.tokens_after,
+                c.automatic,
+                c.notice_message_id,
+                c.created_at.to_rfc3339(),
+                c.undone_at.map(|t| t.to_rfc3339())
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn get_compaction(&self, id: &str) -> StoreResult<Compaction> {
         self.conn
             .query_row(

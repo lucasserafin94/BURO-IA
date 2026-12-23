@@ -176,7 +176,8 @@ pub struct PendingPair {
 pub enum HostCmd {
     Broadcast {
         conversation_id: String,
-        seq: u64,
+        /// `None`: not an event of the conversation's log.
+        seq: Option<u64>,
         message: buro_remote_protocol::Message,
     },
     SendTo {
@@ -193,10 +194,22 @@ pub enum HostCmd {
     },
 }
 
+/// The entry in a conversation's log that stands for [`messages_replaced`],
+/// for a phone that was not connected then. It is not a message of the
+/// protocol: [`host`] answers it with the whole conversation.
+const REPLACED: &str = "MessagesReplaced";
+
+/// What the bus passes on to the phones, in order.
+enum BusItem {
+    Event(Box<ChatEvent>),
+    /// See [`messages_replaced`].
+    Replaced,
+}
+
 pub struct RemoteRuntime {
     worker: Mutex<Option<CancellationToken>>,
     relay_tx: Mutex<Option<mpsc::UnboundedSender<HostCmd>>>,
-    bus_tx: Mutex<Option<mpsc::UnboundedSender<(String, ChatEvent)>>>,
+    bus_tx: Mutex<Option<mpsc::UnboundedSender<(String, BusItem)>>>,
     /// Events are recorded and sent only while remote access is on.
     active: AtomicBool,
     connected: AtomicBool,
@@ -252,19 +265,30 @@ impl RemoteRuntime {
 /// Records a chat event for paired phones (ordered, resumable) and sends it
 /// to the connected ones. Cheap no-op while remote access is off.
 pub fn publish(app: &AppHandle, conversation_id: &str, ev: &ChatEvent) {
+    to_bus(app, conversation_id, || BusItem::Event(Box::new(ev.clone())));
+}
+
+/// Messages left the conversation or came back ("Regenerar", "Editar",
+/// another version of an answer), which no event says: the connected phones
+/// get the whole conversation again, as when they open it.
+pub fn messages_replaced(app: &AppHandle, conversation_id: &str) {
+    to_bus(app, conversation_id, || BusItem::Replaced);
+}
+
+fn to_bus(app: &AppHandle, conversation_id: &str, item: impl FnOnce() -> BusItem) {
     let state = app.state::<AppState>();
     if !state.remote.active.load(Ordering::Relaxed) {
         return;
     }
     let tx = lock(&state.remote.bus_tx).clone();
     if let Some(tx) = tx {
-        let _ = tx.send((conversation_id.to_string(), ev.clone()));
+        let _ = tx.send((conversation_id.to_string(), item()));
     }
 }
 
 /// Numbers events in order (one task, so `seq` follows emission order)
 /// and forwards them to the relay worker.
-async fn bus_task(app: AppHandle, mut rx: mpsc::UnboundedReceiver<(String, ChatEvent)>) {
+async fn bus_task(app: AppHandle, mut rx: mpsc::UnboundedReceiver<(String, BusItem)>) {
     let mut mappers: HashMap<String, TurnMapper> = HashMap::new();
     // Streamed text is sent in small batches, not token by token: a long
     // answer stays smooth on a phone (one event and one write per batch).
@@ -276,11 +300,30 @@ async fn bus_task(app: AppHandle, mut rx: mpsc::UnboundedReceiver<(String, ChatE
             .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600));
         tokio::select! {
             next = rx.recv() => {
-                let Some((cid, ev)) = next else {
+                let Some((cid, item)) = next else {
                     flush(&app, &mut pending);
                     break;
                 };
                 let state = app.state::<AppState>();
+                let ev = match item {
+                    BusItem::Event(ev) => *ev,
+                    BusItem::Replaced => {
+                        flush(&app, &mut pending);
+                        let mark = serde_json::json!({ "type": REPLACED });
+                        let logged = state
+                            .store()
+                            .and_then(|s| Ok(s.append_event(&cid, REPLACED, None, &mark)?));
+                        if let Err(e) = logged {
+                            tracing::debug!(error = %e.message, "remote event not recorded");
+                        }
+                        state.remote.send(HostCmd::Broadcast {
+                            message: host::get_messages(&app, &cid),
+                            conversation_id: cid,
+                            seq: None,
+                        });
+                        continue;
+                    }
+                };
                 let mapper = mappers.entry(cid.clone()).or_default();
                 let mut issue = |_: &str| IssuedApproval {
                     nonce: buro_remote_crypto::random_token().unwrap_or_default(),
@@ -409,7 +452,7 @@ fn record_and_send(app: &AppHandle, cid: &str, m: buro_remote_protocol::Message)
     push::maybe_notify(app, cid, &m);
     rt.send(HostCmd::Broadcast {
         conversation_id: cid.to_string(),
-        seq,
+        seq: Some(seq),
         message: m,
     });
 }

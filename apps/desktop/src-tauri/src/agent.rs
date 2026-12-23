@@ -48,7 +48,7 @@ struct RuntimeLlm {
     template: ToolChatRequest,
     /// Prompt + answer tokens the engine reported, over all steps.
     used: AtomicU64,
-    /// Why the last step stopped and how fast the steps were.
+    /// How fast the steps were.
     stats: Mutex<AnswerStats>,
 }
 
@@ -942,13 +942,15 @@ impl<'a> ToolChat<'a> {
         };
         match result {
             Ok(run) => {
-                let stats = llm.stats();
                 let outcome = buro_runtime::ChatOutcome {
                     content: run.answer.clone(),
                     cancelled: run.cancelled,
                     // Not of a text BURO wrote itself to end the run.
-                    done_reason: stats.finish_reason.filter(|_| run.stopped_reason.is_none()),
-                    timings: stats.timings,
+                    done_reason: run
+                        .finish_reason
+                        .clone()
+                        .filter(|_| run.stopped_reason.is_none()),
+                    timings: llm.stats().timings,
                     ..Default::default()
                 };
                 keep(run, None);
@@ -963,6 +965,7 @@ impl<'a> ToolChat<'a> {
                         steps,
                         stopped_reason: None,
                         cancelled: false,
+                        finish_reason: None,
                     },
                     Some(error.to_string()),
                 );
@@ -1071,11 +1074,15 @@ struct RunTally {
 }
 
 impl RunTally {
-    fn add(&self, llm: &RuntimeLlm, answered: bool) {
+    /// `run`: `None` when it failed, and there is no text of it to show.
+    fn add(&self, llm: &RuntimeLlm, run: Option<&AgentRun>) {
         self.used
             .fetch_add(llm.used.load(Ordering::Relaxed), Ordering::Relaxed);
-        if let (true, Ok(mut s)) = (answered, self.stats.lock()) {
-            *s = llm.stats();
+        if let (Some(run), Ok(mut s)) = (run, self.stats.lock()) {
+            *s = AnswerStats {
+                finish_reason: run.finish_reason.clone(),
+                ..llm.stats()
+            };
         }
     }
 
@@ -1285,7 +1292,7 @@ impl Round<'_> {
             token,
         )
         .await;
-        tally.add(&llm, result.is_ok());
+        tally.add(&llm, result.as_ref().ok());
         Ok(result?)
     }
 }
@@ -1596,6 +1603,7 @@ impl Delegation<'_> {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         });
         t.len() - 1
@@ -2740,6 +2748,39 @@ mod tests {
         assert!(!meta["error"].as_str().unwrap().is_empty());
         assert_eq!(meta["steps"][0]["tool"], "fs_read");
         assert_eq!(meta["steps"][0]["ok"], true);
+    }
+
+    /// The details of the answer say it was cut when its own text was, even
+    /// when a later step (the check of the goal) ended well.
+    #[test]
+    fn the_tally_tells_how_the_shown_text_ended() {
+        let llm = RuntimeLlm {
+            adapter: Arc::new(CloudAdapter::new(
+                buro_runtime::CloudProvider::OpenRouter,
+                "http://127.0.0.1:9",
+                None,
+            )),
+            template: ToolChatRequest::default(),
+            used: AtomicU64::new(7),
+            stats: Mutex::default(),
+        };
+        llm.stats.lock().unwrap().step(&ToolChatOutcome {
+            finish_reason: Some("stop".into()),
+            ..Default::default()
+        });
+        let run = AgentRun {
+            answer: "Era uma vez".into(),
+            steps: Vec::new(),
+            stopped_reason: None,
+            cancelled: false,
+            finish_reason: Some("length".into()),
+        };
+        let tally = RunTally::default();
+        tally.add(&llm, Some(&run));
+        let mut plan = serde_json::json!({});
+        tally.store(&mut plan, false);
+        assert_eq!(plan["stopReason"], "length");
+        assert_eq!(tally.used.load(Ordering::Relaxed), 7);
     }
 
     /// The same for an agent run, and for one delegated to a local model.

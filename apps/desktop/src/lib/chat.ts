@@ -1,7 +1,8 @@
 import type { QueryClient } from '@tanstack/react-query';
-import type { ChatEvent, Message } from '@buro/shared-types';
+import type { ChatEvent, Message, TeamView } from '@buro/shared-types';
 import { isCloudRef } from './cloud';
 import { api, errorMessage } from './ipc';
+import { isForgotten } from '../store/drafts';
 import { useChat, useJobs, useUi } from '../store/ui';
 
 export const qk = {
@@ -18,15 +19,35 @@ export const qk = {
   context: (id: string, model: string | null) => ['context', id, model] as const,
   contextMembers: (id: string, model: string | null) => ['context', 'members', id, model] as const,
   outputs: (id: string) => ['outputs', id] as const,
+  team: (id: string | null) => ['team', id] as const,
 };
 
-function upsertMessage(list: Message[] | undefined, m: Message): Message[] {
-  const cur = list ?? [];
-  const i = cur.findIndex((x) => x.id === m.id);
-  if (i === -1) return [...cur, m];
-  const next = cur.slice();
+function upsertMessage(list: Message[], m: Message): Message[] {
+  const i = list.findIndex((x) => x.id === m.id);
+  if (i === -1) return [...list, m];
+  const next = list.slice();
   next[i] = m;
   return next;
+}
+
+/** Reads the messages again: now when they are on screen, else when they open. */
+function rereadMessages(qc: QueryClient, conversationId: string): Promise<void> {
+  const queryKey = qk.messages(conversationId);
+  // A read under way may have started before what just happened.
+  void qc.cancelQueries({ queryKey });
+  return qc.invalidateQueries({ queryKey });
+}
+
+/**
+ * Puts a message in the list in memory. A conversation not read yet stays
+ * unread: a list started here would look whole with only this turn in it.
+ */
+function patchMessages(qc: QueryClient, conversationId: string, m: Message) {
+  const queryKey = qk.messages(conversationId);
+  const reading = qc.isFetching({ queryKey }) > 0;
+  qc.setQueryData<Message[]>(queryKey, (old) => (old ? upsertMessage(old, m) : undefined));
+  // Its answer may come without this message.
+  if (reading) void rereadMessages(qc, conversationId);
 }
 
 function notifyFinished(conversationId: string, message: Message) {
@@ -51,16 +72,21 @@ export function applyBackgroundEvent(qc: QueryClient, conversationId: string, e:
   if (e.event === 'finished' || e.event === 'failed') {
     chat.end(conversationId);
     void qc.invalidateQueries({ queryKey: ['conversations'] });
+    // The files it changed after the messages, so its own are never taken for a discarded answer's.
+    void rereadMessages(qc, conversationId).then(() =>
+      qc.invalidateQueries({ queryKey: ['project-changes', conversationId] }),
+    );
   }
 }
 
 /** Applies one streamed chat event to the caches/stores. */
 export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatEvent) {
+  // Deleted while it answered: the end of that turn still arrives.
+  if (isForgotten(conversationId)) return;
   const chat = useChat.getState();
-  const key = qk.messages(conversationId);
   switch (e.event) {
     case 'started':
-      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.userMessage));
+      patchMessages(qc, conversationId, e.data.userMessage);
       chat.started(
         conversationId,
         e.data.assistantMessageId,
@@ -75,7 +101,7 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       chat.delta(conversationId, e.data.text);
       break;
     case 'notice':
-      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      patchMessages(qc, conversationId, e.data.message);
       if (e.data.message.meta?.type === 'browser' && useUi.getState().activeConversationId === conversationId) {
         useUi.getState().setBrowserOpen(true);
       }
@@ -84,10 +110,10 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       }
       break;
     case 'messageUpdated':
-      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      patchMessages(qc, conversationId, e.data.message);
       break;
     case 'finished':
-      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      patchMessages(qc, conversationId, e.data.message);
       notifyFinished(conversationId, e.data.message);
       void qc.invalidateQueries({ queryKey: ['outputs'] });
       break;
@@ -113,14 +139,18 @@ export function applyChatEvent(qc: QueryClient, conversationId: string, e: ChatE
       break;
     }
     case 'failed':
-      if (e.data.message) {
-        const m = e.data.message;
-        qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, m));
-      }
+      if (e.data.message) patchMessages(qc, conversationId, e.data.message);
       chat.fail(conversationId, e.data.error);
       useUi.getState().notifyChatResult(conversationId, 'error');
       break;
   }
+}
+
+/** A turn that was refused or broke: the reason stays in its conversation, unless that was deleted meanwhile. */
+function turnFailed(conversationId: string, err: unknown) {
+  if (isForgotten(conversationId)) return;
+  useChat.getState().fail(conversationId, errorMessage(err));
+  useUi.getState().notifyChatResult(conversationId, 'error');
 }
 
 /** After a turn (sent, regenerated or edited): the stored state is the truth. */
@@ -150,8 +180,7 @@ export async function sendChat(
       applyChatEvent(qc, conversationId, e),
     );
   } catch (err) {
-    useChat.getState().fail(conversationId, errorMessage(err));
-    useUi.getState().notifyChatResult(conversationId, 'error');
+    turnFailed(conversationId, err);
   } finally {
     await afterTurn(qc, conversationId);
   }
@@ -160,10 +189,17 @@ export async function sendChat(
 /** What "Continuar" asks under an answer the size limit cut. The cut text is already in the conversation. */
 export const CONTINUE_TEXT = 'Continue a sua resposta exatamente de onde ela parou, sem repetir o que já escreveu.';
 
-/** The rest of a cut answer, by the model that wrote it unless another was picked (as in "Regenerar", never a cloud model on its own). */
+/**
+ * The rest of a cut answer, by the model that wrote it unless another was picked (as in "Regenerar", never a
+ * cloud model on its own). A cloud model of the conversation's team is called by its @apelido, as the person
+ * would: without it, the coordinator would write the rest.
+ */
 export function continueChat(qc: QueryClient, answer: Message, picked: string | null): Promise<void> {
+  const cid = answer.conversationId;
   const wrote = answer.execution?.model ?? null;
-  return sendChat(qc, answer.conversationId, CONTINUE_TEXT, picked ?? (isCloudRef(wrote) ? null : wrote));
+  if (picked || !isCloudRef(wrote)) return sendChat(qc, cid, CONTINUE_TEXT, picked ?? wrote);
+  const author = qc.getQueryData<TeamView>(qk.team(cid))?.members.find((m) => m.model === wrote);
+  return sendChat(qc, cid, author ? `@${author.alias} ${CONTINUE_TEXT}` : CONTINUE_TEXT, null);
 }
 
 // ------------------------------------------------------ history controls
@@ -214,12 +250,11 @@ async function redo(
   const chat = useChat.getState();
   if (chat.streams[conversationId]?.pendingUserText != null || chat.streams[conversationId]?.assistantId) return;
   chat.beginRedo(conversationId);
-  qc.setQueryData<Message[]>(qk.messages(conversationId), (old) => keep(old ?? []));
+  qc.setQueryData<Message[]>(qk.messages(conversationId), (old) => (old ? keep(old) : undefined));
   try {
     await call((e) => applyChatEvent(qc, conversationId, e));
   } catch (err) {
-    useChat.getState().fail(conversationId, errorMessage(err));
-    useUi.getState().notifyChatResult(conversationId, 'error');
+    turnFailed(conversationId, err);
   } finally {
     await afterTurn(qc, conversationId);
   }
@@ -273,32 +308,35 @@ export async function forkChat(qc: QueryClient, conversationId: string, messageI
  */
 export function applyJobEvent(qc: QueryClient, conversationId: string, e: ChatEvent) {
   const jobs = useJobs.getState();
-  const key = qk.messages(conversationId);
+  if (isForgotten(conversationId)) {
+    // Deleted meanwhile: only its progress is still here.
+    if ((e.event === 'finished' || e.event === 'failed') && e.data.message) jobs.end(e.data.message.id);
+    return;
+  }
   switch (e.event) {
     case 'started':
       jobs.start(e.data.assistantMessageId, e.data.model, e.data.runtime);
-      void qc.invalidateQueries({ queryKey: key });
+      void rereadMessages(qc, conversationId);
       break;
     case 'progress':
       jobs.progress(e.data.messageId, e.data.label, e.data.current, e.data.total);
       break;
     case 'notice':
     case 'messageUpdated':
-      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      patchMessages(qc, conversationId, e.data.message);
       break;
     case 'finished':
-      qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, e.data.message));
+      patchMessages(qc, conversationId, e.data.message);
       jobs.end(e.data.message.id);
       notifyFinished(conversationId, e.data.message);
       void qc.invalidateQueries({ queryKey: ['outputs'] });
       break;
     case 'failed':
       if (e.data.message) {
-        const m = e.data.message;
-        qc.setQueryData<Message[]>(key, (old) => upsertMessage(old, m));
-        jobs.end(m.id);
+        patchMessages(qc, conversationId, e.data.message);
+        jobs.end(e.data.message.id);
       }
-      void qc.invalidateQueries({ queryKey: key });
+      void rereadMessages(qc, conversationId);
       useUi.getState().notifyChatResult(conversationId, 'error');
       break;
     default:

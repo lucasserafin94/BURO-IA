@@ -47,7 +47,10 @@ ficar minimizado). Também abre pelo botão Tarefas no rodapé da barra lateral.
 
 Se a conversa da tarefa estiver ocupada, a tarefa espera até 30 minutos e depois roda numa conversa
 nova chamada Tarefas. Se o BURO fechar no meio, a tarefa aparece como interrompida: clique em Rodar
-agora para repetir. Desativar ou excluir a tarefa interrompe o que ela estiver fazendo.
+agora para repetir. Desativar ou excluir a tarefa, ou excluir a conversa em que ela está
+respondendo, interrompe o que ela estiver fazendo. Depois de restaurar uma cópia do banco de dados,
+as tarefas de uma vez só que já passaram do horário também aparecem como interrompidas, porque já
+podem ter sido feitas; as que se repetem seguem no próximo horário.
 
 ## Configurações → Skills
 
@@ -111,12 +114,19 @@ novas; também faz uma antes de uma atualização que muda o banco. Se o banco e
 abrir e pergunta antes de restaurar uma cópia. Uma conversa excluída continua nessas cópias até elas
 serem trocadas pelas mais novas.
 
+Uma cópia restaurada volta com o celular, o Telegram e o WhatsApp desligados: antes de ligar, veja em
+Configurações → Conexões quem pode usar o BURO. Ele também volta a perguntar antes de agir no
+computador. O arquivo com defeito fica na pasta damaged, ao lado do banco, por pelo menos 30 dias;
+depois disso, com o BURO funcionando bem, ele é apagado sozinho, com as conversas excluídas que ainda
+estavam nele.
+
 ## Configurações → Atualizações
 
 Mostra a versão instalada do BURO. Atualizar agora procura a versão mais nova no GitHub do BURO e,
 se houver, baixa, confere a assinatura, instala e reinicia o BURO; conversas e modelos ficam como
 estão. Procurar ao abrir avisa no topo quando sai uma versão nova, e Instalar sozinho instala essa
-versão sem perguntar. Uma versão com assinatura que não confere é recusada.
+versão sem perguntar, quando não há resposta nem tarefa em andamento. Uma versão com assinatura que
+não confere é recusada.
 
 ## Configurações → Avançado
 

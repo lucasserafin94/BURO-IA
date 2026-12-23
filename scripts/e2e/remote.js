@@ -78,9 +78,8 @@ async function ensureModel(app) {
   const app = await launch({ dataDir, env: { BURO_E2E_EXE: process.env.BURO_E2E_EXE } });
   let p1;
   try {
-    const s = await app.invoke('get_settings');
-    await app.invoke('update_settings', {
-      settings: { ...s, onboardingCompleted: true, autoMode: true, internet: 'off' },
+    await app.invoke('patch_settings', {
+      patch: { onboardingCompleted: true, autoMode: true, internet: 'off' },
     });
     await ensureModel(app);
 

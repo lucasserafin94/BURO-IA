@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnswerStats {
-    /// Why the model stopped, in its last step.
+    /// Why the model stopped writing the answer. In an agent run it comes from
+    /// the run (`AgentRun::finish_reason`): the last step may be another one,
+    /// such as the check of the goal.
     pub finish_reason: Option<String>,
     /// The engine's own measurements, over all the steps.
     pub timings: Option<EngineTimings>,
@@ -33,7 +35,6 @@ fn was_cut(finish_reason: Option<&str>) -> bool {
 impl AnswerStats {
     /// One more step of an agent run.
     pub fn step(&mut self, out: &ToolChatOutcome) {
-        self.finish_reason.clone_from(&out.finish_reason);
         self.timings = add(self.timings, out.timings);
     }
 
@@ -132,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_run_adds_its_steps_and_keeps_the_last_reason() {
+    fn an_agent_run_adds_the_timings_of_its_steps() {
         let mut stats = AnswerStats::default();
         let step = |reason: &str, t| ToolChatOutcome {
             finish_reason: Some(reason.into()),
@@ -142,7 +143,8 @@ mod tests {
         stats.step(&step("tool_calls", Some(timings(5))));
         stats.step(&step("length", None));
         stats.step(&step("stop", Some(timings(7))));
-        assert_eq!(stats.finish_reason.as_deref(), Some("stop"));
+        // Whether the answer was cut is the run's to say, not the last step's.
+        assert!(stats.finish_reason.is_none());
         assert_eq!(stats.timings, Some(timings(5).plus(timings(7))));
         assert_eq!(stats.timings.unwrap().generated_tokens, 24);
     }

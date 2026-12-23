@@ -1,11 +1,12 @@
 //! Writing and changing text files: `fs_write` and `fs_edit`.
 
+use crate::history::fingerprint;
 use crate::matching::{after_move, apply, apply_at, Edit, Found, Moved};
 use crate::text::{decode, Encoding};
 use crate::tools::{
-    arg, int_arg, spec, truncate, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
+    arg, int_arg, spec, text_arg, truncate, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT,
 };
-use crate::FileWritten;
+use crate::{FileWritten, Wrote};
 use async_trait::async_trait;
 use buro_permissions::Permission;
 use buro_runtime::ToolSpec;
@@ -33,6 +34,7 @@ impl Tool for FsWrite {
         if p.is_dir() {
             return Err("o destino é uma pasta".into());
         }
+        text_arg(args, "content")?;
         let verb = if args.get("append").and_then(|v| v.as_bool()) == Some(true) {
             "Acrescentar texto em"
         } else if p.exists() {
@@ -67,7 +69,7 @@ impl Tool for FsWrite {
             return None;
         }
         let append = args.get("append").and_then(Value::as_bool) == Some(true);
-        let (bytes, before) = new_content(&p, args.get("content")?.as_str()?, append).ok()?;
+        let (bytes, before, _) = new_content(&p, args.get("content")?.as_str()?, append).ok()?;
         match before {
             Before::Text(before, _) => shown_diff(ctx, &p, &before, &decode(&bytes)?.text),
             Before::NotText | Before::Unread => None,
@@ -77,21 +79,21 @@ impl Tool for FsWrite {
         let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
             return ToolOutput::err("destino inválido");
         };
-        let content = args
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+        // Never read as "": that would empty the file.
+        let content = match text_arg(args, "content") {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::err(e),
+        };
         if content.len() > 5_000_000 {
             return ToolOutput::err("conteúdo grande demais");
         }
         let append = args.get("append").and_then(|v| v.as_bool()) == Some(true);
-        let whole = !append || !p.exists();
         let new = if !append && !ctx.in_project(&p) && on_the_cloud(&p) {
-            Ok((content.as_bytes().to_vec(), Before::Unread))
+            Ok((content.as_bytes().to_vec(), Before::Unread, Wrote::Whole))
         } else {
             new_content(&p, content, append)
         };
-        let (bytes, before) = match new {
+        let (bytes, before, how) = match new {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(e),
         };
@@ -130,7 +132,11 @@ impl Tool for FsWrite {
             format!("ok: {} bytes em {}{note}", content.len(), p.display()),
         );
         out.diff = diff;
-        out.file = Some(FileWritten { path: p, whole });
+        out.file = Some(FileWritten {
+            path: p,
+            how,
+            after: fingerprint(&bytes),
+        });
         out
     }
 }
@@ -147,9 +153,9 @@ enum Before {
     Unread,
 }
 
-/// The bytes to save, and what is there now. Text is added to an existing
-/// file in the encoding it already has.
-fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before), String> {
+/// The bytes to save, what is there now, and how the file is written. Text is
+/// added to an existing file in the encoding it already has.
+fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before, Wrote), String> {
     let fail = |e: std::io::Error| format!("não foi possível ler {}: {e}", p.display());
     let size = match std::fs::metadata(p) {
         Ok(m) => m.len(),
@@ -157,6 +163,7 @@ fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before
             return Ok((
                 content.as_bytes().to_vec(),
                 Before::Text(String::new(), Encoding::Utf8),
+                Wrote::Whole,
             ))
         }
         Err(e) => return Err(fail(e)),
@@ -168,7 +175,7 @@ fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before
                 MAX_TEXT_BYTES / (1024 * 1024)
             ))
         } else {
-            Ok((content.as_bytes().to_vec(), Before::NotText))
+            Ok((content.as_bytes().to_vec(), Before::NotText, Wrote::Whole))
         };
     }
     let old = std::fs::read(p).map_err(fail)?;
@@ -177,6 +184,7 @@ fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before
         return Ok((
             content.as_bytes().to_vec(),
             decoded.map_or(Before::NotText, |d| Before::Text(d.text, d.encoding)),
+            Wrote::Whole,
         ));
     }
     let Some(d) = decoded else {
@@ -187,7 +195,10 @@ fn new_content(p: &Path, content: &str, append: bool) -> Result<(Vec<u8>, Before
     } else {
         encode(d.encoding, &format!("{}{content}", d.text))?
     };
-    Ok((bytes, Before::Text(d.text, d.encoding)))
+    let how = Wrote::Added {
+        before: fingerprint(&old),
+    };
+    Ok((bytes, Before::Text(d.text, d.encoding), how))
 }
 
 fn encode(encoding: Encoding, text: &str) -> Result<Vec<u8>, String> {
@@ -360,36 +371,51 @@ impl Tool for FsEdit {
             ),
         );
         out.diff = shown_diff(ctx, &p, &old.text, &after);
+        out.file = Some(FileWritten {
+            path: p,
+            how: Wrote::Edited {
+                before: fingerprint(&old.bytes),
+            },
+            after: fingerprint(&bytes),
+        });
         out
     }
 }
 
 const REINDENTED: &str = " (com a indentação ajustada à do arquivo)";
 
-/// The replacements a call asks for: the main one, then `edits`.
+/// The replacements a call asks for: the main one, then `edits`. A missing
+/// `new_text` (forgotten, or under a name the tool does not have) is an
+/// error, never "erase it": erasing is asked for with an empty text.
 fn edits_of(args: &Value) -> Result<Vec<Edit>, String> {
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-    let one = |v: &Value| Edit {
-        old: text(v, "old_text"),
-        new: text(v, "new_text"),
-        all: v.get("replace_all").and_then(Value::as_bool) == Some(true),
-        near_line: int_arg(v, &["near_line"]),
+    let one = |v: &Value| -> Result<Edit, String> {
+        let new = text_arg(v, "new_text")
+            .map_err(|e| format!("{e} (use \"\" para apagar o trecho)"))?;
+        Ok(Edit {
+            old: text(v, "old_text"),
+            new: new.to_string(),
+            all: v.get("replace_all").and_then(Value::as_bool) == Some(true),
+            near_line: int_arg(v, &["near_line"]),
+        })
     };
     let more = match args.get("edits") {
         None | Some(Value::Null) => &[][..],
         Some(Value::Array(a)) => a,
         Some(_) => return Err("edits precisa ser uma lista de {old_text, new_text}".into()),
     };
-    let main = one(args);
     let mut out = Vec::new();
-    if !main.old.is_empty() {
-        out.push(main);
-    } else if more.is_empty() || !main.new.is_empty() {
+    if !text(args, "old_text").is_empty() {
+        out.push(one(args)?);
+    } else if more.is_empty() || !text(args, "new_text").is_empty() {
         return Err("parâmetro obrigatório ausente: old_text".into());
     }
-    out.extend(more.iter().map(one));
-    if out.iter().any(|e| e.old.is_empty()) {
-        return Err("um item de edits está sem old_text".into());
+    for item in more {
+        let edit = one(item)?;
+        if edit.old.is_empty() {
+            return Err("um item de edits está sem old_text".into());
+        }
+        out.push(edit);
     }
     Ok(out)
 }

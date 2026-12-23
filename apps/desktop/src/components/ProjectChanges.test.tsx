@@ -19,7 +19,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ProjectChanges } from './ProjectMenu';
+import { DiscardedChanges, ProjectChanges } from './ProjectMenu';
 
 beforeEach(() => {
   changes = [{ messageId: 'm1', files: ['C:\\Users\\x\\a.txt', 'C:\\Users\\x\\b.txt'], undone: false, kept: [] }];
@@ -37,5 +37,48 @@ describe('files an answer changed', () => {
     expect(await screen.findByText('Mudanças desfeitas: C:\\Users\\x\\a.txt')).toBeInTheDocument();
     expect(screen.getByText(/Não desfeito, porque mudou depois da resposta: .*b\.txt/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Desfazer' })).toBeNull();
+  });
+});
+
+describe('files of answers no longer in the conversation', () => {
+  const change = (messageId: string, over: Partial<AnswerChanges> = {}): AnswerChanges => ({
+    messageId,
+    files: [`${messageId}.txt`],
+    undone: false,
+    kept: [],
+    ...over,
+  });
+
+  it('are listed newest first, without the ones on screen, undone or empty', async () => {
+    changes = [
+      change('novo'),
+      change('na-tela'),
+      change('desfeito', { undone: true }),
+      change('vazio', { files: [] }),
+      change('antigo'),
+    ];
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <DiscardedChanges conversationId="c" answers={['na-tela', '']} busy={false} />
+      </QueryClientProvider>,
+    );
+    const lines = await screen.findAllByText(/Mudanças de uma resposta descartada/);
+    expect(lines.map((l) => l.textContent)).toEqual([
+      'Mudanças de uma resposta descartada: novo.txt',
+      'Mudanças de uma resposta descartada: antigo.txt',
+    ]);
+    expect(screen.getAllByRole('button', { name: 'Desfazer' })).toHaveLength(2);
+  });
+
+  it('take no room when there is nothing to put back', async () => {
+    changes = [change('na-tela')];
+    const client = new QueryClient();
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <DiscardedChanges conversationId="c" answers={['na-tela']} busy={false} />
+      </QueryClientProvider>,
+    );
+    await vi.waitFor(() => expect(client.getQueryData(['project-changes', 'c'])).toEqual(changes));
+    expect(container).toBeEmptyDOMElement();
   });
 });

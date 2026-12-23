@@ -78,6 +78,22 @@ describe('applyEvent', () => {
     expect(gap.gap).toBe(true);
   });
 
+  it('follows the computer when its numbers go back (an older database was restored)', () => {
+    let s = { ...emptyConversation(), lastSeq: 500 };
+    const messages = { type: 'Messages', payload: { conversationId: 'c', items: [], lastSeq: 400 } };
+    s = applyEvent(s, ev(undefined, messages)).state;
+    expect(s.lastSeq).toBe(400);
+    const started = applyEvent(
+      s,
+      ev(401, {
+        type: 'TurnStarted',
+        payload: { userMessage: msg('u', 'user', 'olá'), assistantMessageId: 'a', worker: 'Qwen' },
+      }),
+    );
+    expect(started.gap).toBe(false);
+    expect(started.state.messages.map((m) => m.id)).toEqual(['u', 'a']);
+  });
+
   it('tracks approvals and tool steps', () => {
     let s = emptyConversation();
     s = applyEvent(

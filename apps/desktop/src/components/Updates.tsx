@@ -75,7 +75,7 @@ export function UpdateSettings({ settings }: { settings: AppSettings }) {
       </div>
       <p className="field-help">
         Procura a versão mais nova; se houver, baixa, instala e reinicia o BURO. Suas conversas e modelos ficam como
-        estão. Se uma resposta estiver sendo escrita, espere terminar.
+        estão. Se houver uma resposta ou uma tarefa em andamento, espere terminar.
       </p>
       {now.error && <div className="error-text">{errorMessage(now.error)}</div>}
       <div className="field">
@@ -100,7 +100,7 @@ export function UpdateSettings({ settings }: { settings: AppSettings }) {
           <div className="field-label">Instalar sozinho</div>
           <div className="field-help">
             Quando a procura ao abrir encontra uma versão nova, o BURO instala e reinicia sem perguntar (a assinatura é
-            conferida do mesmo jeito). Se uma resposta estiver sendo escrita, ele só avisa.
+            conferida do mesmo jeito). Se houver uma resposta ou uma tarefa em andamento, ele espera terminar.
           </div>
         </div>
         <input

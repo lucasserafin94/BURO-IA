@@ -142,8 +142,17 @@ impl ToolContext {
     fn wrote(&self, path: &Path, bytes: &[u8]) {
         if self.in_project(path) {
             self.files.saw(path, bytes);
+            self.changed(path);
         } else {
             self.files.wrote(path, bytes);
+        }
+    }
+
+    /// Records that a project file has just been changed: "Desfazer" in
+    /// another conversation must not take this answer's work away.
+    fn changed(&self, path: &Path) {
+        if let Some(p) = self.project.as_ref().filter(|_| self.in_project(path)) {
+            p.checkpoint.record_change(path, None);
         }
     }
 }
@@ -157,13 +166,28 @@ pub struct Intent {
     pub summary: String,
 }
 
-/// A file a step created, replaced or added text to.
+/// A file a step changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileWritten {
     pub path: PathBuf,
-    /// All its text came from the agent. `false`: text was added to a file
-    /// that already existed, and the rest of it is the person's.
-    pub whole: bool,
+    pub how: Wrote,
+    /// [`fingerprint`](crate::history::fingerprint) of the file as the step
+    /// left it: one that is different now was changed by something else.
+    pub after: String,
+}
+
+/// How a step changed a file. `before` is the fingerprint of what it changed:
+/// when that is not what an earlier step left, the file has text the agent
+/// did not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wrote {
+    /// Created or replaced: all its text came from the agent.
+    Whole,
+    /// Text added at the end of a file that existed: the rest is not from
+    /// this step.
+    Added { before: String },
+    /// Part of a file that existed was replaced.
+    Edited { before: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,7 +203,10 @@ pub struct ToolOutput {
     pub diff: Option<String>,
     /// The program ran to its end and returned this code.
     pub exit_code: Option<i32>,
-    /// The file `fs_write` or `fs_document` saved.
+    /// The step failed, but how it failed is something to answer from: the
+    /// command does not exist, or had written something when its time ended.
+    pub evidence: bool,
+    /// The file `fs_write`, `fs_edit` or `fs_document` saved.
     pub file: Option<FileWritten>,
 }
 
@@ -197,6 +224,7 @@ impl ToolOutput {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }
@@ -209,6 +237,7 @@ impl ToolOutput {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         }
     }
@@ -227,6 +256,16 @@ pub(crate) fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("parâmetro obrigatório ausente: {key}"))
+}
+
+/// A text the call has to give, empty or not. One that is missing, or is an
+/// object or a list, is an error: read as "", it would empty a file.
+pub(crate) fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    match args.get(key) {
+        Some(Value::String(s)) => Ok(s),
+        None | Some(Value::Null) => Err(format!("parâmetro obrigatório ausente: {key}")),
+        Some(_) => Err(format!("o parâmetro {key} precisa ser texto")),
+    }
 }
 
 /// A positive whole number under the first of `keys` present, also when the
@@ -550,10 +589,13 @@ impl Tool for FsDelete {
             std::fs::remove_file(&p).map_err(|e| e.to_string())
         };
         match res {
-            Ok(()) => ToolOutput::ok(
-                format!("Excluiu {}", p.display()),
-                format!("ok: {} foi para a Lixeira", p.display()),
-            ),
+            Ok(()) => {
+                ctx.changed(&p);
+                ToolOutput::ok(
+                    format!("Excluiu {}", p.display()),
+                    format!("ok: {} foi para a Lixeira", p.display()),
+                )
+            }
             Err(e) => ToolOutput::err(format!("não foi possível excluir: {e}")),
         }
     }
@@ -980,10 +1022,14 @@ impl Tool for FsMove {
             Err(e) => Err(e.to_string()),
         };
         match moved {
-            Ok(()) => ToolOutput::ok(
-                format!("Moveu para {}", t.to.display()),
-                format!("ok: {} → {}", t.from.display(), t.to.display()),
-            ),
+            Ok(()) => {
+                ctx.changed(&t.from);
+                ctx.changed(&t.to);
+                ToolOutput::ok(
+                    format!("Moveu para {}", t.to.display()),
+                    format!("ok: {} → {}", t.from.display(), t.to.display()),
+                )
+            }
             Err(e) => ToolOutput::err(format!("não foi possível mover: {e}")),
         }
     }
@@ -1044,6 +1090,9 @@ impl Tool for FsCopy {
         let r = tokio::task::spawn_blocking(move || copy_fresh(&from, &to, COPY_LIMITS))
             .await
             .unwrap_or_else(|_| Err("a cópia foi interrompida".into()));
+        if r.is_ok() {
+            ctx.changed(&t.to);
+        }
         match r {
             Ok(st) => ToolOutput::ok(
                 format!("Copiou para {}", t.to.display()),
@@ -1900,6 +1949,18 @@ fn document_target(ctx: &ToolContext, input: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// The document's Markdown: "" only for a workbook with `sheets` in its
+/// place (the other formats leave them out). Anything that is not text is an
+/// error, never an empty document.
+fn document_text(args: &Value, kind: buro_documents::Kind) -> Result<&str, String> {
+    let absent = args.get("content").is_none_or(Value::is_null);
+    let sheets = args.get("sheets").is_some_and(Value::is_array);
+    if absent && sheets && kind == buro_documents::Kind::Excel {
+        return Ok("");
+    }
+    text_arg(args, "content")
+}
+
 /// `sheets: [{name, rows: [[…]]}]` given directly for a workbook.
 fn sheets_arg(args: &Value) -> Vec<buro_documents::Sheet> {
     let cell = |v: &Value| match v {
@@ -1960,6 +2021,7 @@ impl Tool for FsDocument {
             p.extension().and_then(|e| e.to_str()).unwrap_or_default(),
         )
         .map_err(|e| e.to_string())?;
+        document_text(args, kind)?;
         let verb = if p.exists() { "Substituir" } else { "Criar" };
         Ok(Intent {
             permission: Permission::FilesystemWrite,
@@ -1977,16 +2039,16 @@ impl Tool for FsDocument {
         ) else {
             return ToolOutput::err("formato não suportado");
         };
+        let markdown = match document_text(args, kind) {
+            Ok(t) => t.to_string(),
+            Err(e) => return ToolOutput::err(e),
+        };
         let src = buro_documents::Source {
             title: args
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            markdown: args
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            markdown,
             sheets: sheets_arg(args),
         };
         let bytes =
@@ -2004,7 +2066,8 @@ impl Tool for FsDocument {
             Ok(note) => ToolOutput {
                 file: Some(FileWritten {
                     path: p.clone(),
-                    whole: true,
+                    how: Wrote::Whole,
+                    after: crate::history::fingerprint(&bytes),
                 }),
                 ..ToolOutput::ok(
                     format!("Criou {} {}{note}", kind.label(), shown(ctx, &p)),

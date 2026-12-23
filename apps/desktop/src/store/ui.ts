@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { DownloadState, Effort, AgentEvent, AgentStep, ApprovalRequest, RouteRecord } from '@buro/shared-types';
-import { useDrafts } from './drafts';
+import { isForgotten, useDrafts } from './drafts';
 
 /** Effort / fast mode picked before the conversation exists (saved on the first message). */
 export interface ControlsDraft {
@@ -228,6 +228,8 @@ export const useUi = create<UiState>((set) => ({
   notifyChatResult: (id, result) =>
     set((s) => {
       if (s.activeConversationId === id && !s.settingsOpen) return s;
+      // Deleted while it answered: "Abrir conversa" would open nothing.
+      if (isForgotten(id)) return s;
       return {
         unreadChatResults: { ...s.unreadChatResults, [id]: result },
         chatNotice: { conversationId: id, result },

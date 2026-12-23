@@ -766,6 +766,7 @@ fn out(ok: bool, summary: impl Into<String>, content: impl Into<String>) -> Tool
         images: Vec::new(),
         diff: None,
         exit_code: None,
+        evidence: false,
         file: None,
     }
 }

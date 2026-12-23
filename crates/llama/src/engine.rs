@@ -413,6 +413,9 @@ const EMBED_CONTEXT: u32 = 8192;
 struct Usage {
     last: std::sync::Mutex<Instant>,
     in_flight: std::sync::atomic::AtomicUsize,
+    /// Those for the chat server, which has one cache for all of them; the
+    /// others (embeddings) run on a server of their own.
+    in_flight_chat: std::sync::atomic::AtomicUsize,
 }
 
 impl Usage {
@@ -428,14 +431,24 @@ impl Usage {
 
 /// Keeps the model loaded while a request uses it (an answer streaming to
 /// the chat or to another app); dropping it counts as the last use.
-pub struct InUse(Arc<Usage>);
+pub struct InUse {
+    usage: Arc<Usage>,
+    /// The request's number in [`LlamaEngine::slot_uses`]; `None` when it is
+    /// not one for the chat server.
+    request: Option<u64>,
+}
 
 impl Drop for InUse {
     fn drop(&mut self) {
-        self.0
+        if self.request.is_some() {
+            self.usage
+                .in_flight_chat
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.usage
             .in_flight
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        self.0.touch();
+        self.usage.touch();
     }
 }
 
@@ -444,10 +457,10 @@ impl Drop for InUse {
 struct SlotOwner {
     file: String,
     tokens: u64,
-    /// [`LlamaEngine::slot_uses`] after the owner's last turn: a different
-    /// count means another request (the arbiter, the agent, another app)
-    /// replaced the cache since, and saving it would store that request
-    /// under this conversation's name.
+    /// Number of the owner's last request in [`LlamaEngine::slot_uses`]: a
+    /// different count means another request (the arbiter, the agent,
+    /// another app) replaced the cache since, or waits to, and saving it
+    /// would store that request under this conversation's name.
     uses: u64,
     /// The cache has more than the saved file: a turn ended since the last
     /// save or restore.
@@ -638,6 +651,7 @@ impl LlamaEngine {
             usage: Arc::new(Usage {
                 last: std::sync::Mutex::new(Instant::now()),
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
+                in_flight_chat: std::sync::atomic::AtomicUsize::new(0),
             }),
             #[cfg(windows)]
             job: kill_on_close_job(),
@@ -2099,7 +2113,8 @@ impl LlamaEngine {
     /// enough to be worth a file) and restores this one's file if there is
     /// one, so a long conversation is not read again from the start.
     /// Returns the tokens restored. Never fails the turn: any error just
-    /// means the prompt is processed as usual.
+    /// means the prompt is processed as usual. It waits while the server
+    /// answers someone else, and may be dropped meanwhile.
     pub async fn switch_conversation(&self, reference: &str, conversation: &str) -> Option<u64> {
         let (api, file, settings) = {
             let guard = self.server.try_lock().ok()?;
@@ -2125,6 +2140,12 @@ impl LlamaEngine {
         self.save_conversation(&api, SAVE_TIMEOUT).await;
         let mut restored = None;
         if self.slot_dir().join(&file).is_file() {
+            // Nobody's until the restore ends. "Parar" drops this wait, and
+            // the server may load the file all the same: the slot would hold
+            // this conversation under the name of the one before.
+            if let Ok(mut o) = self.slot_owner.lock() {
+                *o = None;
+            }
             match api.slot_file("restore", &file).await {
                 Ok(n) => {
                     tracing::info!(tokens = n, "restored a conversation's cache");
@@ -2319,12 +2340,32 @@ impl LlamaEngine {
         }
     }
 
-    /// After a turn: how many tokens the conversation now has in the cache.
-    pub fn note_conversation_tokens(&self, tokens: u64) {
+    /// After a turn: how many tokens the conversation now has in the cache,
+    /// and the number of the turn's own last request
+    /// ([`ChatOutcome::engine_request`]). Not the count as it is now: the
+    /// server answers one request at a time, so another app's may have been
+    /// waiting behind this turn and take the cache next. `None` (the turn
+    /// failed, or used tools): what is in the cache is not known well enough
+    /// to be saved.
+    pub fn note_conversation_tokens(&self, tokens: u64, request: Option<u64>) {
+        let others = self
+            .usage
+            .in_flight_chat
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (tokens, uses) = if others > 0 {
+            // Another request still waits for the server: the cache is about
+            // to be its own. No count is ever this one.
+            (tokens, u64::MAX)
+        } else {
+            match request {
+                Some(n) => (tokens, n),
+                None => (0, self.slot_uses.load(std::sync::atomic::Ordering::SeqCst)),
+            }
+        };
         if let Ok(mut o) = self.slot_owner.lock() {
             if let Some(owner) = o.as_mut() {
                 owner.tokens = tokens;
-                owner.uses = self.slot_uses.load(std::sync::atomic::Ordering::SeqCst);
+                owner.uses = uses;
                 owner.dirty = true;
                 owner.save_failed = false;
             }
@@ -2376,9 +2417,15 @@ impl LlamaEngine {
     /// [`Self::hold`] for a request to the chat server, which may replace
     /// the conversation in its cache.
     fn hold_server(&self) -> InUse {
-        self.slot_uses
+        let before = self
+            .slot_uses
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.hold()
+        self.usage
+            .in_flight_chat
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut held = self.hold();
+        held.request = Some(before + 1);
+        held
     }
 
     /// Marks the server as in use until the returned guard is dropped.
@@ -2387,7 +2434,10 @@ impl LlamaEngine {
             .in_flight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.touch();
-        InUse(self.usage.clone())
+        InUse {
+            usage: self.usage.clone(),
+            request: None,
+        }
     }
 
     /// Frees the GPU when nothing asked for the model for `idle` and no
@@ -2685,14 +2735,15 @@ impl LlamaEngine {
     }
 
     /// Runs `f` against the server, restarting it once if it was found
-    /// dead before the request reached it.
+    /// dead before the request reached it. Returns the request's number
+    /// too (see [`InUse::request`]).
     async fn with_server<T, F, Fut>(
         &self,
         model: &str,
         gpu_layers: Option<u32>,
         context: Option<u32>,
         f: F,
-    ) -> RuntimeResult<T>
+    ) -> RuntimeResult<(T, Option<u64>)>
     where
         F: Fn(LlamaCppAdapter) -> Fut,
         Fut: std::future::Future<Output = RuntimeResult<T>>,
@@ -2703,10 +2754,10 @@ impl LlamaEngine {
                 tracing::warn!(%model, "llama-server unreachable; restarting once");
                 // Its own hold would make the restart wait for itself.
                 drop(held);
-                let (api, _held) = self.ensure_server_held(model, gpu_layers, context).await?;
-                f(api).await
+                let (api, held) = self.ensure_server_held(model, gpu_layers, context).await?;
+                Ok((f(api).await?, held.request))
             }
-            other => other,
+            other => Ok((other?, held.request)),
         }
     }
 }
@@ -3054,11 +3105,16 @@ impl RuntimeAdapter for LlamaEngine {
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome> {
         let (model, gpu, ctx) = (request.model.clone(), request.num_gpu, request.num_ctx);
-        self.with_server(&model, gpu, ctx, |api| {
-            let (request, cancel) = (request.clone(), cancel.clone());
-            async move { api.chat_stream(request, on_delta, cancel).await }
+        let (out, engine_request) = self
+            .with_server(&model, gpu, ctx, |api| {
+                let (request, cancel) = (request.clone(), cancel.clone());
+                async move { api.chat_stream(request, on_delta, cancel).await }
+            })
+            .await?;
+        Ok(ChatOutcome {
+            engine_request,
+            ..out
         })
-        .await
     }
 
     async fn chat_stream_with_progress(
@@ -3069,11 +3125,16 @@ impl RuntimeAdapter for LlamaEngine {
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome> {
         let (model, gpu, ctx) = (request.model.clone(), request.num_gpu, request.num_ctx);
-        self.with_server(&model, gpu, ctx, |api| {
-            let (request, cancel) = (request.clone(), cancel.clone());
-            async move { api.stream_chat(request, on_delta, on_prompt, cancel).await }
+        let (out, engine_request) = self
+            .with_server(&model, gpu, ctx, |api| {
+                let (request, cancel) = (request.clone(), cancel.clone());
+                async move { api.stream_chat(request, on_delta, on_prompt, cancel).await }
+            })
+            .await?;
+        Ok(ChatOutcome {
+            engine_request,
+            ..out
         })
-        .await
     }
 
     async fn chat_tools(
@@ -3088,6 +3149,7 @@ impl RuntimeAdapter for LlamaEngine {
             async move { api.stream_tools(request, on_delta, cancel).await }
         })
         .await
+        .map(|(out, _)| out)
     }
 
     /// `tools` only for models that really call functions: the catalog
@@ -3787,8 +3849,10 @@ mod tests {
     /// A turn of `conversation` that left `tokens` in the cache.
     async fn turn(engine: &LlamaEngine, conversation: &str, tokens: u64) {
         engine.switch_conversation(M, conversation).await;
-        drop(engine.hold_server());
-        engine.note_conversation_tokens(tokens);
+        let answer = engine.hold_server();
+        let request = answer.request;
+        drop(answer);
+        engine.note_conversation_tokens(tokens, request);
     }
 
     async fn asked(mock: &wiremock::MockServer, action: &str) -> usize {
@@ -3885,15 +3949,145 @@ mod tests {
         assert!(!engine.save_if_idle(Duration::from_secs(60)).await);
         let answering = engine.hold_server();
         assert!(!engine.save_if_idle(Duration::ZERO).await);
+        let request = answering.request;
         drop(answering);
         assert_eq!(asked(&mock, "save").await, 0);
-        engine.note_conversation_tokens(6000);
+        engine.note_conversation_tokens(6000, request);
         assert!(engine.save_if_idle(Duration::ZERO).await);
         // One more turn: there is something new again.
         turn(&engine, "c1", 7000).await;
         assert!(engine.save_if_idle(Duration::ZERO).await);
         assert_eq!(asked(&mock, "save").await, 2);
         only_the_saved_file(&engine, "c1");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_waited_behind_the_answer_is_not_saved_as_the_conversation() {
+        // Another app's request: the server gets to it after the answer.
+        for case in [
+            "taken after, still running",
+            "taken after, already over",
+            "taken before, still running",
+        ] {
+            let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+            engine.switch_conversation(M, "c1").await;
+            let first = engine.hold_server();
+            let second = engine.hold_server();
+            let (answer, other) = if case.starts_with("taken after") {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let request = answer.request;
+            drop(answer);
+            let other = (!case.ends_with("over")).then_some(other);
+            engine.note_conversation_tokens(5000, request);
+            drop(other);
+            assert!(!engine.save_if_idle(Duration::ZERO).await, "{case}");
+            assert_eq!(asked(&mock, "save").await, 0, "{case}");
+            assert!(files(&engine).is_empty(), "{case}");
+            // The conversation's next turn has the cache for itself again.
+            turn(&engine, "c1", 6000).await;
+            assert!(engine.save_if_idle(Duration::ZERO).await, "{case}");
+            only_the_saved_file(&engine, "c1");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_embedding_in_progress_does_not_cost_the_save() {
+        // Another app indexes its files, on the embedding server: the
+        // conversation is still alone in the chat server's cache.
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        let embedding = engine.hold();
+        turn(&engine, "c1", 5000).await;
+        drop(embedding);
+        assert!(engine.save_if_idle(Duration::ZERO).await);
+        assert_eq!(asked(&mock, "save").await, 1);
+        only_the_saved_file(&engine, "c1");
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_cannot_tell_its_last_request_is_not_saved() {
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        engine.switch_conversation(M, "c1").await;
+        drop(engine.hold_server());
+        engine.note_conversation_tokens(5000, None);
+        engine.stop_server().await;
+        assert_eq!(asked(&mock, "save").await, 0);
+        assert!(files(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn every_answer_tells_its_number() {
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        wiremock::Mock::given(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw("data: [DONE]\n\n", "text/event-stream"),
+            )
+            .mount(&mock)
+            .await;
+        let request = ChatRequest {
+            model: M.into(),
+            messages: Vec::new(),
+            temperature: None,
+            num_ctx: None,
+            think: None,
+            images: Vec::new(),
+            num_gpu: None,
+            effort: None,
+            sampling: buro_runtime::Sampling::default(),
+        };
+        let stop = CancellationToken::new;
+        let first = engine.chat_stream(request.clone(), &|_| {}, stop()).await;
+        assert_eq!(first.unwrap().engine_request, Some(1));
+        // Another app's request in between.
+        drop(engine.hold_server());
+        let second = engine
+            .chat_stream_with_progress(request, &|_| {}, &|_| {}, stop())
+            .await;
+        assert_eq!(second.unwrap().engine_request, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_restore_dropped_half_way_leaves_the_slot_to_nobody() {
+        use wiremock::matchers::{path, query_param};
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        turn(&engine, "c2", 5000).await;
+        turn(&engine, "c1", 5000).await;
+        only_the_saved_file(&engine, "c2");
+        // Back to c2 with c1 not saved, while the server answers another
+        // app: the restore waits for it.
+        mock.reset().await;
+        for (action, answer) in [
+            ("save", wiremock::ResponseTemplate::new(500)),
+            (
+                "restore",
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "n_restored": 4000 }))
+                    .set_delay(Duration::from_secs(60)),
+            ),
+        ] {
+            wiremock::Mock::given(path("/slots/0"))
+                .and(query_param("action", action))
+                .respond_with(answer)
+                .mount(&mock)
+                .await;
+        }
+        tokio::select! {
+            _ = engine.switch_conversation(M, "c2") => panic!("the restore takes a minute"),
+            () = async {
+                while asked(&mock, "restore").await == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert!(engine.slot_owner.lock().unwrap().is_none());
+        // The slot may hold c2 by now: nothing is written as c1.
+        let tried = asked(&mock, "save").await;
+        engine.stop_server().await;
+        assert_eq!(asked(&mock, "save").await, tried);
+        only_the_saved_file(&engine, "c2");
     }
 
     #[tokio::test]

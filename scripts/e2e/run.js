@@ -140,31 +140,25 @@ const FULL = [
   const app = await launch();
   const results = [];
   try {
-    const s = await app.invoke('get_settings');
-    await app
-      .invoke('update_settings', {
-        settings: {
-          ...s,
-          onboardingCompleted: true,
-          autoMode: model === 'auto',
-          chatModel: model === 'auto' ? null : model,
-          internet,
-          // The phone or an earlier run may have left "Autorizar tudo" on.
-          agentPermissions: 'ask',
-          memoryMode: 'on' === s.memoryMode ? 'on' : s.memoryMode,
-        },
-      })
-      .catch(async (e) => {
-        console.log('update_settings form?', String(e).slice(0, 200));
-      });
+    const wanted = {
+      onboardingCompleted: true,
+      autoMode: model === 'auto',
+      chatModel: model === 'auto' ? null : model,
+      internet,
+      // The phone or an earlier run may have left "Autorizar tudo" on.
+      agentPermissions: 'ask',
+    };
+    await app.invoke('patch_settings', { patch: wanted });
     await app.evaluate('location.reload()').catch(() => {});
     await sleep(3000);
     // A run once started with "Autorizar tudo" and internet "Total" left by
     // the phone: the save above had not stuck, and a denied file got created.
+    // Another model than the one asked for would give results in its name.
     const now = await app.invoke('get_settings');
-    if (now.agentPermissions !== 'ask' || now.internet !== internet) {
+    const wrong = Object.keys(wanted).filter((k) => now[k] !== wanted[k]);
+    if (wrong.length) {
       throw new Error(
-        `Ajustes não aplicados (agente ${now.agentPermissions}, internet ${now.internet}); a bateria não roda assim.`,
+        `Ajustes não aplicados (${wrong.map((k) => `${k}: ${now[k]}`).join(', ')}); a bateria não roda assim.`,
       );
     }
     const list = (mode === 'hard' ? HARD : internet === 'off' ? OFF : FULL).filter(

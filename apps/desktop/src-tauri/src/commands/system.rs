@@ -49,6 +49,9 @@ pub struct AppInfo {
     /// True when this build has a signing key and can fetch signed catalog
     /// updates from the official URL.
     pub registry_remote_enabled: bool,
+    /// BURO_DATA_DIR is in use. The window's own storage does not follow it:
+    /// what is kept there belongs to the usual data folder.
+    pub custom_data_dir: bool,
 }
 
 #[tauri::command]
@@ -68,6 +71,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
         registry_origin: reg.origin(),
         registry_models: reg.models().len(),
         registry_remote_enabled: buro_model_registry::remote_updates_enabled(),
+        custom_data_dir: crate::custom_data_dir().is_some(),
     })
 }
 

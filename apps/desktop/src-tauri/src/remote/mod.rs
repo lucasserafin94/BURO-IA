@@ -34,7 +34,7 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const CONFIG_KEY: &str = "connections.remote";
+pub const CONFIG_KEY: &str = "connections.remote";
 const IDENTITY_SECRET: &str = "remote-host-identity";
 const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
 pub const MAX_DEVICES: usize = 8;

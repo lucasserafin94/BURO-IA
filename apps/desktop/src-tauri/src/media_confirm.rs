@@ -25,10 +25,11 @@ use crate::error::{CmdResult, CommandError};
 use crate::image::Media;
 use crate::settings::AppSettings;
 use crate::state::AppState;
+use crate::turn::{begin_if_idle, mark_background, TurnMark};
 use buro_capability_router::{
     classify_scored, Classification, ExecutionPlan, Intent, HIGH_CONFIDENCE, MAX_PROMPT_CHARS,
 };
-use buro_conversations::{Message, MessageStatus, PendingStatus, Role};
+use buro_conversations::{Message, MessageStatus, PendingStatus, Role, Store, StoreResult};
 use buro_core::Capability;
 use serde_json::{json, Value};
 use std::future::Future;
@@ -403,7 +404,16 @@ pub fn park(
     user_message: &Message,
     offer: &Offer,
 ) -> CmdResult<Message> {
-    let store = state.store()?;
+    Ok(park_in(&state.store()?, cid, user_message, offer)?)
+}
+
+/// [`park`] at startup, before there is an [`AppState`].
+pub fn park_in(
+    store: &Store,
+    cid: &str,
+    user_message: &Message,
+    offer: &Offer,
+) -> StoreResult<Message> {
     let pending = store.add_pending(cid, &user_message.id, PENDING_KEY, &offer.prompt)?;
     let text = if offer.remote && offer.team.is_none() {
         remote_text(offer)
@@ -473,22 +483,6 @@ impl Choice {
     }
 }
 
-/// An answer is being written in the conversation (or an image, video or
-/// agent card is still running).
-fn busy(state: &AppState, cid: &str) -> bool {
-    let registered = state
-        .generations
-        .lock()
-        .map(|g| g.contains_key(cid))
-        .unwrap_or(false);
-    registered
-        || state
-            .store()
-            .and_then(|s| Ok(s.list_messages(cid)?))
-            .map(|m| crate::commands::history::turn_in_progress(&m))
-            .unwrap_or(false)
-}
-
 fn set_card_status(app: &AppHandle, state: &AppState, cid: &str, notice_id: &str, status: &str) {
     let Ok(store) = state.store() else {
         return;
@@ -525,6 +519,7 @@ pub async fn resolve_media_confirm(
         c.cid,
         c.user_message,
         action,
+        c.turn,
     );
     Ok(())
 }
@@ -536,6 +531,8 @@ struct Claimed {
     cid: String,
     user_message: Message,
     confirmed: Confirmed,
+    /// Held until the job ends.
+    turn: TurnMark,
 }
 
 /// The checks every answer to a card goes through, on the computer or by a
@@ -561,10 +558,10 @@ fn claim(
         return Err(ConfirmError::NotACard.into());
     }
     let cid = p.conversation_id.clone();
-    if busy(state, &cid) {
+    let Some(turn) = begin_if_idle(state, &cid) else {
         back(state)?;
         return Err(ConfirmError::Busy.into());
-    }
+    };
     let notice_id = p.notice_message_id.clone().unwrap_or_default();
     let meta = state
         .store()?
@@ -583,12 +580,19 @@ fn claim(
         return Err(ConfirmError::NotFound.into());
     };
     set_card_status(app, state, &cid, &notice_id, choice.status());
+    // The chat goes on while a team's image is made.
+    let turn = if choice == Choice::Generate && confirmed.team.is_some() {
+        mark_background(state)
+    } else {
+        turn
+    };
     Ok(Claimed {
         pending_id: p.id,
         notice_id,
         cid,
         user_message,
         confirmed,
+        turn,
     })
 }
 
@@ -772,9 +776,9 @@ pub async fn answer_as_chat(
     conversation_id: String,
     user_message_id: String,
 ) -> CmdResult<()> {
-    if busy(&state, &conversation_id) {
+    let Some(turn) = begin_if_idle(&state, &conversation_id) else {
         return Err(ConfirmError::Busy.into());
-    }
+    };
     let user_message = state
         .store()?
         .get_message(&conversation_id, &user_message_id)
@@ -782,7 +786,14 @@ pub async fn answer_as_chat(
     if user_message.role != Role::User {
         return Err(ConfirmError::NotFound.into());
     }
-    spawn_job(&app, None, conversation_id, user_message, Action::Chat);
+    spawn_job(
+        &app,
+        None,
+        conversation_id,
+        user_message,
+        Action::Chat,
+        turn,
+    );
     Ok(())
 }
 
@@ -808,9 +819,11 @@ fn spawn_job(
     cid: String,
     user_message: Message,
     action: Action,
+    turn: TurnMark,
 ) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _turn = turn;
         let state = app.state::<AppState>();
         let res = match action {
             Action::Chat => answer_plain(&app, &state, &cid, user_message).await,

@@ -95,8 +95,13 @@ fn init_logging(log_dir: &std::path::Path) -> Option<tracing_appender::non_block
 }
 
 /// Longest wait for the lock of the data folder: a BURO that is closing
-/// gives its engine 5 seconds to stop.
+/// takes up to [`ENGINE_STOP`] and [`MCP_STOP`].
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest waits for the child processes when BURO closes: the window is
+/// gone, and a process left holding the GPU for minutes would look like a
+/// hang.
+const ENGINE_STOP: std::time::Duration = std::time::Duration::from_secs(5);
+const MCP_STOP: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// BURO_DATA_DIR runs the app on another data folder (tests, diagnostics)
 /// without touching the user's conversations.
@@ -427,13 +432,16 @@ pub fn run() {
             tauri_plugin_single_instance::destroy(handle);
             // Stop the chat engine (llama-server) with the app, and its
             // embedding server: outside Windows no job object kills them.
-            // Bounded: the window is gone, and a process left holding the
-            // GPU for minutes would look like a hang.
             if let Some(state) = handle.try_state::<AppState>() {
+                // First: a task going on fails when its engine stops, and
+                // must not be recorded as a failure.
+                state
+                    .closing
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 let llamacpp = state.llamacpp.clone();
                 let mcp = state.mcp.host.clone();
                 tauri::async_runtime::block_on(async move {
-                    if tokio::time::timeout(std::time::Duration::from_secs(5), llamacpp.shutdown())
+                    if tokio::time::timeout(ENGINE_STOP, llamacpp.shutdown())
                         .await
                         .is_err()
                     {
@@ -441,7 +449,12 @@ pub fn run() {
                     }
                     // MCP servers would die with BURO anyway (job object);
                     // this closes them politely first.
-                    mcp.stop_all().await;
+                    if tokio::time::timeout(MCP_STOP, mcp.stop_all())
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("the MCP servers did not stop in time");
+                    }
                 });
             }
         }

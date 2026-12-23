@@ -27,8 +27,9 @@ vi.mock('./components/Markdown', () => ({
 import { invoke } from '@tauri-apps/api/core';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
+import { createQueryClient } from './lib/queryClient';
 import { useDrafts } from './store/drafts';
-import { useUi } from './store/ui';
+import { useChat, useUi } from './store/ui';
 
 const WELCOME = 'O que vamos fazer hoje?';
 const settings = {
@@ -67,9 +68,9 @@ const fail =
     throw { code: 'storage', message: text };
   };
 
-const show = () =>
+const show = (client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) =>
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={client}>
       <App />
     </QueryClientProvider>,
   );
@@ -88,7 +89,15 @@ const calls = (cmd: string) =>
 
 beforeEach(() => {
   localStorage.clear();
-  useUi.setState({ activeConversationId: null, settingsOpen: false, panelOpen: false, sidebarOpen: true });
+  useUi.setState({
+    activeConversationId: null,
+    settingsOpen: false,
+    panelOpen: false,
+    sidebarOpen: true,
+    chatNotice: null,
+    unreadChatResults: {},
+  });
+  useChat.setState({ streams: {} });
   host = {
     get_settings: () => settings,
     list_conversations: () => [conversation('a', 'Conversa A'), conversation('b', 'Conversa B')],
@@ -196,6 +205,102 @@ describe('the internet button of the message box', () => {
     expect(sent.map((s) => Object.keys(s.patch))).toEqual([['internet']]);
     expect(calls('update_settings')).toEqual([]);
     expect(screen.getByRole('button', { name: /^Internet/ })).toHaveAttribute('aria-label', before);
+  });
+});
+
+describe('a turn made elsewhere (the phone, a task)', () => {
+  it('opens the whole conversation from the notice, not only that turn', async () => {
+    const old = [message('u0', 'user', 'pergunta antiga'), message('a0', 'assistant', 'resposta antiga')];
+    const turn = [message('u1', 'user', 'pergunta nova'), message('a1', 'assistant', 'resposta nova')];
+    host.get_messages = () => old;
+    // The window's own client: what it has in memory counts as fresh for a while.
+    show(createQueryClient());
+    await row('Conversa A');
+    const arrives = (event: string, data: object) =>
+      events.get('buro://chat-event')?.({ payload: { conversationId: 'a', event: { event, data } } });
+    act(() => {
+      arrives('started', {
+        userMessage: turn[0],
+        assistantMessageId: 'a1',
+        model: 'llamacpp:qwen/q4',
+        runtime: 'llamaCpp',
+        plan: { primary: 'CHAT' },
+      });
+      host.get_messages = () => [...old, ...turn];
+      arrives('finished', { message: turn[1] });
+    });
+    await userEvent.click(await screen.findByRole('button', { name: 'Abrir conversa' }));
+    expect(await screen.findByText('resposta antiga')).toBeInTheDocument();
+    expect(screen.getByText('pergunta antiga')).toBeInTheDocument();
+    expect(screen.getByText('resposta nova')).toBeInTheDocument();
+  });
+});
+
+describe('files changed by an answer that was discarded', () => {
+  const undoable = (messageId: string, file: string) => ({ messageId, files: [file], undone: false, kept: [] });
+  const line = /Mudanças de uma resposta descartada/;
+
+  it('can be put back from the end of the conversation, whatever the new answer did', async () => {
+    host.get_messages = () => [
+      message('u1', 'user', 'arrume a nota'),
+      { ...message('a2', 'assistant', ''), status: 'error' },
+    ];
+    let changes = [undoable('a1', 'C:\\Users\\x\\nota.txt')];
+    host.list_project_changes = () => changes;
+    host.undo_project_changes = () => {
+      changes = changes.map((c) => ({ ...c, undone: true }));
+      return ['C:\\Users\\x\\nota.txt'];
+    };
+    useUi.setState({ activeConversationId: 'a' });
+    show();
+    expect(await screen.findByText(line)).toHaveTextContent('nota.txt');
+    await userEvent.click(screen.getByRole('button', { name: 'Desfazer' }));
+    expect(calls('undo_project_changes')).toEqual([{ conversationId: 'a', messageId: 'a1' }]);
+    expect(await screen.findByText('Mudanças desfeitas: C:\\Users\\x\\nota.txt')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Desfazer' })).toBeNull();
+  });
+
+  it('are not offered before the messages are read, and wait while it answers', async () => {
+    let read: (m: unknown[]) => void = () => {};
+    host.get_messages = () => new Promise((resolve) => (read = resolve));
+    host.list_project_changes = () => [undoable('a1', 'nota.txt'), undoable('a2', 'outra.txt')];
+    useUi.setState({ activeConversationId: 'a' });
+    useChat.getState().begin('a', 'de novo');
+    show();
+    expect(await screen.findByText('de novo')).toBeInTheDocument();
+    expect(calls('list_project_changes')).toEqual([]);
+    expect(screen.queryByText(line)).toBeNull();
+    await act(async () => read([message('u1', 'user', 'arrume a nota'), message('a2', 'assistant', 'feito')]));
+    // Only the one no message on screen accounts for.
+    expect(await screen.findByText(line)).toHaveTextContent('nota.txt');
+    expect(screen.getAllByRole('button', { name: 'Desfazer' })).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Desfazer' })).toBeDisabled();
+    act(() => useChat.getState().end('a'));
+    expect(screen.getByRole('button', { name: 'Desfazer' })).toBeEnabled();
+  });
+});
+
+describe('Canvas texts of conversations deleted before this version', () => {
+  beforeEach(() => {
+    localStorage.setItem('buro.canvas.a', JSON.stringify({ title: 'A', text: 'fica' }));
+    localStorage.setItem('buro.canvas.apagada', JSON.stringify({ title: 'B', text: 'sai' }));
+  });
+
+  it('leave the disk when the window opens', async () => {
+    host.get_app_info = () => ({ customDataDir: false });
+    show();
+    await waitFor(() => expect(localStorage.getItem('buro.canvas.apagada')).toBeNull());
+    expect(localStorage.getItem('buro.canvas.a')).toContain('fica');
+  });
+
+  it('stay when the window runs on another data folder, which lists other conversations', async () => {
+    host.get_app_info = () => ({ customDataDir: true });
+    host.list_conversations = () => [conversation('b', 'Conversa B')];
+    show();
+    await row('Conversa B');
+    await waitFor(() => expect(calls('get_app_info')).not.toEqual([]));
+    expect(localStorage.getItem('buro.canvas.apagada')).toContain('sai');
+    expect(localStorage.getItem('buro.canvas.a')).toContain('fica');
   });
 });
 

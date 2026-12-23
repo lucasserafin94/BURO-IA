@@ -1345,6 +1345,92 @@ async fn several_edits_are_all_made_or_none() {
     }
 }
 
+/// A forgotten or misnamed `new_text` never erases the passage: erasing is
+/// asked for with an empty text.
+#[tokio::test]
+async fn an_edit_without_the_new_text_changes_nothing() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.rs");
+    std::fs::write(&p, "fn soma() {}\nfn fim() {}\n").unwrap();
+    for bad in [
+        json!({"path": "a.rs", "old_text": "fn soma() {}"}),
+        json!({"path": "a.rs", "old_text": "fn soma() {}", "new_text": {}}),
+        json!({"path": "a.rs", "old_text": "fn soma() {}", "new_text": null}),
+        json!({"path": "a.rs", "old_text": "fn soma() {}", "new_content": "fn soma() { 1 }"}),
+        json!({"path": "a.rs", "edits": [{"old_text": "fn soma() {}"}]}),
+        json!({"path": "a.rs", "edits": [
+            {"old_text": "fn fim() {}", "new_text": "x"},
+            {"old_text": "fn soma() {}", "replacement": "y"},
+        ]}),
+    ] {
+        let e = tools::FsEdit.intent(&bad, &c).unwrap_err();
+        assert!(e.contains("new_text") && e.contains("apagar"), "{bad}: {e}");
+        let out = tools::FsEdit
+            .run(&bad, &c, &CancellationToken::new())
+            .await;
+        assert!(!out.ok, "{bad}: {}", out.content);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        "fn soma() {}\nfn fim() {}\n"
+    );
+    let erase = edit_args("a.rs", "fn soma() {}\n", "");
+    assert!(run(&tools::FsEdit, erase, &c).await.ok);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "fn fim() {}\n");
+}
+
+/// A JSON file sent as an object, or a text sent as its lines, is not an
+/// empty file.
+#[tokio::test]
+async fn a_content_that_is_not_text_never_empties_a_file() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("package.json");
+    std::fs::write(&p, "{\"name\": \"x\"}").unwrap();
+    let doc = json!({"path": "r.docx", "content": "# Oi"});
+    assert!(run(&tools::FsDocument, doc, &c).await.ok);
+    let docx = h.join("Documents").join("r.docx");
+    let before = std::fs::read(&docx).unwrap();
+    for content in [
+        json!({"name": "x", "dependencies": {}}),
+        json!(["um", "dois"]),
+        json!(null),
+    ] {
+        for (tool, path) in [
+            (&tools::FsWrite as &dyn Tool, "package.json"),
+            (&tools::FsDocument, "r.docx"),
+        ] {
+            let bad = json!({"path": path, "content": content});
+            assert!(tool.intent(&bad, &c).is_err(), "{bad}");
+            let out = tool.run(&bad, &c, &CancellationToken::new()).await;
+            assert!(!out.ok, "{bad}: {}", out.content);
+        }
+    }
+    for (tool, bad) in [
+        (
+            &tools::FsWrite as &dyn Tool,
+            json!({"path": "package.json"}),
+        ),
+        (&tools::FsDocument, json!({"path": "r.docx"})),
+        // Only a workbook is made of these.
+        (
+            &tools::FsDocument,
+            json!({"path": "r.docx", "sheets": [{"rows": [["a"]]}]}),
+        ),
+    ] {
+        assert!(tool.intent(&bad, &c).is_err(), "{bad}");
+        let out = tool.run(&bad, &c, &CancellationToken::new()).await;
+        assert!(!out.ok, "{bad}: {}", out.content);
+    }
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"name\": \"x\"}");
+    assert_eq!(std::fs::read(&docx).unwrap(), before);
+    // Asked for, an empty file is made.
+    let empty = json!({"path": "vazio.txt", "content": ""});
+    assert!(run(&tools::FsWrite, empty, &c).await.ok);
+    assert_eq!(std::fs::read(h.join("vazio.txt")).unwrap(), b"");
+}
+
 #[tokio::test]
 async fn an_edit_refuses_a_file_changed_since_it_was_read() {
     let (_d, h) = home();
@@ -1701,23 +1787,59 @@ async fn undo_never_takes_what_the_person_wrote_later() {
 /// not from its text.
 #[tokio::test]
 async fn a_saved_file_comes_with_the_result() {
+    use crate::history::fingerprint;
+    use crate::Wrote;
     let (_d, h) = home();
     let c = ctx(&h);
     let write = |args: Value| {
         let c = &c;
-        async move { run(&tools::FsWrite, args, c).await.file }
+        async move { run(&tools::FsWrite, args, c).await.file.unwrap() }
     };
     let f = write(json!({"path": "novo.txt", "content": "um", "append": true})).await;
-    let f = f.unwrap();
-    assert!(f.whole && f.path.is_file(), "a new file is all the agent's");
+    assert_eq!(f.how, Wrote::Whole, "a new file is all the agent's");
+    assert!(f.path.is_file());
+    assert_eq!(f.after, fingerprint(b"um"));
     std::fs::write(h.join("diario.txt"), "da pessoa").unwrap();
     let f = write(json!({"path": "diario.txt", "content": "\num", "append": true})).await;
-    assert!(!f.unwrap().whole);
+    let before = fingerprint(b"da pessoa");
+    assert_eq!(f.how, Wrote::Added { before });
+    assert_eq!(f.after, fingerprint(b"da pessoa\num"));
     let f = write(json!({"path": "diario.txt", "content": "outro"})).await;
-    assert!(f.unwrap().whole);
+    assert_eq!(f.how, Wrote::Whole);
     let doc = json!({"path": "r.docx", "content": "# Oi"});
-    assert!(run(&tools::FsDocument, doc, &c).await.file.is_some());
+    let f = run(&tools::FsDocument, doc, &c).await.file.unwrap();
+    assert_eq!(f.how, Wrote::Whole);
+    assert_eq!(f.after, fingerprint(&std::fs::read(&f.path).unwrap()));
+    // An edit says which version it changed.
     let more = json!({"path": "novo.txt", "edits": [{"old_text": "um", "new_text": "dois"}]});
-    assert!(run(&tools::FsEdit, more, &c).await.ok);
+    let f = run(&tools::FsEdit, more, &c).await.file.unwrap();
+    let before = fingerprint(b"um");
+    assert_eq!(f.how, Wrote::Edited { before });
+    assert_eq!(f.after, fingerprint(b"dois"));
     assert_eq!(std::fs::read_to_string(h.join("novo.txt")).unwrap(), "dois");
+}
+
+/// Two conversations in one folder, taking turns on the same file: each
+/// checkpoint tells when its answer last changed it.
+#[tokio::test]
+async fn every_change_to_a_project_file_is_timed() {
+    let (_h, h) = home();
+    let (_p, root) = home();
+    let (_c, store) = home();
+    let (one, two) = (store.join("um"), store.join("dois"));
+    let a = project_ctx(&h, &root, &one);
+    let b = project_ctx(&h, &root, &two);
+    let of = |dir: &Path| crate::project::saved_files(dir).unwrap().remove(0);
+    let write = |text: &str| json!({"path": "a.txt", "content": text});
+    assert!(run(&tools::FsWrite, write("um"), &a).await.ok);
+    assert!(run(&tools::FsWrite, write("dois"), &b).await.ok);
+    assert!(of(&one).changed_at < of(&two).kept_at);
+    // Not its first change to the file, and still told.
+    assert!(run(&tools::FsWrite, write("três"), &a).await.ok);
+    assert!(of(&one).changed_at > of(&two).kept_at);
+    let gone = json!({"path": "a.txt"});
+    assert!(run(&tools::FsDelete, gone, &b).await.ok);
+    assert!(of(&two).changed_at > of(&one).changed_at);
+    // In a project the content is not compared.
+    assert!(of(&one).after.is_none() && of(&two).after.is_none());
 }

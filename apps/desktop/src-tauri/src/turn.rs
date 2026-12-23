@@ -5,13 +5,146 @@
 //! under the conversation's id. A new message replaces the token and stops
 //! the turn before it, which may take a while to end: when it does, it must
 //! leave the new turn's token and grants alone.
+//!
+//! The token covers only the steps "Parar" can stop. What must not start
+//! beside a turn (a scheduled task, a resumed request, an update) asks
+//! [`Turns`], which knows of it from its first step to its last.
 
 use crate::state::AppState;
 use buro_conversations::MessageStatus;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 /// Shown on an answer whose turn ended before it could be written.
 const NOT_FINISHED: &str = "A resposta não pôde ser concluída. Tente de novo.";
+
+/// The turns going on, by conversation. A turn still choosing its model, or a
+/// team still dividing the request, has no token and no message being
+/// written, and a task that started then cut it. Parts of a turn (the stages
+/// of a team) count too: they add up.
+#[derive(Default)]
+pub struct Turns(Mutex<HashMap<String, usize>>);
+
+/// The key of work no conversation waits for (see [`mark_background`]).
+const BACKGROUND: &str = "";
+
+/// One turn (or part of one) in [`Turns`], until dropped.
+#[must_use = "the turn counts only while its mark is held"]
+pub struct TurnMark {
+    turns: Arc<Turns>,
+    key: String,
+}
+
+impl Turns {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn add(self: &Arc<Self>, counts: &mut HashMap<String, usize>, key: &str) -> TurnMark {
+        *counts.entry(key.to_string()).or_default() += 1;
+        TurnMark {
+            turns: self.clone(),
+            key: key.to_string(),
+        }
+    }
+
+    /// Something is going on, in any conversation or beside them.
+    pub fn any(&self) -> bool {
+        !self.lock().is_empty()
+    }
+}
+
+impl Drop for TurnMark {
+    fn drop(&mut self) {
+        let mut counts = self.turns.lock();
+        if let Some(n) = counts.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A turn that starts whatever else goes on there: a message of the person,
+/// which takes the conversation over, or a part of a turn already marked.
+pub fn mark(state: &AppState, cid: &str) -> TurnMark {
+    state.turns.add(&mut state.turns.lock(), cid)
+}
+
+/// Work the chat goes on beside (a team's image): only an update waits for it.
+pub fn mark_background(state: &AppState) -> TurnMark {
+    mark(state, BACKGROUND)
+}
+
+fn has_token(state: &AppState, cid: &str) -> bool {
+    state.generations.lock().is_ok_and(|g| g.contains_key(cid))
+}
+
+/// A turn is going on in the conversation. Only for who is outside of it:
+/// asked from inside, a turn finds its own mark.
+pub fn at_work(state: &AppState, cid: &str) -> bool {
+    state.turns.lock().contains_key(cid) || has_token(state, cid)
+}
+
+/// An answer, an image, an agent run or a compaction is shown there as still
+/// going on.
+fn shows_work(state: &AppState, cid: &str) -> bool {
+    state
+        .store()
+        .and_then(|s| Ok(s.list_messages(cid)?))
+        .is_ok_and(|m| crate::commands::history::turn_in_progress(&m))
+}
+
+/// [`at_work`], or work still shown there with no turn of its own (a team's
+/// image). Not with the store held.
+pub fn busy(state: &AppState, cid: &str) -> bool {
+    at_work(state, cid) || shows_work(state, cid)
+}
+
+/// [`mark`] when no turn is going on there, in one step: of two that waited
+/// for the same conversation, one starts and the other goes on waiting.
+/// Never while BURO closes: stopping the engine ends the answer that was in
+/// the way, and what started then would only fail and count as done.
+pub fn begin_if_free(state: &AppState, cid: &str) -> Option<TurnMark> {
+    let mut counts = state.turns.lock();
+    let closing = state.closing.load(Ordering::SeqCst);
+    if closing || counts.contains_key(cid) || has_token(state, cid) {
+        return None;
+    }
+    Some(state.turns.add(&mut counts, cid))
+}
+
+/// [`begin_if_free`], and nothing is shown there as going on either (see
+/// [`busy`]). Not with the store held.
+pub fn begin_if_idle(state: &AppState, cid: &str) -> Option<TurnMark> {
+    if shows_work(state, cid) {
+        return None;
+    }
+    begin_if_free(state, cid)
+}
+
+/// [`begin_if_free`], waiting for at most `limit` and looking every `poll`.
+pub async fn begin_when_free(
+    state: &AppState,
+    cid: &str,
+    poll: Duration,
+    limit: Duration,
+) -> Option<TurnMark> {
+    let start = Instant::now();
+    loop {
+        if let Some(mark) = begin_if_free(state, cid) {
+            return Some(mark);
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
 
 /// One turn, from its first message to its end. Dropping it (an early
 /// return included) ends the turn; an answer still marked as being written
@@ -195,6 +328,98 @@ mod tests {
 
     fn registered(st: &AppState, cid: &str) -> Option<CancellationToken> {
         st.generations.lock().unwrap().get(cid).cloned()
+    }
+
+    #[test]
+    fn a_turn_counts_until_its_last_part_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        assert!(!st.turns.any() && !at_work(&st, "c1"));
+        let team = mark(&st, "c1");
+        let stage = mark(&st, "c1");
+        assert!(begin_if_free(&st, "c1").is_none());
+        drop(stage);
+        assert!(at_work(&st, "c1"), "between two stages of a team");
+        assert!(!at_work(&st, "c2"), "other conversations are free");
+        drop(team);
+        assert!(!at_work(&st, "c1") && !st.turns.any());
+        // A team's image: the chat goes on, an update waits.
+        let image = mark_background(&st);
+        assert!(!at_work(&st, "c1") && st.turns.any());
+        drop(image);
+        assert!(!st.turns.any());
+        // A token without a mark still counts.
+        let turn = TurnGuard::start(&st, "c1");
+        assert!(at_work(&st, "c1") && begin_if_free(&st, "c1").is_none());
+        drop(turn);
+        assert!(begin_if_free(&st, "c1").is_some());
+    }
+
+    /// Closing ends the answer a parked request waits for. The request stays
+    /// parked, so the next start asks for it again.
+    #[tokio::test]
+    async fn nothing_that_waits_starts_while_buro_closes() {
+        const POLL: Duration = Duration::from_millis(2);
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let answer = mark(&st, "c1");
+        st.closing.store(true, Ordering::SeqCst);
+        drop(answer);
+        assert!(!at_work(&st, "c1"));
+        assert!(begin_if_free(&st, "c1").is_none());
+        assert!(begin_if_idle(&st, "c1").is_none());
+        let waited = begin_when_free(&st, "c1", POLL, POLL * 4).await;
+        assert!(waited.is_none());
+    }
+
+    #[test]
+    fn a_card_shown_as_working_keeps_a_task_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let cid = st.store().unwrap().create_conversation("t").unwrap().id;
+        assert!(begin_if_idle(&st, &cid).is_some());
+        st.store()
+            .unwrap()
+            .add_message_with_meta(
+                &cid,
+                Role::Assistant,
+                "",
+                MessageStatus::Complete,
+                Some(serde_json::json!({"type": "image", "status": "generating"})),
+            )
+            .unwrap();
+        assert!(busy(&st, &cid) && begin_if_idle(&st, &cid).is_none());
+        assert!(!at_work(&st, &cid), "the person can go on chatting");
+    }
+
+    /// A model finished installing while an answer is being written: the
+    /// requests parked for it wait, and start one after the other.
+    #[tokio::test]
+    async fn waiting_requests_never_stop_the_answer_nor_each_other() {
+        const POLL: Duration = Duration::from_millis(2);
+        const LONG: Duration = Duration::from_secs(30);
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let answer = TurnGuard::start(&st, "c1");
+        let gave_up = begin_when_free(&st, "c1", POLL, POLL * 4).await;
+        assert!(gave_up.is_none(), "the limit passed");
+
+        let running = std::sync::atomic::AtomicUsize::new(0);
+        let resumed = || async {
+            let started = begin_when_free(&st, "c1", POLL, LONG).await.expect("free");
+            assert_eq!(running.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
+            tokio::time::sleep(POLL * 4).await;
+            running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            drop(started);
+        };
+        let ends = async {
+            tokio::time::sleep(POLL * 10).await;
+            assert_eq!(running.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!answer.token().is_cancelled(), "the answer goes on");
+            st.generations.lock().unwrap().clear();
+        };
+        tokio::join!(resumed(), resumed(), ends);
+        assert!(!answer.token().is_cancelled());
     }
 
     #[test]

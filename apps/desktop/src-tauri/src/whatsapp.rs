@@ -11,7 +11,7 @@
 //! settings, internet or the owner's data). Every reply starts with
 //! `[BURO]`, which is also how BURO recognises (and skips) its own messages.
 
-use crate::commands::chat::{strip_thinking, ChatEvent};
+use crate::commands::chat::ChatEvent;
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use buro_agent::AgentEvent;
@@ -26,7 +26,7 @@ use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 use whatsapp_rust::prelude::*;
 
-const CONFIG_KEY: &str = "connections.whatsapp";
+pub const CONFIG_KEY: &str = "connections.whatsapp";
 /// Starts every message BURO sends, so its own messages are never answered.
 pub const PREFIX: &str = "[BURO]";
 const CHUNK_CHARS: usize = 3500;
@@ -1038,18 +1038,21 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
 
     let app_for_emit = app.clone();
     let cid = conversation_id.clone();
+    let (window, window_cid) = (app.clone(), conversation_id.clone());
+    let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+        crate::image::emit_global(&window, &window_cid, ev)
+    });
     let notices = crate::telegram::NoticeFilter::default();
     // A voice turn holds the answer to send it as a voice note at the end.
     let held: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let spoken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tx_after = tx.clone();
-    let tx_ack = tx.clone();
     let (held_in, spoken_in) = (held.clone(), spoken.clone());
     let chat_key = link.key.clone();
     let owner = !link.guest;
     let send = move |ev: ChatEvent| {
         // Mirror everything to the desktop window.
-        crate::image::emit_global(&app_for_emit, &cid, ev.clone());
+        events.send(ev.clone());
         let state = app_for_emit.state::<AppState>();
         match ev {
             ChatEvent::Notice { message } => {
@@ -1124,17 +1127,16 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
                         });
                     }
                     _ => {
-                        let body = strip_thinking(&message.content);
-                        if !body.is_empty() {
-                            if crate::channel_media::hold_for_voice(voice_in, message.status) {
+                        if let Some(body) = crate::telegram::reply_text(&message) {
+                            if !crate::telegram::was_cut(&message)
+                                && crate::channel_media::hold_for_voice(voice_in, message.status)
+                            {
                                 if let Ok(mut h) = held_in.lock() {
                                     h.push(body);
                                 }
                             } else {
                                 let _ = tx.send(Outgoing::Text(body));
                             }
-                        } else if message.status != MessageStatus::Complete {
-                            let _ = tx.send(Outgoing::Text("A resposta foi interrompida.".into()));
                         }
                     }
                 }
@@ -1151,6 +1153,9 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
     };
     let res = match (turn, user_message) {
         (Turn::Confirm { parked, yes }, _) => {
+            // Made here, not above: one still alive at the end keeps
+            // `sender` waiting forever.
+            let tx_ack = tx_after.clone();
             let ack = move |t: &'static str| {
                 let _ = tx_ack.send(Outgoing::Text(t.into()));
             };
@@ -1188,6 +1193,8 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
         }
         (_, None) => Ok(()),
     };
+    // The window gets the last text before what is told below.
+    drop(send);
     // Voice in → voice out (and the text when it has code, links, tables).
     if voice_in {
         let answer_text = held.lock().map(|h| h.join("\n\n")).unwrap_or_default();
@@ -1230,7 +1237,6 @@ async fn answer(app: AppHandle, client: Arc<Client>, jid: Jid, link: WhatsAppCha
         )
         .await;
     }
-    drop(send);
     done.cancel();
     let _ = typing.await;
     let _ = sender.await;

@@ -945,7 +945,9 @@ pub async fn run_media(
 }
 
 /// Requests by conversation, in the order they came.
-fn by_conversation(pending: Vec<PendingExecution>) -> Vec<(String, VecDeque<PendingExecution>)> {
+pub fn by_conversation(
+    pending: Vec<PendingExecution>,
+) -> Vec<(String, VecDeque<PendingExecution>)> {
     let mut groups: Vec<(String, VecDeque<PendingExecution>)> = Vec::new();
     for p in pending {
         match groups.iter_mut().find(|(c, _)| *c == p.conversation_id) {
@@ -985,22 +987,6 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
     }
 }
 
-/// The request of a conversation that stayed busy: its card asks again,
-/// and nothing is stopped.
-fn ask_again(
-    state: &AppState,
-    cid: &str,
-    user_message: &Message,
-    media: Media,
-    prompt: String,
-) -> CmdResult<Message> {
-    let offer = crate::media_confirm::Offer {
-        prompt,
-        ..crate::media_confirm::Offer::legacy(media, &user_message.content)
-    };
-    crate::media_confirm::park(state, cid, user_message, &offer)
-}
-
 /// Runs the parked requests of one conversation, one after the other.
 async fn resume_group(app: &AppHandle, media: Media, group: VecDeque<PendingExecution>) {
     let state = app.state::<AppState>();
@@ -1027,6 +1013,42 @@ async fn resume_group(app: &AppHandle, media: Media, group: VecDeque<PendingExec
             .and_then(|id| state.store().ok()?.get_message(&cid, id).ok())
             .and_then(|n| n.meta)
             .and_then(|m| crate::media_confirm::install_resume_of(&m));
+        let ask_again = |media: Media, prompt: String| {
+            let changed = state
+                .store()
+                .and_then(|s| Ok(crate::resume::ask_again(&s, &p, &user_message, media, prompt)?));
+            match changed {
+                Ok(list) => {
+                    for m in list {
+                        emit_everywhere(app, &cid, ChatEvent::Notice { message: m });
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
+            }
+        };
+        let Some((confirmed_media, prompt)) = confirmed else {
+            // Parked before media needed a confirmation (an auto-install
+            // started by itself): ask now instead of generating.
+            let offer = crate::media_confirm::Offer::legacy(media, &p.text);
+            ask_again(media, offer.prompt);
+            continue;
+        };
+        // The person may have kept chatting during the download: the answer
+        // being written ends first. One that takes too long is not stopped:
+        // the card asks again instead.
+        let turn = crate::turn::begin_when_free(
+            &state,
+            &cid,
+            crate::delegate::IDLE_POLL,
+            crate::delegate::IDLE_WAIT,
+        )
+        .await;
+        let Some(_turn) = turn else {
+            ask_again(confirmed_media, prompt);
+            continue;
+        };
+        // Only now: a card that says it is running has no buttons, and BURO
+        // may be closed during the wait.
         if let Some(notice_id) = &p.notice_message_id {
             if let Ok(store) = state.store() {
                 if let Ok(mut n) = store.get_message(&cid, notice_id) {
@@ -1038,38 +1060,6 @@ async fn resume_group(app: &AppHandle, media: Media, group: VecDeque<PendingExec
                     }
                 }
             }
-        }
-        let Some((confirmed_media, prompt)) = confirmed else {
-            // Parked before media needed a confirmation (an auto-install
-            // started by itself): ask now instead of generating.
-            let offer = crate::media_confirm::Offer::legacy(media, &p.text);
-            match crate::media_confirm::park(&state, &cid, &user_message, &offer) {
-                Ok(m) => emit_everywhere(app, &cid, ChatEvent::Notice { message: m }),
-                Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
-            }
-            let _ = state
-                .store()
-                .map(|s| s.set_pending_status(&p.id, PendingStatus::Done));
-            continue;
-        };
-        // The person may have kept chatting during the download: the answer
-        // being written ends first. One that takes too long is not stopped:
-        // the card asks again instead.
-        let free = crate::delegate::wait_until(
-            || !crate::delegate::busy(&state, &cid),
-            crate::delegate::IDLE_POLL,
-            crate::delegate::IDLE_WAIT,
-        )
-        .await;
-        if !free {
-            match ask_again(&state, &cid, &user_message, confirmed_media, prompt) {
-                Ok(m) => emit_everywhere(app, &cid, ChatEvent::Notice { message: m }),
-                Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
-            }
-            let _ = state
-                .store()
-                .map(|s| s.set_pending_status(&p.id, PendingStatus::Done));
-            continue;
         }
         // Tell the user in the conversation before starting.
         if let Ok(store) = state.store() {
@@ -1183,43 +1173,6 @@ mod tests {
             groups,
             [(a, vec!["a1".into(), "a2".into()]), (b, vec!["b1".into()])]
         );
-    }
-
-    /// The conversation stayed busy past the limit: the answer being
-    /// written goes on, and the card offers the same request again.
-    #[test]
-    fn a_request_that_waited_too_long_asks_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = test_state(dir.path());
-        let cid = st.store().unwrap().create_conversation("t").unwrap().id;
-        let m = st
-            .store()
-            .unwrap()
-            .add_message(
-                &cid,
-                Role::User,
-                "troque o fundo da foto",
-                MessageStatus::Complete,
-            )
-            .unwrap();
-        let turn = crate::turn::TurnGuard::start(&st, &cid);
-        let card = ask_again(&st, &cid, &m, Media::ImageEdit, "fundo de praia".into()).unwrap();
-        assert!(!turn.token().is_cancelled());
-        assert_eq!(
-            card.content,
-            "Quer que eu edite a foto assim: **fundo de praia**?"
-        );
-        let meta = card.meta.unwrap();
-        assert_eq!(meta["type"], "confirmMedia");
-        assert_eq!(meta["status"], "waiting");
-        assert_eq!(meta["prompt"], "fundo de praia");
-        let id = meta["pendingId"].as_str().unwrap();
-        assert!(st
-            .store()
-            .unwrap()
-            .take_pending_by_id(id)
-            .unwrap()
-            .is_some());
     }
 
     #[test]

@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { answerModel, contextReport, elapsed, messageTime, progressDetail, wasCut, writingSpeed } from './labels';
+import type { ChatMessage } from '@buro/protocol';
+import {
+  answerModel,
+  contextReport,
+  elapsed,
+  messageTime,
+  progressDetail,
+  showsInChat,
+  wasCut,
+  writingSpeed,
+} from './labels';
 
 describe('elapsed', () => {
   it('shows seconds, then minutes, then hours', () => {
@@ -42,6 +52,32 @@ describe('wasCut', () => {
   it('only when the size limit ended the answer', () => {
     expect(wasCut({ plan: { stopReason: 'length' } })).toBe(true);
     for (const d of [undefined, null, {}, { plan: null }, { plan: {} }]) expect(wasCut(d)).toBe(false);
+  });
+});
+
+describe('showsInChat', () => {
+  const answer = (over: Partial<ChatMessage> = {}): ChatMessage => ({
+    id: 'a',
+    role: 'assistant',
+    content: '',
+    status: 'complete',
+    createdAt: '2026-12-01T10:00:00Z',
+    ...over,
+  });
+  const cut = { plan: { stopReason: 'length' } };
+
+  it('keeps an answer cut while the model was still reasoning, for its note', () => {
+    expect(showsInChat(answer({ details: cut }), false)).toBe(true);
+    expect(showsInChat(answer(), false)).toBe(false);
+    expect(showsInChat(answer({ content: '<think>penso</think>', details: { plan: {} } }), false)).toBe(false);
+  });
+
+  it('keeps everything else as before', () => {
+    expect(showsInChat(answer({ content: 'Oi' }), false)).toBe(true);
+    expect(showsInChat(answer({ status: 'streaming' }), false)).toBe(true);
+    expect(showsInChat(answer({ role: 'user' }), false)).toBe(true);
+    expect(showsInChat(answer({ meta: { type: 'image' } }), false)).toBe(true);
+    expect(showsInChat(answer({ meta: null }), true)).toBe(true);
   });
 });
 

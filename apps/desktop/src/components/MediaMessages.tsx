@@ -155,7 +155,10 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
           </div>
         ) : done ? (
           <div className="install-done-line">
-            <Icon name="check" size={14} /> Modelo instalado — executando seu pedido.
+            <Icon name="check" size={14} />{' '}
+            {meta.status === 'resumed'
+              ? 'Modelo instalado — executando seu pedido.'
+              : 'Modelo instalado. Faço seu pedido assim que esta conversa estiver livre.'}
           </div>
         ) : active && download ? (
           <div className="install-progress">

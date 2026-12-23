@@ -4,6 +4,26 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+### Adicionado
+- Cópias de segurança das conversas, uma por dia e uma antes de cada atualização, com recuperação guiada se o banco estragar.
+- Agente: leitura de arquivos longos até o fim, várias edições de uma vez, busca por expressão, terminal de até 30 minutos com código de saída, e as linhas da mudança no cartão de autorização.
+- Desfazer também para arquivos fora de um projeto.
+- API local: níveis de raciocínio, `GET /v1/models/{id}`, embeddings em base64 e capacidades reais de cada modelo.
+- "Continuar" quando o limite de tamanho corta a resposta, velocidade medida pelo motor e porcentagem ao ler a conversa.
+- Links e fontes abrem no navegador, com confirmação do site. Rascunhos por conversa.
+
+### Corrigido
+- O agente às vezes não recebia as ferramentas de editar e de terminal, não podia reler um arquivo depois de mudá-lo e perdia tarefas longas.
+- Abrir o BURO duas vezes podia mexer no mesmo banco; uma tarefa agendada podia cancelar a resposta em andamento.
+- Arquivos criados pelo agente não apareciam em "Saídas" nem chegavam à conferência de tarefas delegadas.
+- API local: uma resposta interrompida no meio terminava como se estivesse completa.
+- Duas mudanças de configuração ao mesmo tempo podiam se desfazer.
+- Um download que perdia a conexão várias vezes era abandonado mesmo avançando.
+- Em PCs com duas placas, o plano de memória somava as duas e o modelo falhava ao carregar.
+
+### Segurança
+- Uma chamada de ferramenta escrita como texto só ganha segunda chance quando dá para provar que não veio de um arquivo lido.
+
 ## [0.5.1] — 2026-12-07
 
 ### Corrigido

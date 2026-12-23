@@ -7,11 +7,12 @@ use crate::project::Checkpoint;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// A file's content, for telling whether it changed.
-pub(crate) fn fingerprint(bytes: &[u8]) -> String {
+pub fn fingerprint(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -201,6 +202,8 @@ pub struct TurnFiles {
     seen: Mutex<HashMap<PathBuf, String>>,
     documents: Mutex<Vec<(DocumentKey, Arc<DocumentText>)>>,
     history: Option<FileHistory>,
+    /// Most characters of one page of a file (0: the reader's own limit).
+    page_chars: AtomicUsize,
 }
 
 impl TurnFiles {
@@ -209,6 +212,16 @@ impl TurnFiles {
             history,
             ..Self::default()
         }
+    }
+
+    /// Pages of files stay within `chars` from now on, so one fits whole in
+    /// the model's window.
+    pub(crate) fn limit_pages(&self, chars: Option<usize>) {
+        self.page_chars.store(chars.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub(crate) fn page_limit(&self) -> Option<usize> {
+        Some(self.page_chars.load(Ordering::Relaxed)).filter(|n| *n > 0)
     }
 
     /// The model now knows `path` as `bytes`.
@@ -248,7 +261,7 @@ impl TurnFiles {
     pub(crate) fn wrote(&self, path: &Path, bytes: &[u8]) {
         self.saw(path, bytes);
         if let Some(h) = &self.history {
-            h.checkpoint.record_after(path, &fingerprint(bytes));
+            h.checkpoint.record_change(path, Some(fingerprint(bytes)));
         }
     }
 

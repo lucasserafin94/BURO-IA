@@ -229,6 +229,7 @@ impl buro_agent::Tool for AppOpen {
             images: Vec::new(),
             diff: None,
             exit_code: None,
+            evidence: false,
             file: None,
         };
         let app = match self.resolve(args) {

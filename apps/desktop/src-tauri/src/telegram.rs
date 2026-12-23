@@ -17,7 +17,7 @@ use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 
 const SECRET_NAME: &str = "telegram-bot-token";
-const CONFIG_KEY: &str = "connections.telegram";
+pub const CONFIG_KEY: &str = "connections.telegram";
 const API: &str = "https://api.telegram.org";
 const POLL_TIMEOUT_SECS: u64 = 50;
 const PAIRING_TTL: Duration = Duration::from_secs(10 * 60);
@@ -398,6 +398,49 @@ pub fn markdown_to_html(md: &str) -> String {
         out.push_str("</pre>");
     }
     out.trim_end().to_string()
+}
+
+/// The size limit (or the model's window) ended this answer.
+pub(crate) fn was_cut(message: &buro_conversations::Message) -> bool {
+    message
+        .execution
+        .as_ref()
+        .is_some_and(|e| e.plan["stopReason"] == "length")
+}
+
+/// What a chat gets for a finished message: its text, plus what the window
+/// says next to it. Without that, a cut answer looks complete here, and one
+/// that was only reasoning looks like no answer. `None`: nothing to say.
+pub(crate) fn reply_text(message: &buro_conversations::Message) -> Option<String> {
+    let mut body = strip_thinking(&message.content);
+    let cut = was_cut(message);
+    if !body.is_empty() {
+        if cut {
+            let fences = body
+                .lines()
+                .filter(|l| l.trim_start().starts_with("```"))
+                .count();
+            // Cut inside a code block: the note stays out of the code.
+            if !fences.is_multiple_of(2) {
+                body.push_str("\n```");
+            }
+            body.push_str(
+                "\n\n(A resposta foi cortada pelo limite de tamanho. Peça para continuar.)",
+            );
+        }
+        return Some(body);
+    }
+    let why = if message.status != MessageStatus::Complete {
+        "A resposta foi interrompida."
+    } else if cut {
+        "O modelo usou todo o espaço da resposta pensando e não escreveu nada. Tente de novo com \
+         um pedido mais curto."
+    } else if !message.content.trim().is_empty() {
+        "O modelo pensou, mas terminou sem escrever uma resposta. Tente de novo."
+    } else {
+        return None;
+    };
+    Some(why.into())
 }
 
 /// `/start 123456` → `123456`.
@@ -939,17 +982,20 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
 
     let app_for_emit = app.clone();
     let cid = conversation_id.clone();
+    let (window, window_cid) = (app.clone(), conversation_id.clone());
+    let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+        crate::image::emit_global(&window, &window_cid, ev)
+    });
     let notices = NoticeFilter::default();
     // A voice turn holds the answer to send it as a voice note at the end.
     let held: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let spoken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let tx_after = tx.clone();
-    let tx_ack = tx.clone();
     let (held_in, spoken_in) = (held.clone(), spoken.clone());
     let chat_key = paired.chat_id.to_string();
     let send = move |ev: ChatEvent| {
         // Mirror everything to the desktop window.
-        crate::image::emit_global(&app_for_emit, &cid, ev.clone());
+        events.send(ev.clone());
         let state = app_for_emit.state::<AppState>();
         match ev {
             ChatEvent::Notice { message } => {
@@ -1024,17 +1070,16 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
                         });
                     }
                     _ => {
-                        let body = strip_thinking(&message.content);
-                        if !body.is_empty() {
-                            if crate::channel_media::hold_for_voice(voice_in, message.status) {
+                        if let Some(body) = reply_text(&message) {
+                            if !was_cut(&message)
+                                && crate::channel_media::hold_for_voice(voice_in, message.status)
+                            {
                                 if let Ok(mut h) = held_in.lock() {
                                     h.push(body);
                                 }
                             } else {
                                 let _ = tx.send(Outgoing::Text(body));
                             }
-                        } else if message.status != MessageStatus::Complete {
-                            let _ = tx.send(Outgoing::Text("A resposta foi interrompida.".into()));
                         }
                     }
                 }
@@ -1051,6 +1096,9 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
     };
     let res = match (turn, user_message) {
         (Turn::Confirm { parked, yes }, _) => {
+            // Made here, not above: one still alive at the end keeps
+            // `sender` waiting forever, and this chat's next messages too.
+            let tx_ack = tx_after.clone();
             let ack = move |t: &'static str| {
                 let _ = tx_ack.send(Outgoing::Text(t.into()));
             };
@@ -1091,6 +1139,8 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
         }
         (_, None) => Ok(()),
     };
+    // The window gets the last text before what is told below.
+    drop(send);
     if voice_in {
         let answer_text = held.lock().map(|h| h.join("\n\n")).unwrap_or_default();
         let out = |s: crate::channel_media::Spoken| {
@@ -1132,7 +1182,6 @@ async fn answer(app: AppHandle, bot: Bot, paired: PairedChat, turn: Turn) {
             )
             .await;
     }
-    drop(send);
     done.cancel();
     let _ = typing.await;
     let _ = sender.await;
@@ -1411,6 +1460,68 @@ mod tests {
             execution: None,
             meta,
         }
+    }
+
+    /// A finished answer; `stop` is why it ended (`stopReason` of its plan).
+    fn answered(content: &str, stop: Option<&str>) -> buro_conversations::Message {
+        buro_conversations::Message {
+            role: Role::Assistant,
+            content: content.into(),
+            execution: Some(buro_conversations::Execution {
+                id: "e".into(),
+                message_id: "a".into(),
+                plan: match stop {
+                    Some(reason) => json!({ "stopReason": reason }),
+                    None => json!({}),
+                },
+                model: None,
+                runtime: None,
+                locality: "LOCAL".into(),
+                prompt_tokens: None,
+                completion_tokens: None,
+                latency_ms: None,
+                first_token_ms: None,
+                error: None,
+                created_at: chrono::Utc::now(),
+                cost_usd: None,
+            }),
+            ..notice("a", None)
+        }
+    }
+
+    #[test]
+    fn a_cut_answer_says_so_in_the_chat() {
+        const NOTE: &str = "(A resposta foi cortada pelo limite de tamanho. Peça para continuar.)";
+        let text = reply_text(&answered("<think>x</think>Era uma vez", Some("length")));
+        assert_eq!(text, Some(format!("Era uma vez\n\n{NOTE}")));
+        // Cut inside a code block: the note is not part of the code.
+        let text = reply_text(&answered("Veja:\n```py\nprint(1)", Some("length")));
+        assert_eq!(text, Some(format!("Veja:\n```py\nprint(1)\n```\n\n{NOTE}")));
+        // A whole answer has no note.
+        for whole in [answered("Pronto.", None), notice("n", None)] {
+            assert_eq!(reply_text(&whole), Some(whole.content.clone()));
+            assert!(!was_cut(&whole));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_was_only_reasoning_is_not_silence() {
+        let cut = reply_text(&answered("<think>hum…</think>", Some("length"))).unwrap();
+        assert!(cut.contains("usou todo o espaço"), "{cut}");
+        // The reasoning of a tool step is hidden: no text at all.
+        assert_eq!(reply_text(&answered("", Some("length"))), Some(cut));
+        let ended = reply_text(&answered("<think>hum…</think>", None)).unwrap();
+        assert!(ended.contains("sem escrever uma resposta"), "{ended}");
+        let stopped = buro_conversations::Message {
+            status: MessageStatus::Cancelled,
+            ..answered("", None)
+        };
+        assert_eq!(
+            reply_text(&stopped).as_deref(),
+            Some("A resposta foi interrompida.")
+        );
+        // An empty message (a card says the rest) stays out of the chat.
+        assert_eq!(reply_text(&answered("", None)), None);
     }
 
     #[test]

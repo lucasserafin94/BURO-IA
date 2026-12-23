@@ -8,6 +8,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 
+import libRs from '../../src-tauri/src/lib.rs?raw';
 import { api } from './ipc';
 
 const mocked = vi.mocked(invoke);
@@ -49,6 +50,20 @@ it('a link goes to the backend, which checks it and opens the browser', async ()
   mocked.mockResolvedValue(null);
   await api.openExternalUrl('https://a.com/x');
   expect(mocked).toHaveBeenCalledWith('open_external_url', { url: 'https://a.com/x' });
+});
+
+// The scripts are run by hand, outside CI: a renamed command would go unseen there.
+it('the window test scripts call only commands the app has', () => {
+  const scripts = import.meta.glob<string>('../../../../scripts/e2e/*.js', {
+    query: '?raw',
+    import: 'default',
+    eager: true,
+  });
+  const handlers = /generate_handler!\[([\s\S]*?)\n\s*\]/.exec(libRs)?.[1] ?? '';
+  const known = new Set([...handlers.matchAll(/(\w+),/g)].map((m) => m[1]));
+  const called = Object.values(scripts).flatMap((text) => [...text.matchAll(/\binvoke\(\s*'(\w+)'/g)].map((m) => m[1]));
+  expect(called).toContain('patch_settings');
+  expect(called.filter((c) => !known.has(c))).toEqual([]);
 });
 
 describe('text sent to the computer', () => {

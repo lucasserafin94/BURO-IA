@@ -1,15 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { TeamCandidate, TeamMember, TeamMemberView, TeamView } from '@buro/shared-types';
+import { qk } from '../lib/chat';
 import { api, errorMessage } from '../lib/ipc';
 import { Icon } from './Icon';
-
-export const teamKey = (conversationId: string | null) => ['team', conversationId] as const;
 
 /** The team of a conversation (Guru); `undefined` while loading or without a conversation. */
 export function useTeam(conversationId: string | null): TeamView | undefined {
   const { data } = useQuery({
-    queryKey: teamKey(conversationId),
+    queryKey: qk.team(conversationId),
     queryFn: () => api.getTeam(conversationId ?? ''),
     enabled: !!conversationId,
   });
@@ -68,7 +67,7 @@ export function TeamMenu({ conversationId }: { conversationId: string }) {
     mutationFn: (args: { members: TeamMember[]; localOnly: boolean }) =>
       api.setTeam(conversationId, args.members, args.localOnly),
     onSuccess: (view) => {
-      qc.setQueryData(teamKey(conversationId), view);
+      qc.setQueryData(qk.team(conversationId), view);
       void qc.invalidateQueries({ queryKey: ['model-controls'] });
       void qc.invalidateQueries({ queryKey: ['context'] });
     },

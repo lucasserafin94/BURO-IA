@@ -37,9 +37,9 @@ impl Tool for FsRead {
             "fs_read",
             "Lê um arquivo: texto e código (txt, md, csv, json…) ou documentos PDF, Word \
              (.docx), Excel (.xlsx), PowerPoint (.pptx) e OpenDocument (.odt, .ods, .odp). Devolve \
-             250 linhas por vez, cada uma com o número dela e uma tabulação antes (o número não \
-             faz parte do texto do arquivo); a primeira linha diz o total e como continuar. Para \
-             ir direto a um ponto, use start_line.",
+             até 250 linhas por vez, cada uma com o número dela e uma tabulação antes (o número \
+             não faz parte do texto do arquivo); a primeira linha diz o total e como continuar. \
+             Para ir direto a um ponto, use start_line.",
             json!({"type":"object","properties":{
                 "path":{"type":"string"},
                 "start_line":{"type":"integer","description":"Primeira linha a ler (padrão: 1)"},
@@ -111,7 +111,7 @@ impl Tool for FsRead {
             return read_document(
                 reader,
                 &p,
-                Pages::of(args),
+                Pages::of(args).within(ctx.files.page_limit()),
                 &ctx.files,
                 DOCUMENT_TIMEOUT,
                 cancel,
@@ -132,7 +132,9 @@ impl Tool for FsRead {
         if !cut {
             ctx.files.saw(&p, &bytes);
         }
-        Pages::of(args).output(&p, &text.text, cut)
+        Pages::of(args)
+            .within(ctx.files.page_limit())
+            .output(&p, &text.text, cut)
     }
 }
 
@@ -171,6 +173,15 @@ impl Pages {
             } else {
                 PAGE_CHARS
             },
+        }
+    }
+
+    /// The same page, shorter when the model's window has no room for it: cut
+    /// later, it would lose lines that its first line says are there.
+    fn within(self, limit: Option<usize>) -> Self {
+        Self {
+            chars: limit.map_or(self.chars, |l| self.chars.min(l)),
+            ..self
         }
     }
 

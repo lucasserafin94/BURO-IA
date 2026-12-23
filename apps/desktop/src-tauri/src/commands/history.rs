@@ -6,11 +6,16 @@
 //! The answer runs through the same path as a sent message
 //! ([`chat::answer_turn`]); nothing here talks to a model. Edits and retries
 //! wait for an idle conversation. Branches can copy a stable prefix at any time.
+//!
+//! Files an answer changed never go back by themselves when it is removed:
+//! its copies stay, [`crate::projects::changes`] still lists it, and the
+//! window offers "Desfazer" for it after the last message.
 
 use crate::commands::chat::{self, ChatEvent};
 use crate::delta_batch::DeltaBatcher;
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
+use crate::turn::TurnMark;
 use buro_conversations::{
     Conversation, ForkFile, ForkFiles, Message, MessageStatus, RemovedFiles, Role,
 };
@@ -94,16 +99,10 @@ pub fn has_side_effect(m: &Message) -> bool {
     m.role == Role::Notice && matches!(meta_str(m, "type"), Some("task" | "memory"))
 }
 
-fn ensure_idle(state: &AppState, conversation_id: &str) -> CmdResult<()> {
-    let registered = state
-        .generations
-        .lock()
-        .map(|g| g.contains_key(conversation_id))
-        .unwrap_or(false);
-    if registered || turn_in_progress(&state.store()?.list_messages(conversation_id)?) {
-        return Err(HistoryError::Busy.into());
-    }
-    Ok(())
+/// The conversation, taken for the turn that is about to start: nothing else
+/// starts there while its last answer is being replaced.
+fn begin_idle(state: &AppState, conversation_id: &str) -> CmdResult<TurnMark> {
+    crate::turn::begin_if_idle(state, conversation_id).ok_or_else(|| HistoryError::Busy.into())
 }
 
 /// The turn "Regenerar" redoes when clicked on `message_id`: the index of
@@ -219,7 +218,7 @@ pub async fn regenerate_message(
     model: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> CmdResult<()> {
-    ensure_idle(&state, &conversation_id)?;
+    let _turn = begin_idle(&state, &conversation_id)?;
     let (user_message, model) = {
         let store = state.store()?;
         let messages = store.list_messages(&conversation_id)?;
@@ -272,7 +271,7 @@ pub async fn edit_message(
     model: Option<String>,
     on_event: Channel<ChatEvent>,
 ) -> CmdResult<()> {
-    ensure_idle(&state, &conversation_id)?;
+    let _turn = begin_idle(&state, &conversation_id)?;
     let user_message = {
         let store = state.store()?;
         let original = store

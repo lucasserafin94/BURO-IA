@@ -97,6 +97,8 @@ struct Fake {
     name: &'static str,
     permission: Permission,
     outputs: Vec<(String, Option<i32>)>,
+    /// Every run fails, and its text tells something all the same.
+    evidence: bool,
     runs: StdMutex<usize>,
 }
 
@@ -110,6 +112,18 @@ impl Fake {
             name,
             permission,
             outputs: outputs.into_iter().map(|(t, c)| (t.into(), c)).collect(),
+            evidence: false,
+            runs: StdMutex::new(0),
+        })
+    }
+    /// A terminal whose command does not exist, or ran out of time after
+    /// writing `text`.
+    fn unfinished_shell(text: &str) -> Arc<Self> {
+        Arc::new(Self {
+            name: "shell_run",
+            permission: Permission::ShellExecute,
+            outputs: vec![(text.into(), None)],
+            evidence: true,
             runs: StdMutex::new(0),
         })
     }
@@ -150,12 +164,13 @@ impl Tool for Fake {
         let (text, code) = &self.outputs[(*runs).min(self.outputs.len() - 1)];
         *runs += 1;
         ToolOutput {
-            ok: code.is_none_or(|c| c == 0),
+            ok: !self.evidence && code.is_none_or(|c| c == 0),
             summary: "comando".into(),
             content: text.clone(),
             images: Vec::new(),
             diff: None,
             exit_code: *code,
+            evidence: self.evidence,
             file: None,
         }
     }
@@ -402,6 +417,57 @@ async fn a_red_test_run_is_explained() {
     assert!(!o.run().steps[0].ok, "the card still shows it red");
 }
 
+/// "Do I have Docker?" is answered by the command that does not exist, and
+/// "which port?" by what a server wrote before its time ended: the model's
+/// answer stays, also when "Até concluir" checks it.
+#[tokio::test]
+async fn an_answer_from_a_command_that_did_not_finish_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let version = || call("shell_run", json!({"command": "docker --version"}));
+    let text = "Não, o Docker não está instalado.";
+    for goal in [false, true] {
+        let shell = Fake::unfinished_shell("ERRO: comando não encontrado");
+        // The verdict is only asked for with the goal on.
+        let llm = Model::new(vec![version(), answer(text), answer("CONCLUIDO")]);
+        let o = run_in(&llm, &files_and(vec![shell]), dir.path(), 8, goal).await;
+        assert_eq!(o.run().answer, text, "goal: {goal}");
+        assert!(o.run().stopped_reason.is_none(), "goal: {goal}");
+        assert!(o.run().steps[0].failed(), "the card still shows it red");
+    }
+    // Nothing to answer from: what the model says would be a guess.
+    let llm = Model::new(vec![
+        call("fs_read", json!({"path": "nao.txt"})),
+        answer("O arquivo diz que sim."),
+    ]);
+    let o = run_in(&llm, &files_and(vec![]), dir.path(), 8, false).await;
+    assert_eq!(o.run().stopped_reason.as_deref(), Some("all_tools_failed"));
+}
+
+/// The answer was cut by the size limit; the check of the goal, asked for
+/// after it, ended well and says nothing about that.
+#[tokio::test]
+async fn an_answer_cut_before_the_goal_check_is_still_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let ended = |text: &str, reason: &str| ToolChatOutcome {
+        finish_reason: Some(reason.into()),
+        ..answer(text)
+    };
+    for (goal, reason) in [(true, "length"), (true, "stop"), (false, "length")] {
+        let llm = Model::new(vec![ended("Era uma vez", reason), ended("CONCLUIDO", "stop")]);
+        let o = run_in(&llm, &files_and(vec![]), dir.path(), 8, goal).await;
+        assert_eq!(o.run().answer, "Era uma vez");
+        assert_eq!(o.run().finish_reason.as_deref(), Some(reason), "{goal}");
+    }
+    // A text BURO wrote itself was not cut.
+    let llm = Model::new(vec![
+        call("fs_read", json!({"path": "nao.txt"})),
+        ended("O arquivo diz", "length"),
+    ]);
+    let o = run_in(&llm, &files_and(vec![]), dir.path(), 8, false).await;
+    assert_eq!(o.run().stopped_reason.as_deref(), Some("all_tools_failed"));
+    assert!(o.run().finish_reason.is_none());
+}
+
 #[tokio::test]
 async fn red_commands_in_a_row_are_not_failures() {
     let dir = tempfile::tempdir().unwrap();
@@ -499,6 +565,58 @@ async fn two_hundred_large_results_fit_the_window() {
         assert_eq!(m[0].content, "REGRAS E NOTAS DO PROJETO");
         assert_eq!(m[1].content, "O PEDIDO");
     }
+}
+
+/// A page is made to fit the window when it is read: its first line never
+/// announces lines that were taken out later.
+#[tokio::test]
+async fn a_page_of_a_file_fits_a_small_window_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = "x".repeat(80);
+    std::fs::write(dir.path().join("a.txt"), format!("{line}\n").repeat(250)).unwrap();
+    // The number of lines asked for does not get round it.
+    for args in [
+        json!({"path": "a.txt"}),
+        json!({"path": "a.txt", "max_lines": 1000}),
+    ] {
+        let llm = Model::new(vec![call("fs_read", args), answer("Li.")]).with_window(8192);
+        run_in(&llm, &files_and(vec![]), dir.path(), 8, false).await;
+        let steps = llm.steps();
+        let page = last_result(&steps[1]);
+        assert!(!page.contains("retirados"), "{page}");
+        let (head, lines) = page.split_once('\n').unwrap();
+        let last = lines.lines().next_back().unwrap();
+        let last: usize = last.split_once('\t').unwrap().0.parse().unwrap();
+        assert!((50..250).contains(&last), "{last}");
+        assert_eq!(
+            head,
+            format!("linhas 1-{last} de 250; continue com start_line={}", last + 1)
+        );
+    }
+    // A large window reads as much as before.
+    let llm = Model::new(vec![
+        call("fs_read", json!({"path": "a.txt"})),
+        answer("Li."),
+    ])
+    .with_window(131_072);
+    run_in(&llm, &files_and(vec![]), dir.path(), 8, false).await;
+    assert!(last_result(&llm.steps()[1]).starts_with("linhas 1-23"));
+}
+
+/// Only its start and end are "above": asked for again, the call runs.
+#[tokio::test]
+async fn a_result_that_was_cut_can_be_asked_for_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = "y".repeat(40_000);
+    let big = Fake::new("ler_teste", Permission::FilesystemRead, vec![(&page, None)]);
+    let read = || call("ler_teste", json!({"path": "a"}));
+    let llm = Model::new(vec![read(), read(), answer("Li.")]).with_window(8192);
+    let o = run_in(&llm, &files_and(vec![big.clone()]), dir.path(), 8, false).await;
+    let steps = llm.steps();
+    assert!(last_result(&steps[1]).contains("caracteres retirados"));
+    assert_ne!(last_result(&steps[2]), REPEAT_NOTE);
+    assert_eq!(big.runs(), 2);
+    assert!(o.run().stopped_reason.is_none());
 }
 
 /// The hostile text is gone from the conversation, and the run is still

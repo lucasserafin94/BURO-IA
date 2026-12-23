@@ -1411,14 +1411,10 @@ pub fn busy_reason(messages: &[Message], generating: bool) -> Option<&'static st
     )
 }
 
-/// A turn is registered for the conversation (it may not have stored its
+/// A turn is going on in the conversation (it may not have stored its
 /// placeholder yet).
 fn generating(state: &AppState, conversation_id: &str) -> bool {
-    state
-        .generations
-        .lock()
-        .map(|g| g.contains_key(conversation_id))
-        .unwrap_or(true)
+    crate::turn::at_work(state, conversation_id)
 }
 
 /// What a cutoff placed now leaves out.

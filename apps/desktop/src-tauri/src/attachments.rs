@@ -345,7 +345,10 @@ fn sweep_abandoned(data_dir: &Path, referenced: &[PathBuf], min_age: Duration) {
 /// Once per start: drops attachment copies no message or draft uses. Not
 /// while a damaged database is kept aside: its messages may be the only
 /// ones that name these files, and the person was told nothing is erased.
+/// That ends when its time is over (see
+/// [`buro_conversations::backup::remove_expired_damaged`]).
 pub fn sweep_on_start(state: &AppState) {
+    buro_conversations::backup::remove_expired_damaged(&state.paths.db_path);
     sweep(state, Duration::from_secs(24 * 3600));
 }
 
@@ -868,7 +871,13 @@ mod tests {
         std::fs::create_dir_all(&aside).unwrap();
         sweep(&state, Duration::ZERO);
         assert!(old.exists());
-        std::fs::remove_dir_all(&aside).unwrap();
+        // Months later, with a sound copy made since, a start lets it go.
+        std::fs::create_dir_all(aside.join("20250101T000000000Z")).unwrap();
+        let copies = buro_conversations::backup::dir(&state.paths.db_path);
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::write(copies.join("buro-diaria-v10-20250301T000000000Z.db"), "x").unwrap();
+        sweep_on_start(&state);
+        assert!(!aside.exists());
         sweep(&state, Duration::ZERO);
         assert!(!old.exists());
     }

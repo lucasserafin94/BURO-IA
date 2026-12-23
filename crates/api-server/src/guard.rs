@@ -289,6 +289,7 @@ mod tests {
             api_key: Some("k".into()),
             lan: true,
             host_names: names,
+            ..Config::default()
         };
         assert!(check_place(&headers("192.168.0.5:11434"), &on).is_ok());
         assert!(check_place(&headers("evil.com"), &on).is_err());

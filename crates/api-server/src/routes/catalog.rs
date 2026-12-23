@@ -246,7 +246,7 @@ pub(crate) async fn not_here(State(ctx): Shared, headers: HeaderMap) -> Response
     }
     ApiError::new(
         StatusCode::NOT_IMPLEMENTED,
-        "instale, apague e crie modelos pelo BURO (Descobrir → Modelos); a API só conversa",
+        "a API do BURO não cria, copia nem publica modelos",
     )
     .response(Style::Ollama)
 }

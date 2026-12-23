@@ -39,7 +39,7 @@ pub(crate) trait Translator: Send {
 }
 
 /// Silence after which [`Translator::keep_alive`] is sent.
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
+pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// How long a streamed answer waits for the engine before it begins anyway
 /// (loading a model takes longer than some clients wait for the headers).
 /// A failure within this time still has its own HTTP status.
@@ -320,7 +320,7 @@ fn failed_answer(
 }
 
 /// A response body fed from a channel.
-fn channel_body(
+pub(crate) fn channel_body(
     rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
     content_type: &'static str,
 ) -> Response {

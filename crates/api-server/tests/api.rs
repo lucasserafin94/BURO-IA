@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use buro_api_server::{
-    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, Upstream,
+    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, Upstream,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,18 @@ struct Fake {
     unload_delay: Mutex<std::time::Duration>,
     /// The audit log: route and whether it went well.
     records: Mutex<Vec<(String, bool)>>,
+    /// Installations that ended before their end.
+    abandoned: Arc<Mutex<u32>>,
+    deleted: Mutex<Vec<String>>,
+}
+
+/// Counts an installation dropped on the way.
+struct Abandoned(Arc<Mutex<u32>>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() += 1;
+    }
 }
 
 impl Fake {
@@ -32,6 +44,8 @@ impl Fake {
             contexts: Mutex::default(),
             unload_delay: Mutex::default(),
             records: Mutex::default(),
+            abandoned: Arc::default(),
+            deleted: Mutex::default(),
         })
     }
 
@@ -101,6 +115,45 @@ impl Backend for Fake {
         let delay = *self.unload_delay.lock().unwrap();
         tokio::time::sleep(delay).await;
         self.unloaded.lock().unwrap().push(id.to_string());
+        Ok(())
+    }
+    async fn installable(&self) -> Vec<String> {
+        ["qwen3-8b/q4_k_m", "cheio/q4", "cai/q4", "eterno/q4"]
+            .map(String::from)
+            .to_vec()
+    }
+    async fn pull(
+        &self,
+        id: &str,
+        on_step: &(dyn Fn(PullStep) + Send + Sync),
+    ) -> Result<(), BackendError> {
+        if id == "cheio/q4" {
+            return Err(BackendError::Refused("a internet está desligada".into()));
+        }
+        on_step(PullStep::Preparing);
+        for completed in [0, 400, 400, 1000] {
+            on_step(PullStep::Downloading {
+                total: 1000,
+                completed,
+            });
+        }
+        if id == "cai/q4" {
+            return Err(BackendError::Unavailable("a conexão caiu".into()));
+        }
+        if id == "eterno/q4" {
+            let _count = Abandoned(self.abandoned.clone());
+            std::future::pending::<()>().await;
+        }
+        on_step(PullStep::Verifying);
+        Ok(())
+    }
+    async fn delete(&self, id: &str) -> Result<(), BackendError> {
+        if id == "nomic-embed-text/f16" {
+            return Err(BackendError::Refused(
+                "você não confirmou no BURO em 2 minutos".into(),
+            ));
+        }
+        self.deleted.lock().unwrap().push(id.to_string());
         Ok(())
     }
     fn record(&self, route: &str, _model: &str, ok: bool) {
@@ -356,11 +409,11 @@ async fn web_pages_unknown_models_and_missing_keys_are_refused() {
         .contains("gemma3-12b/q4_k_m"));
     let r = http
         .post(format!("{base}/api/pull"))
-        .json(&json!({ "model": "x" }))
+        .json(&json!({ "model": "qwen3-8b" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 501);
+    assert_eq!(r.status(), 403);
     assert!(
         fake.loaded.lock().unwrap().is_empty(),
         "nothing loaded for refused requests"
@@ -651,6 +704,194 @@ async fn keep_alive_zero_unloads_without_loading() {
         fake.loaded.lock().unwrap().as_slice(),
         ["gemma3-12b/q4_k_m"]
     );
+
+    // `/api/generate` too, with the answer's own field, whatever the
+    // `keep_alive`.
+    let r: Value = http
+        .post(format!("{base}/api/generate"))
+        .json(&json!({ "model": "gemma3-12b", "keep_alive": "10m" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        (&r["done"], &r["done_reason"], &r["response"]),
+        (&json!(true), &json!("load"), &json!(""))
+    );
+    assert_eq!(fake.loaded.lock().unwrap().len(), 2);
+    assert_eq!(fake.records(4).await[3], ("/api/generate".into(), true));
+}
+
+fn managed() -> Config {
+    Config {
+        manage: true,
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn installing_and_deleting_are_refused_until_turned_on() {
+    let (base, _mock, fake, _stop) = start(Config::default()).await;
+    let http = reqwest::Client::new();
+    for (method, path) in [
+        (reqwest::Method::POST, "/api/pull"),
+        (reqwest::Method::DELETE, "/api/delete"),
+    ] {
+        let r = http
+            .request(method, format!("{base}{path}"))
+            .json(&json!({ "model": "gemma3-12b" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "{path}");
+        let v: Value = r.json().await.unwrap();
+        assert!(v["error"].as_str().unwrap().contains("Servidor local"));
+    }
+    assert!(fake.deleted.lock().unwrap().is_empty());
+
+    // Turned on, the key and the web pages' refusal still stand.
+    let cfg = Config {
+        api_key: Some("segredo".into()),
+        ..managed()
+    };
+    let (base, _mock, fake, _stop) = start(cfg).await;
+    let ask = |key: &str, origin: &str| {
+        http.delete(format!("{base}/api/delete"))
+            .bearer_auth(key)
+            .header("origin", origin)
+            .json(&json!({ "model": "gemma3-12b" }))
+            .send()
+    };
+    assert_eq!(ask("errada", "app://x").await.unwrap().status(), 401);
+    let web = ask("segredo", "https://evil.example").await.unwrap();
+    assert_eq!(web.status(), 403);
+    assert!(fake.deleted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_pull_speaks_ollamas_lines() {
+    let (base, _mock, fake, _stop) = start(managed()).await;
+    let http = reqwest::Client::new();
+    let pull = |body: Value| http.post(format!("{base}/api/pull")).json(&body).send();
+
+    let r = pull(json!({ "model": "qwen3-8b:q4_k_m" })).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "application/x-ndjson");
+    let text = r.text().await.unwrap();
+    let digest = text
+        .split("\"digest\":\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_string();
+    assert_eq!(digest.len(), "sha256:".len() + 64);
+    let short = &digest[7..19];
+    let bytes = format!("{{\"status\":\"pulling {short}\",\"digest\":\"{digest}\",\"total\":1000");
+    assert_eq!(
+        text,
+        format!(
+            "{{\"status\":\"pulling manifest\"}}\n\
+             {bytes}}}\n\
+             {bytes},\"completed\":400}}\n\
+             {bytes},\"completed\":1000}}\n\
+             {{\"status\":\"verifying sha256 digest\"}}\n\
+             {{\"status\":\"writing manifest\"}}\n\
+             {{\"status\":\"success\"}}\n"
+        )
+    );
+
+    // Whole: only how it ended.
+    let r = pull(json!({ "name": "qwen3-8b", "stream": false }))
+        .await
+        .unwrap();
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v, json!({ "status": "success" }));
+
+    // Not in the catalog: nothing is fetched, whatever the name says.
+    for name in ["llama3", "https://evil.example/x.gguf", "../qwen3-8b"] {
+        let r = pull(json!({ "model": name })).await.unwrap();
+        assert_eq!(r.status(), 404, "{name}");
+        let v: Value = r.json().await.unwrap();
+        assert!(v["error"].as_str().unwrap().contains(name));
+    }
+    // Refused before the first line: an HTTP error.
+    let r = pull(json!({ "model": "cheio" })).await.unwrap();
+    assert_eq!(r.status(), 403);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"], "a internet está desligada");
+    // Broken on the way: an error line and no success.
+    let text = pull(json!({ "model": "cai" }))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!text.contains("success"), "{text}");
+    assert_eq!(
+        text.lines().last().unwrap(),
+        "{\"error\":\"a conexão caiu\"}"
+    );
+    let r = pull(json!({ "model": "cai", "stream": false }))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+    let ok: Vec<bool> = fake.records(5).await.iter().map(|(_, ok)| *ok).collect();
+    assert_eq!(ok, [true, true, false, false, false]);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_stops_the_download() {
+    let (base, _mock, fake, _stop) = start(managed()).await;
+    let http = reqwest::Client::new();
+    for (i, stream) in [true, false].into_iter().enumerate() {
+        let asked = http
+            .post(format!("{base}/api/pull"))
+            .json(&json!({ "model": "eterno", "stream": stream }))
+            .timeout(std::time::Duration::from_millis(500))
+            .send()
+            .await;
+        match asked {
+            Ok(mut r) => {
+                assert!(r.chunk().await.unwrap().is_some());
+                drop(r);
+            }
+            Err(e) => assert!(!stream && e.is_timeout(), "{e}"),
+        }
+        for _ in 0..100 {
+            if *fake.abandoned.lock().unwrap() > i as u32 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(*fake.abandoned.lock().unwrap(), i as u32 + 1, "{stream}");
+    }
+}
+
+#[tokio::test]
+async fn deleting_answers_what_the_person_said() {
+    let (base, _mock, fake, _stop) = start(managed()).await;
+    let http = reqwest::Client::new();
+    let delete = |name: &str| {
+        http.delete(format!("{base}/api/delete"))
+            .json(&json!({ "model": name }))
+            .send()
+    };
+    let r = delete("gemma3-12b").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "");
+    assert_eq!(
+        fake.deleted.lock().unwrap().as_slice(),
+        ["gemma3-12b/q4_k_m"]
+    );
+    let r = delete("nomic-embed-text").await.unwrap();
+    assert_eq!(r.status(), 403);
+    let v: Value = r.json().await.unwrap();
+    assert!(v["error"].as_str().unwrap().contains("2 minutos"));
+    assert_eq!(delete("llama3").await.unwrap().status(), 404);
+    let ok: Vec<bool> = fake.records(2).await.iter().map(|(_, ok)| *ok).collect();
+    assert_eq!(ok, [true, false]);
 }
 
 #[tokio::test]

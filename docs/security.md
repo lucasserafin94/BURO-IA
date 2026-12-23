@@ -6,7 +6,7 @@ Princípio: **defense-in-depth, local-first, nada silencioso.**
 
 | Superfície | Risco | Controle atual |
 |---|---|---|
-| WebView (UI) | XSS via saída de modelo → acesso a comandos | CSP restrita (`script-src 'self'`, sem eval). O Markdown é renderizado por `react-markdown` sem HTML bruto. Imagens de saída de modelo **não** são buscadas. Um link não navega a janela do BURO: o clique mostra o site e o endereço completo e só abre depois da confirmação |
+| WebView (UI) | XSS via saída de modelo → acesso a comandos | CSP restrita (`script-src 'self'`, sem eval). O Markdown é renderizado por `react-markdown` sem HTML bruto. As cores do código (`highlight.js`) e as fórmulas (KaTeX com `trust: false`) são o único HTML inserido: as duas escapam o texto do modelo, e nada delas vem da internet. Imagens de saída de modelo **não** são buscadas. Um link não navega a janela do BURO: o clique mostra o site e o endereço completo e só abre depois da confirmação |
 | Comandos IPC | Entrada maliciosa | Toda entrada é validada em Rust (tamanho de mensagem, referência de modelo, nome de arquivo). Nenhum comando aceita caminho de arquivo vindo do frontend |
 | Permissões Tauri | Frontend com poder demais | Capabilities: só `core:default`. Sem shell, sem fs, sem diálogo, sem opener no frontend |
 | Abertura de URLs | Abrir URL arbitrária | Só o backend abre URLs. Links e fontes de respostas (`open_external_url`): só http e https, sem usuário ou senha embutidos, sem espaços ou caracteres de controle e até 2048 caracteres; abrem no navegador da pessoa depois da confirmação, nunca a pedido de um modelo, e o audit log guarda só o site |

@@ -139,7 +139,7 @@ vídeo), Janela de contexto, Mostrar detalhes técnicos nas respostas e Hardware
 ## Barra lateral e painel à direita
 
 Barra lateral: Nova conversa, Buscar conversas (procura nos títulos e no texto das mensagens, com ou
-sem acento; clique num trecho encontrado para abrir a conversa naquela mensagem), o histórico (renomear e excluir em cada conversa) e,
+sem acento e pelo começo das palavras; clique num trecho encontrado para abrir a conversa naquela mensagem), o histórico (renomear e excluir em cada conversa) e,
 no rodapé, os botões Tarefas, Skills e Configurações. Painel à direita: Ambiente, Contexto (quanto
 da janela de contexto está em uso), memória de vídeo e RAM, e Saídas (código, arquivos, imagens,
 vídeos e áudios da conversa, com botão para baixar).

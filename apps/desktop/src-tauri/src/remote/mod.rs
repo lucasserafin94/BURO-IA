@@ -194,6 +194,11 @@ pub enum HostCmd {
     },
 }
 
+/// The entry in a conversation's log that stands for [`messages_replaced`],
+/// for a phone that was not connected then. It is not a message of the
+/// protocol: [`host`] answers it with the whole conversation.
+const REPLACED: &str = "MessagesReplaced";
+
 /// What the bus passes on to the phones, in order.
 enum BusItem {
     Event(Box<ChatEvent>),
@@ -304,6 +309,13 @@ async fn bus_task(app: AppHandle, mut rx: mpsc::UnboundedReceiver<(String, BusIt
                     BusItem::Event(ev) => *ev,
                     BusItem::Replaced => {
                         flush(&app, &mut pending);
+                        let mark = serde_json::json!({ "type": REPLACED });
+                        let logged = state
+                            .store()
+                            .and_then(|s| Ok(s.append_event(&cid, REPLACED, None, &mark)?));
+                        if let Err(e) = logged {
+                            tracing::debug!(error = %e.message, "remote event not recorded");
+                        }
                         state.remote.send(HostCmd::Broadcast {
                             message: host::get_messages(&app, &cid),
                             conversation_id: cid,

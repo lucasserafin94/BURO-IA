@@ -270,7 +270,7 @@ function HistoryActions({
           className="ghost-btn small"
           disabled={busy}
           onClick={onRegenerate}
-          title="Descarta esta resposta e responde de novo à sua última mensagem"
+          title="Responde de novo à sua última mensagem; esta resposta fica guardada em outra versão"
         >
           <Icon name="sparkle" size={13} /> Regenerar
         </button>
@@ -289,7 +289,7 @@ function HistoryActions({
   );
 }
 
-/** A message you wrote: "Editar" sends it again (what came after it is removed). */
+/** A message you wrote: "Editar" sends it again (what there was becomes another version). */
 function UserMessage({
   message,
   busy,
@@ -356,7 +356,7 @@ function UserMessage({
             <button type="button" className="ghost-btn small" onClick={() => setEditing(false)}>
               Cancelar
             </button>
-            <span className="muted small">As mensagens depois desta serão apagadas.</span>
+            <span className="muted small">O texto de agora e as respostas ficam guardados em outra versão.</span>
           </div>
           {keepsEffects && (
             <div className="muted small">

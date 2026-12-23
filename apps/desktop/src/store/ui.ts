@@ -120,6 +120,14 @@ interface UiState {
   setActiveConversation: (id: string | null) => void;
   /** The conversation just created: keeps the model picked and the message written on the new-chat screen. */
   startConversation: (id: string) => void;
+  /** A message found in a search, to show once its conversation is read. */
+  focusMessage: { conversationId: string; messageId: string } | null;
+  /** Opens the conversation at that message. */
+  openMessage: (conversationId: string, messageId: string) => void;
+  clearFocusMessage: () => void;
+  /** Ctrl+K: conversations, commands and settings in one box. */
+  paletteOpen: boolean;
+  setPaletteOpen: (open: boolean) => void;
   unreadChatResults: Record<string, ChatResult>;
   chatNotice: ChatNotice | null;
   notifyChatResult: (id: string, result: ChatResult) => void;
@@ -129,7 +137,7 @@ interface UiState {
   closeSettings: () => void;
 }
 
-export const useUi = create<UiState>((set) => ({
+export const useUi = create<UiState>((set, get) => ({
   activeConversationId: null,
   modelOverride: null,
   modelOverrides: readConversationModels(),
@@ -223,6 +231,14 @@ export const useUi = create<UiState>((set) => ({
       };
     });
   },
+  focusMessage: null,
+  openMessage: (conversationId, messageId) => {
+    get().setActiveConversation(conversationId);
+    set({ focusMessage: { conversationId, messageId } });
+  },
+  clearFocusMessage: () => set({ focusMessage: null }),
+  paletteOpen: false,
+  setPaletteOpen: (open) => set({ paletteOpen: open }),
   unreadChatResults: {},
   chatNotice: null,
   notifyChatResult: (id, result) =>

@@ -70,6 +70,18 @@ describe('files of answers no longer in the conversation', () => {
     expect(screen.getAllByRole('button', { name: 'Desfazer' })).toHaveLength(2);
   });
 
+  it('of another version are not called discarded', async () => {
+    changes = [change('guardada'), change('antiga')];
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <DiscardedChanges conversationId="c" answers={[]} archived={['guardada']} busy={false} />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText('Mudanças de outra versão da resposta: guardada.txt')).toBeInTheDocument();
+    expect(screen.getByText('Mudanças de uma resposta descartada: antiga.txt')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Desfazer' })).toHaveLength(2);
+  });
+
   it('take no room when there is nothing to put back', async () => {
     changes = [change('na-tela')];
     const client = new QueryClient();

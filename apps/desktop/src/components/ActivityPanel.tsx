@@ -24,6 +24,7 @@ export function stepKind(tool: string): { icon: IconName; label: string } {
   if (tool === 'fs_list' || tool === 'fs_search' || tool === 'fs_grep' || tool === 'fs_mkdir')
     return { icon: 'folder', label: 'Pasta' };
   if (tool === 'fs_read') return { icon: 'file', label: 'Arquivo' };
+  if (tool === 'skill_read') return { icon: 'file', label: 'Skill' };
   if (tool.startsWith('browser_')) return { icon: 'globe', label: 'Navegador' };
   if (tool.startsWith('web_')) return { icon: 'globe', label: 'Internet' };
   return { icon: 'bolt', label: 'Ferramenta' };

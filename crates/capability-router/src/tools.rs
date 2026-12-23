@@ -37,6 +37,11 @@ pub const CODE_TOOLS: [&str; 8] = [
     "project_check",
 ];
 
+/// Family of `skill_read`, which exists only while the person has a skill
+/// enabled. Its description lists the skills, so the model must always see
+/// it: it takes one of the places, and no words are matched against it.
+pub const SKILLS_GROUP: &str = "skills";
+
 /// A tool the router may offer.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolCandidate<'a> {
@@ -357,8 +362,25 @@ fn fallback(candidates: &[ToolCandidate<'_>], max: usize) -> Vec<String> {
 }
 
 /// Names of the tools to offer for `message` under `profile`, at most `max`.
-/// The Code profile's own tools come first and take their places from `max`.
+/// The Code profile's own tools come first and take their places from `max`;
+/// a tool of [`SKILLS_GROUP`] always has one.
 pub fn select_tools_for(
+    profile: ToolProfile,
+    message: &str,
+    candidates: &[ToolCandidate<'_>],
+    max: usize,
+) -> Vec<String> {
+    let (skills, others): (Vec<ToolCandidate>, Vec<ToolCandidate>) = candidates
+        .iter()
+        .copied()
+        .partition(|c| c.group == SKILLS_GROUP);
+    let left = max.saturating_sub(skills.len());
+    let mut names = select_by_profile(profile, message, &others, left);
+    names.extend(skills.iter().map(|c| c.name.to_string()));
+    names
+}
+
+fn select_by_profile(
     profile: ToolProfile,
     message: &str,
     candidates: &[ToolCandidate<'_>],
@@ -761,6 +783,32 @@ mod tests {
                 assert!(s.contains(&t.to_string()), "{msg}: {s:?}");
             }
         }
+    }
+
+    /// `skill_read` takes one place when it exists, whatever the request
+    /// says, and changes nothing about how the others are chosen.
+    #[test]
+    fn an_enabled_skill_takes_one_place() {
+        let k = kw();
+        let without = with_sqlite(&k);
+        let mut with = without.clone();
+        with.push(ToolCandidate {
+            name: "skill_read",
+            description: "- tabelas: consulta tabelas no banco de dados e apaga arquivos",
+            group: SKILLS_GROUP,
+            keywords: &[],
+        });
+        for profile in [ToolProfile::Auto, ToolProfile::Code] {
+            for msg in ["continue", "quais tabelas existem no banco sqlite?"] {
+                let s = select_tools_for(profile, msg, &with, MAX_TOOLS);
+                assert!(s.len() <= MAX_TOOLS, "{msg}: {s:?}");
+                assert_eq!(s.last().map(String::as_str), Some("skill_read"), "{msg}");
+                let before = select_tools_for(profile, msg, &without, MAX_TOOLS - 1);
+                assert_eq!(s[..s.len() - 1], before[..], "{msg}");
+            }
+        }
+        let s = select_tools_for(ToolProfile::Auto, "continue", &without, MAX_TOOLS);
+        assert!(!s.contains(&"skill_read".to_string()));
     }
 
     /// Moving, copying, creating folders, searching inside files and

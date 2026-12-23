@@ -51,8 +51,8 @@ export function ApprovalCard({
       <Text style={{ color: t.text, fontWeight: '700' }}>Posso fazer isto no computador?</Text>
       {approval.afterInjection ? (
         <Text style={{ color: t.danger }}>
-          Atenção: um resultado de ferramenta nesta tarefa tentou dar ordens ao BURO. Confira se foi você quem pediu
-          isto.
+          Atenção: nesta tarefa a IA leu um texto de fora (página, arquivo, ferramenta ou skill) que pode dar ordens a
+          ela. Confira se foi você quem pediu isto.
         </Text>
       ) : null}
       <Text style={{ color: t.text }}>{approval.summary || approval.action}</Text>

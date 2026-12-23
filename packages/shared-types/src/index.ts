@@ -1405,6 +1405,39 @@ export interface SkillDraft {
   triggers: string[];
 }
 
+/** Where a SKILL.md was found. Only `imported` ones are BURO's copies. */
+export type SkillOrigin = 'imported' | 'claude' | 'agents' | 'project';
+
+/** A skill in the SKILL.md format (Claude Code, Codex): written by others. */
+export interface SkillFileView {
+  id: string;
+  name: string;
+  description: string;
+  origin: SkillOrigin;
+  folder: string;
+  enabled: boolean;
+  /** Its text changed after the person enabled it: off until seen again. */
+  changed: boolean;
+}
+
+export interface SkillFilesView {
+  skills: SkillFileView[];
+  /** Folders with a SKILL.md BURO cannot use. */
+  broken: { folder: string; reason: string }[];
+}
+
+export interface SkillFileText {
+  /** Goes back when enabling: the "yes" covers this text only. */
+  hash: string;
+  text: string;
+  files: string[];
+}
+
+export interface ImportedSkill {
+  id: string;
+  list: SkillFilesView;
+}
+
 export interface TaskView {
   id: string;
   title: string;

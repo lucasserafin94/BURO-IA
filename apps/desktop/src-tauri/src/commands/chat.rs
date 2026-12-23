@@ -2184,17 +2184,24 @@ async fn orchestrate_turn(
     // What the arbiter answered, when it was asked (route record).
     let mut arbiter_note: Option<buro_capability_router::ArbiterNote> = None;
     let mut exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
+    // "Use a skill revisar-contrato": an enabled SKILL.md, which only the
+    // agent can read (BURO's own skills, below, are chosen by rules). The
+    // agent does not get attached files, so with one the request stays here.
+    let asked_skill_file = memory_cmd.is_none()
+        && !guest
+        && !turn_options().chat_only
+        && crate::skill_files::asked_for(state, &conversation_id, &text);
+    let to_agent = selected_agent.is_some() || (asked_skill_file && files.is_empty());
     // Skills are chosen by rules before anything else: they are the
     // reliable path, whatever model is installed.
-    let skill =
-        if memory_cmd.is_some() || guest || turn_options().chat_only || selected_agent.is_some() {
-            None
-        } else {
-            buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
-        };
+    let skill = if memory_cmd.is_some() || guest || turn_options().chat_only || to_agent {
+        None
+    } else {
+        buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
+    };
     if memory_cmd.is_some() || skill.is_some() || guest {
         exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
-    } else if selected_agent.is_some() {
+    } else if to_agent {
         exec_plan = buro_capability_router::plan_intent(Intent::ComputerTask, &available);
         scored.intent = Intent::ComputerTask;
         scored.confidence = 1.0;
@@ -2676,6 +2683,18 @@ async fn orchestrate_turn(
                 .card(&chosen.model.name)
                 .is_some_and(|c| c.tools),
     });
+    // The person named a skill this answer cannot read: say it, instead of
+    // answering as if it had been used.
+    if asked_skill_file && !with_tools {
+        let m = state.store()?.add_message(
+            &conversation_id,
+            Role::Notice,
+            "Com um arquivo anexado, esta resposta não consegue usar a skill que você pediu; vou responder sem ela. \
+             Para usar a skill, peça de novo sem o anexo e diga em que pasta do computador o arquivo está.",
+            MessageStatus::Complete,
+        )?;
+        send(ChatEvent::Notice { message: m });
+    }
 
     // From here on "Parar" stops the turn: the compaction and the model
     // load below can take minutes.

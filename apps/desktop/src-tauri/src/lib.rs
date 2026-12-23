@@ -47,6 +47,7 @@ mod route;
 mod script_guard;
 mod secrets;
 mod settings;
+mod skill_files;
 mod skills;
 mod speech;
 mod startup;
@@ -373,6 +374,11 @@ pub fn run() {
             skills::set_skill_enabled,
             skills::save_custom_skill,
             skills::delete_custom_skill,
+            skill_files::list_skill_files,
+            skill_files::read_skill_file,
+            skill_files::set_skill_file_enabled,
+            skill_files::import_skill,
+            skill_files::delete_imported_skill,
             user_memory::list_memories,
             user_memory::add_memory,
             user_memory::delete_memory,

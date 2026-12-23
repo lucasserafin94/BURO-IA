@@ -3013,6 +3013,21 @@ svg.flip {
   gap: 4px;
   align-items: center;
 }
+.skill-folder {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+.skill-text {
+  margin: 0;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--bg-sunken);
+}
 .skill-actions {
   display: flex;
   gap: 6px;

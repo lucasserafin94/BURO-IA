@@ -64,7 +64,8 @@ fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-fn folder_of(state: &AppState, conversation_id: &str) -> Option<PathBuf> {
+/// The project folder of a conversation, while it exists.
+pub fn folder_of(state: &AppState, conversation_id: &str) -> Option<PathBuf> {
     let folder = state
         .store()
         .ok()?

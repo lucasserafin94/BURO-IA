@@ -62,7 +62,10 @@ import type {
   RemoteStatus,
   TtsStatus,
   BrowserFrame,
+  ImportedSkill,
   SkillDraft,
+  SkillFilesView,
+  SkillFileText,
   SkillView,
   SettingsPatch,
   TaskView,
@@ -291,6 +294,16 @@ export const api = {
       },
     }),
   deleteCustomSkill: (id: string) => invoke<SkillView[]>('delete_custom_skill', { id }),
+  listSkillFiles: (conversationId: string | null) => invoke<SkillFilesView>('list_skill_files', { conversationId }),
+  readSkillFile: (id: string, conversationId: string | null) =>
+    invoke<SkillFileText>('read_skill_file', { id, conversationId }),
+  /** `hash`: of the text the person saw; needed to enable. */
+  setSkillFileEnabled: (id: string, enabled: boolean, hash: string | null, conversationId: string | null) =>
+    invoke<SkillFilesView>('set_skill_file_enabled', { id, enabled, hash, conversationId }),
+  importSkill: (zip: boolean, conversationId: string | null) =>
+    invoke<ImportedSkill | null>('import_skill', { zip, conversationId }),
+  deleteImportedSkill: (id: string, conversationId: string | null) =>
+    invoke<SkillFilesView>('delete_imported_skill', { id, conversationId }),
   mcpOverview: () => invoke<McpOverview>('mcp_overview'),
   mcpAddCatalog: (catalogId: string) => invoke<McpOverview>('mcp_add_catalog', { catalogId }),
   mcpAddManual: (server: McpManualServer) => invoke<McpOverview>('mcp_add_manual', { server }),

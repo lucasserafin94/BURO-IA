@@ -26,5 +26,7 @@ export default defineConfig({
     globals: false,
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.test.{ts,tsx}'],
+    // Styles are emptied in tests, except when one reads the file as text.
+    css: { include: [/\.css\?raw$/] },
   },
 });

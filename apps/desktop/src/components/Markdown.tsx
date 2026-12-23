@@ -1,10 +1,12 @@
-import { memo, useState, type ReactNode } from 'react';
+import { memo, useEffect, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ExternalLink } from './ExternalLink';
+import { Formula } from './Formula';
 import { Icon } from './Icon';
 import { api, errorMessage } from '../lib/ipc';
 import { protectBareNumbers } from '../lib/format';
+import { COLOURABLE, extractMath, finishTree, type TreeNode } from '../lib/math';
 
 const EXT: Record<string, string> = {
   python: 'py',
@@ -58,6 +60,22 @@ function textOf(node: ReactNode): string {
   return '';
 }
 
+/** The code coloured, or `null` while it is plain (not finished, not loaded yet, a language not known). */
+function useColoured(code: string, lang: string, ready: boolean): string | null {
+  const [done, setDone] = useState<{ code: string; html: string | null } | null>(null);
+  useEffect(() => {
+    if (!ready) return;
+    let left = false;
+    import('../lib/highlight')
+      .then((m) => !left && setDone({ code, html: m.colourCode(code, lang) }))
+      .catch(() => {});
+    return () => {
+      left = true;
+    };
+  }, [code, lang, ready]);
+  return ready && done?.code === code ? done.html : null;
+}
+
 function CodeBlock({ children }: { children?: ReactNode }) {
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
@@ -68,6 +86,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
       ? ((child as { props: { className?: string } }).props.className ?? '')
       : '';
   const lang = /language-([\w+-]+)/.exec(className)?.[1] ?? '';
+  const coloured = useColoured(textOf(children), lang, className.split(' ').includes(COLOURABLE));
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(textOf(children).replace(/\n$/, ''));
@@ -106,7 +125,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
           </button>
         </span>
       </div>
-      <pre>{children}</pre>
+      <pre>{coloured ? <code dangerouslySetInnerHTML={{ __html: coloured }} /> : children}</pre>
     </div>
   );
 }
@@ -125,14 +144,24 @@ const components: Components = {
       {children}
     </ExternalLink>
   ),
+  // Only formulas become spans with TeX; the rest are what Markdown made.
+  span: ({ children, className, node }) => {
+    const tex = node?.properties.dataTex;
+    if (typeof tex !== 'string') return <span className={className}>{children}</span>;
+    return <Formula tex={tex} display={!!className?.includes('math-display')} source={textOf(children)} />;
+  },
   img: ({ alt }) => <span className="md-link">[imagem: {alt}]</span>,
 };
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+/** `live`: the text is still being written, so its code is not coloured yet. */
+export const Markdown = memo(function Markdown({ text, live = false }: { text: string; live?: boolean }) {
+  const { text: source, formulas } = extractMath(text);
+  const finish = () => (tree: TreeNode, file: { toString: () => string }) =>
+    finishTree(tree, file.toString(), formulas, !live);
   return (
     <div className="markdown">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {protectBareNumbers(text)}
+      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[finish]} components={components}>
+        {protectBareNumbers(source)}
       </ReactMarkdown>
     </div>
   );

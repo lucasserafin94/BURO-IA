@@ -579,7 +579,7 @@ function Thinking({ text, open }: { text: string; open: boolean }) {
   if (!text) return null;
   return (
     <div className="thinking">
-      <button type="button" className="thinking-toggle" onClick={() => setExpanded((v) => !v)}>
+      <button type="button" className="thinking-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
         <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={14} />
         {open ? 'Pensando…' : 'Raciocínio'}
       </button>
@@ -884,7 +884,7 @@ export function MessageItem({
           percent={progressPercent(stream)}
         />
       )}
-      {answer && <Markdown text={answer} />}
+      {answer && <Markdown text={answer} live={streaming} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
       {!streaming && message.status === 'complete' && wasCut(message.execution) && (
         // Without a word of answer (it was all reasoning) there is nothing

@@ -869,7 +869,19 @@ async fn the_second_chance_is_a_step_like_the_others() {
 
 /// Runs the script in a project with a `Cargo.toml`. `shell`: what the
 /// terminal answers.
-async fn in_project(script: Vec<ToolChatOutcome>, shell: Arc<Fake>, goal: bool) -> (Outcome, Model) {
+async fn in_project(
+    script: Vec<ToolChatOutcome>,
+    shell: Arc<Fake>,
+    goal: bool,
+) -> (Outcome, Model) {
+    in_project_replying(script.into_iter().map(Ok).collect(), shell, goal).await
+}
+
+async fn in_project_replying(
+    replies: Vec<Reply>,
+    shell: Arc<Fake>,
+    goal: bool,
+) -> (Outcome, Model) {
     let dir = tempfile::tempdir().unwrap();
     let home = paths::real_path(dir.path());
     let root = home.join("projeto");
@@ -878,7 +890,7 @@ async fn in_project(script: Vec<ToolChatOutcome>, shell: Arc<Fake>, goal: bool) 
     let project = Arc::new(project::Project::new(root, home.join("cp")));
     let mut tools = files_and(vec![shell]);
     tools.register(Arc::new(check::ProjectCheck)).unwrap();
-    let llm = Model::new(script);
+    let llm = Model::replying(replies);
     let o = run_with(&llm, &tools, &home, Some(project), 8, goal).await;
     (o, llm)
 }
@@ -939,6 +951,44 @@ async fn an_empty_reply_to_the_reminder_keeps_the_answer() {
     let script = vec![write_file("a.rs", "x"), answer("Pronto."), answer(" ")];
     let (o, _) = in_project(script, shell, false).await;
     assert_eq!(o.run().answer, "Pronto.");
+}
+
+/// The reminder never costs the person an answer that was ready: the model
+/// fails, is stopped, or uses up its steps after it.
+#[tokio::test]
+async fn an_answer_that_was_ready_is_not_lost_after_the_reminder() {
+    let stopped = ToolChatOutcome {
+        cancelled: true,
+        ..Default::default()
+    };
+    let checks: Vec<Reply> = (0..6)
+        .map(|n| {
+            let command = format!("cargo test -p parte{n}");
+            Ok(call("shell_run", json!({ "command": command })))
+        })
+        .collect();
+    for (end, cancelled) in [
+        (vec![Err(RuntimeError::RateLimited("429".into()))], false),
+        (vec![Ok(stopped)], true),
+        (checks, false),
+    ] {
+        let mut replies = vec![Ok(write_file("a.rs", "x")), Ok(answer("Pronto."))];
+        replies.extend(end);
+        let shell = Fake::shell(vec![("1 failed", 101)]);
+        let (o, _) = in_project_replying(replies, shell, false).await;
+        assert_eq!(o.run().answer, "Pronto.");
+        assert_eq!(o.run().cancelled, cancelled);
+    }
+
+    // It is not the answer to what was changed after it.
+    let replies = vec![
+        Ok(write_file("a.rs", "x")),
+        Ok(answer("Pronto.")),
+        Ok(write_file("b.rs", "y")),
+        Err(RuntimeError::RateLimited("429".into())),
+    ];
+    let (o, _) = in_project_replying(replies, Fake::shell(vec![("", 0)]), false).await;
+    assert_eq!(o.run().stopped_reason.as_deref(), Some("provider_rate_limit"));
 }
 
 #[tokio::test]

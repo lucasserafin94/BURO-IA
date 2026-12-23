@@ -361,7 +361,7 @@ pub async fn run_agent(
     let mut keeper = ContextKeeper::new(window, &messages);
     let mut goal_reviews_without_progress = 0;
     // The model is reminded once to check what it changed. The answer it had
-    // ready is kept, in case it has nothing more to say.
+    // ready is kept, in case it has nothing more to say or cannot go on.
     let mut reminded = false;
     let mut held: Option<(String, Option<String>)> = None;
     // The action the user said no to in the current batch.
@@ -388,6 +388,20 @@ pub async fn run_agent(
         ($specs:expr, $build:expr, $on_delta:expr) => {
             match ask!($specs, $build, $on_delta) {
                 Ok(outcome) => outcome,
+                // The work was done and the answer ready before the reminder.
+                Err(_) if held.is_some() && !goal_mode => {
+                    tracing::warn!("the model stopped after the reminder; its answer is kept");
+                    let (answer, finish_reason) = held.unwrap_or_default();
+                    emit(AgentEvent::TextReset);
+                    emit(AgentEvent::Text { delta: answer.clone() });
+                    return Ok(AgentRun {
+                        answer,
+                        steps,
+                        stopped_reason: None,
+                        cancelled: false,
+                        finish_reason,
+                    });
+                }
                 Err(buro_runtime::RuntimeError::RateLimited(detail)) => {
                     let answer = if detail.contains("limit_source=openrouter_free_tier_daily") {
                         "O OpenRouter atingiu a cota diária compartilhada dos modelos gratuitos (HTTP 429). Trocar entre os modelos :free da mesma conta não libera a cota; ela volta no próximo período do provedor. As ações já executadas estão em Atividade."
@@ -413,7 +427,7 @@ pub async fn run_agent(
     for turn in 0..max_steps {
         if cancel.is_cancelled() {
             return Ok(AgentRun {
-                answer: String::new(),
+                answer: held.unwrap_or_default().0,
                 steps,
                 stopped_reason: None,
                 cancelled: true,
@@ -428,7 +442,11 @@ pub async fn run_agent(
         let mut out = model_step!(&specs, &as_is, &on_delta);
         if out.cancelled || cancel.is_cancelled() {
             return Ok(AgentRun {
-                answer: out.content,
+                answer: if out.content.trim().is_empty() {
+                    held.unwrap_or_default().0
+                } else {
+                    out.content
+                },
                 steps,
                 stopped_reason: None,
                 cancelled: true,
@@ -768,6 +786,13 @@ pub async fn run_agent(
             if denied {
                 denied_action = Some(describe_call(&ctx, &tools, &call));
             }
+            // The answer kept does not tell of a later change.
+            if matches!(
+                done.record.mark,
+                Some(check::Mark::Changed | check::Mark::Broken)
+            ) {
+                held = None;
+            }
             steps.push(done.record);
             if denied || cancel.is_cancelled() {
                 break;
@@ -775,7 +800,7 @@ pub async fn run_agent(
         }
         if cancel.is_cancelled() {
             return Ok(AgentRun {
-                answer: String::new(),
+                answer: held.unwrap_or_default().0,
                 steps,
                 stopped_reason: None,
                 cancelled: true,
@@ -904,6 +929,18 @@ pub async fn run_agent(
                 finish_reason: out.finish_reason,
             });
         }
+    }
+    if let Some((answer, finish_reason)) = held.filter(|_| !goal_mode) {
+        emit(AgentEvent::Text {
+            delta: answer.clone(),
+        });
+        return Ok(AgentRun {
+            answer,
+            steps,
+            stopped_reason: None,
+            cancelled: false,
+            finish_reason,
+        });
     }
     Ok(AgentRun {
         answer: format!(

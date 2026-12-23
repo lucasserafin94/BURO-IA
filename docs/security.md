@@ -479,7 +479,11 @@ texto de terceiros feito para dar instruções à IA. Regras:
   dá ordens, tenha ou não palavras suspeitas: até o fim do pedido, nenhuma ação que muda algo ou
   usa a internet é aprovada pelo modo ("Autorizar tudo") nem por uma concessão anterior.
 - **A descrição vai em todo pedido ao agente**, fora dos marcadores; por isso perde os tokens de
-  template, é cortada em 500 caracteres e, se parecer dar ordens à IA, é omitida.
+  template, é cortada em 500 caracteres (menos quando há muitas skills ativas: 4.000 no total) e,
+  se parecer dar ordens à IA, é omitida.
+- **Nada escondido no texto.** Caracteres que a tela não mostra e a IA leria (tags Unicode,
+  seletores de variação extras, controles de direção) são retirados: o que a pessoa vê é o que o
+  modelo recebe.
 - **Nada sai da pasta da skill.** Caminhos com `..`, absolutos, com unidade, com fluxo alternativo
   (`a:b`) ou com nome de dispositivo são recusados, e o caminho real (links resolvidos) precisa
   estar dentro da pasta. Uma pasta de skills que é um link para fora não é lida.

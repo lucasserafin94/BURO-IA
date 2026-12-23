@@ -77,6 +77,8 @@ describe('SkillFiles', () => {
     expect(await screen.findByText('Nenhuma encontrada neste computador.')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Importar de um .zip' }));
     expect(await screen.findByText('Leia as cláusulas.')).toBeInTheDocument();
+    // The description goes to the AI too, so it is part of what is approved.
+    expect(screen.getByText('Publica o site.')).toBeInTheDocument();
     expect(calls('import_skill')[0]?.[1]).toEqual({ zip: true, conversationId: null });
     expect(calls('set_skill_file_enabled')).toHaveLength(0);
   });

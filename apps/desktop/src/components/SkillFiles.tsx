@@ -38,6 +38,7 @@ function Review({ s, onDone }: { s: SkillFileView; onDone: () => void }) {
   return (
     <div className="skill-editor">
       <strong>{s.name}</strong>
+      <div className="small">{s.description}</div>
       <div className="small">{ORIGIN[s.origin]}</div>
       <code className="skill-folder small">{s.folder}</code>
       <p className="field-help">

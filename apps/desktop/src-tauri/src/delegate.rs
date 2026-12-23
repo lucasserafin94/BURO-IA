@@ -1721,6 +1721,7 @@ mod tests {
             exit_code: None,
             evidence: false,
             file: None,
+            mark: None,
         }
     }
 

@@ -37,6 +37,7 @@ const ALIASES: &[(&str, &[&str])] = &[
     ("url", &["link", "href"]),
     ("from", &["source", "src"]),
     ("to", &["destination", "dest", "dst", "target"]),
+    ("check", &["name", "command", "script"]),
 ];
 
 /// What the model is told about a call cut off by the length limit.

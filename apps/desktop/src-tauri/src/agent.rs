@@ -557,10 +557,18 @@ fn register_images(
 const APP_OPEN: &str = "app_open";
 
 /// One registry: BURO's tools, `app_open` (when the Start menu can be
-/// listed) and the connected MCP servers' tools; with the words that point
-/// at each server.
-async fn tool_registry(state: &AppState) -> (ToolRegistry, HashMap<String, Vec<String>>) {
+/// listed), `project_check` (in a conversation with a project) and the
+/// connected MCP servers' tools; with the words that point at each server.
+async fn tool_registry(
+    state: &AppState,
+    in_project: bool,
+) -> (ToolRegistry, HashMap<String, Vec<String>>) {
     let mut registry = default_tools();
+    if in_project {
+        if let Err(e) = registry.register(Arc::new(buro_agent::check::ProjectCheck)) {
+            tracing::warn!(error = %e, "project_check not registered");
+        }
+    }
     if let Some(t) = crate::apps::agent_tool().await {
         if let Err(e) = registry.register(Arc::new(t)) {
             tracing::warn!(error = %e, "app_open not registered");
@@ -745,7 +753,8 @@ impl<'a> ToolChat<'a> {
         cloud: &'a Arc<CloudAdapter>,
         send: &'a (dyn Fn(ChatEvent) + Send + Sync),
     ) -> Self {
-        let (registry, mcp_words) = tool_registry(state).await;
+        let in_project = crate::projects::is_project(state, conversation_id);
+        let (registry, mcp_words) = tool_registry(state, in_project).await;
         Self {
             state,
             settings,
@@ -1033,6 +1042,7 @@ fn agent_meta(
         "steps": steps,
         "stoppedReason": stopped_reason,
         "durationMs": duration_ms,
+        "verification": buro_agent::check::verdict(steps),
     });
     if let Some(e) = error {
         meta["error"] = serde_json::json!(e);
@@ -1123,7 +1133,8 @@ impl Round<'_> {
         let chosen = self.chosen;
         let send = self.send;
         let home = home_dir();
-        let (registry, mcp_words) = tool_registry(state).await;
+        let in_project = crate::projects::is_project(state, conversation_id);
+        let (registry, mcp_words) = tool_registry(state, in_project).await;
         // Same window as chat, so switching between the two never reloads.
         // A paid cloud model: no larger than the spending limits cover.
         let num_ctx =
@@ -1131,10 +1142,7 @@ impl Round<'_> {
         // A local model sees only the few tools that matter for this request,
         // so it picks the right one; a cloud model sees them all. The prompt
         // names only the MCP servers among them.
-        let profile = tool_profile(
-            turn_options().agent,
-            crate::projects::is_project(state, conversation_id),
-        );
+        let profile = tool_profile(turn_options().agent, in_project);
         let offered = offered_tools(
             self.request_text,
             &registry.infos(),
@@ -1605,6 +1613,7 @@ impl Delegation<'_> {
             exit_code: None,
             evidence: false,
             file: None,
+            mark: None,
         });
         t.len() - 1
     }
@@ -1901,6 +1910,7 @@ pub async fn run_delegated(
         "steps": steps,
         "stoppedReason": done.runs.last().and_then(|r| r.stopped_reason.clone()),
         "durationMs": latency_ms,
+        "verification": buro_agent::check::verdict(&steps),
         "delegation": delegation,
     });
     save_outputs(
@@ -2613,6 +2623,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// In a project the checks are on offer too, inside the same limit; in
+    /// another conversation the tool does not exist.
+    #[tokio::test]
+    async fn only_a_project_gets_its_checks_on_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        for in_project in [true, false] {
+            let (registry, words) = tool_registry(&st, in_project).await;
+            let offered = offered_tools(
+                "apague a pasta build e corrija o erro",
+                &registry.infos(),
+                &words,
+                false,
+                InternetLevel::Full,
+                ToolProfile::Code,
+            );
+            let has = offered.iter().any(|n| n == "project_check");
+            assert_eq!(has, in_project, "{offered:?}");
+            assert!(offered.len() <= MAX_TOOLS, "{offered:?}");
+            assert!(offered.iter().any(|n| n == "fs_delete"), "{offered:?}");
+        }
+    }
+
+    /// The card's word on the checks comes from the steps, and is not there
+    /// when they changed nothing.
+    #[test]
+    fn the_meta_says_whether_the_changes_were_checked() {
+        use buro_agent::check::{CheckRun, Mark};
+        let step = |mark: Option<Mark>| StepRecord {
+            step_id: "s".into(),
+            tool: "fs_edit".into(),
+            summary: "Editou a.rs".into(),
+            ok: true,
+            detail: String::new(),
+            decision: "allowed".into(),
+            images: Vec::new(),
+            diff: None,
+            exit_code: None,
+            evidence: false,
+            file: None,
+            mark,
+        };
+        let ran = |passed: bool| {
+            Mark::Ran(vec![CheckRun {
+                name: "cargo test".into(),
+                passed,
+                anywhere: false,
+            }])
+        };
+        let said = |marks: Vec<Mark>| {
+            let steps: Vec<StepRecord> = marks.into_iter().map(|m| step(Some(m))).collect();
+            let meta = agent_meta(&steps, false, None, 5, None);
+            // What the steps marked is not stored with them.
+            assert!(meta["steps"][0].get("mark").is_none());
+            meta["verification"].clone()
+        };
+        assert_eq!(said(vec![Mark::Changed, ran(true)]), "passed");
+        assert_eq!(said(vec![Mark::Changed, ran(false)]), "failed");
+        assert_eq!(said(vec![ran(true), Mark::Changed]), "notRun");
+        let meta = agent_meta(&[step(None)], false, None, 5, None);
+        assert!(meta["verification"].is_null());
     }
 
     /// The model's saved settings reach every step; the answer length does

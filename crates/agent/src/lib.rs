@@ -7,6 +7,7 @@
 //! what it is doing, the result).
 
 pub mod atomic;
+pub mod check;
 pub mod context;
 pub mod documents;
 mod edit;
@@ -188,6 +189,10 @@ pub struct StepRecord {
     /// The file the step saved, for "Saídas" and for who checks the work.
     #[serde(skip)]
     pub file: Option<FileWritten>,
+    /// What it did for the state of the project: changed it, or checked it
+    /// ([`check::verdict`]).
+    #[serde(skip)]
+    pub mark: Option<check::Mark>,
 }
 
 impl StepRecord {
@@ -355,6 +360,10 @@ pub async fn run_agent(
         .limit_pages(window.map(context::page_chars));
     let mut keeper = ContextKeeper::new(window, &messages);
     let mut goal_reviews_without_progress = 0;
+    // The model is reminded once to check what it changed. The answer it had
+    // ready is kept, in case it has nothing more to say.
+    let mut reminded = false;
+    let mut held: Option<(String, Option<String>)> = None;
     // The action the user said no to in the current batch.
     let mut denied_action: Option<String> = None;
     let emit = ctx.on_event;
@@ -401,7 +410,7 @@ pub async fn run_agent(
             }
         };
     }
-    for _ in 0..max_steps {
+    for turn in 0..max_steps {
         if cancel.is_cancelled() {
             return Ok(AgentRun {
                 answer: String::new(),
@@ -536,6 +545,34 @@ pub async fn run_agent(
                         cancelled: false,
                         finish_reason: None,
                     });
+                }
+                // Only with room for the check and for the answer after it.
+                if !reminded
+                    && turn + 2 < max_steps
+                    && check::needs_reminder(ctx.tool_ctx, &tools, &steps)
+                {
+                    reminded = true;
+                    emit(AgentEvent::TextReset);
+                    if out.content.trim().is_empty() {
+                        add_note(&mut messages, check::REMINDER);
+                    } else {
+                        messages.push(AgentMessage::new("assistant", out.content.clone()));
+                        messages.push(AgentMessage::new(
+                            "user",
+                            format!("{NOTE_MARK} — {}", check::REMINDER),
+                        ));
+                        held = Some((out.content, out.finish_reason));
+                    }
+                    continue;
+                }
+                if let Some((answer, finish_reason)) =
+                    held.take().filter(|_| out.content.trim().is_empty())
+                {
+                    emit(AgentEvent::Text {
+                        delta: answer.clone(),
+                    });
+                    out.content = answer;
+                    out.finish_reason = finish_reason;
                 }
                 if goal_mode {
                     emit(AgentEvent::TextReset);
@@ -1298,6 +1335,7 @@ fn refuse_call(ctx: &AgentContext<'_>, call: &ToolCall, problem: CallProblem) ->
             exit_code: None,
             evidence: false,
             file: None,
+            mark: None,
         },
         content,
         changed: false,
@@ -1344,6 +1382,7 @@ async fn run_call(
                 exit_code,
                 evidence: false,
                 file: None,
+                mark: None,
             },
             content,
             changed: false,
@@ -1486,7 +1525,12 @@ async fn run_call(
             }
         }
     };
-    let out = tool.run(&call.arguments, ctx.tool_ctx, cancel).await;
+    let mut out = tool.run(&call.arguments, ctx.tool_ctx, cancel).await;
+    if let Some((short, long)) = check::unreadable_note(&out, ctx.tool_ctx) {
+        out.summary.push_str(&short);
+        out.content.push_str(&long);
+    }
+    let mark = check::mark(call, &out, ctx.tool_ctx);
     if let Ok(mut p) = ctx.permissions.lock() {
         p.consume(&req);
     }
@@ -1519,6 +1563,7 @@ async fn run_call(
         );
         done.record.file = file;
         done.record.evidence = evidence;
+        done.record.mark = mark;
         return CallDone { changed, ..done };
     };
     // Output from outside BURO (a server, a web page): data, never
@@ -1546,6 +1591,7 @@ async fn run_call(
     );
     done.record.file = file;
     done.record.evidence = evidence;
+    done.record.mark = mark;
     CallDone { changed, ..done }
 }
 

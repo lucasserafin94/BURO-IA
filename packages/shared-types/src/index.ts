@@ -630,6 +630,8 @@ export type MessageMeta =
       durationMs?: number;
       error?: string;
       stoppedReason?: string | null;
+      /** What the steps show about the project's last change; null: nothing to check changed. */
+      verification?: 'passed' | 'failed' | 'notRun' | null;
       /** The work was done by a local model and checked by a cloud one. */
       delegation?: AgentDelegation;
     }

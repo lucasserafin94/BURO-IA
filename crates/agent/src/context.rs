@@ -68,10 +68,12 @@ impl Step {
 
     /// `shell_run cargo test → código 101`.
     fn line(&self) -> String {
-        let what = ["path", "command", "query", "url", "from", "name", "id"]
-            .iter()
-            .find_map(|k| self.args.get(*k).and_then(Value::as_str))
-            .unwrap_or_default();
+        let what = [
+            "path", "command", "query", "url", "from", "name", "id", "check",
+        ]
+        .iter()
+        .find_map(|k| self.args.get(*k).and_then(Value::as_str))
+        .unwrap_or_default();
         let outcome = match (self.ok, self.exit_code) {
             (_, Some(code)) => format!("código {code}"),
             (true, None) => "feito".to_string(),
@@ -677,6 +679,7 @@ mod tests {
             exit_code,
             evidence: false,
             file: None,
+            mark: None,
         }
     }
 

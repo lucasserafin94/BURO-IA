@@ -38,9 +38,8 @@ pub enum Rerun {
 pub fn rerun_rule(tool: &str, repeatable: bool) -> Rerun {
     match tool {
         _ if repeatable => Rerun::Always,
-        "shell_run" | "browser_read" | "browser_open" | "browser_scroll" | "browser_click" => {
-            Rerun::WhileOutputChanges
-        }
+        "shell_run" | "project_check" | "browser_read" | "browser_open" | "browser_scroll"
+        | "browser_click" => Rerun::WhileOutputChanges,
         _ => Rerun::OncePerEpoch,
     }
 }

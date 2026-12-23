@@ -38,14 +38,19 @@ const PS_AFTER: &str = "\n;if ($?) { exit 0 }; \
 const NOT_FOUND: i32 = 127;
 
 fn timeout_of(args: &Value) -> Duration {
+    limit_of(args, SHELL_TIMEOUT)
+}
+
+/// The time a call asks for, or `default`.
+pub(crate) fn limit_of(args: &Value, default: Duration) -> Duration {
     int_arg(args, &["timeout_s"])
         .filter(|s| *s > 0)
-        .map_or(SHELL_TIMEOUT, |s| Duration::from_secs(s as u64))
+        .map_or(default, |s| Duration::from_secs(s as u64))
         .min(MAX_SHELL_TIMEOUT)
 }
 
 /// `90` → "90 segundos", `120` → "2 minutos".
-fn in_words(d: Duration) -> String {
+pub(crate) fn in_words(d: Duration) -> String {
     match d.as_secs() {
         1 => "1 segundo".into(),
         60 => "1 minuto".into(),

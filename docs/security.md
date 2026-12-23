@@ -340,6 +340,12 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   `kill-on-close` no Windows, grupo de processos no Unix); o que um comando que terminou sozinho
   deixou aberto continua. O texto que o BURO acrescenta depois do comando só devolve o código de
   saída real; o cartão, a classificação e a auditoria usam o comando como o modelo escreveu.
+- **`project_check`** (só em conversa com projeto): lê os manifestos da raiz e de uma pasta abaixo e
+  roda só comandos que o BURO conhece (`cargo test`, `npm run lint`…), pelo mesmo caminho do
+  `shell_run` e com a permissão `ShellExecute`. Nenhum texto do manifesto entra no comando. O cartão
+  mostra o conteúdo de cada script do `package.json`; um que instala programas ou esconde o que roda
+  pede a permissão desse caso. A auditoria guarda só os comandos. Sem comando a rodar, ele apenas lê
+  os JSON e TOML que a resposta alterou (`FilesystemRead`).
 
 ## Catálogo remoto assinado
 

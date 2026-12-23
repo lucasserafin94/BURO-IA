@@ -204,4 +204,107 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE conversations ADD COLUMN parent_id TEXT REFERENCES conversations(id) ON DELETE SET NULL;
     CREATE INDEX idx_conversations_parent ON conversations(parent_id);
     "#,
+    // 11 — answer versions: what followed a question before "Regenerar" or
+    // "Editar". Kept out of `messages`, so nothing that reads a conversation
+    // has to leave it out. `message_id` (the question) is no reference: the
+    // question may itself be inside a version of an earlier one.
+    r#"
+    CREATE TABLE message_versions (
+        id               TEXT PRIMARY KEY,
+        conversation_id  TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        message_id       TEXT NOT NULL,
+        position         INTEGER NOT NULL,
+        question         TEXT NOT NULL,
+        turn             TEXT NOT NULL,
+        redoing          INTEGER NOT NULL DEFAULT 0,
+        created_at       TEXT NOT NULL,
+        UNIQUE (message_id, position)
+    );
+    CREATE INDEX idx_versions_conversation ON message_versions(conversation_id);
+    CREATE INDEX idx_versions_redoing ON message_versions(message_id) WHERE redoing = 1;
+
+    CREATE TABLE message_version_files (
+        version_id       TEXT NOT NULL REFERENCES message_versions(id) ON DELETE CASCADE,
+        conversation_id  TEXT NOT NULL,
+        kind             TEXT NOT NULL CHECK (kind IN ('attachment','asset')),
+        path             TEXT NOT NULL
+    );
+    CREATE INDEX idx_version_files_version ON message_version_files(version_id);
+    CREATE INDEX idx_version_files_conversation ON message_version_files(conversation_id);
+    CREATE INDEX idx_version_files_path ON message_version_files(path);
+
+    -- Every file a conversation still needs, on screen or in a version.
+    CREATE VIEW conversation_files AS
+        SELECT m.conversation_id AS conversation_id, 'attachment' AS kind, a.path AS path
+        FROM attachments a JOIN messages m ON m.id = a.message_id
+        UNION ALL
+        SELECT conversation_id, 'asset', path FROM generated_assets
+        UNION ALL
+        SELECT conversation_id, kind, path FROM message_version_files;
+    "#,
+    // 12 — search without accents, and the indexes that were missing. The
+    // text of a message is searched once it is final. The triggers keep the
+    // search right whatever changes the row, cascades included.
+    // `Store::index_messages` fills it with what is already there.
+    r#"
+    CREATE INDEX idx_attachments_message ON attachments(message_id);
+    CREATE INDEX idx_attachments_path ON attachments(path);
+    CREATE INDEX idx_assets_conversation ON generated_assets(conversation_id, created_at);
+    CREATE INDEX idx_assets_created ON generated_assets(created_at);
+    CREATE INDEX idx_assets_message ON generated_assets(message_id);
+    CREATE INDEX idx_assets_path ON generated_assets(path);
+    CREATE INDEX idx_pending_message ON pending_executions(user_message_id);
+    CREATE INDEX idx_pending_notice ON pending_executions(notice_message_id);
+    CREATE INDEX idx_events_message ON conversation_events(conversation_id, message_id);
+
+    CREATE VIRTUAL TABLE title_search USING fts5(title, tokenize = 'unicode61 remove_diacritics 2');
+    CREATE TRIGGER title_search_added AFTER INSERT ON conversations BEGIN
+        INSERT INTO title_search (rowid, title) VALUES (NEW.rowid, NEW.title);
+    END;
+    CREATE TRIGGER title_search_changed AFTER UPDATE OF title ON conversations BEGIN
+        DELETE FROM title_search WHERE rowid = OLD.rowid;
+        INSERT INTO title_search (rowid, title) VALUES (NEW.rowid, NEW.title);
+    END;
+    CREATE TRIGGER title_search_removed AFTER DELETE ON conversations BEGIN
+        DELETE FROM title_search WHERE rowid = OLD.rowid;
+    END;
+
+    -- The reasoning before an answer is folded on screen: a match there
+    -- would lead to a message that does not show it.
+    CREATE VIEW searchable_messages AS
+        SELECT rowid AS row, CASE
+                 WHEN ltrim(content, char(9, 10, 13, 32)) NOT LIKE '<think>%' THEN content
+                 WHEN instr(content, '</think>') = 0 THEN ''
+                 ELSE substr(content, instr(content, '</think>') + 8)
+               END AS content
+        FROM messages WHERE status != 'streaming' AND role != 'system';
+    CREATE VIRTUAL TABLE message_search USING fts5(content, tokenize = 'unicode61 remove_diacritics 2');
+    CREATE TRIGGER message_search_added AFTER INSERT ON messages WHEN NEW.status != 'streaming' BEGIN
+        INSERT INTO message_search (rowid, content)
+        SELECT row, content FROM searchable_messages WHERE row = NEW.rowid;
+    END;
+    CREATE TRIGGER message_search_changed AFTER UPDATE OF content, status ON messages
+    WHEN NEW.status != 'streaming' OR OLD.status != 'streaming' BEGIN
+        DELETE FROM message_search WHERE rowid = OLD.rowid;
+        INSERT INTO message_search (rowid, content)
+        SELECT row, content FROM searchable_messages WHERE row = NEW.rowid;
+    END;
+    CREATE TRIGGER message_search_removed AFTER DELETE ON messages BEGIN
+        DELETE FROM message_search WHERE rowid = OLD.rowid;
+    END;
+    "#,
 ];
+
+/// The part of migration 12 that reads every message (see
+/// `Store::index_messages`). The partial indexes are what each start looks
+/// for: answers and cards the last close cut.
+pub const INDEX_MESSAGES: &str = r#"
+    CREATE INDEX IF NOT EXISTS idx_messages_streaming ON messages(status) WHERE status = 'streaming';
+    CREATE INDEX IF NOT EXISTS idx_messages_card ON messages(json_extract(meta, '$.status'))
+        WHERE meta IS NOT NULL AND json_valid(meta);
+    CREATE INDEX IF NOT EXISTS idx_executions_runtime ON executions(runtime, created_at);
+    DELETE FROM title_search;
+    INSERT INTO title_search (rowid, title) SELECT rowid, title FROM conversations;
+    DELETE FROM message_search;
+    INSERT INTO message_search (rowid, content) SELECT row, content FROM searchable_messages;
+"#;

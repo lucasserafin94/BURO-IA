@@ -7,7 +7,7 @@
 //! becomes part of a command.
 
 use crate::project::Project;
-use crate::shell::{in_words, limit_of, shell_permission, ShellRun};
+use crate::shell::{in_words, limit_of, shell_permission, ShellRun, NO_COMMAND};
 use crate::tools::{spec, Intent, Tool, ToolContext, ToolOutput, MAX_TOOL_OUTPUT, SKIP_DIRS};
 use crate::{StepRecord, ToolRegistry};
 use async_trait::async_trait;
@@ -37,6 +37,8 @@ const NOT_SOURCE: &[&str] = &["dist", "build", "out", "vendor", "venv", "__pycac
 const SCRIPTS: &[&str] = &["typecheck", "type-check", "check", "lint", "test"];
 /// How the check of the JSON and TOML files is called.
 const DATA: &str = "JSON e TOML alterados";
+/// Why a check did not run, when its program is not there.
+const NO_PROGRAM: &str = "o programa dela não está instalado";
 const NO_PROJECT: &str = "project_check só funciona numa conversa com um projeto aberto";
 /// What the model is told, once, before its answer is accepted.
 pub(crate) const REMINDER: &str =
@@ -682,12 +684,23 @@ pub(crate) fn mark(call: &ToolCall, out: &ToolOutput, ctx: &ToolContext) -> Opti
     }
     let paths: Vec<PathBuf> = match &out.file {
         Some(f) => vec![f.path.clone()],
-        None if out.ok && matches!(name, "fs_delete" | "fs_move" | "fs_copy") => {
-            ["path", "from", "to"]
-                .iter()
-                .filter_map(|k| args.get(*k).and_then(Value::as_str))
-                .filter_map(|p| project.resolve(p))
-                .collect()
+        None if out.ok => {
+            let given = |k: &str| args.get(k).and_then(Value::as_str);
+            // What goes into a folder keeps its name.
+            let arrived = || {
+                let to = project.resolve(given("to")?)?;
+                let kept = Path::new(given("from")?)
+                    .file_name()
+                    .filter(|_| to.is_dir());
+                Some(kept.map_or_else(|| to.clone(), |n| to.join(n)))
+            };
+            let left = |k: &str| project.resolve(given(k)?);
+            match name {
+                "fs_delete" => left("path").into_iter().collect(),
+                "fs_move" => left("from").into_iter().chain(arrived()).collect(),
+                "fs_copy" => arrived().into_iter().collect(),
+                _ => return None,
+            }
         }
         None => return None,
     };
@@ -813,7 +826,10 @@ pub(crate) fn needs_reminder(
 enum Outcome {
     Passed,
     Failed(i32),
+    /// Nothing to run it with, or nothing for it to check.
     NotRun(String),
+    /// Began and was stopped before its end.
+    Cut(String),
 }
 
 struct Done {
@@ -931,7 +947,8 @@ async fn run_checks(
                 Some(why) => Outcome::NotRun(why),
                 None => Outcome::Failed(code),
             },
-            None => Outcome::NotRun(out.summary),
+            None if out.summary == NO_COMMAND => Outcome::NotRun(NO_PROGRAM.into()),
+            None => Outcome::Cut(out.summary),
         };
         done.push(Done {
             name: c.name,
@@ -942,17 +959,19 @@ async fn run_checks(
     let data = data_state(project);
     let mut runs: Vec<CheckRun> = done
         .iter()
-        .filter(|d| !matches!(d.outcome, Outcome::NotRun(_)))
+        .filter(|d| matches!(d.outcome, Outcome::Passed | Outcome::Failed(_)))
         .map(|d| CheckRun {
             name: d.name.clone(),
             passed: d.outcome == Outcome::Passed,
             anywhere: false,
         })
         .collect();
-    // Something asked for was not checked: nothing here says it is well.
-    let incomplete = runs.len() < done.len();
+    // One that had no time to end may be stuck because of the change: the
+    // others do not say that all is well.
+    let cut = done.iter().any(|d| matches!(d.outcome, Outcome::Cut(_)));
     runs.extend(data.as_ref().map(|bad| data_run(bad.is_empty())));
-    if incomplete {
+    // The files that can be read say nothing of the checks that did not run.
+    if cut || (!done.is_empty() && done.iter().all(|d| matches!(d.outcome, Outcome::NotRun(_)))) {
         runs.retain(|r| !r.passed);
     }
     project.set_checks(runs);
@@ -972,7 +991,7 @@ fn not_started(needs: &str, code: i32, output: &str) -> Option<String> {
     // only opens the Microsoft Store.
     let refused = format!("'{needs}' ");
     let missing = code == 9009 || output.lines().any(|l| l.trim_start().starts_with(&refused));
-    missing.then(|| "o programa dela não está instalado".into())
+    missing.then(|| NO_PROGRAM.into())
 }
 
 /// `data`: the JSON and TOML files that cannot be read, when the answer
@@ -990,7 +1009,7 @@ fn report(done: &[Done], data: Option<&[Unreadable]>) -> ToolOutput {
                 code = code.or(Some(*c));
                 format!("{}: falhou (código {c})", d.name)
             }
-            Outcome::NotRun(why) => {
+            Outcome::NotRun(why) | Outcome::Cut(why) => {
                 not_run.push(format!("{} ({why})", d.name));
                 format!("{}: não verificou ({why})", d.name)
             }

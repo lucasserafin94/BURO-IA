@@ -25,7 +25,7 @@ const VERIFICATION = {
     text: 'Falhou na verificação',
     title: 'Uma verificação do projeto rodou depois da última mudança e encontrou erros.',
   },
-  notRun: { text: 'Não verificado', title: 'Nenhuma verificação do projeto terminou depois da última mudança.' },
+  notRun: { text: 'Não verificado', title: 'A última mudança não passou por uma verificação completa do projeto.' },
 };
 
 /** Whether the project's checks ran on what this answer changed (from the steps, not from the text). */

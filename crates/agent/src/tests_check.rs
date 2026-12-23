@@ -317,7 +317,8 @@ async fn every_check_runs_and_the_code_is_the_real_one() {
     assert_eq!(out.exit_code, Some(0));
     assert_eq!(out.summary, "dois: passou");
 
-    // A program that is not there checked nothing: no code, no "passed".
+    // A program that is not there checked nothing, and takes nothing from
+    // the check that passed.
     let two = vec![
         command(&env, "dois", "echo certo"),
         command(&env, "tres", "buro-programa-que-nao-existe"),
@@ -329,6 +330,28 @@ async fn every_check_runs_and_the_code_is_the_real_one() {
         "{}",
         out.content
     );
+    let passed: Vec<bool> = env.project().take_checks().iter().map(|r| r.passed).collect();
+    assert_eq!(passed, [true]);
+
+    // Alone, it leaves nothing checked: a good JSON file does not count for it.
+    env.write("dados.json", "{}").await;
+    let one = vec![command(&env, "tres", "buro-programa-que-nao-existe")];
+    assert!(!run_these(&env, one, &go_on).await.ok);
+    assert!(env.project().take_checks().is_empty());
+}
+
+#[tokio::test]
+async fn a_check_that_ran_out_of_time_leaves_the_change_unchecked() {
+    let env = Env::new(&[]);
+    let two = vec![
+        command(&env, "um", "echo certo"),
+        command(&env, "dois", "sleep 60"),
+    ];
+    let limit = Duration::from_secs(5);
+    let go_on = CancellationToken::new();
+    let out = run_checks(two, limit, &env.ctx, env.project(), &go_on).await;
+    assert!(!out.ok && out.exit_code.is_none(), "{}", out.content);
+    assert!(out.content.contains("dois: não verificou"), "{}", out.content);
     assert!(env.project().take_checks().is_empty());
 }
 
@@ -513,6 +536,18 @@ async fn only_changes_a_check_would_see_are_marked() {
     );
     assert_eq!(mark_of("fs_read", gone.clone(), done()), None);
     assert_eq!(mark_of("fs_delete", gone, ToolOutput::err("não")), None);
+    // A text moved into a folder is still a text; a copy leaves the original
+    // as it was.
+    std::fs::create_dir(env.project().root.join("docs")).unwrap();
+    for (tool, from, to, wanted) in [
+        ("fs_move", "README.md", "docs", None),
+        ("fs_move", "src/a.rs", "docs", Some(Mark::Changed)),
+        ("fs_copy", "src/a.rs", "src/c.rs", Some(Mark::Changed)),
+        ("fs_copy", "src/a.rs", "../fora.rs", None),
+    ] {
+        let args = json!({"from": from, "to": to});
+        assert_eq!(mark_of(tool, args, done()), wanted, "{tool} {from} {to}");
+    }
     // Another file wrong does not hide behind a good one.
     let out = env.write("b.json", "{").await;
     assert_eq!(mark_of("fs_write", json!({}), out), Some(Mark::Broken));

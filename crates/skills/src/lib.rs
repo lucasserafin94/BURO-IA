@@ -6,6 +6,11 @@
 //!   final answer from what BURO gathered.
 //! - **Instruction** skills add focused instructions for one kind of task
 //!   (translate, proofread, write an e-mail). Users can create their own.
+//!
+//! Skills in the SKILL.md format of other programs are something else: the
+//! model reads them, and they are not trusted ([`skill_md`]).
+
+pub mod skill_md;
 
 use buro_capability_router::{normalize, AttachmentKind};
 use serde::{Deserialize, Serialize};

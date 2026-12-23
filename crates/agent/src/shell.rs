@@ -36,16 +36,23 @@ const PS_AFTER: &str = "\n;if ($?) { exit 0 }; \
     }; exit 1";
 /// The code of a command that does not exist.
 const NOT_FOUND: i32 = 127;
+/// The summary of a step whose command does not exist.
+pub(crate) const NO_COMMAND: &str = "comando não encontrado";
 
 fn timeout_of(args: &Value) -> Duration {
+    limit_of(args, SHELL_TIMEOUT)
+}
+
+/// The time a call asks for, or `default`.
+pub(crate) fn limit_of(args: &Value, default: Duration) -> Duration {
     int_arg(args, &["timeout_s"])
         .filter(|s| *s > 0)
-        .map_or(SHELL_TIMEOUT, |s| Duration::from_secs(s as u64))
+        .map_or(default, |s| Duration::from_secs(s as u64))
         .min(MAX_SHELL_TIMEOUT)
 }
 
 /// `90` → "90 segundos", `120` → "2 minutos".
-fn in_words(d: Duration) -> String {
+pub(crate) fn in_words(d: Duration) -> String {
     match d.as_secs() {
         1 => "1 segundo".into(),
         60 => "1 minuto".into(),
@@ -195,7 +202,7 @@ fn report(f: &Finished, limit: Duration) -> ToolOutput {
         End::Exited(Some(code)) => code,
     };
     if code == NOT_FOUND {
-        let mut out = failed("comando não encontrado".into(), both(f));
+        let mut out = failed(NO_COMMAND.into(), both(f));
         out.evidence = true;
         return out;
     }

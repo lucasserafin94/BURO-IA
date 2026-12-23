@@ -155,8 +155,8 @@ fn overview(root: &Path) -> String {
 
 /// How to work in the project with the tools of this turn. A tool that is
 /// not on offer is never named: the model would call it and be told it does
-/// not exist.
-fn how_to_work(offers: impl Fn(&str) -> bool) -> String {
+/// not exist. `checks`: the names of the project's own checks.
+fn how_to_work(offers: impl Fn(&str) -> bool, checks: &[String]) -> String {
     let mut s = String::new();
     let find: Vec<&str> = ["fs_list", "fs_search", "fs_grep"]
         .into_iter()
@@ -183,6 +183,19 @@ fn how_to_work(offers: impl Fn(&str) -> bool) -> String {
              em poucas linhas o que mudou e em quais arquivos.",
         );
     }
+    if offers("project_check") {
+        s.push_str(&if checks.is_empty() {
+            " Para conferir os arquivos JSON e TOML que mudou, use project_check (não achei testes \
+             nem outras verificações neste projeto)."
+                .to_string()
+        } else {
+            format!(
+                " Depois de mudar código, rode project_check e leia o resultado antes de dizer que \
+                 funcionou. As verificações deste projeto são: {}.",
+                checks.join(", ")
+            )
+        });
+    }
     if offers("shell_run") {
         s.push_str(
             " Para compilar ou rodar testes, use shell_run (ele já começa na pasta do projeto) e \
@@ -206,11 +219,15 @@ pub fn prompt_section(
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+    let checks: Vec<String> = buro_agent::check::find(&root)
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
     let mut s = format!(
         "\n\nProjeto de código: \"{name}\" (pasta {}). Trabalhe dentro dela com caminhos \
          relativos (ex.: src/main.rs).{}\nNa raiz: {}.",
         root.display(),
-        how_to_work(|t| tools.get(t).is_some()),
+        how_to_work(|t| tools.get(t).is_some(), &checks),
         overview(&root)
     );
     if let Some((file, text)) = AGENT_NOTES
@@ -508,7 +525,8 @@ mod tests {
     #[test]
     fn the_project_prompt_names_only_the_tools_on_offer() {
         let all = buro_agent::default_tools();
-        let names: Vec<String> = all.infos().into_iter().map(|i| i.name).collect();
+        let mut names: Vec<String> = all.infos().into_iter().map(|i| i.name).collect();
+        names.push(buro_agent::check::PROJECT_CHECK.into());
         let named = |text: &str| -> Vec<String> {
             text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .filter(|w| names.iter().any(|n| n == w))
@@ -522,12 +540,16 @@ mod tests {
             vec!["web_search"],
             vec![],
         ] {
-            let text = how_to_work(|t| offered.contains(&t));
-            for n in named(&text) {
-                assert!(offered.contains(&n.as_str()), "{n} is not offered: {text}");
-            }
-            for n in offered.iter().filter(|n| **n != "web_search") {
-                assert!(text.contains(n), "{n} is offered: {text}");
+            for checks in [vec![], vec!["web: npm run lint".to_string()]] {
+                let text = how_to_work(|t| offered.contains(&t), &checks);
+                for n in named(&text) {
+                    assert!(offered.contains(&n.as_str()), "{n} is not offered: {text}");
+                }
+                for n in offered.iter().filter(|n| **n != "web_search") {
+                    assert!(text.contains(n), "{n} is offered: {text}");
+                }
+                let listed = offered.contains(&"project_check") && !checks.is_empty();
+                assert_eq!(text.contains("npm run lint"), listed, "{text}");
             }
         }
     }

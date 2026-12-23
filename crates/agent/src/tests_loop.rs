@@ -217,6 +217,17 @@ async fn run_in(
     max_steps: usize,
     goal: bool,
 ) -> Outcome {
+    run_with(llm, tools, home, None, max_steps, goal).await
+}
+
+async fn run_with(
+    llm: &Model,
+    tools: &ToolRegistry,
+    home: &Path,
+    project: Option<Arc<project::Project>>,
+    max_steps: usize,
+    goal: bool,
+) -> Outcome {
     let mut p = PermissionsEngine::new();
     p.grant(
         &PermissionRequest {
@@ -235,7 +246,7 @@ async fn run_in(
         artifacts_dir: home.join(".buro-artifacts"),
         vision: false,
         browser: None,
-        project: None,
+        project,
         files: Default::default(),
     };
     let yes = Yes(StdMutex::new(Vec::new()));
@@ -852,4 +863,211 @@ async fn the_second_chance_is_a_step_like_the_others() {
     let o = run_in(&llm, &tools, dir.path(), 8, false).await;
     assert_eq!(o.run().answer, "Criei.");
     assert!(dir.path().join("b.txt").exists());
+}
+
+// ---- Checking what was changed ----
+
+/// Runs the script in a project with a `Cargo.toml`. `shell`: what the
+/// terminal answers.
+async fn in_project(
+    script: Vec<ToolChatOutcome>,
+    shell: Arc<Fake>,
+    goal: bool,
+) -> (Outcome, Model) {
+    in_project_replying(script.into_iter().map(Ok).collect(), shell, goal).await
+}
+
+async fn in_project_replying(
+    replies: Vec<Reply>,
+    shell: Arc<Fake>,
+    goal: bool,
+) -> (Outcome, Model) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = paths::real_path(dir.path());
+    let root = home.join("projeto");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("Cargo.toml"), "[package]\n").unwrap();
+    let project = Arc::new(project::Project::new(root, home.join("cp")));
+    let mut tools = files_and(vec![shell]);
+    tools.register(Arc::new(check::ProjectCheck)).unwrap();
+    let llm = Model::replying(replies);
+    let o = run_with(&llm, &tools, &home, Some(project), 8, goal).await;
+    (o, llm)
+}
+
+fn write_file(path: &str, content: &str) -> ToolChatOutcome {
+    call("fs_write", json!({"path": path, "content": content}))
+}
+
+fn cargo_test() -> ToolChatOutcome {
+    call("shell_run", json!({"command": "cargo test"}))
+}
+
+fn reminders(llm: &Model) -> usize {
+    let steps = llm.steps();
+    let last = steps.last().unwrap();
+    last.iter()
+        .filter(|m| m.content.contains(check::REMINDER))
+        .count()
+}
+
+#[tokio::test]
+async fn an_answer_after_unchecked_edits_waits_for_one_reminder() {
+    let green = || Fake::shell(vec![("5 passed", 0)]);
+    let script = vec![
+        write_file("a.rs", "x"),
+        answer("Pronto."),
+        cargo_test(),
+        answer("Pronto, e os testes passam."),
+    ];
+    let (o, llm) = in_project(script, green(), false).await;
+    assert_eq!(o.run().answer, "Pronto, e os testes passam.");
+    assert_eq!(reminders(&llm), 1);
+    assert_eq!(
+        check::verdict(&o.run().steps),
+        Some(check::Verdict::Passed)
+    );
+
+    // The model does not check, or changes more after it: never a second one,
+    // and the card does not take its word.
+    let script = vec![
+        write_file("a.rs", "x"),
+        answer("Pronto."),
+        write_file("b.rs", "y"),
+        answer("Tudo verificado."),
+    ];
+    let (o, llm) = in_project(script, green(), false).await;
+    assert_eq!(o.run().answer, "Tudo verificado.");
+    assert_eq!(reminders(&llm), 1);
+    assert_eq!(
+        check::verdict(&o.run().steps),
+        Some(check::Verdict::NotRun)
+    );
+}
+
+#[tokio::test]
+async fn an_empty_reply_to_the_reminder_keeps_the_answer() {
+    let shell = Fake::shell(vec![("", 0)]);
+    let script = vec![write_file("a.rs", "x"), answer("Pronto."), answer(" ")];
+    let (o, _) = in_project(script, shell, false).await;
+    assert_eq!(o.run().answer, "Pronto.");
+}
+
+/// The reminder never costs the person an answer that was ready: the model
+/// fails, is stopped, or uses up its steps after it.
+#[tokio::test]
+async fn an_answer_that_was_ready_is_not_lost_after_the_reminder() {
+    let stopped = ToolChatOutcome {
+        cancelled: true,
+        ..Default::default()
+    };
+    let checks: Vec<Reply> = (0..6)
+        .map(|n| {
+            let command = format!("cargo test -p parte{n}");
+            Ok(call("shell_run", json!({ "command": command })))
+        })
+        .collect();
+    for (end, cancelled) in [
+        (vec![Err(RuntimeError::RateLimited("429".into()))], false),
+        (vec![Ok(stopped)], true),
+        (checks, false),
+    ] {
+        let mut replies = vec![Ok(write_file("a.rs", "x")), Ok(answer("Pronto."))];
+        replies.extend(end);
+        let shell = Fake::shell(vec![("1 failed", 101)]);
+        let (o, _) = in_project_replying(replies, shell, false).await;
+        assert_eq!(o.run().answer, "Pronto.");
+        assert_eq!(o.run().cancelled, cancelled);
+    }
+
+    // It is not the answer to what was changed after it.
+    let replies = vec![
+        Ok(write_file("a.rs", "x")),
+        Ok(answer("Pronto.")),
+        Ok(write_file("b.rs", "y")),
+        Err(RuntimeError::RateLimited("429".into())),
+    ];
+    let (o, _) = in_project_replying(replies, Fake::shell(vec![("", 0)]), false).await;
+    assert_eq!(o.run().stopped_reason.as_deref(), Some("provider_rate_limit"));
+}
+
+#[tokio::test]
+async fn no_reminder_when_it_would_not_help() {
+    let red = || Fake::shell(vec![("1 failed", 101)]);
+    for (what, first, verdict) in [
+        (
+            "checked after the edit",
+            vec![write_file("a.rs", "x"), cargo_test()],
+            Some(check::Verdict::Failed),
+        ),
+        ("only prose", vec![write_file("LEIA.md", "x")], None),
+        ("nothing changed", vec![cargo_test()], None),
+    ] {
+        let steps = first.len();
+        let mut script = first;
+        script.push(answer("Pronto."));
+        let (o, llm) = in_project(script, red(), false).await;
+        assert_eq!(llm.steps().len(), steps + 1, "{what}");
+        assert_eq!(o.run().answer, "Pronto.", "{what}");
+        assert_eq!(check::verdict(&o.run().steps), verdict, "{what}");
+    }
+
+    // Without a project, or without room for the check and the answer.
+    let dir = tempfile::tempdir().unwrap();
+    let home = paths::real_path(dir.path());
+    std::fs::write(home.join("Cargo.toml"), "[package]\n").unwrap();
+    let mut tools = files_and(vec![]);
+    tools.register(Arc::new(check::ProjectCheck)).unwrap();
+    let script = || vec![write_file("a.rs", "x"), answer("Pronto.")];
+    let llm = Model::new(script());
+    let o = run_with(&llm, &tools, &home, None, 8, false).await;
+    assert_eq!(o.run().answer, "Pronto.");
+    assert_eq!(check::verdict(&o.run().steps), None);
+    let project = Arc::new(project::Project::new(home.clone(), home.join("cp")));
+    let llm = Model::new(script());
+    let o = run_with(&llm, &tools, &home, Some(project), 3, false).await;
+    assert_eq!(o.run().answer, "Pronto.");
+}
+
+/// "Até concluir" checks the goal after the reminder, not in its place.
+#[tokio::test]
+async fn the_goal_is_reviewed_after_the_check() {
+    let script = vec![
+        write_file("a.rs", "x"),
+        answer("Pronto."),
+        cargo_test(),
+        answer("Pronto e testado."),
+        answer("CONCLUIDO"),
+    ];
+    let shell = Fake::shell(vec![("5 passed", 0)]);
+    let (o, llm) = in_project(script, shell, true).await;
+    assert_eq!(o.run().answer, "Pronto e testado.");
+    assert!(o.run().stopped_reason.is_none());
+    assert_eq!(reminders(&llm), 1);
+}
+
+/// The model hears at once that the file it saved cannot be read, and the
+/// tool, which runs no command here, asks for nothing.
+#[tokio::test]
+async fn a_broken_json_is_told_mended_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = paths::real_path(dir.path());
+    let project = Arc::new(project::Project::new(home.join("p"), home.join("cp")));
+    std::fs::create_dir(home.join("p")).unwrap();
+    let mut tools = files_and(vec![]);
+    tools.register(Arc::new(check::ProjectCheck)).unwrap();
+    let llm = Model::new(vec![
+        write_file("dados.json", "{\n\"a\" 1\n}"),
+        write_file("dados.json", "{\"a\": 1}"),
+        call("project_check", json!({})),
+        answer("Pronto."),
+    ]);
+    let o = run_with(&llm, &tools, &home, Some(project), 8, false).await;
+    assert!(last_result(&llm.steps()[1]).contains("Erro na linha 2"));
+    assert!(o.run().steps[0].summary.contains("JSON inválido na linha 2"));
+    assert_eq!(o.cards.len(), 2, "only the two writes ask");
+    assert_eq!(o.run().answer, "Pronto.");
+    let steps = &o.run().steps;
+    assert_eq!(check::verdict(&steps[..1]), Some(check::Verdict::Failed));
+    assert_eq!(check::verdict(steps), Some(check::Verdict::Passed));
 }

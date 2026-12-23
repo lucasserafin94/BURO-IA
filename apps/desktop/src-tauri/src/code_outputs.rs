@@ -219,6 +219,7 @@ mod tests {
                 how,
                 after: String::new(),
             }),
+            mark: None,
         };
         let step = |path: Option<&Path>| wrote(path, Wrote::Whole);
         let gone = dir.path().join("apagado.txt");

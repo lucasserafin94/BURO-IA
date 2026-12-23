@@ -3,7 +3,7 @@ import type { Message, MessageMeta, SettingsPatch } from '@buro/shared-types';
 import { formatUsd } from '../lib/cloud';
 import { ExternalLink, webHost } from './ExternalLink';
 import { Markdown } from './Markdown';
-import { Activity, formatElapsed, messageTime } from './Activity';
+import { Activity, formatElapsed, messageTime, VerificationBadge } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
 import { DelegateLocalCard, DelegationBadge } from './Delegation';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
@@ -861,6 +861,7 @@ export function MessageItem({
       )}
       {!streaming && meta?.type === 'agent' && (
         <>
+          {meta.verification && <VerificationBadge result={meta.verification} />}
           <AnswerDocuments conversationId={message.conversationId} messageId={message.id} />
           <ProjectChanges conversationId={message.conversationId} messageId={message.id} />
         </>

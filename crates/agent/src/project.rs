@@ -3,6 +3,7 @@
 //! every file it changes is saved first in a checkpoint, so "Desfazer"
 //! puts the folder back as it was before that answer.
 
+use crate::check::CheckRun;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -13,6 +14,8 @@ use std::time::SystemTime;
 pub struct Project {
     pub root: PathBuf,
     pub checkpoint: Checkpoint,
+    /// What the last `project_check` ran, until its step is recorded.
+    checks: Mutex<Vec<CheckRun>>,
 }
 
 impl Project {
@@ -20,7 +23,21 @@ impl Project {
         Self {
             root,
             checkpoint: Checkpoint::new(checkpoint_dir),
+            checks: Mutex::default(),
         }
+    }
+
+    pub(crate) fn set_checks(&self, runs: Vec<CheckRun>) {
+        if let Ok(mut c) = self.checks.lock() {
+            *c = runs;
+        }
+    }
+
+    pub(crate) fn take_checks(&self) -> Vec<CheckRun> {
+        self.checks
+            .lock()
+            .map(|mut c| std::mem::take(&mut *c))
+            .unwrap_or_default()
     }
 
     /// `input` inside the project: relative paths start at the folder; an

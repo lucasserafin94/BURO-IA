@@ -77,6 +77,8 @@ Agente no computador: o que o BURO pode fazer no PC (ler arquivos; criar ou alte
 sites, rodar comandos; instalar programas) e a Atividade recente, com cada ação e quem autorizou.
 Peça na conversa, por exemplo "liste os arquivos da pasta Downloads". Na caixa de mensagem, escolha **Agente do computador** ou **Agente de código** para definir quem executa aquele pedido com o modelo selecionado. Ative **Até concluir** para pedidos longos: o agente tenta e confere resultados por até 512 etapas; você pode parar a qualquer momento. As permissões e confirmações do agente continuam valendo.
 
+Numa conversa com um projeto aberto, o agente pode rodar as verificações que o projeto já tem (testes, lint, tipos e compilação, em Cargo, npm, Python e Go) e conferir os arquivos JSON e TOML que alterou. Quando ele muda código, a resposta mostra **Verificado** (uma verificação rodou depois da última mudança e passou), **Falhou na verificação** (rodou e achou erros) ou **Não verificado**. Isso vem do que rodou de verdade, não do que o modelo escreveu. Verificado não garante que não há erros: só diz que essas verificações passaram.
+
 ## Configurações → Conexões
 
 Usar o BURO fora deste computador. App BURO no celular: clique em Usar em casa (mesmo Wi-Fi), depois

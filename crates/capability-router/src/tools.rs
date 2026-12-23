@@ -24,8 +24,9 @@ pub enum ToolProfile {
     Code,
 }
 
-/// Always offered under [`ToolProfile::Code`]: read, change, search and run.
-pub const CODE_TOOLS: [&str; 7] = [
+/// Always offered under [`ToolProfile::Code`]: read, change, search, run and
+/// check (`project_check` exists only in a conversation with a project).
+pub const CODE_TOOLS: [&str; 8] = [
     "fs_read",
     "fs_edit",
     "fs_write",
@@ -33,6 +34,7 @@ pub const CODE_TOOLS: [&str; 7] = [
     "fs_search",
     "fs_list",
     "shell_run",
+    "project_check",
 ];
 
 /// A tool the router may offer.
@@ -520,6 +522,11 @@ mod tests {
             ("fs_copy", "Copia um arquivo ou pasta.", "files"),
             ("fs_delete", "Exclui um arquivo ou pasta.", "files"),
             ("shell_run", "Executa um comando no terminal.", "shell"),
+            (
+                "project_check",
+                "Verifica o projeto depois de mudanças.",
+                "other",
+            ),
             (
                 "app_search",
                 "Procura programas no catálogo do Windows.",

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Icon } from './Icon';
 
 /** "4 s", "1 min 12 s". */
 export function formatElapsed(ms: number): string {
@@ -16,6 +17,25 @@ export function messageTime(createdAt: string, latencyMs?: number | null): strin
   if (Number.isNaN(d.getTime())) return null;
   const hm = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   return latencyMs != null && latencyMs >= 0 ? `${hm} · ${formatElapsed(latencyMs)}` : hm;
+}
+
+const VERIFICATION = {
+  passed: { text: 'Verificado', title: 'Uma verificação do projeto rodou depois da última mudança e passou.' },
+  failed: {
+    text: 'Falhou na verificação',
+    title: 'Uma verificação do projeto rodou depois da última mudança e encontrou erros.',
+  },
+  notRun: { text: 'Não verificado', title: 'A última mudança não passou por uma verificação completa do projeto.' },
+};
+
+/** Whether the project's checks ran on what this answer changed (from the steps, not from the text). */
+export function VerificationBadge({ result }: { result: keyof typeof VERIFICATION }) {
+  const { text, title } = VERIFICATION[result];
+  return (
+    <div className={`msg-flag${result === 'failed' ? ' error' : ''}`} title={title}>
+      <Icon name={result === 'passed' ? 'check' : 'info'} size={12} /> {text}
+    </div>
+  );
 }
 
 /**

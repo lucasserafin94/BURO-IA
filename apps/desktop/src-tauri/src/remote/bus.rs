@@ -57,7 +57,7 @@ fn phone_meta(mut meta: serde_json::Value) -> serde_json::Value {
 pub fn tool_kind(tool: &str) -> rp::ToolKind {
     if tool.starts_with("fs_") {
         rp::ToolKind::Filesystem
-    } else if tool.starts_with("shell_") {
+    } else if tool.starts_with("shell_") || tool == buro_agent::check::PROJECT_CHECK {
         rp::ToolKind::Terminal
     } else if tool.starts_with("browser_") {
         rp::ToolKind::Browser
@@ -353,6 +353,7 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(tool_kind("project_check"), rp::ToolKind::Terminal);
         let out = m.map(
             &agent(AgentEvent::ApprovalRequired(buro_agent::ApprovalRequest {
                 approval_id: "ap".into(),

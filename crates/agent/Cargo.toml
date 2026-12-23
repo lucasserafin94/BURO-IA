@@ -27,6 +27,8 @@ tokio-util.workspace = true
 encoding_rs = "0.8"
 sha2.workspace = true
 similar = "2"
+# Checking the TOML files the agent writes (already compiled for Tauri).
+toml = "1"
 tracing.workspace = true
 trash = "5"
 uuid.workspace = true

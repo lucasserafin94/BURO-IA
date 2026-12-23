@@ -75,6 +75,7 @@ describe('ActivityPanel', () => {
 
   it('names the kind of work of each tool', () => {
     expect(stepKind('shell_run').label).toBe('Terminal');
+    expect(stepKind('project_check').label).toBe('Verificação');
     expect(stepKind('app_install').label).toBe('Programa');
     expect(stepKind('fs_delete').label).toBe('Apagar');
     expect(stepKind('fs_move').label).toBe('Arquivo');

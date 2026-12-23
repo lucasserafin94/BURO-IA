@@ -315,6 +315,7 @@ export function ApiServerSettings() {
           <p className="field-help">
             Conversa com os modelos, mostra os instalados e os carregados, instala e apaga. Troque <code>--help</code>{' '}
             por, por exemplo, <code>run {sample}</code>.
+            {s.cli.startsWith('&') ? ' Use o PowerShell: no Prompt de Comando, tire o & do começo.' : ''}
             {s.requireKey ? ' Com a chave ligada, ponha-a na variável BURO_API_KEY do terminal.' : ''}
           </p>
         </>

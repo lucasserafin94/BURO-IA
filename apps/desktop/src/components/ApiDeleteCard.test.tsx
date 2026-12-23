@@ -61,6 +61,14 @@ describe('a program asks to delete a model', () => {
     expect(invoke).toHaveBeenLastCalledWith('answer_api_delete', { id: 'p1', allow: false });
   });
 
+  it('puts the focus back on the refusal for the next request', async () => {
+    open = [ask, { ...ask, id: 'p2', model: 'qwen3-8b/q4_k_m' }];
+    show();
+    await userEvent.click(await screen.findByRole('button', { name: 'Apagar modelo' }));
+    expect(await screen.findByText('qwen3-8b/q4_k_m')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Não apagar' })).toHaveFocus();
+  });
+
   it('goes away when the request ends by itself', async () => {
     open = [ask];
     show();

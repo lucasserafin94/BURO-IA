@@ -48,7 +48,8 @@ export function ApiDeleteCard() {
     );
   };
   return (
-    <div className="modal-backdrop api-delete">
+    // A new card per request: the focus goes back to "Não apagar".
+    <div key={ask.id} className="modal-backdrop api-delete">
       <div className="empty-card" role="alertdialog" aria-modal="true" aria-labelledby="api-delete-title">
         <h3 id="api-delete-title">Apagar um modelo?</h3>
         <p>

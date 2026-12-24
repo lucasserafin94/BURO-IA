@@ -45,6 +45,15 @@ a conta". Crie aqui (Nova tarefa) ou direto no chat; cada tarefa pode ser ativad
 resposta chega na conversa e numa notificação do computador. O BURO precisa estar aberto (pode
 ficar minimizado). Também abre pelo botão Tarefas no rodapé da barra lateral.
 
+Uma tarefa também pode começar quando chega um arquivo numa pasta: "quando chegar um PDF em Downloads,
+faça um resumo" ou "vigie a pasta Entrada e me avise". Se o nome da pasta tiver vírgula ou não for
+encontrado, escreva o caminho completo entre aspas. Contam só os arquivos que chegarem depois de criar a
+tarefa, direto na pasta (subpastas não), inclusive os que chegarem com o BURO fechado: ele cuida deles
+quando abrir. Um arquivo leva até 1 minuto para contar, porque o BURO espera a cópia ou o download
+terminar. Cada pedido recebe até 10 arquivos por vez. O que o próprio BURO grava na pasta não conta. Para
+mudar qualquer coisa no computador nessas tarefas, o BURO pede sua autorização, mesmo com "Autorizar
+tudo". Rodar agora repete com os últimos arquivos se não houver novos.
+
 Se a conversa da tarefa estiver ocupada, a tarefa espera até 30 minutos e depois roda numa conversa
 nova chamada Tarefas. Se o BURO fechar no meio, a tarefa aparece como interrompida: clique em Rodar
 agora para repetir. Desativar ou excluir a tarefa, ou excluir a conversa em que ela está

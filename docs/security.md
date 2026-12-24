@@ -313,6 +313,17 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   malformado que derrube o `pdf_extract` derruba o processo no build de release (`panic = "abort"`),
   como já acontecia com anexos.
 
+### Pastas vigiadas pelas tarefas (2026-12-24)
+
+- Só a pessoa cria a vigia, numa frase dela; pastas protegidas (sistema, credenciais, dados do BURO)
+  são recusadas. O vigia lê só nomes, tamanhos e datas, sem entrar em subpastas nem seguir links.
+- O conteúdo é lido pelo agente, com as permissões de sempre. Os nomes dos arquivos entram como
+  dados de fora (`TurnOptions.outside`): nenhuma ação que muda algo é aprovada pelo modo de
+  permissão nem por um "sim" anterior. Um nome que tenta dar ordens faz toda chamada perguntar.
+- O texto do pedido com nomes de arquivos nunca cria outra tarefa. Arquivos gravados pelas ferramentas
+  de arquivo do BURO não disparam tarefas, para uma tarefa não iniciar a si mesma.
+- Os logs levam só o identificador da tarefa, nunca o nome dos arquivos.
+
 ## Gravação de arquivos, histórico e comandos longos (agente)
 
 - **Gravação atômica** (`buro_agent::atomic`): `fs_write`, `fs_edit`, `fs_document` e "Desfazer"

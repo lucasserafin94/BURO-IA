@@ -278,6 +278,12 @@ fn folders(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// When BURO last changed each file, by [`file_key`] (nanoseconds since
+/// 1970): a file it wrote itself did not arrive in a watched folder.
+pub(crate) fn written_by_buro(data_dir: &Path) -> HashMap<String, u64> {
+    changed_by_others(data_dir, "")
+}
+
 /// When the answers of the other conversations last changed each file, by
 /// [`file_key`]. Branches work in the folder of the conversation they came
 /// from, at the same time as it. What was already undone does not count.

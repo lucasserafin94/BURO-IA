@@ -647,17 +647,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "buro-agents"
-version = "0.6.0"
-dependencies = [
- "buro-capability-router",
- "buro-tasks",
- "chrono",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "buro-api-server"
 version = "0.6.0"
 dependencies = [
@@ -1080,6 +1069,7 @@ dependencies = [
  "buro-capability-router",
  "chrono",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

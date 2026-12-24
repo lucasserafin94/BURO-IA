@@ -10,6 +10,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Servidor local: outros programas podem transcrever áudio (`/v1/audio/transcriptions`) e gerar voz (`/v1/audio/speech`) com os motores de voz do BURO, no formato da OpenAI.
 - Servidor local: "Respostas ao mesmo tempo" (1 a 4, padrão 1). Com mais de uma, o chat do BURO não espera os outros programas nem perde o que já leu. Experimental, ainda não medido.
 - Servidores MCP remotos: "Entrar pelo navegador" abre a página de login do próprio servidor. A senha não passa pelo BURO, e o login fica no cofre do sistema.
+- Tarefas que começam quando chega um arquivo numa pasta: "quando chegar um PDF em Downloads, faça um resumo" ou "vigie a pasta Entrada e me avise".
 
 ### Alterado
 - Servidor local: `keep_alive` com um tempo ("5m", 300) agora é respeitado, até o limite que você escolheu para liberar a placa. Antes só 0 funcionava.

@@ -27,6 +27,8 @@ const task = (title: string, over: Partial<TaskView>): TaskView => ({
   lastStatus: 'ok',
   runCount: 1,
   when: 'uma vez',
+  watching: false,
+  folderMissing: false,
   ...over,
 });
 
@@ -49,6 +51,18 @@ describe('TasksSettings', () => {
     expect(screen.queryByText(/concluída/)).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'Rodar agora' }));
     expect(invoke.mock.calls.some(([cmd]) => cmd === 'run_task_now')).toBe(true);
+  });
+
+  it('says when a task waits for a file, and when its folder is gone', async () => {
+    const folder = {
+      enabled: true,
+      watching: true,
+      nextRun: '2026-01-03T00:00:00Z',
+      when: 'quando chegar um PDF em C:\\Entrada',
+    };
+    await show([task('a', folder), task('b', { ...folder, folderMissing: true })]);
+    expect(await screen.findByText(/próxima: quando chegar um arquivo/)).toBeInTheDocument();
+    expect(screen.getByText(/não encontro a pasta agora/)).toBeInTheDocument();
   });
 
   it('tells waiting, running, cancelled, paused and done apart', async () => {

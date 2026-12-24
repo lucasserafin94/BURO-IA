@@ -293,6 +293,8 @@ pub const MIGRATIONS: &[&str] = &[
         DELETE FROM message_search WHERE rowid = OLD.rowid;
     END;
     "#,
+    // 13: what a folder task already saw in its folder (see `Store::task_watch`).
+    "ALTER TABLE tasks ADD COLUMN watch TEXT;",
 ];
 
 /// The part of migration 12 that reads every message (see

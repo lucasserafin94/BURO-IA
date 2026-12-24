@@ -81,6 +81,12 @@ fn known_folder(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// The system folder a person names ("Downloads", "Área de Trabalho"),
+/// wherever it is on this computer.
+pub fn user_folder(name: &str) -> Option<PathBuf> {
+    known_folder(name.trim())
+}
+
 /// `p` relative to `home`, ignoring case on Windows ("C:\Users\Ana\x").
 fn relative_to(p: &Path, home: &Path) -> Option<PathBuf> {
     if let Ok(rel) = p.strip_prefix(home) {

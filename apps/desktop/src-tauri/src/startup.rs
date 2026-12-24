@@ -94,6 +94,7 @@ fn settle_restored(store: &Store, now: DateTime<Local>) -> Result<(), StoreError
         settings.agent_permissions = AgentPermissions::Ask;
         store.set_setting(SETTINGS_KEY, &settings)?;
     }
+    store.forget_task_watches()?;
     for task in store.due_tasks(now.with_timezone(&Utc))? {
         let next = serde_json::from_value::<Schedule>(task.schedule)
             .ok()

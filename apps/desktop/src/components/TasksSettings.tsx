@@ -10,6 +10,7 @@ const EXAMPLES = [
   'todo dia às 8h me dê as principais notícias',
   'a cada 2 horas me lembre de beber água',
   'toda sexta às 17h resuma minha semana',
+  'quando chegar um PDF em Downloads, faça um resumo',
 ];
 
 /** A one-time task: turned off, it is over instead of paused. */
@@ -39,6 +40,7 @@ function nextLabel(t: TaskView) {
   if (!t.enabled && !isOnce(t.schedule)) return 'pausada';
   if (!t.enabled && ENDED_EARLY.has(t.lastStatus ?? '')) return 'nenhuma';
   if (!t.enabled) return t.lastRun ? 'concluída' : 'pausada';
+  if (t.watching) return t.folderMissing ? 'não encontro a pasta agora' : 'quando chegar um arquivo';
   if (!t.nextRun) return '—';
   const d = new Date(t.nextRun);
   return d.toLocaleString('pt-BR', {
@@ -77,9 +79,9 @@ export function TasksSettings() {
     <div className="settings-body">
       <h2>Tarefas</h2>
       <p className="field-help">
-        Lembretes e pedidos que o BURO faz sozinho no horário. Crie aqui ou direto no chat. Você recebe a resposta na
-        conversa, uma notificação no computador e, se a tarefa veio do Telegram, lá também. O BURO precisa estar aberto
-        (pode ficar minimizado).
+        Lembretes e pedidos que o BURO faz sozinho no horário, ou quando chega um arquivo numa pasta. Crie aqui ou
+        direto no chat. Você recebe a resposta na conversa, uma notificação no computador e, se a tarefa veio do
+        Telegram, lá também. O BURO precisa estar aberto (pode ficar minimizado).
       </p>
       <form
         className="memory-add"

@@ -28,6 +28,7 @@ mod dialogs;
 mod engine_builds;
 mod error;
 mod escalation;
+mod folder_watch;
 mod guru;
 mod help;
 mod image;

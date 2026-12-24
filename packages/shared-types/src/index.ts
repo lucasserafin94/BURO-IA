@@ -1505,8 +1505,12 @@ export interface TaskView {
   lastRun: string | null;
   lastStatus: string | null;
   runCount: number;
-  /** e.g. "todo dia às 08:00" */
+  /** e.g. "todo dia às 08:00", "quando chegar um PDF em C:\\Entrada" */
   when: string;
+  /** It waits for a file in a folder, not for a time. */
+  watching: boolean;
+  /** The folder could not be read the last time BURO looked. */
+  folderMissing: boolean;
 }
 
 // ---------------------------------------------------------------- code projects

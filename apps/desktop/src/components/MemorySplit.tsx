@@ -137,7 +137,11 @@ export function MemorySplitCard({ message, meta }: { message: Message; meta: Spl
             </div>
           </>
         )}
-        {error && <div className="error-text">{error}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </div>
   );

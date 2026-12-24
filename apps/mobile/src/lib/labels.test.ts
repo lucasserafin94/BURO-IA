@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { answerModel, contextReport, elapsed, messageTime } from './labels';
+import type { ChatMessage } from '@buro/protocol';
+import {
+  answerModel,
+  contextReport,
+  elapsed,
+  messageTime,
+  progressDetail,
+  showsInChat,
+  wasCut,
+  writingSpeed,
+} from './labels';
 
 describe('elapsed', () => {
   it('shows seconds, then minutes, then hours', () => {
@@ -7,6 +17,67 @@ describe('elapsed', () => {
     expect(elapsed(60)).toBe('1 min');
     expect(elapsed(130)).toBe('2 min 10 s');
     expect(elapsed(3900)).toBe('1 h 5 min');
+  });
+});
+
+describe('progressDetail', () => {
+  it('shows a percentage while the conversation is read and steps for the rest', () => {
+    expect(progressDetail({ label: 'Lendo a conversa', current: 42, total: 100 })).toBe('42%');
+    expect(progressDetail({ label: 'Gerando imagem', current: 4, total: 8 })).toBe('passo 4 de 8');
+    expect(progressDetail({ label: 'Lendo a conversa', current: null, total: null })).toBeNull();
+  });
+});
+
+describe('writingSpeed', () => {
+  it('prefers the engine timings, then the time after the first token, then nothing', () => {
+    const old = { completionTokens: 100, latencyMs: 12_000, firstTokenMs: 2_000 };
+    const timings = {
+      promptTokens: 10,
+      promptUs: 1,
+      generatedTokens: 100,
+      generationUs: 2_500_000,
+      cachedTokens: 0,
+    };
+    const text = 'palavra '.repeat(50);
+    expect(writingSpeed({ ...old, plan: { timings } }, 'Sim.', true)).toBe(40);
+    expect(writingSpeed(old, text, false)).toBe(10);
+    expect(writingSpeed({ ...old, firstTokenMs: null }, text, false)).toBeNull();
+    // Tools, or reasoning that did not come with the text: no speed to tell.
+    expect(writingSpeed(old, text, true)).toBeNull();
+    expect(writingSpeed({ ...old, completionTokens: 2_100 }, text, false)).toBeNull();
+  });
+});
+
+describe('wasCut', () => {
+  it('only when the size limit ended the answer', () => {
+    expect(wasCut({ plan: { stopReason: 'length' } })).toBe(true);
+    for (const d of [undefined, null, {}, { plan: null }, { plan: {} }]) expect(wasCut(d)).toBe(false);
+  });
+});
+
+describe('showsInChat', () => {
+  const answer = (over: Partial<ChatMessage> = {}): ChatMessage => ({
+    id: 'a',
+    role: 'assistant',
+    content: '',
+    status: 'complete',
+    createdAt: '2026-12-01T10:00:00Z',
+    ...over,
+  });
+  const cut = { plan: { stopReason: 'length' } };
+
+  it('keeps an answer cut while the model was still reasoning, for its note', () => {
+    expect(showsInChat(answer({ details: cut }), false)).toBe(true);
+    expect(showsInChat(answer(), false)).toBe(false);
+    expect(showsInChat(answer({ content: '<think>penso</think>', details: { plan: {} } }), false)).toBe(false);
+  });
+
+  it('keeps everything else as before', () => {
+    expect(showsInChat(answer({ content: 'Oi' }), false)).toBe(true);
+    expect(showsInChat(answer({ status: 'streaming' }), false)).toBe(true);
+    expect(showsInChat(answer({ role: 'user' }), false)).toBe(true);
+    expect(showsInChat(answer({ meta: { type: 'image' } }), false)).toBe(true);
+    expect(showsInChat(answer({ meta: null }), true)).toBe(true);
   });
 });
 

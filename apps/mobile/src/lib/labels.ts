@@ -1,5 +1,48 @@
 // Same words as the computer's app (apps/desktop/src/lib/format.ts).
-import type { Capability, ContextUsage, Placement, Rating } from '@buro/shared-types';
+import type { ChatMessage } from '@buro/protocol';
+import type { AnswerPlanExtras, Capability, ContextUsage, Execution, Placement, Rating } from '@buro/shared-types';
+import { visibleText } from './chat';
+
+/** The step of a long job: "42%" while the computer reads the conversation, "passo 3 de 8" for the others. */
+export function progressDetail(p: { label: string; current?: number | null; total?: number | null }): string | null {
+  if (!p.total) return null;
+  const current = p.current ?? 0;
+  return p.label === 'Lendo a conversa'
+    ? `${Math.round((100 * current) / p.total)}%`
+    : `passo ${current} de ${p.total}`;
+}
+
+/** The size limit ended the answer before the model did. */
+export function wasCut(details: unknown): boolean {
+  const e = details as Partial<Execution> | null | undefined;
+  return (e?.plan as AnswerPlanExtras | null | undefined)?.stopReason === 'length';
+}
+
+/**
+ * Whether a message has a row in the chat. A finished answer without a word
+ * (the computer does not send its reasoning) has none, unless it is a picture
+ * or video (also a failed one) or the size limit cut it: that note is all
+ * there is to read.
+ */
+export function showsInChat(m: ChatMessage, hasAsset: boolean): boolean {
+  if (m.role !== 'assistant' || m.status !== 'complete') return true;
+  const type = (m.meta as { type?: unknown } | null | undefined)?.type;
+  return hasAsset || type === 'image' || type === 'video' || wasCut(m.details) || visibleText(m.content) !== '';
+}
+
+/**
+ * Tokens written per second: the engine's own timing, else by the time after the first token, else unknown.
+ * As on the computer (lib/stats.ts), the second is not for a turn that used tools nor for a count that
+ * is far more than the text has (reasoning that did not come with it).
+ */
+export function writingSpeed(e: Partial<Execution>, text: string, usedTools: boolean): number | null {
+  const plan = e.plan as AnswerPlanExtras | null | undefined;
+  const t = plan?.timings;
+  if (t) return t.generatedTokens > 0 && t.generationUs > 0 ? t.generatedTokens / (t.generationUs / 1_000_000) : null;
+  const ms = e.latencyMs != null && e.firstTokenMs != null ? e.latencyMs - e.firstTokenMs : 0;
+  if (usedTools || (e.completionTokens ?? 0) * 2 > text.length) return null;
+  return e.completionTokens && ms > 0 ? e.completionTokens / (ms / 1000) : null;
+}
 
 export const RATING_LABEL: Record<Rating, string> = {
   excellent: 'Excelente',

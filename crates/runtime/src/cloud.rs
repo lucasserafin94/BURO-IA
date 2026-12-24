@@ -789,6 +789,9 @@ impl CloudAdapter {
         let effort = request.effort.or(self.effort);
         let mut body = self.base_body(&request.model, messages, &cap, effort);
         body["tools"] = json!(tools);
+        if request.require_tool && !tools.is_empty() {
+            body["tool_choice"] = json!("required");
+        }
         if let Some(t) = request.temperature {
             body["temperature"] = json!(t);
         }
@@ -879,21 +882,19 @@ impl CloudAdapter {
             out.completion_tokens = c;
         }
         out.cancelled = !finished;
-        out.tool_calls = calls
-            .into_iter()
+        out.finish_reason = finish;
+        let extras: Vec<Option<serde_json::Value>> = calls
+            .iter()
             .zip(extras.into_iter().chain(std::iter::repeat(None)))
             .filter(|((name, _), _)| !name.is_empty())
-            .map(|((name, args), extra)| {
-                let call = ToolCall {
-                    name,
-                    arguments: serde_json::from_str(&args).unwrap_or(json!({})),
-                };
-                if let Some(e) = extra {
-                    self.remember_signature(&call, e);
-                }
-                call
-            })
+            .map(|(_, extra)| extra)
             .collect();
+        (out.tool_calls, out.call_errors) = crate::tool_args::read_calls(calls);
+        for (call, extra) in out.tool_calls.iter().zip(extras) {
+            if let Some(e) = extra {
+                self.remember_signature(call, e);
+            }
+        }
         Ok(out)
     }
 
@@ -903,7 +904,9 @@ impl CloudAdapter {
 
     fn remember_signature(&self, call: &ToolCall, extra: serde_json::Value) {
         if let Ok(mut m) = self.signatures.lock() {
-            m.insert(Self::signature_key(&call.name, &call.arguments), extra);
+            // Keyed as the history sends it back (`attach_signatures`).
+            let arguments = crate::tool_args::for_history(&call.arguments);
+            m.insert(Self::signature_key(&call.name, &arguments), extra);
         }
     }
 

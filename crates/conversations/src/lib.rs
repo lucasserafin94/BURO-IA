@@ -5,14 +5,19 @@
 //! settings, hardware profiles and the audit log. Secrets never go here;
 //! they belong in the OS credential store.
 
+pub mod backup;
 mod compaction;
 mod export;
 mod history;
 mod migrations;
+mod search;
+mod versions;
 
 pub use compaction::{Compaction, MAIN_MEMBER};
 pub use export::{export_conversation, ExportFormat};
-pub use history::{ForkFile, ForkFiles, RemovedFiles};
+pub use history::{ForkFile, ForkFiles};
+pub use search::{MessageHit, SearchHit, SnippetPart};
+pub use versions::{ConversationVersions, RemovedFiles, TurnVersions};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -31,6 +36,31 @@ pub enum StoreError {
     FutureSchema(i64),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// The file is not a sound database (see [`StoreError::is_damaged`]).
+    #[error("the database file is damaged: {0}")]
+    Damaged(String),
+    /// Nothing was changed: the copy made before an update comes first.
+    #[error("could not copy the database before updating it: {0}")]
+    BackupFailed(Box<StoreError>),
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl StoreError {
+    /// The file itself is broken, so opening it again will not help: only a
+    /// copy will. False for a full disk, a locked file or a newer schema.
+    pub fn is_damaged(&self) -> bool {
+        use rusqlite::ErrorCode;
+        match self {
+            StoreError::Damaged(_) => true,
+            StoreError::BackupFailed(e) => e.is_damaged(),
+            StoreError::Sqlite(e) => matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -212,6 +242,26 @@ pub struct Task {
     pub run_count: i64,
 }
 
+/// `last_status` of a task: booked, waiting for its turn. Nothing was done
+/// yet, so it can safely start over after a restart.
+pub const TASK_QUEUED: &str = "na fila";
+/// The work started and may already have changed something.
+pub const TASK_RUNNING: &str = "executando";
+/// BURO closed during the run. Never repeated on its own.
+pub const TASK_INTERRUPTED: &str = "interrompida";
+/// Paused or deleted by the person during the run.
+pub const TASK_CANCELLED: &str = "cancelada";
+
+/// Setting with the lowest number of a new event; see
+/// [`Store::start_events_at`].
+const FIRST_EVENT_KEY: &str = "events.first";
+
+/// Setting: [`Store::index_messages`] was done.
+const INDEXED_KEY: &str = "search.indexed";
+
+/// Audit rows stay in the database this long; see [`Store::archive_audit`].
+pub const AUDIT_KEPT_DAYS: i64 = 180;
+
 /// Longest memory kept, in characters.
 pub const MEMORY_MAX_CHARS: usize = 500;
 
@@ -343,6 +393,21 @@ pub struct Store {
     conn: Connection,
 }
 
+/// Read with [`Store::row_message`].
+const SELECT_MESSAGES: &str =
+    "SELECT m.id, m.conversation_id, m.role, m.content, m.status, m.created_at,
+            e.id, e.plan, e.model, e.runtime, e.locality, e.prompt_tokens, e.completion_tokens,
+            e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta, e.cost_usd
+     FROM messages m LEFT JOIN executions e ON e.message_id = m.id";
+
+/// The schema this build writes.
+const LATEST_SCHEMA: i64 = migrations::MIGRATIONS.len() as i64;
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn schema_version(conn: &Connection) -> StoreResult<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 fn ts(s: String) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(&s)
         .map(|d| d.with_timezone(&Utc))
@@ -358,11 +423,49 @@ fn new_id() -> String {
 }
 
 impl Store {
+    /// Opens (or creates) the database. A file from an older version is
+    /// copied to [`backup::dir`] before it is updated; one from a newer
+    /// version is refused without being written to.
     pub fn open(path: &Path) -> StoreResult<Self> {
+        Self::open_file(path, false)
+    }
+
+    /// [`Store::open`] for a damaged file the person chose to open anyway.
+    /// No copy of it can pass the check, so before a schema update the file
+    /// is kept as it is in [`backup::damaged_dir`] instead: otherwise the
+    /// next update would lock the person out of what can still be read.
+    pub fn open_damaged(path: &Path) -> StoreResult<Self> {
+        Self::open_file(path, true)
+    }
+
+    fn open_file(path: &Path, damage_accepted: bool) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
+        backup::finish_restore(path)?;
+        if backup::was_emptied(path) {
+            // SQLite would take a 0-byte file (a power cut, a full disk) for
+            // a new database, and the person would find an empty BURO.
+            return Err(StoreError::Damaged("the file is empty".into()));
+        }
+        let mut conn = Connection::open(path)?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let version = schema_version(&conn)?;
+        if version > LATEST_SCHEMA {
+            return Err(StoreError::FutureSchema(version));
+        }
+        if version > 0 && version < LATEST_SCHEMA {
+            match backup::create(&conn, path, backup::Kind::BeforeUpdate) {
+                Ok(_) => {}
+                Err(e) if damage_accepted && e.is_damaged() => {
+                    // Closed first: that also brings the -wal into the file.
+                    drop(conn);
+                    backup::keep_as_is(path).map_err(|e| StoreError::BackupFailed(Box::new(e)))?;
+                    conn = Connection::open(path)?;
+                }
+                Err(e) => return Err(StoreError::BackupFailed(Box::new(e))),
+            }
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
@@ -373,22 +476,22 @@ impl Store {
 
     fn init(conn: Connection) -> StoreResult<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         let mut store = Self { conn };
         store.migrate()?;
+        if let Err(e) = store.index_messages() {
+            tracing::warn!(error = %e, "the search has no older messages yet");
+        }
         Ok(store)
     }
 
     pub fn schema_version(&self) -> StoreResult<i64> {
-        Ok(self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+        schema_version(&self.conn)
     }
 
     fn migrate(&mut self) -> StoreResult<()> {
         let current = self.schema_version()?;
-        let target = migrations::MIGRATIONS.len() as i64;
-        if current > target {
+        if current > LATEST_SCHEMA {
             return Err(StoreError::FutureSchema(current));
         }
         for (i, sql) in migrations::MIGRATIONS
@@ -402,6 +505,20 @@ impl Store {
             tx.commit()?;
             tracing::info!(version = i + 1, "applied database migration");
         }
+        Ok(())
+    }
+
+    /// The part of migration 12 that reads every message. Apart from it, and
+    /// tried again at the next start when it fails, because a damaged file
+    /// the person chose to open must not stay closed for the search.
+    fn index_messages(&self) -> StoreResult<()> {
+        if self.get_setting::<bool>(INDEXED_KEY)? == Some(true) {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(migrations::INDEX_MESSAGES)?;
+        self.set_setting(INDEXED_KEY, &true)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -453,27 +570,6 @@ impl Store {
             "SELECT id, title, created_at, updated_at, parent_id FROM conversations ORDER BY updated_at DESC",
         )?;
         let rows = st.query_map([], Self::row_conversation)?;
-        Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    /// Matches titles and message content (case-insensitive).
-    pub fn search_conversations(&self, query: &str) -> StoreResult<Vec<Conversation>> {
-        let q = query.trim();
-        if q.is_empty() {
-            return self.list_conversations();
-        }
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
-        let mut st = self.conn.prepare(
-            "SELECT DISTINCT c.id, c.title, c.created_at, c.updated_at, c.parent_id
-             FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id
-             WHERE c.title LIKE ?1 ESCAPE '\\' OR m.content LIKE ?1 ESCAPE '\\'
-             ORDER BY c.updated_at DESC",
-        )?;
-        let rows = st.query_map([pattern], Self::row_conversation)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -642,6 +738,13 @@ impl Store {
             execution: None,
             meta,
         };
+        self.put_message(&m)?;
+        self.touch(conversation_id)?;
+        Ok(m)
+    }
+
+    /// The row of `m`, without its execution.
+    fn put_message(&self, m: &Message) -> StoreResult<()> {
         let meta_json = m.meta.as_ref().map(serde_json::to_string).transpose()?;
         self.conn.execute(
             "INSERT INTO messages (id, conversation_id, role, content, status, created_at, meta)
@@ -649,15 +752,14 @@ impl Store {
             params![
                 m.id,
                 m.conversation_id,
-                role.as_str(),
+                m.role.as_str(),
                 m.content,
-                status.as_str(),
+                m.status.as_str(),
                 m.created_at.to_rfc3339(),
                 meta_json
             ],
         )?;
-        self.touch(conversation_id)?;
-        Ok(m)
+        Ok(())
     }
 
     pub fn update_message(
@@ -682,9 +784,13 @@ impl Store {
     }
 
     pub fn get_message(&self, conversation_id: &str, id: &str) -> StoreResult<Message> {
-        self.list_messages(conversation_id)?
-            .into_iter()
-            .find(|m| m.id == id)
+        self.conn
+            .query_row(
+                &format!("{SELECT_MESSAGES} WHERE m.id = ?1 AND m.conversation_id = ?2"),
+                [id, conversation_id],
+                Self::row_message,
+            )
+            .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("message {id}")))
     }
 
@@ -707,21 +813,28 @@ impl Store {
             status: PendingStatus::Waiting,
             created_at: Utc::now(),
         };
+        self.put_pending(&p)?;
+        Ok(p)
+    }
+
+    fn put_pending(&self, p: &PendingExecution) -> StoreResult<()> {
         self.conn.execute(
             "INSERT INTO pending_executions
-                (id, conversation_id, user_message_id, capability, text, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                (id, conversation_id, user_message_id, notice_message_id, capability, text,
+                 status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 p.id,
                 p.conversation_id,
                 p.user_message_id,
+                p.notice_message_id,
                 p.capability,
                 p.text,
                 p.status.as_str(),
                 p.created_at.to_rfc3339()
             ],
         )?;
-        Ok(p)
+        Ok(())
     }
 
     /// How many times this message already waited for an install. A
@@ -764,6 +877,32 @@ impl Store {
         Ok(())
     }
 
+    fn row_pending(r: &Row<'_>) -> rusqlite::Result<PendingExecution> {
+        Ok(PendingExecution {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            user_message_id: r.get(2)?,
+            notice_message_id: r.get(3)?,
+            capability: r.get(4)?,
+            text: r.get(5)?,
+            status: PendingStatus::parse(&r.get::<_, String>(6)?),
+            created_at: ts(r.get(7)?),
+        })
+    }
+
+    /// Requests taken from the queue and not finished, oldest first. At
+    /// startup: the ones the last close cut.
+    pub fn running_pending(&self) -> StoreResult<Vec<PendingExecution>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, conversation_id, user_message_id, notice_message_id, capability, text,
+                    status, created_at
+             FROM pending_executions WHERE status = 'running'
+             ORDER BY created_at ASC",
+        )?;
+        let rows = st.query_map([], Self::row_pending)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Takes one waiting request by id (marks it running).
     pub fn take_pending_by_id(&self, id: &str) -> StoreResult<Option<PendingExecution>> {
         let p = self
@@ -773,18 +912,7 @@ impl Store {
                         status, created_at
                  FROM pending_executions WHERE id = ?1 AND status = 'waiting'",
                 [id],
-                |r| {
-                    Ok(PendingExecution {
-                        id: r.get(0)?,
-                        conversation_id: r.get(1)?,
-                        user_message_id: r.get(2)?,
-                        notice_message_id: r.get(3)?,
-                        capability: r.get(4)?,
-                        text: r.get(5)?,
-                        status: PendingStatus::parse(&r.get::<_, String>(6)?),
-                        created_at: ts(r.get(7)?),
-                    })
-                },
+                Self::row_pending,
             )
             .optional()?;
         if p.is_some() {
@@ -806,18 +934,7 @@ impl Store {
                  WHERE capability = ?1 AND status = 'waiting'
                  ORDER BY created_at ASC",
             )?;
-            let rows = st.query_map([capability], |r| {
-                Ok(PendingExecution {
-                    id: r.get(0)?,
-                    conversation_id: r.get(1)?,
-                    user_message_id: r.get(2)?,
-                    notice_message_id: r.get(3)?,
-                    capability: r.get(4)?,
-                    text: r.get(5)?,
-                    status: PendingStatus::parse(&r.get::<_, String>(6)?),
-                    created_at: ts(r.get(7)?),
-                })
-            })?;
+            let rows = st.query_map([capability], Self::row_pending)?;
             rows.collect::<Result<_, _>>()?
         };
         tx.execute(
@@ -852,13 +969,17 @@ impl Store {
                AND json_extract(meta, '$.status') IN ('generating', 'running')",
             [],
         )?;
-        // A confirmation card whose job was cut goes back to its buttons
-        // (its pending row goes back to waiting just below).
+        // A card with buttons whose job was cut goes back to them (its
+        // pending row goes back to waiting just below). The list of every
+        // status there is only for the index.
         self.conn.execute(
             "UPDATE messages SET meta = json_set(meta, '$.status', 'waiting')
              WHERE meta IS NOT NULL AND json_valid(meta)
-               AND json_extract(meta, '$.type') = 'confirmMedia'
-               AND json_extract(meta, '$.status') IN ('accepted', 'answered')
+               AND json_extract(meta, '$.status') IN ('accepted', 'answered', 'resumed', 'cloud')
+               AND ((json_extract(meta, '$.type') = 'confirmMedia'
+                     AND json_extract(meta, '$.status') IN ('accepted', 'answered'))
+                 OR (json_extract(meta, '$.type') = 'delegateLocal'
+                     AND json_extract(meta, '$.status') IN ('resumed', 'cloud')))
                AND json_extract(meta, '$.pendingId') IN
                    (SELECT id FROM pending_executions WHERE status = 'running')",
             [],
@@ -867,6 +988,9 @@ impl Store {
             "UPDATE pending_executions SET status = 'waiting' WHERE status = 'running'",
             [],
         )?;
+        if let Err(e) = self.settle_cut_redos() {
+            tracing::warn!(error = %e, "an answer being redone was not settled");
+        }
         Ok(messages + pending)
     }
 
@@ -951,51 +1075,49 @@ impl Store {
     }
 
     pub fn list_messages(&self, conversation_id: &str) -> StoreResult<Vec<Message>> {
-        let mut st = self.conn.prepare(
-            "SELECT m.id, m.conversation_id, m.role, m.content, m.status, m.created_at,
-                    e.id, e.plan, e.model, e.runtime, e.locality, e.prompt_tokens, e.completion_tokens,
-                    e.latency_ms, e.first_token_ms, e.error, e.created_at, m.meta, e.cost_usd
-             FROM messages m LEFT JOIN executions e ON e.message_id = m.id
-             WHERE m.conversation_id = ?1
-             ORDER BY m.created_at ASC, m.rowid ASC",
-        )?;
-        let rows = st.query_map([conversation_id], |r| {
-            let exec_id: Option<String> = r.get(6)?;
-            let execution = match exec_id {
-                Some(id) => {
-                    let plan: String = r.get(7)?;
-                    Some(Execution {
-                        id,
-                        message_id: r.get(0)?,
-                        plan: serde_json::from_str(&plan).unwrap_or(serde_json::Value::Null),
-                        model: r.get(8)?,
-                        runtime: r.get(9)?,
-                        locality: r.get(10)?,
-                        prompt_tokens: r.get(11)?,
-                        completion_tokens: r.get(12)?,
-                        latency_ms: r.get(13)?,
-                        first_token_ms: r.get(14)?,
-                        error: r.get(15)?,
-                        created_at: ts(r.get(16)?),
-                        cost_usd: r.get(18)?,
-                    })
-                }
-                None => None,
-            };
-            Ok(Message {
-                id: r.get(0)?,
-                conversation_id: r.get(1)?,
-                role: Role::parse(&r.get::<_, String>(2)?),
-                content: r.get(3)?,
-                status: MessageStatus::parse(&r.get::<_, String>(4)?),
-                created_at: ts(r.get(5)?),
-                execution,
-                meta: r
-                    .get::<_, Option<String>>(17)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-            })
-        })?;
+        let mut st = self.conn.prepare(&format!(
+            "{SELECT_MESSAGES} WHERE m.conversation_id = ?1 ORDER BY m.created_at ASC, m.rowid ASC"
+        ))?;
+        let rows = st.query_map([conversation_id], Self::row_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A row of [`SELECT_MESSAGES`].
+    fn row_message(r: &Row<'_>) -> rusqlite::Result<Message> {
+        let exec_id: Option<String> = r.get(6)?;
+        let execution = match exec_id {
+            Some(id) => {
+                let plan: String = r.get(7)?;
+                Some(Execution {
+                    id,
+                    message_id: r.get(0)?,
+                    plan: serde_json::from_str(&plan).unwrap_or(serde_json::Value::Null),
+                    model: r.get(8)?,
+                    runtime: r.get(9)?,
+                    locality: r.get(10)?,
+                    prompt_tokens: r.get(11)?,
+                    completion_tokens: r.get(12)?,
+                    latency_ms: r.get(13)?,
+                    first_token_ms: r.get(14)?,
+                    error: r.get(15)?,
+                    created_at: ts(r.get(16)?),
+                    cost_usd: r.get(18)?,
+                })
+            }
+            None => None,
+        };
+        Ok(Message {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            role: Role::parse(&r.get::<_, String>(2)?),
+            content: r.get(3)?,
+            status: MessageStatus::parse(&r.get::<_, String>(4)?),
+            created_at: ts(r.get(5)?),
+            execution,
+            meta: r
+                .get::<_, Option<String>>(17)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        })
     }
 
     // ----------------------------------------------------------------- settings
@@ -1053,23 +1175,51 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Attachment paths of a conversation. Read before deleting it: the
-    /// cascade removes the rows, never the files. A file another
-    /// conversation still uses (a branch that shares it) is left out.
+    /// Attachment paths of a conversation, those of its other versions
+    /// included. Read before deleting it: the cascade removes the rows, never
+    /// the files. A file another conversation still uses (a branch that
+    /// shares it) is left out.
     pub fn conversation_attachment_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
-        let mut st = self.conn.prepare(
-            "SELECT a.path FROM attachments a JOIN messages m ON m.id = a.message_id
-             WHERE m.conversation_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM attachments b JOIN messages n ON n.id = b.message_id
-                               WHERE b.path = a.path AND n.conversation_id != ?1)",
-        )?;
-        let rows = st.query_map([conversation_id], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.own_files(conversation_id, "attachment")
+    }
+
+    fn own_files(&self, conversation_id: &str, kind: &str) -> StoreResult<Vec<String>> {
+        let paths: Vec<String> = {
+            let mut st = self.conn.prepare(
+                "SELECT DISTINCT path FROM conversation_files
+                 WHERE conversation_id = ?1 AND kind = ?2",
+            )?;
+            let rows = st.query_map([conversation_id, kind], |r| r.get(0))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut own = Vec::new();
+        for path in paths {
+            if !self.file_in_use(kind, &path, Some(conversation_id))? {
+                own.push(path);
+            }
+        }
+        Ok(own)
+    }
+
+    /// Whether a conversation (other than `except`) still needs the file.
+    fn file_in_use(&self, kind: &str, path: &str, except: Option<&str>) -> StoreResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM conversation_files
+                 WHERE path = ?1 AND kind = ?2 AND conversation_id IS NOT ?3 LIMIT 1",
+                params![path, kind, except],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Every attachment path still referenced, to find abandoned copies.
     pub fn all_attachment_paths(&self) -> StoreResult<Vec<String>> {
-        let mut st = self.conn.prepare("SELECT path FROM attachments")?;
+        let mut st = self
+            .conn
+            .prepare("SELECT path FROM conversation_files WHERE kind = 'attachment'")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1092,6 +1242,11 @@ impl Store {
             path: path.to_string(),
             created_at: Utc::now(),
         };
+        self.put_asset(&a)?;
+        Ok(a)
+    }
+
+    fn put_asset(&self, a: &Asset) -> StoreResult<()> {
         self.conn.execute(
             "INSERT INTO generated_assets (id, conversation_id, message_id, kind, path, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1104,7 +1259,7 @@ impl Store {
                 a.created_at.to_rfc3339()
             ],
         )?;
-        Ok(a)
+        Ok(())
     }
 
     fn row_asset(r: &Row<'_>) -> rusqlite::Result<Asset> {
@@ -1120,24 +1275,21 @@ impl Store {
 
     /// Assets of one conversation, or of all conversations, newest first.
     pub fn list_assets(&self, conversation_id: Option<&str>) -> StoreResult<Vec<Asset>> {
-        let mut st = self.conn.prepare(
+        // One text each: "?1 IS NULL OR …" would read every row.
+        let filter = conversation_id.map_or("", |_| "WHERE conversation_id = ?1");
+        let mut st = self.conn.prepare(&format!(
             "SELECT id, conversation_id, message_id, kind, path, created_at FROM generated_assets
-             WHERE ?1 IS NULL OR conversation_id = ?1 ORDER BY created_at DESC LIMIT 200",
-        )?;
-        let rows = st.query_map([conversation_id], Self::row_asset)?;
+             {filter} ORDER BY created_at DESC LIMIT 200"
+        ))?;
+        let rows = st.query_map(rusqlite::params_from_iter(conversation_id), Self::row_asset)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Every asset path of a conversation (no limit, unlike `list_assets`),
-    /// except files another conversation still uses (a branch).
+    /// those of its other versions included, except files another
+    /// conversation still uses (a branch).
     pub fn conversation_asset_paths(&self, conversation_id: &str) -> StoreResult<Vec<String>> {
-        let mut st = self.conn.prepare(
-            "SELECT path FROM generated_assets g WHERE conversation_id = ?1
-               AND NOT EXISTS (SELECT 1 FROM generated_assets h
-                               WHERE h.path = g.path AND h.conversation_id != ?1)",
-        )?;
-        let rows = st.query_map([conversation_id], |r| r.get(0))?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.own_files(conversation_id, "asset")
     }
 
     pub fn get_asset(&self, id: &str) -> StoreResult<Asset> {
@@ -1154,7 +1306,8 @@ impl Store {
     // ------------------------------------------------------------------ events
 
     /// Appends an event to a conversation's ordered log; returns its `seq`
-    /// (1, 2, 3… per conversation). `body` is opaque to the store.
+    /// (1, 2, 3… per conversation, or from [`Store::start_events_at`]).
+    /// `body` is opaque to the store.
     pub fn append_event(
         &self,
         conversation_id: &str,
@@ -1164,13 +1317,30 @@ impl Store {
     ) -> StoreResult<u64> {
         let seq: i64 = self.conn.query_row(
             "INSERT INTO conversation_events (conversation_id, seq, kind, message_id, body, created_at)
-             VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_events WHERE conversation_id = ?1),
+             VALUES (?1,
+                     (SELECT MAX(COALESCE(MAX(seq), 0) + 1,
+                                 COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?6), 1))
+                      FROM conversation_events WHERE conversation_id = ?1),
                      ?2, ?3, ?4, ?5)
              RETURNING seq",
-            params![conversation_id, kind, message_id, body.to_string(), now()],
+            params![
+                conversation_id,
+                kind,
+                message_id,
+                body.to_string(),
+                now(),
+                FIRST_EVENT_KEY
+            ],
             |r| r.get(0),
         )?;
         Ok(seq as u64)
+    }
+
+    /// From now on no new event is numbered below `first`. An older copy put
+    /// back in place of the database knows fewer events than a phone that
+    /// stayed open already applied, and the phone drops the numbers it knows.
+    pub fn start_events_at(&self, first: i64) -> StoreResult<()> {
+        self.set_setting(FIRST_EVENT_KEY, &first)
     }
 
     /// Events after `after_seq`, oldest first, at most `limit`.
@@ -1379,28 +1549,65 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Records a run and sets the next one (`None` disables the task).
-    pub fn finish_task_run(
-        &self,
-        id: &str,
-        status: &str,
-        next_run: Option<DateTime<Utc>>,
-    ) -> StoreResult<()> {
-        self.conn.execute(
+    /// Books a run of `task` ([`TASK_QUEUED`]) and sets the next one. False
+    /// when the task was deleted, paused or booked since it was read: then it
+    /// must not run. A one-time task (`next_run` = `None`) stays enabled
+    /// until the run ends, so it can still be paused.
+    pub fn book_task_run(&self, task: &Task, next_run: Option<DateTime<Utc>>) -> StoreResult<bool> {
+        Ok(self.conn.execute(
             "UPDATE tasks SET last_run = ?2, last_status = ?3, next_run = ?4,
-               enabled = CASE WHEN ?4 IS NULL THEN 0 ELSE enabled END, run_count = run_count + 1
-             WHERE id = ?1",
-            params![id, now(), status, next_run.map(|t| t.to_rfc3339())],
+               run_count = run_count + 1
+             WHERE id = ?1 AND next_run IS ?5 AND enabled = ?6",
+            params![
+                task.id,
+                now(),
+                TASK_QUEUED,
+                next_run.map(|t| t.to_rfc3339()),
+                task.next_run.map(|t| t.to_rfc3339()),
+                i64::from(task.enabled)
+            ],
+        )? > 0)
+    }
+
+    /// The booked run starts working now.
+    pub fn start_task_run(&self, id: &str) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET last_status = ?2 WHERE id = ?1",
+            params![id, TASK_RUNNING],
         )?;
         Ok(())
     }
 
+    /// The run ended; a task with no next run is done.
     pub fn finish_task_status(&self, id: &str, status: &str) -> StoreResult<()> {
         self.conn.execute(
-            "UPDATE tasks SET last_status = ?2 WHERE id = ?1",
+            "UPDATE tasks SET last_status = ?2,
+               enabled = CASE WHEN next_run IS NULL THEN 0 ELSE enabled END
+             WHERE id = ?1",
             params![id, status],
         )?;
         Ok(())
+    }
+
+    /// Runs cut by a close or a crash, at startup. One still waiting for its
+    /// turn is due again right away. One that had started may already have
+    /// written files or sent messages, so it only becomes
+    /// [`TASK_INTERRUPTED`] and the person decides. Returns (due again,
+    /// interrupted).
+    pub fn recover_tasks(&self) -> StoreResult<(usize, usize)> {
+        let queued = self.conn.execute(
+            "UPDATE tasks SET next_run = ?1, last_status = NULL,
+               run_count = MAX(run_count - 1, 0)
+             WHERE last_status = ?2 AND enabled = 1",
+            params![now(), TASK_QUEUED],
+        )?;
+        let interrupted = self.conn.execute(
+            "UPDATE tasks SET last_status = ?1,
+               enabled = CASE WHEN next_run IS NULL THEN 0 ELSE enabled END
+             WHERE last_status IN (?2, ?3)",
+            params![TASK_INTERRUPTED, TASK_RUNNING, TASK_QUEUED],
+        )?;
+        Ok((queued, interrupted))
     }
 
     pub fn set_task_enabled(
@@ -1476,21 +1683,66 @@ impl Store {
         Ok(())
     }
 
+    /// Moves the audit rows from before `before` to one JSON-lines file per
+    /// year in `folder`. The log is append-only: a row leaves the database
+    /// only after it is safely in the file (a crash in between can repeat a
+    /// row there, with the same `id`, but never lose it).
+    pub fn archive_audit(&self, before: DateTime<Utc>, folder: &Path) -> StoreResult<usize> {
+        use std::io::Write;
+        const BATCH: u32 = 2000;
+        let before = before.to_rfc3339();
+        let mut moved = 0;
+        loop {
+            let rows: Vec<AuditEntry> = {
+                let mut st = self.conn.prepare(
+                    "SELECT id, at, actor, action, target, decision, details FROM audit_log
+                     WHERE at < ?1 ORDER BY id LIMIT ?2",
+                )?;
+                let rows = st.query_map(params![before, BATCH], Self::row_audit)?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let Some(last) = rows.last().map(|r| r.id) else {
+                return Ok(moved);
+            };
+            std::fs::create_dir_all(folder)?;
+            let mut years: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+            for r in &rows {
+                let lines = years.entry(r.at.format("%Y").to_string()).or_default();
+                serde_json::to_writer(&mut *lines, r)?;
+                lines.push(b'\n');
+            }
+            for (year, lines) in years {
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(folder.join(format!("auditoria-{year}.jsonl")))?;
+                file.write_all(&lines)?;
+                file.sync_all()?;
+            }
+            moved += self.conn.execute(
+                "DELETE FROM audit_log WHERE at < ?1 AND id <= ?2",
+                params![before, last],
+            )?;
+        }
+    }
+
+    fn row_audit(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
+        Ok(AuditEntry {
+            id: r.get(0)?,
+            at: ts(r.get(1)?),
+            actor: r.get(2)?,
+            action: r.get(3)?,
+            target: r.get(4)?,
+            decision: r.get(5)?,
+            details: r.get(6)?,
+        })
+    }
+
     pub fn list_audit(&self, limit: u32) -> StoreResult<Vec<AuditEntry>> {
         let mut st = self.conn.prepare(
             "SELECT id, at, actor, action, target, decision, details FROM audit_log ORDER BY id DESC LIMIT ?1",
         )?;
-        let rows = st.query_map([limit], |r| {
-            Ok(AuditEntry {
-                id: r.get(0)?,
-                at: ts(r.get(1)?),
-                actor: r.get(2)?,
-                action: r.get(3)?,
-                target: r.get(4)?,
-                decision: r.get(5)?,
-                details: r.get(6)?,
-            })
-        })?;
+        let rows = st.query_map([limit], Self::row_audit)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }
@@ -1566,6 +1818,23 @@ mod tests {
         assert_eq!(s.append_event(&a.id, "TurnStarted", None, &v).unwrap(), 4);
         s.delete_conversation(&a.id).unwrap();
         assert_eq!(s.last_event_seq(&a.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn new_events_can_start_above_the_old_ones() {
+        let s = Store::open_in_memory().unwrap();
+        let a = s.create_conversation("a").unwrap();
+        let b = s.create_conversation("b").unwrap();
+        let v = serde_json::json!({"type": "TurnStarted"});
+        let add = |id: &str| s.append_event(id, "TurnStarted", None, &v).unwrap();
+        assert_eq!(add(&a.id), 1);
+        // Milliseconds since 1970, as after a restore.
+        s.start_events_at(1_790_000_000_000).unwrap();
+        assert_eq!(add(&a.id), 1_790_000_000_000);
+        assert_eq!(add(&a.id), 1_790_000_000_001);
+        assert_eq!(add(&b.id), 1_790_000_000_000);
+        // A phone that had applied 5000 of them gets the new ones.
+        assert_eq!(s.events_after(&a.id, 5000, 10).unwrap().len(), 2);
     }
 
     #[test]
@@ -1799,6 +2068,39 @@ mod tests {
     }
 
     #[test]
+    fn a_delegated_request_cut_by_closing_gets_its_buttons_back() {
+        let s = Store::open_in_memory().unwrap();
+        let c = s.create_conversation("T").unwrap();
+        let ask = s
+            .add_message(
+                &c.id,
+                Role::User,
+                "organize a pasta",
+                MessageStatus::Complete,
+            )
+            .unwrap();
+        let p = s
+            .add_pending(&c.id, &ask.id, "DELEGATE_LOCAL", "organize a pasta")
+            .unwrap();
+        let card = s
+            .add_message_with_meta(
+                &c.id,
+                Role::Notice,
+                "Rodar no modelo local?",
+                MessageStatus::Complete,
+                Some(serde_json::json!({ "type": "delegateLocal", "status": "resumed", "pendingId": p.id })),
+            )
+            .unwrap();
+        s.set_pending_notice(&p.id, &card.id).unwrap();
+        s.take_pending_by_id(&p.id).unwrap().expect("taken");
+        assert_eq!(s.running_pending().unwrap()[0].id, p.id);
+        s.recover_interrupted().unwrap();
+        let meta = s.get_message(&c.id, &card.id).unwrap().meta.unwrap();
+        assert_eq!(meta["status"], "waiting");
+        assert!(s.take_pending_by_id(&p.id).unwrap().is_some());
+    }
+
+    #[test]
     fn a_video_cut_by_closing_the_app_says_so() {
         let s = Store::open_in_memory().unwrap();
         let c = s.create_conversation("T").unwrap();
@@ -1915,6 +2217,51 @@ mod tests {
         let log = s.list_audit(10).unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].decision, "denied");
+    }
+
+    #[test]
+    fn old_audit_rows_move_to_a_file_and_are_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("auditoria");
+        let s = Store::open_in_memory().unwrap();
+        let old = |at: &str| {
+            s.conn
+                .execute(
+                    "INSERT INTO audit_log (at, actor, action, target, decision)
+                     VALUES (?1, 'agent', 'shell.execute', 'ls', 'allowed')",
+                    [at],
+                )
+                .unwrap();
+        };
+        old("2025-12-30T10:00:00+00:00");
+        old("2026-01-02T10:00:00+00:00");
+        s.audit("user", "task.create", Some("nova"), "allowed", None)
+            .unwrap();
+        let limit = Utc::now() - chrono::Duration::days(AUDIT_KEPT_DAYS);
+
+        // The file cannot be written: nothing leaves the database.
+        std::fs::write(&folder, "not a folder").unwrap();
+        assert!(s.archive_audit(limit, &folder).is_err());
+        assert_eq!(s.list_audit(10).unwrap().len(), 3);
+        std::fs::remove_file(&folder).unwrap();
+
+        // Fixed dates: count from a day that is always after them.
+        let limit = limit.max("2026-02-01T00:00:00Z".parse().unwrap());
+        assert_eq!(s.archive_audit(limit, &folder).unwrap(), 2);
+        let left = s.list_audit(10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].target.as_deref(), Some("nova"));
+        let read =
+            |y: &str| std::fs::read_to_string(folder.join(format!("auditoria-{y}.jsonl"))).unwrap();
+        let row: AuditEntry = serde_json::from_str(read("2025").trim()).unwrap();
+        assert_eq!(row.action, "shell.execute");
+        assert_eq!(read("2026").lines().count(), 1);
+
+        // Later rows are added to the same file.
+        old("2026-01-03T10:00:00+00:00");
+        assert_eq!(s.archive_audit(limit, &folder).unwrap(), 1);
+        assert_eq!(read("2026").lines().count(), 2);
+        assert_eq!(s.archive_audit(limit, &folder).unwrap(), 0);
     }
 
     #[test]
@@ -2053,18 +2400,84 @@ mod tests {
             .unwrap();
         assert_eq!(s.due_tasks(Utc::now()).unwrap().len(), 1);
         let next = Utc::now() + chrono::Duration::hours(1);
-        s.finish_task_run(&t.id, "ok", Some(next)).unwrap();
+        assert!(s.book_task_run(&t, Some(next)).unwrap());
+        assert!(
+            !s.book_task_run(&t, Some(next)).unwrap(),
+            "one due time is booked once"
+        );
         assert!(s.due_tasks(Utc::now()).unwrap().is_empty());
         let got = s.get_task(&t.id).unwrap();
         assert_eq!(got.run_count, 1);
-        assert!(got.enabled);
-        s.finish_task_run(&t.id, "ok", None).unwrap();
+        assert_eq!(got.last_status.as_deref(), Some(TASK_QUEUED));
+        s.start_task_run(&t.id).unwrap();
+        s.finish_task_status(&t.id, "ok").unwrap();
+        let got = s.get_task(&t.id).unwrap();
+        assert!(got.enabled, "there is a next run");
+        assert!(s.book_task_run(&got, None).unwrap());
+        assert!(
+            s.get_task(&t.id).unwrap().enabled,
+            "a one-shot can be paused while it runs"
+        );
+        s.finish_task_status(&t.id, "ok").unwrap();
         assert!(
             !s.get_task(&t.id).unwrap().enabled,
             "one-shot disables itself"
         );
         assert!(s.delete_task(&t.id).unwrap());
         assert!(s.list_tasks().unwrap().is_empty());
+        assert!(!s.book_task_run(&got, None).unwrap(), "deleted meanwhile");
+    }
+
+    #[test]
+    fn a_restart_requeues_waiting_tasks_and_flags_started_ones() {
+        let s = Store::open_in_memory().unwrap();
+        let past = Utc::now() - chrono::Duration::minutes(1);
+        let tomorrow = Utc::now() + chrono::Duration::days(1);
+        let task = |title: &str| {
+            s.add_task(
+                title,
+                "resuma as notícias",
+                "prompt",
+                &serde_json::json!({"kind": "once"}),
+                Some(past),
+                None,
+            )
+            .unwrap()
+        };
+        let waiting = task("na fila");
+        s.book_task_run(&waiting, None).unwrap();
+        let started = task("começou");
+        s.book_task_run(&started, None).unwrap();
+        s.start_task_run(&started.id).unwrap();
+        let daily = task("todo dia");
+        s.book_task_run(&daily, Some(tomorrow)).unwrap();
+        s.start_task_run(&daily.id).unwrap();
+        let paused = task("pausada na fila");
+        s.book_task_run(&paused, None).unwrap();
+        s.set_task_enabled(&paused.id, false, None).unwrap();
+        let done = task("feita");
+        s.book_task_run(&done, None).unwrap();
+        s.finish_task_status(&done.id, "ok").unwrap();
+
+        assert_eq!(s.recover_tasks().unwrap(), (1, 3));
+        let due = s.due_tasks(Utc::now()).unwrap();
+        assert_eq!(due.len(), 1, "only the run that had not started");
+        assert_eq!(due[0].id, waiting.id);
+        assert_eq!(due[0].run_count, 0, "the cut booking does not count");
+        let status = |t: &Task| s.get_task(&t.id).unwrap();
+        assert_eq!(
+            status(&started).last_status.as_deref(),
+            Some(TASK_INTERRUPTED)
+        );
+        assert!(!status(&started).enabled);
+        assert!(status(&daily).enabled, "tomorrow's run stays");
+        assert_eq!(status(&daily).next_run, Some(tomorrow));
+        assert!(!status(&paused).enabled);
+        assert_eq!(status(&done).last_status.as_deref(), Some("ok"));
+
+        // Closing again before it runs changes nothing.
+        assert_eq!(s.recover_tasks().unwrap(), (0, 0));
+        assert_eq!(s.due_tasks(Utc::now()).unwrap().len(), 1);
     }
 
     #[test]

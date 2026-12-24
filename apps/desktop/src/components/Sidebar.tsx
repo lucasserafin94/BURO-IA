@@ -1,10 +1,17 @@
 import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { Conversation } from '@buro/shared-types';
-import { api } from '../lib/ipc';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { Conversation, MessageHit, SearchHit } from '@buro/shared-types';
+import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { PALETTE_KEYS } from '../lib/commands';
+import { forgetConversation } from '../lib/conversations';
 import { chatResultLabel, useChat, useUi } from '../store/ui';
+import { hasDraft, useDrafts } from '../store/drafts';
+import { LoadError } from './ErrorBoundary';
 import { Icon, Logo } from './Icon';
+import { Snippet } from './Snippet';
+
+const WROTE: Partial<Record<MessageHit['role'], string>> = { user: 'Você', assistant: 'BURO' };
 
 function groupLabel(iso: string): string {
   const d = new Date(iso);
@@ -16,7 +23,16 @@ function groupLabel(iso: string): string {
   return 'Anteriores';
 }
 
-function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
+function ConversationRow({
+  c,
+  active,
+  onProblem,
+}: {
+  c: Conversation;
+  active: boolean;
+  /** Something asked here was not done (null = asking again). */
+  onProblem: (text: string | null) => void;
+}) {
   const qc = useQueryClient();
   const setActive = useUi((s) => s.setActiveConversation);
   const [mode, setMode] = useState<'view' | 'rename' | 'confirm'>('view');
@@ -28,19 +44,23 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
     return !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
   });
   const result = useUi((s) => s.unreadChatResults[c.id]);
+  const draft = useDrafts((s) => hasDraft(s.drafts[c.id]));
+  const draftOnDisk = useDrafts((s) => !!s.onDisk[c.id]);
 
   const rename = useMutation({
     mutationFn: (t: string) => api.renameConversation(c.id, t),
+    onMutate: () => onProblem(null),
+    onError: (e) => onProblem(`Não consegui renomear a conversa: ${errorMessage(e)}`),
     onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
   });
   const remove = useMutation({
     mutationFn: () => api.deleteConversation(c.id),
-    onSuccess: () => {
-      if (active) setActive(null);
-      useUi.getState().clearChatResult(c.id);
-      useUi.getState().rememberConversationModel(c.id, null);
-      qc.removeQueries({ queryKey: qk.messages(c.id) });
+    onMutate: () => onProblem(null),
+    onError: (e) => {
+      setMode('view');
+      onProblem(`Não consegui excluir a conversa: ${errorMessage(e)}`);
     },
+    onSuccess: () => forgetConversation(qc, c.id),
     onSettled: () => qc.invalidateQueries({ queryKey: ['conversations'] }),
   });
 
@@ -71,7 +91,12 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
     return (
       <div className="conv-row confirm">
         <span>Excluir conversa?</span>
-        <button type="button" className="ghost-btn small danger" onClick={() => remove.mutate()}>
+        <button
+          type="button"
+          className="ghost-btn small danger"
+          onClick={() => remove.mutate()}
+          disabled={remove.isPending}
+        >
           Excluir
         </button>
         <button type="button" className="ghost-btn small" onClick={() => setMode('view')}>
@@ -82,7 +107,13 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
   }
   return (
     <div className={`conv-row${active ? ' active' : ''}`}>
-      <button type="button" className="conv-title" onClick={() => setActive(c.id)} title={c.title}>
+      <button
+        type="button"
+        className="conv-title"
+        onClick={() => setActive(c.id)}
+        title={c.title}
+        aria-current={active ? 'page' : undefined}
+      >
         {c.parentId && <Icon name="branch" size={13} className="conv-branch-icon" />}
         {c.title}
       </button>
@@ -100,6 +131,17 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
           aria-label={chatResultLabel[result]}
         >
           <Icon name={result === 'complete' ? 'check' : result === 'cancelled' ? 'x' : 'alert'} size={14} />
+        </span>
+      ) : draft && !active ? (
+        <span
+          className="conv-state draft"
+          title={
+            draftOnDisk
+              ? 'Você começou uma mensagem e não enviou'
+              : 'Você começou uma mensagem e não enviou. Ela some se o BURO fechar'
+          }
+        >
+          Rascunho
         </span>
       ) : null}
       <div className="conv-actions">
@@ -125,29 +167,40 @@ function ConversationRow({ c, active }: { c: Conversation; active: boolean }) {
 export function Sidebar() {
   const qc = useQueryClient();
   const [query, setQuery] = useState('');
+  const asked = query.trim();
   const activeId = useUi((s) => s.activeConversationId);
-  const setActive = useUi((s) => s.setActiveConversation);
+  const startConversation = useUi((s) => s.startConversation);
   const openSettings = useUi((s) => s.openSettings);
+  const openMessage = useUi((s) => s.openMessage);
+  const setPaletteOpen = useUi((s) => s.setPaletteOpen);
 
-  const { data: conversations = [] } = useQuery({
-    queryKey: qk.conversations(query),
-    queryFn: () => api.listConversations(query),
+  const list = useQuery({
+    queryKey: asked ? qk.search(asked) : qk.conversations(),
+    queryFn: (): Promise<(Conversation | SearchHit)[]> =>
+      asked ? api.searchConversations(asked) : api.listConversations(),
+    // While a search runs the list stays, instead of blinking empty.
+    placeholderData: keepPreviousData,
   });
+  const hits = (list.data ?? []).map((c): SearchHit => ('conversation' in c ? c : { conversation: c, messages: [] }));
+  const [problem, setProblem] = useState<string | null>(null);
 
   const create = useMutation({
     mutationFn: api.createConversation,
+    onMutate: () => setProblem(null),
+    onError: (e) => setProblem(`Não consegui criar a conversa: ${errorMessage(e)}`),
     onSuccess: (c) => {
-      setActive(c.id);
+      // What was written on the new-chat screen goes along.
+      startConversation(c.id);
       void qc.invalidateQueries({ queryKey: ['conversations'] });
     },
   });
 
-  const groups: [string, Conversation[]][] = [];
-  for (const c of conversations) {
-    const label = groupLabel(c.updatedAt);
+  const groups: [string, SearchHit[]][] = [];
+  for (const hit of hits) {
+    const label = groupLabel(hit.conversation.updatedAt);
     const g = groups.find(([l]) => l === label);
-    if (g) g[1].push(c);
-    else groups.push([label, [c]]);
+    if (g) g[1].push(hit);
+    else groups.push([label, [hit]]);
   }
 
   return (
@@ -162,7 +215,7 @@ export function Sidebar() {
         <Icon name="plus" size={16} />
         Nova conversa
       </button>
-      <label className="search">
+      <div className="search">
         <Icon name="search" size={15} />
         <input
           value={query}
@@ -170,18 +223,67 @@ export function Sidebar() {
           placeholder="Buscar conversas"
           aria-label="Buscar conversas"
         />
-      </label>
+        <button
+          type="button"
+          className="palette-key"
+          title="Abrir conversas, comandos e configurações pelo teclado"
+          aria-label={`Abrir comandos (${PALETTE_KEYS})`}
+          onClick={() => setPaletteOpen(true)}
+        >
+          {PALETTE_KEYS}
+        </button>
+      </div>
+      <div className="sr-only" role="status">
+        {asked && list.isSuccess && !list.isPlaceholderData
+          ? `${hits.length} ${hits.length === 1 ? 'conversa encontrada' : 'conversas encontradas'}`
+          : ''}
+      </div>
+      {problem && (
+        <div className="error-text conv-problem" role="alert">
+          {problem}
+          <button type="button" className="icon-btn tiny" aria-label="Fechar" onClick={() => setProblem(null)}>
+            <Icon name="x" size={12} />
+          </button>
+        </div>
+      )}
       <nav className="conv-list" aria-label="Histórico">
+        {list.isError && (
+          <LoadError
+            text={asked ? 'Não consegui buscar.' : 'Não consegui carregar suas conversas.'}
+            error={list.error}
+            retrying={list.isFetching}
+            onRetry={() => void list.refetch()}
+          />
+        )}
+        {list.isPending && (
+          <div className="conv-empty late" role="status">
+            Carregando…
+          </div>
+        )}
         {groups.map(([label, items]) => (
           <div key={label} className="conv-group">
             <div className="conv-group-label">{label}</div>
-            {items.map((c) => (
-              <ConversationRow key={c.id} c={c} active={c.id === activeId} />
+            {items.map(({ conversation: c, messages }) => (
+              <div key={c.id}>
+                <ConversationRow c={c} active={c.id === activeId} onProblem={setProblem} />
+                {messages.map((m) => (
+                  <button
+                    key={m.messageId}
+                    type="button"
+                    className="conv-hit"
+                    title="Abrir a conversa nesta mensagem"
+                    onClick={() => openMessage(c.id, m.messageId)}
+                  >
+                    {WROTE[m.role] && <span className="conv-hit-who">{WROTE[m.role]}: </span>}
+                    <Snippet parts={m.snippet} />
+                  </button>
+                ))}
+              </div>
             ))}
           </div>
         ))}
-        {conversations.length === 0 && (
-          <div className="conv-empty">{query ? 'Nada encontrado.' : 'Suas conversas aparecem aqui.'}</div>
+        {list.isSuccess && !list.isPlaceholderData && hits.length === 0 && (
+          <div className="conv-empty">{asked ? 'Nada encontrado.' : 'Suas conversas aparecem aqui.'}</div>
         )}
       </nav>
       <div className="sidebar-foot">

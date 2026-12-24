@@ -286,6 +286,12 @@ export interface AppSettings {
   cloud: CloudSettings;
 }
 
+/** A change to the settings: only what it names is saved, the rest stays as it is on the computer. */
+export type SettingsPatch = Partial<Omit<AppSettings, 'cloud' | 'roleModels'>> & {
+  cloud?: Partial<CloudSettings>;
+  roleModels?: Partial<RoleModels>;
+};
+
 export interface CloudSettings {
   /** OpenAI image model; null/absent keeps image generation local. */
   imageModel?: string | null;
@@ -528,6 +534,8 @@ export interface AppInfo {
   registryModels: number;
   /** Build has a signing key and can fetch the signed official catalog. */
   registryRemoteEnabled: boolean;
+  /** Running on another data folder (BURO_DATA_DIR), which the window's own storage does not follow. */
+  customDataDir: boolean;
 }
 
 // ---------------------------------------------------------------- conversations
@@ -541,6 +549,41 @@ export interface Conversation {
   createdAt: string;
   updatedAt: string;
   parentId?: string;
+}
+
+/** A piece of the text around a match; `hit`: it is what was searched for. */
+export interface SnippetPart {
+  text: string;
+  hit: boolean;
+}
+
+export interface MessageHit {
+  messageId: string;
+  role: Role;
+  snippet: SnippetPart[];
+}
+
+/** A conversation found by its title, by its messages (the newest ones) or both. */
+export interface SearchHit {
+  conversation: Conversation;
+  messages: MessageHit[];
+}
+
+/** A question on screen with more than one version of what follows ("Regenerar", "Editar"). */
+export interface TurnVersions {
+  /** The question. */
+  messageId: string;
+  /** The one on screen, from 1. */
+  active: number;
+  total: number;
+  /** The question is not the same in all of them. */
+  edited: boolean;
+}
+
+export interface ConversationVersions {
+  turns: TurnVersions[];
+  /** Messages in the versions that are not on screen. */
+  archived: string[];
 }
 
 export interface Execution {
@@ -622,6 +665,8 @@ export type MessageMeta =
       durationMs?: number;
       error?: string;
       stoppedReason?: string | null;
+      /** What the steps show about the project's last change; null: nothing to check changed. */
+      verification?: 'passed' | 'failed' | 'notRun' | null;
       /** The work was done by a local model and checked by a cloud one. */
       delegation?: AgentDelegation;
     }
@@ -955,6 +1000,26 @@ export interface ExecutionPlan {
   route?: RouteRecord;
 }
 
+/** The engine's own measurements of an answer (`EngineTimings` in Rust); times in microseconds. */
+export interface EngineTimings {
+  /** Prompt tokens read (the ones reused from the cache are not here). */
+  promptTokens: number;
+  promptUs: number;
+  generatedTokens: number;
+  generationUs: number;
+  /** Prompt tokens reused from the engine's cache. */
+  cachedTokens: number;
+}
+
+/** What the backend adds to the stored plan of an answer; each is absent when unknown. */
+export interface AnswerPlanExtras {
+  /** What the engine ran with ("Ligado: flash attention…"). */
+  engine?: string;
+  /** `length`: the size limit cut the answer. */
+  stopReason?: 'length';
+  timings?: EngineTimings;
+}
+
 /** What decided the route of a turn. */
 export type RouteSource =
   'rules' | 'arbiter' | 'skill' | 'mcp' | 'tool-path' | 'delegation' | 'media-card' | 'shortcut';
@@ -1095,6 +1160,8 @@ export interface ApprovalRequest {
   origin: string;
   /** A tool result earlier in this request tried to give the assistant orders. */
   afterInjection: boolean;
+  /** What it would change in a file, line by line (unified diff). */
+  diff?: string | null;
 }
 
 export type AgentEvent =
@@ -1108,6 +1175,8 @@ export type AgentEvent =
       images: string[];
       /** Line-by-line changes to a project file (unified diff). */
       diff?: string | null;
+      /** The command ran and ended with this code. */
+      exitCode?: number | null;
     }
   | ({ kind: 'approvalRequired' } & ApprovalRequest)
   | { kind: 'approvalResolved'; approvalId: string; allowed: boolean }
@@ -1124,6 +1193,8 @@ export interface AgentStep {
   images?: string[];
   /** Line-by-line changes to a project file (unified diff). */
   diff?: string | null;
+  /** The command ran and ended with this code. */
+  exitCode?: number | null;
   /** When it started on this screen (live view only). */
   startedAt?: number;
   /** How long it took (live view only). */
@@ -1263,6 +1334,19 @@ export interface ApiServerStatus {
   lan: boolean;
   /** http://<LAN address>:<port> while running with `lan`. */
   lanUrls: string[];
+  /** "Permitir instalar e apagar modelos" (`/api/pull`, `/api/delete`). */
+  manage: boolean;
+  /** How to run the `buro` command, ready to paste in a terminal; null when it is not installed. */
+  cli: string | null;
+}
+
+/** Another program asks, through the local API, to delete a model. */
+export interface ApiDeleteAsk {
+  id: string;
+  /** BURO id, e.g. `gemma3-12b/q4_k_m`. */
+  model: string;
+  /** Bytes on disk. */
+  size: number;
 }
 
 export interface TelegramStatus {
@@ -1369,6 +1453,39 @@ export interface SkillDraft {
   triggers: string[];
 }
 
+/** Where a SKILL.md was found. Only `imported` ones are BURO's copies. */
+export type SkillOrigin = 'imported' | 'claude' | 'agents' | 'project';
+
+/** A skill in the SKILL.md format (Claude Code, Codex): written by others. */
+export interface SkillFileView {
+  id: string;
+  name: string;
+  description: string;
+  origin: SkillOrigin;
+  folder: string;
+  enabled: boolean;
+  /** Its text changed after the person enabled it: off until seen again. */
+  changed: boolean;
+}
+
+export interface SkillFilesView {
+  skills: SkillFileView[];
+  /** Folders with a SKILL.md BURO cannot use. */
+  broken: { folder: string; reason: string }[];
+}
+
+export interface SkillFileText {
+  /** Goes back when enabling: the "yes" covers this text only. */
+  hash: string;
+  text: string;
+  files: string[];
+}
+
+export interface ImportedSkill {
+  id: string;
+  list: SkillFilesView;
+}
+
 export interface TaskView {
   id: string;
   title: string;
@@ -1394,11 +1511,13 @@ export interface ProjectView {
   name: string;
 }
 
-/** Files one answer changed in the project, and whether they were put back. */
+/** Files one answer changed, in the project or outside it, and whether they were put back. */
 export interface AnswerChanges {
   messageId: string;
   files: string[];
   undone: boolean;
+  /** Left as they are by "Desfazer": someone changed them after the answer. */
+  kept: string[];
 }
 
 /** Output of a command typed in the project terminal. */

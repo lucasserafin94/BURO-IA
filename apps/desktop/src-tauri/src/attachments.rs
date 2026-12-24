@@ -342,8 +342,20 @@ fn sweep_abandoned(data_dir: &Path, referenced: &[PathBuf], min_age: Duration) {
     }
 }
 
-/// Once per start: drops attachment copies no message or draft uses.
+/// Once per start: drops attachment copies no message or draft uses. Not
+/// while a damaged database is kept aside: its messages may be the only
+/// ones that name these files, and the person was told nothing is erased.
+/// That ends when its time is over (see
+/// [`buro_conversations::backup::remove_expired_damaged`]).
 pub fn sweep_on_start(state: &AppState) {
+    buro_conversations::backup::remove_expired_damaged(&state.paths.db_path);
+    sweep(state, Duration::from_secs(24 * 3600));
+}
+
+fn sweep(state: &AppState, min_age: Duration) {
+    if buro_conversations::backup::damaged_dir(&state.paths.db_path).exists() {
+        return;
+    }
     let Ok(referenced) = state.store().and_then(|s| Ok(s.all_attachment_paths()?)) else {
         return;
     };
@@ -351,11 +363,7 @@ pub fn sweep_on_start(state: &AppState) {
     if let Ok(s) = state.staged.lock() {
         paths.extend(s.values().map(|a| a.path.clone()));
     }
-    sweep_abandoned(
-        &state.paths.data_dir,
-        &paths,
-        Duration::from_secs(24 * 3600),
-    );
+    sweep_abandoned(&state.paths.data_dir, &paths, min_age);
 }
 
 fn display_name(p: &Path) -> String {
@@ -837,6 +845,41 @@ mod tests {
         sweep_abandoned(data, &[used.join("f.txt")], Duration::ZERO);
         assert!(used.exists());
         assert!(!left.exists());
+    }
+
+    #[test]
+    fn a_database_kept_aside_keeps_its_attachments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let paths = crate::state::AppPaths {
+            db_path: data.join("buro.db"),
+            registry_cache: data.join("registry.json"),
+            log_dir: data.join("logs"),
+            data_dir: data.to_path_buf(),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        // Empty, as after "Começar vazio": it names no attachment at all.
+        let state = AppState::new(
+            paths,
+            buro_conversations::Store::open_in_memory().unwrap(),
+            buro_model_registry::ModelRegistry::load(None).unwrap(),
+            tx,
+        );
+        let old = data.join("attachments").join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        let aside = buro_conversations::backup::damaged_dir(&state.paths.db_path);
+        std::fs::create_dir_all(&aside).unwrap();
+        sweep(&state, Duration::ZERO);
+        assert!(old.exists());
+        // Months later, with a sound copy made since, a start lets it go.
+        std::fs::create_dir_all(aside.join("20250101T000000000Z")).unwrap();
+        let copies = buro_conversations::backup::dir(&state.paths.db_path);
+        std::fs::create_dir_all(&copies).unwrap();
+        std::fs::write(copies.join("buro-diaria-v10-20250301T000000000Z.db"), "x").unwrap();
+        sweep_on_start(&state);
+        assert!(!aside.exists());
+        sweep(&state, Duration::ZERO);
+        assert!(!old.exists());
     }
 
     #[test]

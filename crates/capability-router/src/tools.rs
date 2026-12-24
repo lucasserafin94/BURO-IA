@@ -11,6 +11,37 @@ use crate::{any, normalize};
 /// Upper bound of tools offered to the model in one request.
 pub const MAX_TOOLS: usize = 10;
 
+/// What kind of work the tools are for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    /// The words of the request decide.
+    #[default]
+    Auto,
+    /// Writing code (the Code agent, or a conversation with a project): the
+    /// tools of [`CODE_TOOLS`] are always there, whatever the words.
+    /// "Corrija o erro de compilação" names no file and no terminal, and
+    /// without `fs_edit` and `shell_run` it cannot be done.
+    Code,
+}
+
+/// Always offered under [`ToolProfile::Code`]: read, change, search, run and
+/// check (`project_check` exists only in a conversation with a project).
+pub const CODE_TOOLS: [&str; 8] = [
+    "fs_read",
+    "fs_edit",
+    "fs_write",
+    "fs_grep",
+    "fs_search",
+    "fs_list",
+    "shell_run",
+    "project_check",
+];
+
+/// Family of `skill_read`, which exists only while the person has a skill
+/// enabled. Its description lists the skills, so the model must always see
+/// it: it takes one of the places, and no words are matched against it.
+pub const SKILLS_GROUP: &str = "skills";
+
 /// A tool the router may offer.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolCandidate<'a> {
@@ -312,8 +343,76 @@ fn tool_score(request: &[String], name: &str, description: &str) -> u32 {
         .count() as u32
 }
 
+/// The families of [`FALLBACK_GROUPS`], at most `max` tools. Each family
+/// keeps a place for its first tool: files alone fill the list, and the
+/// terminal used to fall off its end.
+fn fallback(candidates: &[ToolCandidate<'_>], max: usize) -> Vec<String> {
+    let first = |group: &str| candidates.iter().find(|c| c.group == group);
+    let mut names: Vec<&str> = FALLBACK_GROUPS
+        .iter()
+        .filter_map(|g| first(g))
+        .map(|c| c.name)
+        .collect();
+    for c in candidates {
+        if FALLBACK_GROUPS.contains(&c.group) && !names.contains(&c.name) {
+            names.push(c.name);
+        }
+    }
+    names.into_iter().take(max).map(str::to_string).collect()
+}
+
+/// Names of the tools to offer for `message` under `profile`, at most `max`.
+/// The Code profile's own tools come first and take their places from `max`;
+/// a tool of [`SKILLS_GROUP`] always has one.
+pub fn select_tools_for(
+    profile: ToolProfile,
+    message: &str,
+    candidates: &[ToolCandidate<'_>],
+    max: usize,
+) -> Vec<String> {
+    let (skills, others): (Vec<ToolCandidate>, Vec<ToolCandidate>) = candidates
+        .iter()
+        .copied()
+        .partition(|c| c.group == SKILLS_GROUP);
+    let left = max.saturating_sub(skills.len());
+    let mut names = select_by_profile(profile, message, &others, left);
+    names.extend(skills.iter().map(|c| c.name.to_string()));
+    names
+}
+
+fn select_by_profile(
+    profile: ToolProfile,
+    message: &str,
+    candidates: &[ToolCandidate<'_>],
+    max: usize,
+) -> Vec<String> {
+    match profile {
+        ToolProfile::Auto => select_tools(message, candidates, max),
+        ToolProfile::Code => {
+            let (own, others): (Vec<&ToolCandidate>, Vec<&ToolCandidate>) = candidates
+                .iter()
+                .partition(|c| CODE_TOOLS.contains(&c.name));
+            let mut names: Vec<String> = own.iter().map(|c| c.name.to_string()).collect();
+            let others: Vec<ToolCandidate> = others.into_iter().copied().collect();
+            names.extend(matching(message, &others));
+            names.truncate(max);
+            names
+        }
+    }
+}
+
 /// Names of the tools to offer for `message`, best first, at most `max`.
 pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize) -> Vec<String> {
+    let mut names = matching(message, candidates);
+    if names.is_empty() {
+        return fallback(candidates, max);
+    }
+    names.truncate(max);
+    names
+}
+
+/// The tools the words of `message` point at, best first.
+fn matching(message: &str, candidates: &[ToolCandidate<'_>]) -> Vec<String> {
     let text = format!(" {} ", normalize(message));
     let request = with_english(words(message));
     let mut scored: Vec<(u32, u32, usize, &str)> = candidates
@@ -326,14 +425,6 @@ pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize)
         })
         .filter(|(g, t, _, _)| *g > 0 || *t >= 2)
         .collect();
-    if scored.is_empty() {
-        return candidates
-            .iter()
-            .filter(|c| FALLBACK_GROUPS.contains(&c.group))
-            .take(max)
-            .map(|c| c.name.to_string())
-            .collect();
-    }
     // Family first, then the tool's own match, then registry order.
     // On a tie, a connected server's tool comes before BURO's own: the
     // person added that server for exactly this kind of request.
@@ -346,7 +437,6 @@ pub fn select_tools(message: &str, candidates: &[ToolCandidate<'_>], max: usize)
     });
     scored
         .into_iter()
-        .take(max)
         .map(|(_, _, _, n)| n.to_string())
         .collect()
 }
@@ -439,11 +529,26 @@ mod tests {
                 "Cria ou substitui um arquivo de texto.",
                 "files",
             ),
+            (
+                "fs_edit",
+                "Troca um trecho de um arquivo de texto.",
+                "files",
+            ),
+            (
+                "fs_document",
+                "Cria um documento do Word, Excel ou PowerPoint.",
+                "files",
+            ),
             ("fs_mkdir", "Cria uma pasta.", "files"),
             ("fs_move", "Move ou renomeia um arquivo ou pasta.", "files"),
             ("fs_copy", "Copia um arquivo ou pasta.", "files"),
             ("fs_delete", "Exclui um arquivo ou pasta.", "files"),
             ("shell_run", "Executa um comando no terminal.", "shell"),
+            (
+                "project_check",
+                "Verifica o projeto depois de mudanças.",
+                "other",
+            ),
             (
                 "app_search",
                 "Procura programas no catálogo do Windows.",
@@ -649,6 +754,61 @@ mod tests {
         assert_eq!(s.len(), 10);
         assert!(s.iter().all(|n| n.starts_with("fs_") || n == "shell_run"));
         assert!(s.contains(&"shell_run".to_string()), "{s:?}");
+    }
+
+    /// The Code profile keeps its tools whatever the request says, inside the
+    /// same limit, and still adds what the words ask for.
+    #[test]
+    fn code_keeps_its_tools_and_adds_the_asked_ones() {
+        let k = kw();
+        let c = with_sqlite(&k);
+        for (msg, extra) in [
+            ("continue", None),
+            (
+                "abra o site www.exemplo.com e clique em entrar",
+                Some("browser_open"),
+            ),
+            (
+                "quais tabelas existem no banco sqlite?",
+                Some("mcp_sqlite_list_tables"),
+            ),
+            ("apague a pasta build", Some("fs_delete")),
+        ] {
+            let s = select_tools_for(ToolProfile::Code, msg, &c, MAX_TOOLS);
+            for t in CODE_TOOLS {
+                assert!(s.contains(&t.to_string()), "{msg}: {t} in {s:?}");
+            }
+            assert!(s.len() <= MAX_TOOLS, "{msg}: {s:?}");
+            if let Some(t) = extra {
+                assert!(s.contains(&t.to_string()), "{msg}: {s:?}");
+            }
+        }
+    }
+
+    /// `skill_read` takes one place when it exists, whatever the request
+    /// says, and changes nothing about how the others are chosen.
+    #[test]
+    fn an_enabled_skill_takes_one_place() {
+        let k = kw();
+        let without = with_sqlite(&k);
+        let mut with = without.clone();
+        with.push(ToolCandidate {
+            name: "skill_read",
+            description: "- tabelas: consulta tabelas no banco de dados e apaga arquivos",
+            group: SKILLS_GROUP,
+            keywords: &[],
+        });
+        for profile in [ToolProfile::Auto, ToolProfile::Code] {
+            for msg in ["continue", "quais tabelas existem no banco sqlite?"] {
+                let s = select_tools_for(profile, msg, &with, MAX_TOOLS);
+                assert!(s.len() <= MAX_TOOLS, "{msg}: {s:?}");
+                assert_eq!(s.last().map(String::as_str), Some("skill_read"), "{msg}");
+                let before = select_tools_for(profile, msg, &without, MAX_TOOLS - 1);
+                assert_eq!(s[..s.len() - 1], before[..], "{msg}");
+            }
+        }
+        let s = select_tools_for(ToolProfile::Auto, "continue", &without, MAX_TOOLS);
+        assert!(!s.contains(&"skill_read".to_string()));
     }
 
     /// Moving, copying, creating folders, searching inside files and

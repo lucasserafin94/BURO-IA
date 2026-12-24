@@ -1,19 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ExportFormat, Message } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
-import { editChat, lastAnswerId, qk, regenerateChat, sendChat, sideEffectsAfter } from '../lib/chat';
+import { lastAnswerId, messageResult, qk, sendChat, showVersion, sideEffectsAfter } from '../lib/chat';
 import { isCloudRef } from '../lib/cloud';
 import { ModelControlsBar, ModelPicker } from './ModelControls';
 import { ModelSwitchBar } from './ModelSwitchBar';
-import { useChat, useComposerFiles, useJobs, useUi } from '../store/ui';
-import { Composer } from './Composer';
+import { chatResultLabel, useChat, useUi } from '../store/ui';
+import { draftTarget, NEW_CHAT, useDrafts, type AgentMode, type Draft } from '../store/drafts';
+import { useSettingsPatch } from '../lib/settings';
+import { LoadError } from './ErrorBoundary';
+import { Composer, stage } from './Composer';
 import { Activity } from './Activity';
 import { DownloadsMenu } from './DownloadsMenu';
-import { MessageItem } from './MessageItem';
+import { Menu } from './Menu';
+import { MessageRow } from './MessageRow';
+import { switcherPlaces, VersionSwitcher } from './VersionSwitcher';
 import { TeamMenu, useTeam } from './TeamMenu';
-import { ProjectMenu, useProject, useTerminal } from './ProjectMenu';
+import { DiscardedChanges, ProjectMenu, useProject, useTerminal } from './ProjectMenu';
 import { ProjectTerminal } from './ProjectTerminal';
 import { useCanvas } from '../lib/canvas';
 import { Icon, Logo } from './Icon';
@@ -28,10 +34,8 @@ const SUGGESTIONS = [
 
 function ExportMenu({ conversationId }: { conversationId: string }) {
   const qc = useQueryClient();
-  const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
   const doExport = async (format: ExportFormat) => {
-    setOpen(false);
     try {
       if (!(await api.exportConversation(conversationId, format))) return;
       setStatus('Exportado');
@@ -42,25 +46,23 @@ function ExportMenu({ conversationId }: { conversationId: string }) {
     setTimeout(() => setStatus(null), 2500);
   };
   return (
-    <div className="menu-wrap">
-      <button type="button" className="ghost-btn" onClick={() => setOpen((v) => !v)} aria-haspopup="menu">
-        <Icon name="share" size={15} />
-        {status ?? 'Exportar'}
-      </button>
-      {open && (
-        <div className="menu" role="menu" onMouseLeave={() => setOpen(false)}>
-          <button type="button" role="menuitem" onClick={() => doExport('markdown')}>
-            Markdown (.md)
-          </button>
-          <button type="button" role="menuitem" onClick={() => doExport('html')}>
-            Página web (.html)
-          </button>
-          <button type="button" role="menuitem" onClick={() => doExport('json')}>
-            Dados (.json)
-          </button>
-        </div>
-      )}
-    </div>
+    <Menu
+      label="Exportar a conversa"
+      button={{
+        className: 'ghost-btn',
+        children: (
+          <>
+            <Icon name="share" size={15} />
+            {status ?? 'Exportar'}
+          </>
+        ),
+      }}
+      items={[
+        { id: 'markdown', label: 'Markdown (.md)', onSelect: () => void doExport('markdown') },
+        { id: 'html', label: 'Página web (.html)', onSelect: () => void doExport('html') },
+        { id: 'json', label: 'Dados (.json)', onSelect: () => void doExport('json') },
+      ]}
+    />
   );
 }
 
@@ -97,14 +99,74 @@ function CanvasButton({ conversationId }: { conversationId: string }) {
   );
 }
 
+const NO_MESSAGES: Message[] = [];
+/** How long a message opened from a search stays marked. */
+const FOUND_MS = 2500;
+
+/** Brings the message a search found into view once its conversation is read; returns the one to mark. */
+function useFoundMessage(activeId: string | null, messages: Message[] | undefined, reading: boolean) {
+  const focus = useUi((s) => s.focusMessage);
+  const clear = useUi((s) => s.clearFocusMessage);
+  const [found, setFound] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focus || focus.conversationId !== activeId || !messages) return;
+    if (messages.some((m) => m.id === focus.messageId)) {
+      const el = document.getElementById(`msg-${focus.messageId}`);
+      el?.scrollIntoView({ block: 'center' });
+      el?.focus({ preventScroll: true });
+      setFound(focus.messageId);
+    } else if (reading) {
+      // The list in memory is from before that message.
+      return;
+    }
+    clear();
+  }, [focus, activeId, messages, reading, clear]);
+  useEffect(() => {
+    if (!found) return;
+    const timer = setTimeout(() => setFound(null), FOUND_MS);
+    return () => clearTimeout(timer);
+  }, [found]);
+  return found;
+}
+
+/** Says once, to screen readers, how the answer on screen ended (its text is never read piece by piece). */
+function AnswerEnd({ assistantId, messages }: { assistantId: string | null; messages: Message[] }) {
+  const [current, setCurrent] = useState(assistantId);
+  const [ended, setEnded] = useState<string | null>(null);
+  if (assistantId !== current) {
+    setCurrent(assistantId);
+    setEnded(assistantId ? null : current);
+  }
+  const answer = ended ? messages.find((m) => m.id === ended) : undefined;
+  return (
+    <div className="sr-only" role="status">
+      {answer && answer.status !== 'streaming' ? chatResultLabel[messageResult(answer)] : ''}
+    </div>
+  );
+}
+
 export function ChatView() {
   const qc = useQueryClient();
   const activeId = useUi((s) => s.activeConversationId);
   const startConversation = useUi((s) => s.startConversation);
   const openSettings = useUi((s) => s.openSettings);
-  const stream = useChat((s) => (activeId ? s.streams[activeId] : undefined));
+  // Without its text: a piece of the answer draws only the answer (`MessageRow`), not the whole chat.
+  const stream = useChat(
+    useShallow((s) => {
+      const st = activeId ? s.streams[activeId] : undefined;
+      return (
+        st && {
+          pendingUserText: st.pendingUserText,
+          assistantId: st.assistantId,
+          startedAt: st.startedAt,
+          model: st.model,
+          media: st.media,
+          error: st.error,
+        }
+      );
+    }),
+  );
   const clearError = useChat((s) => s.clearError);
-  const jobs = useJobs((s) => s.jobs);
   const modelOverride = useUi((s) => s.modelOverride);
   const setModelOverride = useUi((s) => s.setModelOverride);
   const browserOpen = useUi((s) => s.browserOpen);
@@ -120,11 +182,22 @@ export function ChatView() {
     queryKey: qk.conversations(''),
     queryFn: () => api.listConversations(),
   });
-  const { data: messages = [] } = useQuery({
+  const history = useQuery({
     queryKey: qk.messages(activeId ?? ''),
     queryFn: () => api.getMessages(activeId ?? ''),
     enabled: !!activeId,
   });
+  const messages = history.data ?? NO_MESSAGES;
+  // Not read yet, or it failed: not the same as an empty conversation.
+  const historyFailed = !!activeId && !history.data && history.isError;
+  const historyLoading = !!activeId && !history.data && !history.isError;
+  const found = useFoundMessage(activeId, history.data, history.isFetching);
+  const { data: versions } = useQuery({
+    queryKey: qk.versions(activeId ?? ''),
+    queryFn: () => api.getVersions(activeId ?? ''),
+    enabled: !!activeId,
+  });
+  const switchers = useMemo(() => switcherPlaces(messages, versions?.turns ?? []), [messages, versions]);
   const conversation = conversations.find((c) => c.id === activeId);
   // Guru: the team of this conversation, its @aliases and who wrote what.
   const team = useTeam(conversation ? (activeId ?? null) : null);
@@ -137,7 +210,15 @@ export function ChatView() {
     return m ? `@${m.alias} · ${m.displayName} · ${m.cloud ? '☁ nuvem' : 'local'}` : undefined;
   };
 
+  // What is written in a "só local" conversation is not saved on disk before it is sent.
+  const localOnly = team?.localOnly;
+  useEffect(() => {
+    if (activeId && localOnly !== undefined) useDrafts.getState().setLocalOnly(activeId, localOnly);
+  }, [activeId, localOnly]);
+
   const create = useMutation({ mutationFn: api.createConversation });
+  const saveSettings = useSettingsPatch();
+  const [dropError, setDropError] = useState<string | null>(null);
 
   const busy = !!stream && (stream.pendingUserText !== null || stream.assistantId !== null);
 
@@ -145,13 +226,25 @@ export function ChatView() {
     text: string,
     attachments: string[] = [],
     keepWorking = false,
-    agentMode: 'auto' | 'computer' | 'code' = 'auto',
+    agentMode: AgentMode = 'auto',
+    /** What was in the box, to put back if the conversation cannot be created. */
+    written?: Draft,
   ) => {
     let id = activeId;
     if (!id) {
       // Effort chosen before the conversation existed goes with it.
       const draft = useUi.getState().controlsDraft;
-      const c = await create.mutateAsync();
+      const c = await create.mutateAsync().catch(() => null);
+      if (!c) {
+        // The reason shows above the box (`create.error`).
+        if (written)
+          useDrafts.getState().update(NEW_CHAT, (d) => ({
+            ...written,
+            text: [written.text, d.text].filter(Boolean).join('\n\n'),
+            files: [...written.files, ...d.files],
+          }));
+        return;
+      }
       id = c.id;
       if (draft) await api.setModelControls(id, draft.model, draft.effort, draft.fast).catch(() => {});
       startConversation(id);
@@ -170,9 +263,12 @@ export function ChatView() {
   );
   const branchEnd = firstStreaming < 0 ? rendered.length : firstStreaming;
   const lastAnswer = lastAnswerId(rendered);
-  const addFiles = useComposerFiles((st) => st.add);
   const [dragging, setDragging] = useState(false);
   const [branchFrom, setBranchFrom] = useState<{ conversationId: string; messageId: string | null } | null>(null);
+  const fork = useCallback(
+    (messageId: string) => activeId && setBranchFrom({ conversationId: activeId, messageId }),
+    [activeId],
+  );
 
   // Drag & drop files from the OS onto the chat. The webview event only
   // drives the hint; the backend records the dropped paths from the native
@@ -193,12 +289,15 @@ export function ChatView() {
       .catch(() => {});
     void api
       .onFilesDropped(() => {
+        // The conversation on screen now, even if another one is by the time they are read.
+        const target = draftTarget(useUi.getState().activeConversationId ?? NEW_CHAT);
+        setDropError(null);
         void api
           .attachDroppedFiles()
           .then((staged) => {
-            if (staged.length) addFiles(staged);
+            if (staged.length) stage(target(), staged);
           })
-          .catch(() => {});
+          .catch((e: unknown) => setDropError(errorMessage(e)));
       })
       .then(keep)
       .catch(() => {});
@@ -206,11 +305,23 @@ export function ChatView() {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [addFiles]);
+  }, []);
 
   const showDetails = settings?.showDetails ?? false;
   const cloudChosen = isCloudRef(modelOverride) || (!!settings && !settings.autoMode && isCloudRef(settings.chatModel));
   const empty = rendered.length === 0 && !stream?.pendingUserText;
+  // Creating only happens (and fails) on the new-chat screen.
+  const problem =
+    !activeId && create.error
+      ? { text: `Não consegui criar a conversa: ${errorMessage(create.error)}`, clear: create.reset }
+      : saveSettings.error
+        ? {
+            text: `Não consegui mudar esta configuração: ${errorMessage(saveSettings.error)}`,
+            clear: saveSettings.reset,
+          }
+        : dropError
+          ? { text: dropError, clear: () => setDropError(null) }
+          : null;
   const assistantInList = stream?.assistantId ? rendered.some((m) => m.id === stream.assistantId) : false;
 
   return (
@@ -290,12 +401,24 @@ export function ChatView() {
         </div>
       </header>
 
+      <AnswerEnd key={`end-${activeId}`} assistantId={stream?.assistantId ?? null} messages={messages} />
       <FollowLatest
         key={activeId ?? 'draft'}
         label="Mensagens da conversa"
         latestLabel="Ir para a mensagem mais recente"
       >
-        {empty ? (
+        {historyFailed ? (
+          <LoadError
+            text="Não consegui abrir as mensagens desta conversa."
+            error={history.error}
+            retrying={history.isFetching}
+            onRetry={() => void history.refetch()}
+          />
+        ) : historyLoading && empty ? (
+          <div className="loading-card late" role="status">
+            Abrindo a conversa…
+          </div>
+        ) : empty ? (
           <div className="chat-empty">
             <Logo size={52} />
             <h1>O que vamos fazer hoje?</h1>
@@ -310,38 +433,44 @@ export function ChatView() {
           </div>
         ) : (
           <div className="messages">
-            {rendered.map((m, index) => {
-              const live = stream?.assistantId === m.id;
-              const job = jobs[m.id];
-              return (
-                <MessageItem
-                  key={m.id}
-                  message={m}
-                  liveText={live ? stream.text : undefined}
-                  streaming={live}
-                  showDetails={showDetails}
-                  stream={job ?? stream}
-                  author={hasTeam ? authorOf(m.execution?.model) : undefined}
-                  historyBusy={busy}
-                  onRegenerate={
-                    activeId && m.id === lastAnswer
-                      ? () => void regenerateChat(qc, activeId, m.id, modelOverride)
-                      : undefined
-                  }
-                  onEdit={
-                    activeId && m.role === 'user'
-                      ? (text) => void editChat(qc, activeId, m.id, text, modelOverride)
-                      : undefined
-                  }
-                  editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
-                  onFork={
-                    activeId && index < branchEnd
-                      ? () => setBranchFrom({ conversationId: activeId, messageId: m.id })
-                      : undefined
-                  }
-                />
-              );
-            })}
+            {activeId &&
+              rendered.flatMap((m, index) => {
+                const item = (
+                  <div
+                    key={m.id}
+                    id={`msg-${m.id}`}
+                    className={`msg-slot${found === m.id ? ' found' : ''}`}
+                    tabIndex={-1}
+                  >
+                    <MessageRow
+                      conversationId={activeId}
+                      message={m}
+                      live={stream?.assistantId === m.id}
+                      showDetails={showDetails}
+                      author={hasTeam ? authorOf(m.execution?.model) : undefined}
+                      busy={busy}
+                      canRegenerate={m.id === lastAnswer}
+                      canEdit={m.role === 'user'}
+                      editKeepsEffects={m.role === 'user' && sideEffectsAfter(rendered, m.id)}
+                      onFork={index < branchEnd ? fork : undefined}
+                    />
+                  </div>
+                );
+                const of = m.role === 'user' ? 'question' : 'answer';
+                const turn = (of === 'question' ? switchers.questions : switchers.answers).get(m.id);
+                if (!turn) return [item];
+                // Its key is the question's: the answers change beside it, and the keyboard stays on the button.
+                return [
+                  item,
+                  <VersionSwitcher
+                    key={`${of}-${turn.messageId}`}
+                    turn={turn}
+                    of={of}
+                    busy={busy}
+                    onShow={(version) => void showVersion(qc, activeId, turn.messageId, version)}
+                  />,
+                ];
+              })}
             {stream?.pendingUserText && (
               <div className="msg user pending">
                 <div className="bubble">{stream.pendingUserText}</div>
@@ -352,11 +481,12 @@ export function ChatView() {
                 <Activity label="Pensando" since={stream.startedAt} />
               </div>
             )}
-            {stream?.assistantId && !assistantInList && (
-              <MessageItem
+            {activeId && stream?.assistantId && !assistantInList && (
+              <MessageRow
+                conversationId={activeId}
                 message={{
                   id: stream.assistantId,
-                  conversationId: activeId ?? '',
+                  conversationId: activeId,
                   role: 'assistant',
                   content: '',
                   status: 'streaming',
@@ -364,11 +494,19 @@ export function ChatView() {
                   execution: null,
                   meta: stream.media ? { type: stream.media, status: 'generating' } : null,
                 }}
-                liveText={stream.text}
-                streaming
+                live
                 showDetails={false}
-                stream={stream}
                 author={hasTeam ? authorOf(stream.model) : undefined}
+                busy={busy}
+              />
+            )}
+            {/* Only with the messages read: until then every answer would look discarded. */}
+            {activeId && history.data && (
+              <DiscardedChanges
+                conversationId={activeId}
+                answers={[...rendered.map((m) => m.id), stream?.assistantId ?? '']}
+                archived={versions?.archived}
+                busy={busy}
               />
             )}
             {stream?.error && (
@@ -400,23 +538,30 @@ export function ChatView() {
         {activeId && conversation && (
           <ModelSwitchBar conversationId={activeId} messages={rendered} picked={modelOverride} busy={busy} />
         )}
+        {problem && (
+          <div className="error-banner" role="alert">
+            <Icon name="alert" size={16} />
+            <span>{problem.text}</span>
+            <button type="button" className="icon-btn tiny" aria-label="Fechar" onClick={problem.clear}>
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        )}
         <Composer
           busy={busy}
-          onSend={(t, files, keepWorking, agentMode) => void send(t, files, keepWorking, agentMode)}
+          disabled={historyFailed}
+          onSend={(t, files, keepWorking, agentMode) =>
+            void send(t, files, keepWorking, agentMode, useDrafts.getState().drafts[activeId ?? NEW_CHAT])
+          }
           onStop={stop}
           conversationKey={activeId}
           controls={<ModelControlsBar conversationId={activeId} model={modelOverride} />}
           mentions={team?.members.map((m) => m.alias)}
           internet={settings?.internet ?? 'off'}
-          onInternetChange={(internet) => {
-            if (settings)
-              void api.updateSettings({ ...settings, internet }).then((s) => qc.setQueryData(qk.settings, s));
-          }}
+          // The buttons keep showing what is in force until the computer confirms the change.
+          onInternetChange={(internet) => saveSettings.mutate({ internet })}
           permissions={settings?.agentPermissions ?? 'ask'}
-          onPermissionsChange={(agentPermissions) => {
-            if (settings)
-              void api.updateSettings({ ...settings, agentPermissions }).then((s) => qc.setQueryData(qk.settings, s));
-          }}
+          onPermissionsChange={(agentPermissions) => saveSettings.mutate({ agentPermissions })}
         />
         <div className="composer-hint">
           <Icon name="lock" size={11} />{' '}

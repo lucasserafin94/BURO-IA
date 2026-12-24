@@ -201,6 +201,7 @@ async fn injected_mcp_result_cannot_trigger_a_destructive_tool() {
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     };
     let events = Mutex::new(Vec::new());
     let on_event = |e: AgentEvent| events.lock().unwrap().push(e);

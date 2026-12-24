@@ -15,15 +15,30 @@ buro-documents.workspace = true
 buro-permissions.workspace = true
 buro-runtime.workspace = true
 buro-web.workspace = true
+# Patterns of `fs_grep` and of `.gitignore`; already built for other crates.
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+# Reading and saving Windows-1252 files without losing a byte (already
+# compiled for reqwest).
+encoding_rs = "0.8"
+sha2.workspace = true
 similar = "2"
+# Checking the TOML files the agent writes (already compiled for Tauri).
+toml = "1"
 tracing.workspace = true
 trash = "5"
 uuid.workspace = true
+
+# Ending a stopped command with every program it started.
+[target.'cfg(windows)'.dependencies]
+win32job.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
 tempfile.workspace = true

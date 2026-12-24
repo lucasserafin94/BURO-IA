@@ -899,20 +899,63 @@ pub fn prompt_content(m: &Message) -> Option<(ChatRole, String)> {
     (!content.is_empty()).then_some((role, content))
 }
 
+/// Marks an answer whose start did not fit the prompt.
+const OMITTED_START: &str = "[início omitido]\n";
+/// With less room than this, the end of an answer is not worth sending.
+const MIN_ANSWER_ROOM: u32 = 200;
+
+/// What goes before the newest message when the answer right before it does
+/// not fit: the end of that answer and the question it answers. An answer
+/// that filled the window is the very one "Continuar" is about, and without
+/// it the model has nothing to go on from. `room`: the tokens left after the
+/// newest message. The end takes at most half of them, so there is still
+/// space to write the rest.
+fn answer_end(answer: String, question: Option<(ChatRole, String)>, room: u32) -> Vec<ChatMessage> {
+    if room < MIN_ANSWER_ROOM {
+        return Vec::new();
+    }
+    let end = if estimate_tokens(&answer) <= room {
+        answer
+    } else {
+        // The estimate's 3.5 characters per token, the other way around.
+        let chars = (room / 2 - MESSAGE_OVERHEAD_TOKENS).saturating_mul(7) / 2;
+        let keep = (chars as usize).saturating_sub(OMITTED_START.chars().count());
+        let from = answer
+            .char_indices()
+            .rev()
+            .nth(keep.saturating_sub(1))
+            .map_or(0, |(i, _)| i);
+        format!("{OMITTED_START}{}", &answer[from..])
+    };
+    let left = room.saturating_sub(estimate_tokens(&end));
+    question
+        .filter(|(role, text)| *role == ChatRole::User && estimate_tokens(text) <= left)
+        .into_iter()
+        .chain([(ChatRole::Assistant, end)])
+        .map(|(role, content)| ChatMessage { role, content })
+        .collect()
+}
+
 /// Builds the prompt history: newest messages that fit `token_budget`, with
 /// reasoning blocks removed, in chronological order. The newest message is
-/// always included.
+/// always included, with the end of the answer before it ([`answer_end`]).
 pub fn build_history(messages: &[Message], token_budget: u32) -> Vec<ChatMessage> {
-    let mut picked = Vec::new();
+    let mut picked: Vec<ChatMessage> = Vec::new();
     let mut used = 0u32;
-    for m in messages.iter().rev() {
-        let Some((role, content)) = prompt_content(m) else {
-            continue;
-        };
-        used += estimate_tokens(&content);
-        if used > token_budget && !picked.is_empty() {
+    let mut older = messages.iter().rev().filter_map(prompt_content);
+    while let Some((role, content)) = older.next() {
+        let tokens = estimate_tokens(&content);
+        if used.saturating_add(tokens) > token_budget && !picked.is_empty() {
+            if picked.len() == 1 && picked[0].role == ChatRole::User && role == ChatRole::Assistant
+            {
+                let room = token_budget.saturating_sub(used);
+                let mut out = answer_end(content, older.next(), room);
+                out.append(&mut picked);
+                return out;
+            }
             break;
         }
+        used = used.saturating_add(tokens);
         picked.push(ChatMessage { role, content });
     }
     picked.reverse();
@@ -925,7 +968,7 @@ pub fn build_history(messages: &[Message], token_budget: u32) -> Vec<ChatMessage
 /// the prompt (and Anthropic's cache of it) stays the same for many turns
 /// instead of changing with every new message.
 pub fn build_history_stable(messages: &[Message], token_budget: u32) -> Vec<ChatMessage> {
-    let items: Vec<(ChatRole, String, u32)> = messages
+    let mut items: Vec<(ChatRole, String, u32)> = messages
         .iter()
         .filter_map(prompt_content)
         .map(|(role, content)| {
@@ -965,6 +1008,20 @@ pub fn build_history_stable(messages: &[Message], token_budget: u32) -> Vec<Chat
             .find(|&i| before[i] / step != before[i - 1] / step)
             .unwrap_or(last)
     };
+    // Only the newest message would go: with the answer before it, as in
+    // [`build_history`]. It may even fit whole, when the step ends after it.
+    if start == last
+        && last > 0
+        && items[last].0 == ChatRole::User
+        && items[last - 1].0 == ChatRole::Assistant
+    {
+        let (role, content, used) = items.remove(last);
+        let (_, answer, _) = items.remove(last - 1);
+        let question = items.pop().map(|(role, content, _)| (role, content));
+        let mut out = answer_end(answer, question, token_budget.saturating_sub(used));
+        out.push(ChatMessage { role, content });
+        return out;
+    }
     items
         .into_iter()
         .skip(start)
@@ -1611,11 +1668,10 @@ pub async fn send_message(
 ) -> CmdResult<()> {
     let attachment_ids = attachments.unwrap_or_default();
     let text = message_text(&text, !attachment_ids.is_empty())?;
-    let send = |ev: ChatEvent| {
-        if let Err(e) = on_event.send(ev) {
-            tracing::debug!(error = %e, "chat channel closed");
-        }
-    };
+    let events = crate::delta_batch::DeltaBatcher::for_channel(on_event);
+    let send = |ev: ChatEvent| events.send(ev);
+    // From here on no task or resumed request starts in this conversation.
+    let _turn = crate::turn::mark(&state, &conversation_id);
 
     // 1. Persist the user message (and its files); name the conversation.
     let user_message = {
@@ -1843,6 +1899,7 @@ pub async fn orchestrate(
     model: Option<String>,
     emit: &(dyn Fn(ChatEvent) + Send + Sync),
 ) -> CmdResult<()> {
+    let _turn = crate::turn::mark(state, &conversation_id);
     // A media request from where nobody can press its card is answered as
     // conversation; the card is posted after that answer.
     // Boxed: the whole turn (routing, agent, tools, media, voice) is a large
@@ -2127,17 +2184,24 @@ async fn orchestrate_turn(
     // What the arbiter answered, when it was asked (route record).
     let mut arbiter_note: Option<buro_capability_router::ArbiterNote> = None;
     let mut exec_plan = buro_capability_router::plan_intent(scored.intent, &available);
+    // "Use a skill revisar-contrato": an enabled SKILL.md, which only the
+    // agent can read (BURO's own skills, below, are chosen by rules). The
+    // agent does not get attached files, so with one the request stays here.
+    let asked_skill_file = memory_cmd.is_none()
+        && !guest
+        && !turn_options().chat_only
+        && crate::skill_files::asked_for(state, &conversation_id, &text);
+    let to_agent = selected_agent.is_some() || (asked_skill_file && files.is_empty());
     // Skills are chosen by rules before anything else: they are the
     // reliable path, whatever model is installed.
-    let skill =
-        if memory_cmd.is_some() || guest || turn_options().chat_only || selected_agent.is_some() {
-            None
-        } else {
-            buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
-        };
+    let skill = if memory_cmd.is_some() || guest || turn_options().chat_only || to_agent {
+        None
+    } else {
+        buro_skills::match_skill(&text, &kinds, &crate::skills::enabled(state))
+    };
     if memory_cmd.is_some() || skill.is_some() || guest {
         exec_plan = buro_capability_router::plan_intent(Intent::Conversation, &available);
-    } else if selected_agent.is_some() {
+    } else if to_agent {
         exec_plan = buro_capability_router::plan_intent(Intent::ComputerTask, &available);
         scored.intent = Intent::ComputerTask;
         scored.confidence = 1.0;
@@ -2619,6 +2683,18 @@ async fn orchestrate_turn(
                 .card(&chosen.model.name)
                 .is_some_and(|c| c.tools),
     });
+    // The person named a skill this answer cannot read: say it, instead of
+    // answering as if it had been used.
+    if asked_skill_file && !with_tools {
+        let m = state.store()?.add_message(
+            &conversation_id,
+            Role::Notice,
+            "Com um arquivo anexado, esta resposta não consegue usar a skill que você pediu; vou responder sem ela. \
+             Para usar a skill, peça de novo sem o anexo e diga em que pasta do computador o arquivo está.",
+            MessageStatus::Complete,
+        )?;
+        send(ChatEvent::Notice { message: m });
+    }
 
     // From here on "Parar" stops the turn: the compaction and the model
     // load below can take minutes.
@@ -3267,7 +3343,7 @@ Instruções do usuário para este modelo (siga-as):
     if cloud.is_none() {
         crate::memory::keep_only(state, &chosen.model.name).await;
     }
-    let preload = if let Err(e) = engine_ready {
+    let mut preload = if let Err(e) = engine_ready {
         Err(e)
     } else if needs_load {
         // "Parar" during the wait for another answer or the load itself:
@@ -3281,15 +3357,24 @@ Instruções do usuário para este modelo (siga-as):
     };
     // Back to a long conversation: its saved cache comes back from disk
     // instead of the model reading every message again.
-    if preload.is_ok() && cloud.is_none() && chosen.runtime == RuntimeKind::LlamaCpp {
-        if let Some(n) = state
-            .llamacpp
-            .switch_conversation(&chosen.model.name, &conversation_id)
-            .await
-        {
-            stage(format!("Conversa retomada do disco ({n} tokens já lidos)"));
+    let own_engine = cloud.is_none() && chosen.runtime == RuntimeKind::LlamaCpp;
+    if preload.is_ok() && own_engine {
+        // The engine does it only once it is done answering someone else
+        // (another app's long answer): "Parar" must not wait for that too.
+        tokio::select! {
+            restored = state
+                .llamacpp
+                .switch_conversation(&chosen.model.name, &conversation_id) =>
+            {
+                if let Some(n) = restored {
+                    stage(format!("Conversa retomada do disco ({n} tokens já lidos)"));
+                }
+            }
+            _ = token.cancelled() => preload = Err(RuntimeError::Cancelled),
         }
     }
+    // Stopped or failed before this, the turn sends nothing to the engine.
+    let asked = preload.is_ok();
     // A step that turned into tool calls: its text is not the answer.
     let on_reset = || {
         if let Ok(mut b) = buffer.lock() {
@@ -3298,6 +3383,19 @@ Instruções do usuário para este modelo (siga-as):
         checked_at.store(0, std::sync::atomic::Ordering::Relaxed);
     };
     stage(READING_LABEL.into());
+    // How much of the conversation the engine already read: with a long one
+    // on a slow card this is most of the wait.
+    let reading = crate::answer_stats::ReadingMeter::default();
+    let on_prompt = |p: buro_runtime::PromptProgress| {
+        if let Some(percent) = reading.percent(p, Instant::now()) {
+            send(ChatEvent::Progress {
+                message_id: assistant.id.clone(),
+                label: READING_LABEL.into(),
+                current: Some(percent),
+                total: Some(100),
+            });
+        }
+    };
     let mut result = match preload {
         Ok(()) => match &tool_chat {
             Some(tc) => {
@@ -3312,7 +3410,12 @@ Instruções do usuário para este modelo (siga-as):
             }
             None => {
                 adapter
-                    .chat_stream(request.clone(), &on_delta, token.clone())
+                    .chat_stream_with_progress(
+                        request.clone(),
+                        &on_delta,
+                        &on_prompt,
+                        token.clone(),
+                    )
                     .await
             }
         },
@@ -3344,7 +3447,7 @@ Instruções do usuário para este modelo (siga-as):
         tracing::warn!(runtime = %chosen.runtime, "runtime not reachable mid-chat; restarting and retrying once");
         if adapter.start().await.is_ok() {
             result = adapter
-                .chat_stream(request.clone(), &on_delta, token.clone())
+                .chat_stream_with_progress(request.clone(), &on_delta, &on_prompt, token.clone())
                 .await;
         }
     }
@@ -3428,6 +3531,8 @@ Instruções do usuário para este modelo (siga-as):
                     (Some(a), Some(b)) => Some(a + b),
                     (a, b) => a.or(b),
                 };
+                out.timings = crate::answer_stats::add(out.timings, r.timings);
+                out.engine_request = r.engine_request;
             }
             r.filter(|r| {
                 crate::script_guard::retry_usable(
@@ -3445,6 +3550,11 @@ Instruções do usuário para este modelo (siga-as):
                 retry.as_ref().map(|r| r.content.as_str()),
                 &allowed,
             );
+        }
+        // The second answer is the one shown: whether the size limit cut the
+        // first no longer matters.
+        if let Some(r) = retry.filter(|r| !r.content.trim().is_empty()) {
+            out.done_reason = r.done_reason;
         }
     }
     drop(generation);
@@ -3583,10 +3693,18 @@ _({})_",
         if let Some(engine) = &engine {
             plan_json["engine"] = serde_json::json!(engine);
         }
-        if cloud.is_none() {
+        if let Ok(out) = &result {
+            crate::answer_stats::AnswerStats {
+                finish_reason: out.done_reason.clone(),
+                timings: out.timings,
+            }
+            .store(&mut plan_json, out.cancelled || looped || spend_limited);
+        }
+        if own_engine && asked {
             let total = prompt_tokens.unwrap_or(0) + completion_tokens.unwrap_or(0);
             state.llamacpp.note_conversation_tokens(
                 cached_tokens.unwrap_or_else(|| u64::try_from(total).unwrap_or(0)),
+                result.as_ref().ok().and_then(|out| out.engine_request),
             );
         }
         store.record_execution(&Execution {
@@ -4086,27 +4204,75 @@ pub(crate) async fn memory_gate(
     }
 }
 
-/// Resumes requests that were waiting for `capability` (vision, voice).
 /// Whether an install card was posted for a message typed in the desktop.
 pub fn parked_on_desktop(meta: &serde_json::Value) -> bool {
     meta.get("desktop").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
-pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) {
+/// Resumes the requests that were waiting for one of `capabilities` (chat,
+/// vision, voice, tools), in the background: the next install goes on.
+pub fn resume_chat_pending(app: tauri::AppHandle, capabilities: &[Capability]) {
     use tauri::Manager;
     let state = app.state::<AppState>();
-    let pending = match state
-        .store()
-        .and_then(|s| Ok(s.take_pending(&capability.to_string())?))
-    {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(error = %e.message, "could not read pending requests");
-            return;
+    let mut pending = Vec::new();
+    for c in capabilities {
+        match state
+            .store()
+            .and_then(|s| Ok(s.take_pending(&c.to_string())?))
+        {
+            Ok(list) => pending.extend(list),
+            Err(e) => tracing::error!(error = %e.message, "could not read pending requests"),
         }
-    };
-    for p in pending {
+    }
+    pending.sort_by_key(|p| p.created_at);
+    let groups = crate::image::by_conversation(pending);
+    tauri::async_runtime::spawn(async move {
+        for (cid, group) in groups {
+            // A conversation still being answered is waited for on the side.
+            if crate::delegate::busy(&app.state::<AppState>(), &cid) {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { resume_chat_group(&app, group).await });
+            } else {
+                resume_chat_group(&app, group).await;
+            }
+        }
+    });
+}
+
+/// Runs the parked requests of one conversation, one after the other: side by
+/// side, each would cancel the one before.
+async fn resume_chat_group(
+    app: &tauri::AppHandle,
+    group: std::collections::VecDeque<buro_conversations::PendingExecution>,
+) {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
+    for p in group {
         let cid = p.conversation_id.clone();
+        // The person may have kept chatting during the download: the answer
+        // being written ends first.
+        let turn = crate::turn::begin_when_free(
+            &state,
+            &cid,
+            crate::delegate::IDLE_POLL,
+            crate::delegate::IDLE_WAIT,
+        )
+        .await;
+        let Some(_turn) = turn else {
+            let closed = state
+                .store()
+                .and_then(|s| Ok(crate::resume::give_up(&s, &p, crate::resume::STAYED_BUSY)?));
+            match closed {
+                Ok(list) => {
+                    for m in list {
+                        let ev = ChatEvent::Notice { message: m };
+                        crate::image::emit_everywhere(app, &cid, ev);
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e.message, "could not close a pending request"),
+            }
+            continue;
+        };
         let user_message = match state
             .store()
             .and_then(|s| Ok(s.get_message(&cid, &p.user_message_id)?))
@@ -4131,7 +4297,7 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
                         crate::image::emit_everywhere(
-                            &app,
+                            app,
                             &cid,
                             ChatEvent::Notice { message: updated },
                         );
@@ -4141,21 +4307,18 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         }
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
-        let emit = move |ev: ChatEvent| crate::image::emit_global(&app_for_emit, &cid_for_emit, ev);
-        let turn = orchestrate_with(
-            options,
-            &app,
-            &state,
-            cid.clone(),
-            user_message,
-            None,
-            &emit,
-        );
+        let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+            crate::image::emit_global(&app_for_emit, &cid_for_emit, ev)
+        });
+        let emit = |ev: ChatEvent| events.send(ev);
+        let turn = orchestrate_with(options, app, &state, cid.clone(), user_message, None, &emit);
         let res = if from_desktop {
             crate::delegate::desktop_turn(turn).await
         } else {
             turn.await
         };
+        // The last text goes before what is told below.
+        drop(events);
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {
@@ -4163,7 +4326,7 @@ pub async fn resume_chat_pending(app: tauri::AppHandle, capability: Capability) 
         };
         if let Err(e) = res {
             crate::image::emit_everywhere(
-                &app,
+                app,
                 &cid,
                 ChatEvent::Failed {
                     code: e.code.into(),
@@ -5508,6 +5671,98 @@ mod tests {
         let h = build_history(&msgs, 10_000);
         let contents: Vec<&str> = h.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(contents, vec!["oi", "olá", "tudo bem?"]);
+    }
+
+    #[test]
+    fn continuing_an_answer_that_filled_the_window_sends_its_end() {
+        let mk = |role, content: String| Message {
+            id: "m".into(),
+            conversation_id: "c".into(),
+            role,
+            content,
+            status: MessageStatus::Complete,
+            created_at: chrono::Utc::now(),
+            execution: None,
+            meta: None,
+        };
+        let question = "Escreva um conto longo.";
+        let go_on = "Continue a sua resposta exatamente de onde ela parou, sem repetir o que já \
+                     escreveu.";
+        // About 7000 tokens, with characters of more than one byte.
+        let story = format!(
+            "<think>plano</think>Era uma vez{} e a porta se abriu",
+            " e então a ação".repeat(1700)
+        );
+        let cut = vec![
+            mk(Role::User, "x".repeat(700)),
+            mk(Role::Assistant, "y".repeat(700)),
+            mk(Role::User, question.into()),
+            mk(Role::Assistant, story),
+            mk(Role::User, go_on.into()),
+        ];
+        let tokens =
+            |h: &[ChatMessage]| -> u32 { h.iter().map(|m| estimate_tokens(&m.content)).sum() };
+        // Plain chat in a window of 8192, and an agent, which keeps more of
+        // the window for itself.
+        for budget in [6500, 1500] {
+            for h in [
+                build_history(&cut, budget),
+                build_history_stable(&cut, budget),
+            ] {
+                assert_eq!(h.len(), 3, "{budget}");
+                assert_eq!(h[0].content, question);
+                assert_eq!(h[1].role, ChatRole::Assistant);
+                assert!(h[1].content.starts_with(OMITTED_START));
+                assert!(h[1].content.ends_with(" e a porta se abriu"));
+                assert_eq!(h[2].content, go_on);
+                // Enough of it, and half of the budget left to go on.
+                assert!(tokens(&h) > budget / 3, "{}", tokens(&h));
+                assert!(tokens(&h) < budget / 2 + 60, "{}", tokens(&h));
+            }
+        }
+        // Too little room for any of it.
+        assert_eq!(build_history(&cut, 150).len(), 1);
+        assert_eq!(build_history_stable(&cut, 150).len(), 1);
+        // Only the answer right before the newest message: once the
+        // conversation went on, the long one leaves as any other.
+        let mut later = cut;
+        later.push(mk(Role::Assistant, "E entrou.".into()));
+        later.push(mk(Role::User, "Obrigado!".into()));
+        for h in [
+            build_history(&later, 6500),
+            build_history_stable(&later, 6500),
+        ] {
+            let contents: Vec<&str> = h.iter().map(|m| m.content.as_str()).collect();
+            assert_eq!(contents, [go_on, "E entrou.", "Obrigado!"]);
+        }
+    }
+
+    #[test]
+    fn a_cloud_history_keeps_an_answer_that_fits_past_the_step() {
+        // Tokens of each message; the step (a quarter of 6500) ends only
+        // after the long answer.
+        let sizes: [usize; 7] = [5004, 102, 102, 102, 11, 6204, 28];
+        let msgs: Vec<Message> = sizes
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| Message {
+                id: format!("m{i}"),
+                conversation_id: "c".into(),
+                role: if i.is_multiple_of(2) {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                content: "x".repeat((n - 4) * 7 / 2),
+                status: MessageStatus::Complete,
+                created_at: chrono::Utc::now(),
+                execution: None,
+                meta: None,
+            })
+            .collect();
+        let h = build_history_stable(&msgs, 6500);
+        let sent: Vec<u32> = h.iter().map(|m| estimate_tokens(&m.content)).collect();
+        assert_eq!(sent, [11, 6204, 28]);
     }
 
     #[test]

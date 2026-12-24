@@ -1,8 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import type { AppSettings, Message, MessageMeta } from '@buro/shared-types';
+import type { Message, MessageMeta, SettingsPatch } from '@buro/shared-types';
 import { formatUsd } from '../lib/cloud';
+import { ExternalLink, webHost } from './ExternalLink';
 import { Markdown } from './Markdown';
-import { Activity, formatElapsed, messageTime } from './Activity';
+import { Activity, formatElapsed, messageTime, VerificationBadge } from './Activity';
 import { MemorySplitCard } from './MemorySplit';
 import { DelegateLocalCard, DelegationBadge } from './Delegation';
 import { ImageMessage, InstallCard, useAssetUrl } from './MediaMessages';
@@ -14,9 +15,11 @@ import { splitThinking } from '../lib/think';
 import { formatBytes, formatDuration } from '../lib/format';
 import { api, errorMessage } from '../lib/ipc';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { qk, sendChat } from '../lib/chat';
+import { continueChat, qk, sendChat } from '../lib/chat';
 import { modelBadge } from '../lib/modelBadge';
 import { routeOf } from '../lib/route';
+import { useSettingsPatch } from '../lib/settings';
+import { planExtras, speedText, wasCut } from '../lib/stats';
 import { useUi } from '../store/ui';
 import { useCanvas } from '../lib/canvas';
 import { DiffView } from './DiffView';
@@ -25,15 +28,15 @@ import { AnswerDocuments } from './DocumentPreview';
 import { RouteRows } from './RouteInfo';
 
 /** A settings change asked in the chat: nothing changes until the person confirms. */
-function AppActionCard({ patch, label }: { patch: Partial<AppSettings>; label: string }) {
+function AppActionCard({ patch, label }: { patch: SettingsPatch; label: string }) {
   const qc = useQueryClient();
+  const save = useSettingsPatch();
   const [state, setState] = useState<'idle' | 'busy' | 'done' | 'no'>('idle');
   const [error, setError] = useState<string | null>(null);
   const apply = async () => {
     setState('busy');
     try {
-      const s = await api.getSettings();
-      qc.setQueryData(qk.settings, await api.updateSettings({ ...s, ...patch }));
+      await save.mutateAsync(patch);
       void qc.invalidateQueries({ queryKey: ['context'] });
       setState('done');
     } catch (e) {
@@ -57,7 +60,11 @@ function AppActionCard({ patch, label }: { patch: Partial<AppSettings>; label: s
       <button type="button" className="ghost-btn small" disabled={state === 'busy'} onClick={() => setState('no')}>
         Agora não
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -134,7 +141,11 @@ function EscalateCard({
       <button type="button" className="ghost-btn small" onClick={() => setState('no')}>
         Agora não
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -142,13 +153,13 @@ function EscalateCard({
 /** One-click fix for a skill requirement, then the request runs again. */
 function FixAction({ retry, conversationId }: { retry: string; conversationId: string }) {
   const qc = useQueryClient();
+  const save = useSettingsPatch();
   const [state, setState] = useState<'idle' | 'busy' | 'done'>('idle');
   const [error, setError] = useState<string | null>(null);
   const go = async () => {
     setState('busy');
     try {
-      const s = await api.getSettings();
-      qc.setQueryData(qk.settings, await api.updateSettings({ ...s, internet: 'full' }));
+      await save.mutateAsync({ internet: 'full' });
       setState('done');
       await sendChat(qc, conversationId, retry, useUi.getState().modelOverride);
     } catch (e) {
@@ -161,7 +172,11 @@ function FixAction({ retry, conversationId }: { retry: string; conversationId: s
       <button type="button" className="primary-btn small" disabled={state !== 'idle'} onClick={() => void go()}>
         {state === 'done' ? 'Internet Total ligada' : 'Ligar internet Total e continuar'}
       </button>
-      {error && <span className="error-text">{error}</span>}
+      {error && (
+        <span className="error-text" role="alert">
+          {error}
+        </span>
+      )}
     </div>
   );
 }
@@ -180,7 +195,7 @@ type VoiceState = 'idle' | 'choosing' | 'installing' | 'speaking' | 'playing';
 /** "Ouvir": the system voice, or BURO's natural voice (installed once). The
  *  first click asks which one. */
 function useVoice(conversationId: string, messageId: string, text: string) {
-  const qc = useQueryClient();
+  const save = useSettingsPatch();
   const [state, setState] = useState<VoiceState>('idle');
   const [error, setError] = useState<string | null>(null);
   const [audio, setAudio] = useState<HTMLAudioElement | null>(null);
@@ -232,8 +247,12 @@ function useVoice(conversationId: string, messageId: string, text: string) {
     }
   };
   const choose = async (mode: 'system' | 'neural') => {
-    const s = await api.getSettings();
-    qc.setQueryData(qk.settings, await api.updateSettings({ ...s, speakMode: mode }));
+    try {
+      await save.mutateAsync({ speakMode: mode });
+    } catch (e) {
+      setError(errorMessage(e));
+      return;
+    }
     await run(mode);
   };
   const click = async () => {
@@ -263,7 +282,7 @@ function HistoryActions({
           className="ghost-btn small"
           disabled={busy}
           onClick={onRegenerate}
-          title="Descarta esta resposta e responde de novo à sua última mensagem"
+          title="Responde de novo à sua última mensagem; esta resposta fica guardada em outra versão"
         >
           <Icon name="sparkle" size={13} /> Regenerar
         </button>
@@ -282,7 +301,7 @@ function HistoryActions({
   );
 }
 
-/** A message you wrote: "Editar" sends it again (what came after it is removed). */
+/** A message you wrote: "Editar" sends it again (what there was becomes another version). */
 function UserMessage({
   message,
   busy,
@@ -349,7 +368,7 @@ function UserMessage({
             <button type="button" className="ghost-btn small" onClick={() => setEditing(false)}>
               Cancelar
             </button>
-            <span className="muted small">As mensagens depois desta serão apagadas.</span>
+            <span className="muted small">O texto de agora e as respostas ficam guardados em outra versão.</span>
           </div>
           {keepsEffects && (
             <div className="muted small">
@@ -455,7 +474,11 @@ function AnswerActions({
         <Icon name="edit" size={13} /> Canvas
       </button>
       {children}
-      {voice.error && <span className="error-text">{voice.error}</span>}
+      {voice.error && (
+        <span className="error-text" role="alert">
+          {voice.error}
+        </span>
+      )}
     </div>
   );
 }
@@ -515,13 +538,14 @@ function ApprovalCard({ req }: { req: ApprovalRequest }) {
       <div className="approval-title">{danger ? 'Confirme esta ação' : 'Posso fazer isto?'}</div>
       {req.afterInjection && (
         <div className="approval-warning">
-          Atenção: um resultado de ferramenta nesta tarefa tentou dar ordens ao BURO. Confira se foi você quem pediu
-          isto.
+          Atenção: nesta tarefa a IA leu um texto de fora (página, arquivo, ferramenta ou skill) que pode dar ordens a
+          ela. Confira se foi você quem pediu isto.
         </div>
       )}
       <div>{req.summary}</div>
       {req.origin && req.origin !== 'BURO' && <div className="approval-origin">Ferramenta de: {req.origin}</div>}
       <code className="approval-target">{req.target}</code>
+      {req.diff && <DiffView diff={req.diff} />}
       <div className="approval-actions">
         <button type="button" className="primary-btn small" disabled={busy || !armed} onClick={() => answer('once')}>
           Autorizar
@@ -571,7 +595,7 @@ function Thinking({ text, open }: { text: string; open: boolean }) {
   if (!text) return null;
   return (
     <div className="thinking">
-      <button type="button" className="thinking-toggle" onClick={() => setExpanded((v) => !v)}>
+      <button type="button" className="thinking-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
         <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={14} />
         {open ? 'Pensando…' : 'Raciocínio'}
       </button>
@@ -580,10 +604,30 @@ function Thinking({ text, open }: { text: string; open: boolean }) {
   );
 }
 
-/** What the engine ran with ("Ligado: flash attention…"), when recorded. */
-function engineSentence(plan: unknown): string | null {
-  if (typeof plan !== 'object' || plan === null || !('engine' in plan)) return null;
-  return typeof plan.engine === 'string' ? plan.engine : null;
+/** The size limit ended the answer: says so and, on the last answer, offers the rest. */
+function CutAnswer({ message, busy, canContinue }: { message: Message; busy: boolean; canContinue: boolean }) {
+  const qc = useQueryClient();
+  return (
+    <div className="msg-flag cut">
+      A resposta foi cortada pelo limite de tamanho.
+      {canContinue && (
+        <button
+          type="button"
+          className="ghost-btn small"
+          disabled={busy}
+          onClick={() => void continueChat(qc, message, useUi.getState().modelOverride)}
+        >
+          Continuar
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** How much of the current step is done, in percent, when the backend counts it. */
+function progressPercent(stream: StreamState | undefined): number | null {
+  const { current, total } = stream?.progress ?? {};
+  return current != null && total ? Math.min(100, Math.round((100 * current) / total)) : null;
 }
 
 /** "Gemma 3 12B · LOCAL" above an answer: which model wrote it, always shown. */
@@ -610,11 +654,8 @@ function ModelLine({
 function Details({ message }: { message: Message }) {
   const e = message.execution;
   if (!e) return null;
-  const tps =
-    e.completionTokens && e.latencyMs && e.latencyMs > 0
-      ? (e.completionTokens / (e.latencyMs / 1000)).toFixed(1)
-      : null;
-  const engine = engineSentence(e.plan);
+  const speed = speedText(message, e);
+  const { engine } = planExtras(e.plan);
   const route = routeOf(message);
   return (
     <dl className="msg-details">
@@ -654,8 +695,14 @@ function Details({ message }: { message: Message }) {
         <>
           <dt>Tokens</dt>
           <dd>
-            {e.promptTokens ?? '—'} entrada · {e.completionTokens} saída{tps ? ` · ${tps} tok/s` : ''}
+            {e.promptTokens ?? '—'} entrada · {e.completionTokens} saída
           </dd>
+        </>
+      )}
+      {speed && (
+        <>
+          <dt>Velocidade</dt>
+          <dd>{speed}</dd>
         </>
       )}
       <dt>Latência</dt>
@@ -726,18 +773,14 @@ function CompactionLine({
           </span>
         )}
       </div>
-      {error && <div className="error-text">{error}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {error}
+        </div>
+      )}
       {open && <pre className="compaction-summary">{meta.summary}</pre>}
     </div>
   );
-}
-
-function hostOf(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '');
-  } catch {
-    return url;
-  }
 }
 
 export function MessageItem({
@@ -838,6 +881,7 @@ export function MessageItem({
       )}
       {!streaming && meta?.type === 'agent' && (
         <>
+          {meta.verification && <VerificationBadge result={meta.verification} />}
           <AnswerDocuments conversationId={message.conversationId} messageId={message.id} />
           <ProjectChanges conversationId={message.conversationId} messageId={message.id} />
         </>
@@ -858,10 +902,16 @@ export function MessageItem({
         <Activity
           label={stream?.progress?.label || (thinkingOpen || thinking ? 'Pensando' : 'Preparando a resposta')}
           since={stream?.progressAt ?? stream?.startedAt ?? null}
+          percent={progressPercent(stream)}
         />
       )}
-      {answer && <Markdown text={answer} />}
+      {answer && <Markdown text={answer} live={streaming} />}
       {streaming && answer && <span className="cursor" aria-hidden="true" />}
+      {!streaming && message.status === 'complete' && wasCut(message.execution) && (
+        // Without a word of answer (it was all reasoning) there is nothing
+        // to continue; "Regenerar" stays. After a newer message, only the note.
+        <CutAnswer message={message} busy={historyBusy} canContinue={!!answer && !!onRegenerate} />
+      )}
       {!streaming && message.status === 'cancelled' && <div className="msg-flag">Resposta interrompida</div>}
       {!streaming && message.status === 'error' && (
         <div className="msg-flag error">
@@ -881,8 +931,10 @@ export function MessageItem({
             {meta.sources.map((s) => (
               <li key={s.index} title={s.url}>
                 <span className="source-idx">{s.index}</span>
-                <span className="source-title">{s.title}</span>
-                <span className="source-host">{hostOf(s.url)}</span>
+                <ExternalLink url={s.url} text={s.title} className="source-title">
+                  {s.title}
+                </ExternalLink>
+                <span className="source-host">{webHost(s.url)?.replace(/^www\./, '') ?? s.url}</span>
               </li>
             ))}
           </ol>

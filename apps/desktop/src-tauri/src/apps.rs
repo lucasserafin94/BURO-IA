@@ -228,6 +228,9 @@ impl buro_agent::Tool for AppOpen {
             content,
             images: Vec::new(),
             diff: None,
+            exit_code: None,
+            evidence: false,
+            file: None,
         };
         let app = match self.resolve(args) {
             Ok(a) => a,
@@ -297,6 +300,7 @@ mod tests {
             vision: false,
             browser: None,
             project: None,
+            files: Default::default(),
         }
     }
 

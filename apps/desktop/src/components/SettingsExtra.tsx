@@ -12,7 +12,8 @@ import {
   stopSpeaking,
   voicesReady,
 } from '../lib/speak';
-import type { AppSettings } from '@buro/shared-types';
+import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { Icon } from './Icon';
 
 /** Languages offered for what is spoken to BURO (whisper codes). */
@@ -67,10 +68,23 @@ export function MemorySettings() {
           Guardar
         </button>
       </form>
-      {add.error && <div className="error-text">{errorMessage(add.error)}</div>}
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {add.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(add.error)}
+        </div>
+      )}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
+      {remove.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(remove.error)}
+        </div>
+      )}
       {data.length === 0 ? (
-        <div className="muted small">Nada guardado ainda.</div>
+        !error && <div className="muted small">Nada guardado ainda.</div>
       ) : (
         <ul className="memory-list">
           {data.map((m) => (
@@ -187,9 +201,13 @@ export function AgentSettings() {
         </li>
       </ul>
       <h3 className="sub">Atividade recente</h3>
-      {error && <div className="error-text">{errorMessage(error)}</div>}
+      {error && (
+        <div className="error-text" role="alert">
+          {errorMessage(error)}
+        </div>
+      )}
       {agent.length === 0 ? (
-        <div className="muted small">O agente ainda não fez nada.</div>
+        !error && <div className="muted small">O agente ainda não fez nada.</div>
       ) : (
         <table className="audit-table">
           <tbody>
@@ -212,20 +230,11 @@ export function AgentSettings() {
 
 /** Voice input status and read-aloud preferences. */
 export function AudioSettings() {
-  const qc = useQueryClient();
   const speech = useQuery({ queryKey: ['speech-status'], queryFn: api.getSpeechStatus });
   const tts = useQuery({ queryKey: ['tts-status'], queryFn: api.ttsStatus, refetchInterval: 3000 });
-  const settings = useQuery({ queryKey: ['settings'], queryFn: api.getSettings });
-  const setMode = useMutation({
-    mutationFn: async (speakMode: 'system' | 'neural') =>
-      api.updateSettings({ ...(await api.getSettings()), speakMode }),
-    onSuccess: (s) => qc.setQueryData(['settings'], s),
-  });
-  const setListening = useMutation({
-    mutationFn: async (patch: Partial<Pick<AppSettings, 'speechLanguage' | 'speechFixNames' | 'voiceKeyboard'>>) =>
-      api.updateSettings({ ...(await api.getSettings()), ...patch }),
-    onSuccess: (s) => qc.setQueryData(['settings'], s),
-  });
+  const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
+  const setMode = useSettingsPatch();
+  const setListening = useSettingsPatch();
   const installVoice = useMutation({
     mutationFn: () =>
       tts.data?.recommendedRef ? api.startModelDownload(tts.data.recommendedRef, null) : Promise.resolve(null),
@@ -305,7 +314,11 @@ export function AudioSettings() {
             Depois de transcrever, o modelo local já carregado corrige só nomes como Claude Code, ChatGPT ou API. Se ele
             mudar mais do que isso, fica o texto original. Nunca usa a nuvem.
           </p>
-          {setListening.error && <div className="error-text">{errorMessage(setListening.error)}</div>}
+          {setListening.error && (
+            <div className="error-text" role="alert">
+              {errorMessage(setListening.error)}
+            </div>
+          )}
         </>
       )}
       <h3 className="sub">Voz das respostas</h3>
@@ -318,7 +331,7 @@ export function AudioSettings() {
             type="radio"
             name="speak-mode"
             checked={settings.data?.speakMode === 'neural'}
-            onChange={() => setMode.mutate('neural')}
+            onChange={() => setMode.mutate({ speakMode: 'neural' })}
           />
           Voz natural do BURO
         </label>
@@ -327,11 +340,16 @@ export function AudioSettings() {
             type="radio"
             name="speak-mode"
             checked={settings.data?.speakMode === 'system'}
-            onChange={() => setMode.mutate('system')}
+            onChange={() => setMode.mutate({ speakMode: 'system' })}
           />
           Voz simples do sistema
         </label>
       </div>
+      {setMode.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(setMode.error)}
+        </div>
+      )}
       <p className="field-help">
         {tts.data?.ready
           ? 'Voz natural instalada.'

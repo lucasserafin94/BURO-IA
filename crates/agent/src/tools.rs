@@ -2,6 +2,7 @@
 //! given call *before* it runs; the runner asks the PermissionsEngine (and,
 //! when needed, the user) and only then calls `run`.
 
+use crate::edit::shown;
 use crate::paths::{readable, writable, PathError};
 use async_trait::async_trait;
 use buro_permissions::Permission;
@@ -13,9 +14,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-const MAX_READ_CHARS: usize = 40_000;
-const MAX_TOOL_OUTPUT: usize = 12_000;
-const SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+pub use crate::edit::{edit_text, FsEdit, FsWrite};
+pub use crate::grep::{grep_tree, FsGrep, GrepLimits, GrepReport, GREP_LIMITS};
+pub use crate::read::{FsRead, DOCUMENT_TIMEOUT};
+pub use crate::shell::{
+    decode_output, hides_payload, installs_software, launches_program, reads_screen_or_clipboard,
+    shell_permission, simulates_input, ShellRun,
+};
+
+pub(crate) const MAX_TOOL_OUTPUT: usize = 12_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InternetLevel {
@@ -39,6 +46,8 @@ pub struct ToolContext {
     /// The folder of a code project: relative paths start there, files in
     /// it may be changed and each change is saved in the answer's checkpoint.
     pub project: Option<Arc<crate::project::Project>>,
+    /// What this answer has read and changed so far.
+    pub files: crate::history::TurnFiles,
 }
 
 impl ToolContext {
@@ -81,6 +90,71 @@ impl ToolContext {
             _ => Ok(()),
         }
     }
+
+    /// Saves `path` before its text is replaced: in the project's
+    /// checkpoint, or in the history of files outside one. `Some(note)`:
+    /// a file outside a project changes without a copy of how it was.
+    fn save_before(&self, path: &Path) -> Result<Option<String>, String> {
+        if self.in_project(path) {
+            return self.checkpoint(path).map(|()| None);
+        }
+        let existed = path.is_file();
+        Ok(self
+            .files
+            .save_before(path)
+            .filter(|_| existed)
+            .map(|why| format!(" (sem cópia da versão anterior: {why}; não dá para desfazer)")))
+    }
+
+    /// Puts `bytes` in `path` with `write`, after keeping how it was. The
+    /// note says when no copy was kept. A write that fails leaves no trace:
+    /// there is nothing to undo.
+    pub(crate) fn save(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        write: impl FnOnce() -> Result<(), crate::atomic::SaveError>,
+    ) -> Result<String, String> {
+        let failed = |e| format!("não foi possível salvar: {e}");
+        if std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+            return Err(failed(crate::atomic::SaveError::ReadOnly));
+        }
+        let project = self.project.as_ref().filter(|_| self.in_project(path));
+        let known = match project {
+            Some(p) => p.checkpoint.has(path),
+            None => self.files.knows(path),
+        };
+        let note = self.save_before(path)?.unwrap_or_default();
+        if let Err(e) = write() {
+            if !known {
+                match project {
+                    Some(p) => p.checkpoint.forget(path),
+                    None => self.files.forget(path),
+                }
+            }
+            return Err(failed(e));
+        }
+        self.wrote(path, bytes);
+        Ok(note)
+    }
+
+    /// Records what the answer left in `path`.
+    fn wrote(&self, path: &Path, bytes: &[u8]) {
+        if self.in_project(path) {
+            self.files.saw(path, bytes);
+            self.changed(path);
+        } else {
+            self.files.wrote(path, bytes);
+        }
+    }
+
+    /// Records that a project file has just been changed: "Desfazer" in
+    /// another conversation must not take this answer's work away.
+    fn changed(&self, path: &Path) {
+        if let Some(p) = self.project.as_ref().filter(|_| self.in_project(path)) {
+            p.checkpoint.record_change(path, None);
+        }
+    }
 }
 
 /// What a tool call will do, for the permission check and the approval UI.
@@ -90,6 +164,30 @@ pub struct Intent {
     pub target: String,
     /// User-facing sentence, e.g. "Excluir C:\…\a.zip (vai para a Lixeira)".
     pub summary: String,
+}
+
+/// A file a step changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileWritten {
+    pub path: PathBuf,
+    pub how: Wrote,
+    /// [`fingerprint`](crate::history::fingerprint) of the file as the step
+    /// left it: one that is different now was changed by something else.
+    pub after: String,
+}
+
+/// How a step changed a file. `before` is the fingerprint of what it changed:
+/// when that is not what an earlier step left, the file has text the agent
+/// did not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wrote {
+    /// Created or replaced: all its text came from the agent.
+    Whole,
+    /// Text added at the end of a file that existed: the rest is not from
+    /// this step.
+    Added { before: String },
+    /// Part of a file that existed was replaced.
+    Edited { before: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,19 +201,34 @@ pub struct ToolOutput {
     pub images: Vec<PathBuf>,
     /// Line-by-line changes to a project file (unified diff), for the card.
     pub diff: Option<String>,
+    /// The program ran to its end and returned this code.
+    pub exit_code: Option<i32>,
+    /// The step failed, but how it failed is something to answer from: the
+    /// command does not exist, or had written something when its time ended.
+    pub evidence: bool,
+    /// The file `fs_write`, `fs_edit` or `fs_document` saved.
+    pub file: Option<FileWritten>,
 }
 
 impl ToolOutput {
-    fn ok(summary: impl Into<String>, content: impl Into<String>) -> Self {
+    pub(crate) fn ok(summary: impl Into<String>, content: impl Into<String>) -> Self {
+        Self::ok_limited(summary, truncate(content.into(), MAX_TOOL_OUTPUT))
+    }
+    /// For a tool that already keeps its content within its own limit and
+    /// says in it what was left out.
+    pub(crate) fn ok_limited(summary: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
             ok: true,
             summary: summary.into(),
-            content: truncate(content.into(), MAX_TOOL_OUTPUT),
+            content: content.into(),
             images: Vec::new(),
             diff: None,
+            exit_code: None,
+            evidence: false,
+            file: None,
         }
     }
-    fn err(summary: impl Into<String>) -> Self {
+    pub(crate) fn err(summary: impl Into<String>) -> Self {
         let s = summary.into();
         Self {
             ok: false,
@@ -123,11 +236,14 @@ impl ToolOutput {
             summary: s,
             images: Vec::new(),
             diff: None,
+            exit_code: None,
+            evidence: false,
+            file: None,
         }
     }
 }
 
-fn truncate(mut s: String, max: usize) -> String {
+pub(crate) fn truncate(mut s: String, max: usize) -> String {
     if s.chars().count() > max {
         s = s.chars().take(max).collect();
         s.push_str("\n[… saída truncada]");
@@ -135,11 +251,32 @@ fn truncate(mut s: String, max: usize) -> String {
     s
 }
 
-fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("parâmetro obrigatório ausente: {key}"))
+}
+
+/// A text the call has to give, empty or not. One that is missing, or is an
+/// object or a list, is an error: read as "", it would empty a file.
+pub(crate) fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    match args.get(key) {
+        Some(Value::String(s)) => Ok(s),
+        None | Some(Value::Null) => Err(format!("parâmetro obrigatório ausente: {key}")),
+        Some(_) => Err(format!("o parâmetro {key} precisa ser texto")),
+    }
+}
+
+/// A positive whole number under the first of `keys` present, also when the
+/// model wrote it as text.
+pub(crate) fn int_arg(args: &Value, keys: &[&str]) -> Option<usize> {
+    let v = keys.iter().find_map(|k| args.get(k))?;
+    let n = v
+        .as_u64()
+        .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+        .or_else(|| v.as_str()?.trim().parse().ok())?;
+    usize::try_from(n).ok()
 }
 
 /// Where a tool comes from. Everything outside BURO's own code (MCP
@@ -157,6 +294,8 @@ pub enum ToolSource {
         server_id: String,
         server_name: String,
     },
+    /// Text of a SKILL.md the person enabled: a guide to follow, written by
+    /// someone else. After reading it no action is approved on its own.
     Skill {
         skill_id: String,
     },
@@ -212,10 +351,15 @@ pub trait Tool: Send + Sync {
     /// Validates arguments and states what the call needs. Errors are
     /// returned to the model without running anything.
     fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String>;
+    /// What the call would change in a file, as a unified diff, for the
+    /// approval card. `None`: nothing to show line by line.
+    fn preview(&self, _args: &Value, _ctx: &ToolContext) -> Option<String> {
+        None
+    }
     async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput;
 }
 
-fn spec(name: &str, description: &str, params: Value) -> ToolSpec {
+pub(crate) fn spec(name: &str, description: &str, params: Value) -> ToolSpec {
     ToolSpec {
         name: name.into(),
         description: description.into(),
@@ -297,153 +441,8 @@ impl Tool for FsList {
     }
 }
 
-pub struct FsRead;
-#[async_trait]
-impl Tool for FsRead {
-    fn name(&self) -> &str {
-        "fs_read"
-    }
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "fs_read",
-            "Lê um arquivo: texto e código (txt, md, csv, json…) ou documentos PDF, Word \
-             (.docx), Excel (.xlsx), PowerPoint (.pptx) e OpenDocument (.odt, .ods, .odp).",
-            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
-        )
-    }
-    /// A document's text was written by whoever made the file: it is
-    /// wrapped and checked like a web page.
-    fn untrusted_origin(&self, args: &Value) -> Option<String> {
-        let p = Path::new(args.get("path").and_then(Value::as_str)?);
-        crate::documents::is_document(p).then(|| {
-            format!(
-                "documento {}",
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            )
-        })
-    }
-    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = ctx
-            .readable(arg(args, "path")?)
-            .map_err(|e| e.to_string())?;
-        if p.is_dir() {
-            return Err(format!(
-                "{} é uma pasta, não um arquivo; use fs_list para ver o conteúdo",
-                p.display()
-            ));
-        }
-        Ok(Intent {
-            permission: Permission::FilesystemRead,
-            target: p.display().to_string(),
-            summary: format!("Lendo {}", p.display()),
-        })
-    }
-    async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
-        let raw = arg(args, "path").unwrap_or("");
-        let Ok(p) = ctx.readable(raw) else {
-            return ToolOutput::err("caminho inválido");
-        };
-        if p.is_dir() {
-            return ToolOutput::err(format!(
-                "{} é uma pasta, não um arquivo; use fs_list para ver o conteúdo",
-                p.display()
-            ));
-        }
-        // Whether the text is wrapped as untrusted is decided from the path
-        // as written (`untrusted_origin`); a link or a spelling Windows
-        // ignores ("a.pdf.") must not read a document unwrapped.
-        if crate::documents::is_document(&p) != crate::documents::is_document(Path::new(raw)) {
-            return ToolOutput::err(format!(
-                "o caminho indicado leva a {}; para ler esse arquivo, use esse caminho",
-                p.display()
-            ));
-        }
-        if crate::documents::is_legacy_office(&p) {
-            return ToolOutput::err(
-                "o arquivo está no formato antigo do Office (.doc, .xls ou .ppt), que o BURO não \
-                 lê; peça ao usuário para salvá-lo como .docx, .xlsx ou .pptx",
-            );
-        }
-        if crate::documents::is_document(&p) {
-            let Some(reader) = crate::documents::reader() else {
-                return ToolOutput::err(
-                    "ler este tipo de documento ainda não está disponível aqui",
-                );
-            };
-            return read_document(reader, &p, DOCUMENT_TIMEOUT, cancel).await;
-        }
-        match tokio::fs::read(&p).await {
-            Ok(bytes) if bytes.iter().take(4096).any(|b| *b == 0) => {
-                ToolOutput::err("o arquivo é binário")
-            }
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                ToolOutput::ok(
-                    format!("Leu {}", p.display()),
-                    truncate(text, MAX_READ_CHARS),
-                )
-            }
-            Err(e) => ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
-        }
-    }
-}
-
-/// Longest a document's text extraction may take: a pathological PDF must
-/// not hold the turn (the blocking thread is abandoned, the turn goes on).
-pub const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Text of a PDF or Office document, through the reader the app
-/// registered. Gives up after `timeout` or when the turn is cancelled.
-pub(crate) async fn read_document(
-    reader: Arc<dyn crate::documents::DocumentReader>,
-    p: &Path,
-    timeout: Duration,
-    cancel: &CancellationToken,
-) -> ToolOutput {
-    match tokio::fs::metadata(p).await {
-        Ok(m) if m.len() > crate::documents::MAX_DOCUMENT_BYTES => {
-            return ToolOutput::err(format!(
-                "o documento é grande demais (máximo {} MB)",
-                crate::documents::MAX_DOCUMENT_BYTES / (1024 * 1024)
-            ))
-        }
-        Ok(_) => {}
-        Err(e) => return ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
-    }
-    let path = p.to_path_buf();
-    let task = tokio::task::spawn_blocking(move || reader.read(&path, MAX_READ_CHARS));
-    let read = tokio::select! {
-        r = tokio::time::timeout(timeout, task) => match r {
-            Ok(Ok(read)) => read,
-            Ok(Err(_)) => Err("a leitura do documento falhou".into()),
-            Err(_) => Err(format!(
-                "a leitura passou de {} segundos e foi abandonada (o documento pode ser \
-                 complexo demais)",
-                timeout.as_secs()
-            )),
-        },
-        () = cancel.cancelled() => return ToolOutput::err("leitura cancelada"),
-    };
-    match read {
-        Ok(doc) => {
-            let cut = doc.truncated || doc.text.chars().count() > MAX_READ_CHARS;
-            let mut text: String = doc.text.chars().take(MAX_READ_CHARS).collect();
-            if text.trim().is_empty() {
-                text =
-                    "o documento não tem texto (pode ser só imagem, como um PDF escaneado)".into();
-            } else if cut {
-                text.push_str("\n[… documento truncado]");
-            }
-            ToolOutput::ok(format!("Leu {}", p.display()), text)
-        }
-        Err(e) => ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
-    }
-}
-
 pub struct FsSearch;
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     "node_modules",
     ".git",
     "target",
@@ -537,231 +536,6 @@ impl Tool for FsSearch {
     }
 }
 
-pub struct FsWrite;
-#[async_trait]
-impl Tool for FsWrite {
-    fn name(&self) -> &str {
-        "fs_write"
-    }
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "fs_write",
-            "Cria ou substitui um arquivo de texto dentro da pasta do usuário. Pede autorização.",
-            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean"}},"required":["path","content"]}),
-        )
-    }
-    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = ctx
-            .writable(arg(args, "path")?)
-            .map_err(|e| e.to_string())?;
-        if p.is_dir() {
-            return Err("o destino é uma pasta".into());
-        }
-        let verb = if args.get("append").and_then(|v| v.as_bool()) == Some(true) {
-            "Acrescentar texto em"
-        } else if p.exists() {
-            "Substituir"
-        } else {
-            "Criar"
-        };
-        // A file the system runs by itself is a command run later: it takes
-        // the terminal's permission (asked every time, never for the whole
-        // conversation, not approved by "Autorizar edições").
-        if crate::paths::is_autostart(&p, &ctx.home) {
-            return Ok(Intent {
-                permission: Permission::ShellExecute,
-                target: p.display().to_string(),
-                summary: format!(
-                    "{verb} um arquivo que roda sozinho (ao entrar no sistema ou abrir o \
-                     terminal): {}",
-                    p.display()
-                ),
-            });
-        }
-        Ok(Intent {
-            permission: Permission::FilesystemWrite,
-            target: p.display().to_string(),
-            summary: format!("{verb} {}", p.display()),
-        })
-    }
-    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
-        let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
-            return ToolOutput::err("destino inválido");
-        };
-        let content = args
-            .get("content")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
-        if content.len() > 5_000_000 {
-            return ToolOutput::err("conteúdo grande demais");
-        }
-        if let Some(parent) = p.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                return ToolOutput::err(format!("não foi possível criar a pasta: {e}"));
-            }
-        }
-        let append = args.get("append").and_then(|v| v.as_bool()) == Some(true);
-        // A project file: kept in the answer's checkpoint first, and the
-        // change shown line by line.
-        let before = ctx
-            .in_project(&p)
-            .then(|| std::fs::read_to_string(&p).unwrap_or_default());
-        if let Err(e) = ctx.checkpoint(&p) {
-            return ToolOutput::err(e);
-        }
-        let res = if append {
-            use std::io::Write;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-                .and_then(|mut f| f.write_all(content.as_bytes()))
-        } else {
-            std::fs::write(&p, content)
-        };
-        match res {
-            Ok(()) => {
-                let mut out = ToolOutput::ok(
-                    format!("Salvou {}", shown(ctx, &p)),
-                    format!("ok: {} bytes em {}", content.len(), p.display()),
-                );
-                out.diff = before.and_then(|b| project_diff(ctx, &p, &b));
-                out
-            }
-            Err(e) => ToolOutput::err(format!("não foi possível salvar: {e}")),
-        }
-    }
-}
-
-/// A path as the person sees it: relative inside a project.
-fn shown(ctx: &ToolContext, p: &Path) -> String {
-    match &ctx.project {
-        Some(proj) if ctx.in_project(p) => proj.relative(p),
-        _ => p.display().to_string(),
-    }
-}
-
-/// The change to a project file, from its text `before` to what is on disk.
-fn project_diff(ctx: &ToolContext, p: &Path, before: &str) -> Option<String> {
-    let after = std::fs::read_to_string(p).unwrap_or_default();
-    let d = crate::project::unified_diff(&shown(ctx, p), before, &after);
-    (!d.is_empty()).then(|| truncate(d, MAX_TOOL_OUTPUT))
-}
-
-/// Changes part of a text file: `old_text` (which must appear exactly once,
-/// unless `replace_all`) becomes `new_text`. Small models change files far
-/// more reliably this way than by rewriting them, and the card shows only
-/// the lines that changed.
-pub struct FsEdit;
-#[async_trait]
-impl Tool for FsEdit {
-    fn name(&self) -> &str {
-        "fs_edit"
-    }
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "fs_edit",
-            "Altera um trecho de um arquivo de texto: troca old_text (copiado exatamente do \
-             arquivo, incluindo espaços) por new_text. old_text precisa aparecer uma vez só; use \
-             replace_all para trocar todas. Prefira esta ferramenta a reescrever o arquivo inteiro.",
-            json!({"type":"object","properties":{
-                "path":{"type":"string"},
-                "old_text":{"type":"string"},
-                "new_text":{"type":"string"},
-                "replace_all":{"type":"boolean"}
-            },"required":["path","old_text","new_text"]}),
-        )
-    }
-    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let p = ctx
-            .writable(arg(args, "path")?)
-            .map_err(|e| e.to_string())?;
-        if !p.is_file() {
-            return Err(format!("o arquivo não existe: {}", p.display()));
-        }
-        if args
-            .get("old_text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .is_empty()
-        {
-            return Err("parâmetro obrigatório ausente: old_text".into());
-        }
-        if crate::paths::is_autostart(&p, &ctx.home) {
-            return Ok(Intent {
-                permission: Permission::ShellExecute,
-                target: p.display().to_string(),
-                summary: format!(
-                    "Alterar um arquivo que roda sozinho (ao entrar no sistema ou abrir o \
-                     terminal): {}",
-                    p.display()
-                ),
-            });
-        }
-        Ok(Intent {
-            permission: Permission::FilesystemWrite,
-            target: p.display().to_string(),
-            summary: format!("Editar {}", shown(ctx, &p)),
-        })
-    }
-    async fn run(&self, args: &Value, ctx: &ToolContext, _c: &CancellationToken) -> ToolOutput {
-        let Ok(p) = ctx.writable(arg(args, "path").unwrap_or("")) else {
-            return ToolOutput::err("destino inválido");
-        };
-        let old = args.get("old_text").and_then(Value::as_str).unwrap_or("");
-        let new = args.get("new_text").and_then(Value::as_str).unwrap_or("");
-        let all = args.get("replace_all").and_then(Value::as_bool) == Some(true);
-        let before = match std::fs::read_to_string(&p) {
-            Ok(t) => t,
-            Err(e) => return ToolOutput::err(format!("não foi possível ler {}: {e}", p.display())),
-        };
-        let after = match edit_text(&before, old, new, all) {
-            Ok(t) => t,
-            Err(e) => return ToolOutput::err(e),
-        };
-        if let Err(e) = ctx.checkpoint(&p) {
-            return ToolOutput::err(e);
-        }
-        if let Err(e) = std::fs::write(&p, &after) {
-            return ToolOutput::err(format!("não foi possível salvar: {e}"));
-        }
-        let d = crate::project::unified_diff(&shown(ctx, &p), &before, &after);
-        let mut out = ToolOutput::ok(
-            format!("Editou {}", shown(ctx, &p)),
-            if d.is_empty() {
-                "ok: nada mudou".to_string()
-            } else {
-                format!("ok: {}\n{d}", p.display())
-            },
-        );
-        out.diff = (!d.is_empty()).then(|| truncate(d, MAX_TOOL_OUTPUT));
-        out
-    }
-}
-
-/// `text` with `old` replaced by `new`: once (it must be there exactly once)
-/// or everywhere. Windows line endings in the file are matched too.
-pub fn edit_text(text: &str, old: &str, new: &str, all: bool) -> Result<String, String> {
-    let (old, new) = if text.contains("\r\n") && !old.contains("\r\n") {
-        (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
-    } else {
-        (old.to_string(), new.to_string())
-    };
-    let count = text.matches(&old).count();
-    match (count, all) {
-        (0, _) => Err(
-            "old_text não foi encontrado no arquivo: leia o arquivo de novo e copie o trecho \
-             exatamente como está"
-                .into(),
-        ),
-        (1, _) | (_, true) => Ok(text.replace(&old, &new)),
-        (n, false) => Err(format!(
-            "old_text aparece {n} vezes: inclua mais linhas ao redor para ficar único, ou use \
-             replace_all"
-        )),
-    }
-}
-
 pub struct FsDelete;
 #[async_trait]
 impl Tool for FsDelete {
@@ -817,10 +591,13 @@ impl Tool for FsDelete {
             std::fs::remove_file(&p).map_err(|e| e.to_string())
         };
         match res {
-            Ok(()) => ToolOutput::ok(
-                format!("Excluiu {}", p.display()),
-                format!("ok: {} foi para a Lixeira", p.display()),
-            ),
+            Ok(()) => {
+                ctx.changed(&p);
+                ToolOutput::ok(
+                    format!("Excluiu {}", p.display()),
+                    format!("ok: {} foi para a Lixeira", p.display()),
+                )
+            }
             Err(e) => ToolOutput::err(format!("não foi possível excluir: {e}")),
         }
     }
@@ -1247,10 +1024,14 @@ impl Tool for FsMove {
             Err(e) => Err(e.to_string()),
         };
         match moved {
-            Ok(()) => ToolOutput::ok(
-                format!("Moveu para {}", t.to.display()),
-                format!("ok: {} → {}", t.from.display(), t.to.display()),
-            ),
+            Ok(()) => {
+                ctx.changed(&t.from);
+                ctx.changed(&t.to);
+                ToolOutput::ok(
+                    format!("Moveu para {}", t.to.display()),
+                    format!("ok: {} → {}", t.from.display(), t.to.display()),
+                )
+            }
             Err(e) => ToolOutput::err(format!("não foi possível mover: {e}")),
         }
     }
@@ -1311,6 +1092,9 @@ impl Tool for FsCopy {
         let r = tokio::task::spawn_blocking(move || copy_fresh(&from, &to, COPY_LIMITS))
             .await
             .unwrap_or_else(|_| Err("a cópia foi interrompida".into()));
+        if r.is_ok() {
+            ctx.changed(&t.to);
+        }
         match r {
             Ok(st) => ToolOutput::ok(
                 format!("Copiou para {}", t.to.display()),
@@ -1381,249 +1165,9 @@ impl Tool for FsMkdir {
     }
 }
 
-/// Limits of one `fs_grep`.
-#[derive(Debug, Clone, Copy)]
-pub struct GrepLimits {
-    /// Most files read.
-    pub files: usize,
-    /// Larger files are skipped.
-    pub file_bytes: u64,
-    /// Most bytes read in all.
-    pub total_bytes: u64,
-    /// Most matching lines returned.
-    pub results: usize,
-}
-
-pub const GREP_LIMITS: GrepLimits = GrepLimits {
-    files: 3_000,
-    file_bytes: 2 * 1024 * 1024,
-    total_bytes: 100 * 1024 * 1024,
-    results: 100,
-};
-
-/// Extensions never read by `fs_grep`: binaries, media, archives and
-/// documents (their text is not plain; `fs_read` reads documents).
-const BINARY_EXTS: &[&str] = &[
-    "exe",
-    "dll",
-    "so",
-    "dylib",
-    "bin",
-    "msi",
-    "iso",
-    "img",
-    "zip",
-    "7z",
-    "rar",
-    "gz",
-    "tgz",
-    "bz2",
-    "xz",
-    "png",
-    "jpg",
-    "jpeg",
-    "gif",
-    "bmp",
-    "webp",
-    "ico",
-    "tif",
-    "tiff",
-    "heic",
-    "mp3",
-    "wav",
-    "flac",
-    "ogg",
-    "m4a",
-    "mp4",
-    "mkv",
-    "avi",
-    "mov",
-    "webm",
-    "pdf",
-    "doc",
-    "docx",
-    "xls",
-    "xlsx",
-    "ppt",
-    "pptx",
-    "odt",
-    "ods",
-    "odp",
-    "gguf",
-    "safetensors",
-    "onnx",
-    "pt",
-    "db",
-    "sqlite",
-    "class",
-    "jar",
-    "pyc",
-    "o",
-    "obj",
-    "lib",
-    "a",
-    "woff",
-    "woff2",
-    "ttf",
-    "otf",
-];
-
-const GREP_LINE_CHARS: usize = 200;
-
-#[derive(Debug, Default)]
-pub struct GrepReport {
-    /// `caminho:linha: trecho`
-    pub hits: Vec<String>,
-    pub files_read: usize,
-    pub files_with_hits: usize,
-    pub skipped_binary: usize,
-    /// Files only in the cloud (OneDrive): reading them would download them.
-    pub skipped_cloud: usize,
-    /// Why the search stopped early, if it did.
-    pub stopped: Option<&'static str>,
-}
-
-/// The line, or about `GREP_LINE_CHARS` characters of it around the match.
-fn snippet(line: &str, lower: &str, q: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    if chars.len() <= GREP_LINE_CHARS {
-        return line.trim().to_string();
-    }
-    let at = lower
-        .find(q)
-        .map(|b| lower[..b].chars().count())
-        .unwrap_or(0);
-    let start = at.saturating_sub(60).min(chars.len());
-    let end = (start + GREP_LINE_CHARS).min(chars.len());
-    let mut s: String = chars[start..end].iter().collect();
-    if start > 0 {
-        s.insert(0, '…');
-    }
-    if end < chars.len() {
-        s.push('…');
-    }
-    s.trim().to_string()
-}
-
-fn grep_file(path: &Path, q: &str, limits: GrepLimits, r: &mut GrepReport, read_bytes: &mut u64) {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if BINARY_EXTS.contains(&ext.as_str()) {
-        r.skipped_binary += 1;
-        return;
-    }
-    let Ok(meta) = std::fs::metadata(path) else {
-        return;
-    };
-    if crate::paths::is_cloud_only(&meta) {
-        r.skipped_cloud += 1;
-        return;
-    }
-    if meta.len() > limits.file_bytes {
-        return;
-    }
-    if read_bytes.saturating_add(meta.len()) > limits.total_bytes {
-        r.stopped = Some("limite de bytes lidos");
-        return;
-    }
-    let Ok(bytes) = std::fs::read(path) else {
-        return;
-    };
-    *read_bytes += bytes.len() as u64;
-    r.files_read += 1;
-    if bytes.iter().take(8192).any(|b| *b == 0) {
-        r.skipped_binary += 1;
-        return;
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut found = false;
-    for (n, line) in text.lines().enumerate() {
-        let lower = line.to_lowercase();
-        if lower.contains(q) {
-            found = true;
-            r.hits.push(format!(
-                "{}:{}: {}",
-                path.display(),
-                n + 1,
-                snippet(line, &lower, q)
-            ));
-            if r.hits.len() >= limits.results {
-                r.stopped = Some("limite de resultados");
-                break;
-            }
-        }
-    }
-    if found {
-        r.files_with_hits += 1;
-    }
-}
-
-/// Lines containing `query` (literal, case-insensitive) in the text files
-/// under `root`, or in `root` itself when it is a file. Hidden and
-/// protected entries, dependency folders and binaries are skipped.
-pub fn grep_tree(
-    root: &Path,
-    query: &str,
-    limits: GrepLimits,
-    deadline: Instant,
-    cancel: &CancellationToken,
-) -> GrepReport {
-    let q = query.to_lowercase();
-    let mut r = GrepReport::default();
-    let mut read_bytes = 0u64;
-    if root.is_file() {
-        grep_file(root, &q, limits, &mut r, &mut read_bytes);
-        return r;
-    }
-    let mut stack = vec![(root.to_path_buf(), 0u32)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            if r.stopped.is_some() {
-                return r;
-            }
-            if cancel.is_cancelled() {
-                r.stopped = Some("cancelada");
-                return r;
-            }
-            if Instant::now() > deadline {
-                r.stopped = Some("limite de tempo");
-                return r;
-            }
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            let path = e.path();
-            if name.starts_with('.') || crate::paths::is_protected(&path) {
-                continue;
-            }
-            let Ok(kind) = e.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                if depth < 8 && !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push((path, depth + 1));
-                }
-            } else if kind.is_file() {
-                if r.files_read >= limits.files {
-                    r.stopped = Some("limite de arquivos lidos");
-                    return r;
-                }
-                grep_file(&path, &q, limits, &mut r, &mut read_bytes);
-            }
-        }
-    }
-    r
-}
-
 /// Where a search starts when the model gives no folder: the project, or
 /// the home folder.
-fn default_root(ctx: &ToolContext) -> &'static str {
+pub(crate) fn default_root(ctx: &ToolContext) -> &'static str {
     if ctx.project.is_some() {
         "."
     } else {
@@ -1631,776 +1175,11 @@ fn default_root(ctx: &ToolContext) -> &'static str {
     }
 }
 
-fn grep_root(args: &Value, ctx: &ToolContext) -> Result<PathBuf, String> {
-    ctx.readable(
-        args.get("root")
-            .and_then(Value::as_str)
-            .unwrap_or(default_root(ctx)),
-    )
-    .map_err(|e| e.to_string())
-}
-
-pub struct FsGrep;
-#[async_trait]
-impl Tool for FsGrep {
-    fn name(&self) -> &str {
-        "fs_grep"
-    }
-    fn spec(&self) -> ToolSpec {
-        spec(
-            "fs_grep",
-            "Procura um texto DENTRO do conteúdo dos arquivos de texto e de código de uma pasta \
-             (padrão: pasta do usuário), sem diferenciar maiúsculas. Devolve arquivo, número da \
-             linha e trecho. Não lê binários nem PDF/Office (para esses, use fs_read).",
-            json!({"type":"object","properties":{"query":{"type":"string","description":"Texto exato a procurar"},"root":{"type":"string","description":"Pasta (ou arquivo) onde procurar"}},"required":["query"]}),
-        )
-    }
-    /// The lines found were written by whoever made the files.
-    fn untrusted_origin(&self, _args: &Value) -> Option<String> {
-        Some("conteúdo de arquivos do computador".into())
-    }
-    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let q = arg(args, "query")?;
-        let root = grep_root(args, ctx)?;
-        if !root.exists() {
-            return Err(format!("{} não existe", root.display()));
-        }
-        Ok(Intent {
-            permission: Permission::FilesystemRead,
-            target: root.display().to_string(),
-            summary: format!(
-                "Procurando o texto \"{q}\" dentro dos arquivos de {}",
-                root.display()
-            ),
-        })
-    }
-    async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
-        let q = arg(args, "query").unwrap_or("").to_string();
-        let root = match grep_root(args, ctx) {
-            Ok(r) => r,
-            Err(e) => return ToolOutput::err(e),
-        };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let cancel = cancel.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            grep_tree(&root, &q, GREP_LIMITS, deadline, &cancel)
-        })
-        .await
-        .unwrap_or_default();
-        let mut head = format!(
-            "{} ocorrência(s) em {} arquivo(s); {} arquivo(s) lido(s)",
-            r.hits.len(),
-            r.files_with_hits,
-            r.files_read
-        );
-        if r.skipped_binary > 0 {
-            head.push_str(&format!(", {} binário(s) ignorado(s)", r.skipped_binary));
-        }
-        if r.skipped_cloud > 0 {
-            head.push_str(&format!(
-                ", {} arquivo(s) só na nuvem ignorado(s)",
-                r.skipped_cloud
-            ));
-        }
-        if let Some(why) = r.stopped {
-            head.push_str(&format!(" — a busca parou antes do fim ({why})"));
-        }
-        let body = if r.hits.is_empty() {
-            format!("{head}\nnenhum resultado")
-        } else {
-            format!("{head}\n{}", r.hits.join("\n"))
-        };
-        ToolOutput::ok(format!("{} ocorrência(s)", r.hits.len()), body)
-    }
-}
-
-// ------------------------------------------------------------ terminal
-
-pub struct ShellRun;
-#[async_trait]
-impl Tool for ShellRun {
-    fn name(&self) -> &str {
-        "shell_run"
-    }
-    fn spec(&self) -> ToolSpec {
-        let (shell, asks) = if cfg!(windows) {
-            ("PowerShell", "Comandos que só leem (listar pastas, ler um arquivo, Get-Process, git status/log, versões) rodam sem pedir; os outros pedem autorização.")
-        } else {
-            ("sh", "Pede autorização.")
-        };
-        spec(
-            "shell_run",
-            &format!("Executa um comando no terminal ({shell}) na pasta do usuário. {asks} Limite de 2 minutos."),
-            json!({"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"}},"required":["command"]}),
-        )
-    }
-    fn intent(&self, args: &Value, ctx: &ToolContext) -> Result<Intent, String> {
-        let cmd = arg(args, "command")?;
-        if cmd.len() > 4000 {
-            return Err("comando longo demais".into());
-        }
-        let cwd = args
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .unwrap_or(default_root(ctx));
-        let dir = ctx
-            .writable(cwd)
-            .or_else(|_| ctx.readable(cwd))
-            .map_err(|e| e.to_string())?;
-        let mut permission = shell_permission(cmd);
-        if permission == Permission::ShellExecute
-            && crate::shell_read::is_read_only(cmd, &dir, &ctx.home)
-        {
-            permission = Permission::ShellRead;
-        }
-        let what = match permission {
-            Permission::ShellRead => "Consultar no terminal (só leitura)",
-            Permission::InputSimulation => {
-                "Executar no terminal um comando que digita ou clica em outras janelas"
-            }
-            Permission::AppLaunch => "Abrir um programa pelo terminal",
-            Permission::HiddenCommand => {
-                "Executar no terminal um script ou comando cujo conteúdo não dá para ler"
-            }
-            Permission::ClipboardRead => "Ler pelo terminal o texto da área de transferência",
-            Permission::ScreenCapture => "Capturar a tela pelo terminal",
-            _ => "Executar no terminal",
-        };
-        Ok(Intent {
-            permission,
-            target: cmd.to_string(),
-            summary: format!("{what} (em {}): {cmd}", dir.display()),
-        })
-    }
-    async fn run(&self, args: &Value, ctx: &ToolContext, cancel: &CancellationToken) -> ToolOutput {
-        let cmd = arg(args, "command").unwrap_or("").to_string();
-        let cwd = args
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .unwrap_or(default_root(ctx));
-        let dir = ctx.readable(cwd).unwrap_or_else(|_| {
-            ctx.project
-                .as_ref()
-                .map_or_else(|| ctx.home.clone(), |p| p.root.clone())
-        });
-        let mut c = if cfg!(windows) {
-            let mut c = tokio::process::Command::new("powershell.exe");
-            // UTF-8 for PowerShell and for the programs it starts; older
-            // ones (ipconfig) still write the OEM code page: see
-            // [`decode_output`].
-            let wrapped = format!("chcp 65001 > $null; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {cmd}");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &wrapped]);
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-c", &cmd]);
-            c
-        };
-        c.current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        // A read-only command ran without a card: a repository's own config
-        // cannot make git start a program.
-        if crate::shell_read::is_read_only(&cmd, &dir, &ctx.home) {
-            c.envs(crate::shell_read::GIT_READ_ENV);
-        }
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            c.creation_flags(CREATE_NO_WINDOW);
-        }
-        let out = tokio::select! {
-            _ = cancel.cancelled() => return ToolOutput::err("cancelado"),
-            r = tokio::time::timeout(SHELL_TIMEOUT, c.output()) => r,
-        };
-        match out {
-            Err(_) => ToolOutput::err("o comando passou de 2 minutos e foi interrompido"),
-            Ok(Err(e)) => ToolOutput::err(format!("não foi possível executar: {e}")),
-            Ok(Ok(o)) => {
-                let mut text = decode_output(&o.stdout);
-                let err = decode_output(&o.stderr);
-                if !err.trim().is_empty() {
-                    text.push_str("\n[stderr]\n");
-                    text.push_str(&err);
-                }
-                let code = o.status.code().unwrap_or(-1);
-                let summary = if o.status.success() {
-                    "Comando concluído".to_string()
-                } else {
-                    format!("Comando terminou com código {code}")
-                };
-                ToolOutput {
-                    ok: o.status.success(),
-                    summary,
-                    content: truncate(format!("código de saída: {code}\n{text}"), MAX_TOOL_OUTPUT),
-                    images: Vec::new(),
-                    diff: None,
-                }
-            }
-        }
-    }
-}
-
-/// Upper half of code page 850, the Windows console's default in Portuguese
-/// and Western Europe.
-const CP850: [char; 128] = [
-    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', //
-    'É', 'æ', 'Æ', 'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', 'ø', '£', 'Ø', '×', 'ƒ', //
-    'á', 'í', 'ó', 'ú', 'ñ', 'Ñ', 'ª', 'º', '¿', '®', '¬', '½', '¼', '¡', '«', '»', //
-    '░', '▒', '▓', '│', '┤', 'Á', 'Â', 'À', '©', '╣', '║', '╗', '╝', '¢', '¥', '┐', //
-    '└', '┴', '┬', '├', '─', '┼', 'ã', 'Ã', '╚', '╔', '╩', '╦', '╠', '═', '╬', '¤', //
-    'ð', 'Ð', 'Ê', 'Ë', 'È', 'ı', 'Í', 'Î', 'Ï', '┘', '┌', '█', '▄', '¦', 'Ì', '▀', //
-    'Ó', 'ß', 'Ô', 'Ò', 'õ', 'Õ', 'µ', 'þ', 'Þ', 'Ú', 'Û', 'Ù', 'ý', 'Ý', '¯', '´', //
-    '\u{ad}', '±', '‗', '¾', '¶', '§', '÷', '¸', '°', '¨', '·', '¹', '³', '²', '■', '\u{a0}',
-];
-
-/// Terminal output as text: each line as UTF-8 when it is, otherwise in
-/// code page 850. Programs like `ipconfig` ignore the UTF-8 console and
-/// came out as "Configura��o".
-pub fn decode_output(raw: &[u8]) -> String {
-    raw.split_inclusive(|b| *b == b'\n')
-        .map(|line| match std::str::from_utf8(line) {
-            Ok(s) => s.to_string(),
-            Err(_) => line
-                .iter()
-                .map(|&b| {
-                    if b < 0x80 {
-                        b as char
-                    } else {
-                        CP850[(b - 0x80) as usize]
-                    }
-                })
-                .collect(),
-        })
-        .collect()
-}
-
 // ---------------------------------------------------------- programs
 
 /// Installs can take long (download + installer); the user can press Stop.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Whether a terminal command installs software. Such commands need the
-/// install permission, which asks every time, even with "Autorizar tudo".
-/// Read word by word, so `winget.exe  install`, aliases (`winget add`,
-/// `cinst`) and download-and-run scripts are caught too.
-pub fn installs_software(cmd: &str) -> bool {
-    let c = cmd.to_lowercase();
-    let raw: Vec<&str> = c
-        .split(|ch: char| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    ';' | '|' | '&' | '(' | ')' | '{' | '}' | '"' | '\'' | '`' | ','
-                )
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
-    // Program names without folder or extension: `C:\x\winget.exe` → winget.
-    let words: Vec<&str> = raw.iter().map(|w| program_name(w)).collect();
-    let next_is = |i: usize, verbs: &[&str]| words.get(i + 1).is_some_and(|w| verbs.contains(w));
-    let global = words.iter().any(|w| matches!(*w, "-g" | "--global"));
-    let has = |w: &str| words.contains(&w);
-    let by_manager = words.iter().enumerate().any(|(i, w)| match *w {
-        "winget" => next_is(i, &["install", "add", "upgrade", "update", "import"]),
-        "choco" => next_is(i, &["install", "upgrade"]),
-        "scoop" => next_is(i, &["install", "update"]),
-        "pip" | "pip3" | "cargo" | "go" => next_is(i, &["install"]),
-        "npm" | "pnpm" => next_is(i, &["install", "i", "add"]) && global,
-        "yarn" => next_is(i, &["global"]),
-        "cinst"
-        | "msiexec"
-        | "add-appxpackage"
-        | "add-appprovisionedpackage"
-        | "install-package"
-        | "install-module"
-        | "install-script"
-        | "install-psresource" => true,
-        _ => false,
-    });
-    let package_file = raw.iter().any(|w| {
-        [".msi", ".msix", ".msixbundle", ".appx", ".appxbundle"]
-            .iter()
-            .any(|ext| w.ends_with(ext))
-    });
-    // An installer by name, also quoted with spaces ("Firefox Setup 1.0.exe").
-    let installer_exe = c.match_indices(".exe").any(|(i, _)| {
-        let stem = c[..i]
-            .rsplit(['\\', '/', '"', '\'', '`', ';', '|', '&', '=', '('])
-            .next();
-        stem.is_some_and(|s| {
-            ["setup", "install", "instalador"]
-                .iter()
-                .any(|k| s.contains(k))
-        })
-    });
-    // A downloaded program run in silent mode.
-    let silent = raw.iter().any(|w| {
-        matches!(
-            *w,
-            "/silent" | "/verysilent" | "/quiet" | "/qn" | "/passive"
-        )
-    }) || (has("start-process") && raw.contains(&"/s"));
-    let runs_exe = raw.iter().any(|w| w.ends_with(".exe"));
-    // A script downloaded and run on the spot (`iwr … | iex`, `curl … | sh`).
-    let downloads = [
-        "iwr",
-        "irm",
-        "curl",
-        "wget",
-        "invoke-webrequest",
-        "invoke-restmethod",
-    ]
-    .iter()
-    .any(|w| has(w))
-        || c.contains("downloadstring")
-        || c.contains("net.webclient");
-    let runs_script = has("iex") || c.contains("invoke-expression") || has("sh") || has("bash");
-    by_manager
-        || package_file
-        || installer_exe
-        || (silent && runs_exe)
-        || (downloads && runs_script)
-}
-
-/// The permission a terminal command needs. Installing asks every time;
-/// simulating keys or mouse in other windows too (whatever has focus gets
-/// the input); launching a program is the app permission, not a plain
-/// command, so "abrir programa" rules cover it whichever way it is done.
-pub fn shell_permission(cmd: &str) -> Permission {
-    if installs_software(cmd) {
-        Permission::SoftwareInstall
-    } else if simulates_input(cmd) {
-        Permission::InputSimulation
-    } else if hides_payload(cmd) {
-        Permission::HiddenCommand
-    } else if let Some(p) = reads_screen_or_clipboard(cmd) {
-        p
-    } else if launches_program(cmd) {
-        Permission::AppLaunch
-    } else {
-        Permission::ShellExecute
-    }
-}
-
-/// Ways to take a picture of the screen from a command or a one-line
-/// script: .NET and Win32, Python's PIL/pyautogui/mss/pyscreenshot, the
-/// screenshot tools of other systems.
-const SCREEN_MARKERS: &[&str] = &[
-    "copyfromscreen",
-    "printwindow",
-    "imagegrab",
-    "pyautogui.screenshot",
-    "pyscreenshot",
-    "mss.mss",
-    "mss",
-    "d3dshot",
-    "dxcam",
-    "screencapture",
-    "gnome-screenshot",
-    "spectacle",
-    "scrot",
-    "grim",
-    "xwd -root",
-    "import -window root",
-    "snippingtool",
-    "screenclip",
-];
-
-/// Ways to read the clipboard: PowerShell, .NET, WinRT, Win32, Python
-/// (tkinter, pyperclip, win32clipboard, pandas) and other systems' tools.
-const CLIPBOARD_MARKERS: &[&str] = &[
-    "get-clipboard",
-    "clipboard]::gettext",
-    "clipboard]::getdata",
-    "clipboard]::getimage",
-    "clipboard]::getfiledroplist",
-    "datatransfer.clipboard",
-    "getclipboarddata",
-    "clipboard_get",
-    "pyperclip.paste",
-    "win32clipboard",
-    "read_clipboard",
-    "pbpaste",
-    "xclip",
-    "xsel",
-    "wl-paste",
-    "termux-clipboard-get",
-];
-
-/// A terminal command that reads the clipboard (`Get-Clipboard`, `gcb`,
-/// `[Windows.Forms.Clipboard]::GetText()`, `pyperclip.paste()`) or takes a
-/// picture of the screen (`CopyFromScreen`, `ImageGrab.grab()`): the same
-/// permission as the `clipboard_read` and `screenshot` tools, so the
-/// terminal is not a way around their card. Code that names its commands
-/// at run time (`& (gcm Get-Clipb*)`, `__import__`) is a hidden command
-/// ([`hides_payload`]), asked every time too.
-pub fn reads_screen_or_clipboard(cmd: &str) -> Option<Permission> {
-    let c = cmd.to_lowercase();
-    let joined = joined_strings(&c);
-    let has = |k: &str| c.contains(k) || joined.contains(k);
-    let word = |k: &str| {
-        c.split(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
-            .any(|w| w == k)
-    };
-    let screen_word = ["scrot", "grim", "spectacle", "screencapture", "mss"];
-    let clip_word = ["xclip", "xsel", "pbpaste"];
-    let marker = |list: &[&str], words: &[&str]| {
-        list.iter()
-            .any(|k| if words.contains(k) { word(k) } else { has(k) })
-    };
-    if marker(SCREEN_MARKERS, &screen_word) {
-        Some(Permission::ScreenCapture)
-    } else if marker(CLIPBOARD_MARKERS, &clip_word) || word("gcb") {
-        Some(Permission::ClipboardRead)
-    } else {
-        None
-    }
-}
-
-/// Whether a terminal command types, clicks or moves windows in other
-/// programs (SendKeys, `WScript.Shell`, `keybd_event`, `AppActivate`…).
-pub fn simulates_input(cmd: &str) -> bool {
-    let c = cmd.to_lowercase();
-    let joined = joined_strings(&c);
-    [
-        "wscript.shell",
-        "sendkeys",
-        "sendwait",
-        "keybd_event",
-        "mouse_event",
-        "sendinput",
-        "setforegroundwindow",
-        "appactivate",
-        "setcursorpos",
-        "postmessage",
-        "sendmessage",
-        "windows.automation",
-    ]
-    .iter()
-    .any(|k| c.contains(k) || joined.contains(k))
-}
-
-/// The command's text with quotes, backticks and `+` joins taken out, so
-/// a name built from pieces (`'Send'+'Keys'`) reads as one word.
-fn joined_strings(c: &str) -> String {
-    let mut out = String::with_capacity(c.len());
-    let mut chars = c.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' | '"' | '`' => {}
-            '+' => {
-                while out.ends_with(char::is_whitespace) {
-                    out.pop();
-                }
-                while chars.peek().is_some_and(|n| n.is_whitespace()) {
-                    chars.next();
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-/// Script files the system runs by their extension.
-const SCRIPT_EXTS: [&str; 13] = [
-    ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".ahk", ".bat", ".cmd",
-    ".au3",
-];
-
-/// Programs that run what they are given (a script, a page with code) or
-/// send keys and clicks themselves.
-const SCRIPT_HOSTS: [&str; 7] = [
-    "cscript",
-    "wscript",
-    "mshta",
-    "autohotkey",
-    "autohotkey64",
-    "nircmd",
-    "nircmdc",
-];
-
-/// Parts of a pipeline or sequence (`;`, `|`, `&&`, new lines, blocks),
-/// each starting at a command. `&` alone is PowerShell's call operator.
-fn command_segments(c: &str) -> Vec<String> {
-    c.replace("&&", ";")
-        .split([';', '|', '\n', '{', '}'])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// The program a segment runs, the rest of its words and whether it was
-/// run with a call operator: `& "c:\a b\x.exe" y` → (`c:\a b\x.exe`,
-/// [`y`], true); `. .\s.ps1` → (`.\s.ps1`, [], true).
-fn segment_command(seg: &str) -> (String, Vec<String>, bool) {
-    let mut rest = seg.trim();
-    let mut called = false;
-    if let Some(r) = rest.strip_prefix('&') {
-        rest = r.trim_start();
-        called = true;
-    } else if let Some(r) = rest.strip_prefix(". ") {
-        rest = r.trim_start();
-        called = true;
-    }
-    let (first, tail) = match rest.chars().next() {
-        Some(q @ ('"' | '\'')) => {
-            let body = &rest[1..];
-            match body.find(q) {
-                Some(end) => (&body[..end], &body[end + 1..]),
-                None => (body, ""),
-            }
-        }
-        _ => match rest.find(char::is_whitespace) {
-            Some(end) => (&rest[..end], &rest[end..]),
-            None => (rest, ""),
-        },
-    };
-    let words = tail
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ','))
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect();
-    (first.to_string(), words, called)
-}
-
-fn is_script(word: &str) -> bool {
-    SCRIPT_EXTS.iter().any(|e| word.ends_with(e))
-}
-
-/// Whether a terminal command hides what it really runs, so its text
-/// cannot be checked: an encoded command (`powershell -enc`), a script file
-/// (`cscript x.vbs`, `& .\x.ps1`, `powershell -File x.ps1`), code evaluated
-/// or compiled at run time (`iex`, `Add-Type`, reflection, base64) or a
-/// program that runs scripts or sends keys itself (mshta, AutoHotkey,
-/// nircmd). Errs on the side of asking: such a command could type into
-/// other windows or open programs without saying so.
-pub fn hides_payload(cmd: &str) -> bool {
-    let c = cmd.to_lowercase();
-    let joined = joined_strings(&c);
-    let markers = [
-        "frombase64string",
-        "invoke-expression",
-        "add-type",
-        "reflection.assembly",
-        "getmethod(",
-        "invokemember(",
-        "-encodedcommand",
-        "vbscript:",
-        "javascript:",
-        "scriptblock]::create",
-        "createobject(",
-        // Python and other one-liners that pick what to run at run time.
-        "__import__(",
-        "importlib",
-        "exec(",
-        "eval(",
-    ];
-    if markers.iter().any(|m| c.contains(m) || joined.contains(m)) {
-        return true;
-    }
-    command_segments(&c).iter().any(|seg| {
-        let (first, words, _) = segment_command(seg);
-        let program = program_name(&first);
-        if is_script(&first) || program == "iex" || SCRIPT_HOSTS.contains(&program) {
-            return true;
-        }
-        // `& (gcm Get-Clip*)`, `Get-Command *board`: the command is found
-        // by a pattern, so its name is not in the text.
-        let tokens: Vec<&str> = seg
-            .split(|ch: char| ch.is_whitespace() || matches!(ch, '(' | ')' | '&' | '$' | '.'))
-            .filter(|t| !t.is_empty())
-            .collect();
-        if let Some(i) = tokens
-            .iter()
-            .position(|t| matches!(*t, "gcm" | "get-command" | "get-alias" | "gal"))
-        {
-            if tokens[i + 1..].iter().any(|t| t.contains(['*', '?'])) {
-                return true;
-            }
-        }
-        let runs_args = matches!(
-            program,
-            "powershell"
-                | "pwsh"
-                | "cmd"
-                | "call"
-                | "start"
-                | "start-process"
-                | "saps"
-                | "invoke-item"
-                | "ii"
-                | "start-job"
-                | "invoke-command"
-                | "icm"
-        );
-        if !runs_args {
-            return false;
-        }
-        if words.iter().any(|w| is_script(w) || w == "iex") {
-            return true;
-        }
-        // `powershell -e`, `-enc`, `-ec`, `-f`, `-file` (any prefix of the
-        // parameter name works), before the command text starts.
-        matches!(program, "powershell" | "pwsh")
-            && words
-                .iter()
-                .take_while(|w| !matches!(w.as_str(), "-c" | "-command" | "/c" | "/command"))
-                .any(|w| {
-                    let w = w.replacen('/', "-", 1);
-                    w == "-ec"
-                        || (w.len() >= 2
-                            && w.starts_with('-')
-                            && ("-encodedcommand".starts_with(&w) || "-file".starts_with(&w)))
-                })
-    })
-}
-
-/// Windows programs with a window: run by name, they open it.
-const GUI_PROGRAMS: [&str; 22] = [
-    "notepad",
-    "calc",
-    "mspaint",
-    "wordpad",
-    "write",
-    "msedge",
-    "chrome",
-    "firefox",
-    "brave",
-    "opera",
-    "spotify",
-    "winword",
-    "excel",
-    "powerpnt",
-    "outlook",
-    "taskmgr",
-    "regedit",
-    "control",
-    "mmc",
-    "snippingtool",
-    "discord",
-    "whatsapp",
-];
-
-/// Command-line programs: run from the terminal, they print and return.
-const CONSOLE_PROGRAMS: [&str; 40] = [
-    "git",
-    "python",
-    "python3",
-    "py",
-    "node",
-    "npm",
-    "npx",
-    "pnpm",
-    "yarn",
-    "bun",
-    "deno",
-    "go",
-    "cargo",
-    "rustc",
-    "dotnet",
-    "java",
-    "pip",
-    "ffmpeg",
-    "ffprobe",
-    "where",
-    "ping",
-    "ipconfig",
-    "robocopy",
-    "xcopy",
-    "tar",
-    "curl",
-    "winget",
-    "cmd",
-    "powershell",
-    "pwsh",
-    "wsl",
-    "bash",
-    "findstr",
-    "netstat",
-    "tasklist",
-    "systeminfo",
-    "whoami",
-    "hostname",
-    "tree",
-    "sort",
-];
-
-/// Whether a terminal command opens a program or a file in its program
-/// (`Start-Process`, `start`, `Invoke-Item`/`ii`, `explorer <alvo>`,
-/// `cmd /c start`, `[Diagnostics.Process]::Start`).
-pub fn launches_program(cmd: &str) -> bool {
-    let c = cmd.to_lowercase();
-    let joined = joined_strings(&c);
-    if c.contains("process]::start(")
-        || c.contains("shell.application")
-        || joined.contains("start-process")
-    {
-        return true;
-    }
-    // A program run directly: a shortcut, an .exe or a path (with the call
-    // operator), or a windowed program by its name.
-    if command_segments(&c).iter().any(|seg| {
-        let (first, _, called) = segment_command(seg);
-        let program = program_name(&first);
-        if [".lnk", ".url", ".appref-ms"]
-            .iter()
-            .any(|e| first.ends_with(e))
-            || GUI_PROGRAMS.contains(&program)
-        {
-            return true;
-        }
-        let is_path = first.contains(['\\', '/', ':']);
-        (first.ends_with(".exe") || (called && is_path)) && !CONSOLE_PROGRAMS.contains(&program)
-    }) {
-        return true;
-    }
-    let tokens = |s: &str| -> Vec<String> {
-        s.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | ','))
-            .filter(|w| !w.is_empty())
-            .map(|w| program_name(w).to_string())
-            .collect()
-    };
-    // Cmdlets that only launch, wherever they appear.
-    if tokens(&c).iter().any(|w| {
-        matches!(
-            w.as_str(),
-            "start-process" | "saps" | "invoke-item" | "rundll32"
-        )
-    }) {
-        return true;
-    }
-    // Short aliases count only where a command starts (`npm start` is not
-    // a launch): first word of each part of a pipeline or sequence.
-    c.split([';', '|', '&', '\n', '(', ')', '{', '}'])
-        .map(tokens)
-        .any(|words| {
-            let Some(first) = words.first() else {
-                return false;
-            };
-            match first.as_str() {
-                "start" | "ii" | "explorer" => words.len() > 1,
-                // `/c` reads as `c` here (the folder part is dropped).
-                "cmd" => words
-                    .iter()
-                    .position(|w| w == "c" || w == "k")
-                    .and_then(|i| words.get(i + 1))
-                    .is_some_and(|w| w == "start"),
-                _ => false,
-            }
-        })
-}
-
-/// `C:\tools\winget.exe` → `winget`.
-fn program_name(word: &str) -> &str {
-    let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
-    [".exe", ".cmd", ".bat", ".ps1"]
-        .iter()
-        .find_map(|ext| name.strip_suffix(ext))
-        .unwrap_or(name)
-}
 
 /// A winget package id ("Mozilla.Firefox", "VideoLAN.VLC", "7zip.7zip").
 fn valid_package_id(id: &str) -> bool {
@@ -3172,6 +1951,18 @@ fn document_target(ctx: &ToolContext, input: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// The document's Markdown: "" only for a workbook with `sheets` in its
+/// place (the other formats leave them out). Anything that is not text is an
+/// error, never an empty document.
+fn document_text(args: &Value, kind: buro_documents::Kind) -> Result<&str, String> {
+    let absent = args.get("content").is_none_or(Value::is_null);
+    let sheets = args.get("sheets").is_some_and(Value::is_array);
+    if absent && sheets && kind == buro_documents::Kind::Excel {
+        return Ok("");
+    }
+    text_arg(args, "content")
+}
+
 /// `sheets: [{name, rows: [[…]]}]` given directly for a workbook.
 fn sheets_arg(args: &Value) -> Vec<buro_documents::Sheet> {
     let cell = |v: &Value| match v {
@@ -3232,6 +2023,7 @@ impl Tool for FsDocument {
             p.extension().and_then(|e| e.to_str()).unwrap_or_default(),
         )
         .map_err(|e| e.to_string())?;
+        document_text(args, kind)?;
         let verb = if p.exists() { "Substituir" } else { "Criar" };
         Ok(Intent {
             permission: Permission::FilesystemWrite,
@@ -3249,16 +2041,16 @@ impl Tool for FsDocument {
         ) else {
             return ToolOutput::err("formato não suportado");
         };
+        let markdown = match document_text(args, kind) {
+            Ok(t) => t.to_string(),
+            Err(e) => return ToolOutput::err(e),
+        };
         let src = buro_documents::Source {
             title: args
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            markdown: args
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            markdown,
             sheets: sheets_arg(args),
         };
         let bytes =
@@ -3272,17 +2064,19 @@ impl Tool for FsDocument {
                 return ToolOutput::err(format!("não foi possível criar a pasta: {e}"));
             }
         }
-        if let Err(e) = ctx.checkpoint(&p) {
-            return ToolOutput::err(e);
-        }
-        match std::fs::write(&p, &bytes) {
-            Ok(()) => ToolOutput::ok(
-                format!("Criou {} {}", kind.label(), shown(ctx, &p)),
-                format!("ok: {} bytes em {}", bytes.len(), p.display()),
-            ),
-            Err(e) => ToolOutput::err(format!(
-                "não foi possível salvar (o arquivo está aberto em outro programa?): {e}"
-            )),
+        match ctx.save(&p, &bytes, || crate::atomic::replace(&p, &bytes)) {
+            Ok(note) => ToolOutput {
+                file: Some(FileWritten {
+                    path: p.clone(),
+                    how: Wrote::Whole,
+                    after: crate::history::fingerprint(&bytes),
+                }),
+                ..ToolOutput::ok(
+                    format!("Criou {} {}{note}", kind.label(), shown(ctx, &p)),
+                    format!("ok: {} bytes em {}{note}", bytes.len(), p.display()),
+                )
+            },
+            Err(e) => ToolOutput::err(e),
         }
     }
 }
@@ -3363,6 +2157,8 @@ pub struct ToolInfo {
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
+    /// Tools that exist but were not chosen for this request ([`Self::only`]).
+    hidden: Vec<Arc<dyn Tool>>,
 }
 
 impl ToolRegistry {
@@ -3373,7 +2169,7 @@ impl ToolRegistry {
         if !valid_tool_name(&name) {
             return Err(format!("nome de ferramenta inválido: {name}"));
         }
-        if self.get(&name).is_some() {
+        if self.get(&name).is_some() || self.hidden.iter().any(|t| t.name() == name) {
             return Err(format!("já existe uma ferramenta chamada {name}"));
         }
         self.tools.push(tool);
@@ -3402,28 +2198,48 @@ impl ToolRegistry {
     }
 
     pub fn infos(&self) -> Vec<ToolInfo> {
-        self.tools
-            .iter()
-            .map(|t| ToolInfo {
-                name: t.name().to_string(),
-                description: t.spec().description,
-                group: t.group(),
-                source: t.source(),
-            })
-            .collect()
+        self.tools.iter().map(info).collect()
     }
 
     /// The tools named in `names`, in registry order. Only these are
-    /// offered to the model; a call to any other tool is refused.
+    /// offered to the model; a call to any other tool is refused. The rest
+    /// is kept aside, for a model that asks for one by name
+    /// ([`Self::reveal`]).
     pub fn only(&self, names: &[String]) -> ToolRegistry {
+        let (tools, rest): (Vec<_>, Vec<_>) = self
+            .tools
+            .iter()
+            .cloned()
+            .partition(|t| names.iter().any(|n| n == t.name()));
         ToolRegistry {
-            tools: self
-                .tools
-                .iter()
-                .filter(|t| names.iter().any(|n| n == t.name()))
-                .cloned()
+            tools,
+            hidden: rest
+                .into_iter()
+                .chain(self.hidden.iter().cloned())
                 .collect(),
         }
+    }
+
+    /// Puts a tool kept aside by [`Self::only`] on offer. It gains nothing
+    /// else: its calls go through the same permission check. `None`: no such
+    /// tool. `Some(false)`: it does not work at this internet access.
+    pub fn reveal(&mut self, name: &str, internet: InternetLevel) -> Option<bool> {
+        let i = self.hidden.iter().position(|t| t.name() == name)?;
+        if !usable_at(&info(&self.hidden[i]), internet) {
+            return Some(false);
+        }
+        let tool = self.hidden.remove(i);
+        self.tools.push(tool);
+        Some(true)
+    }
+}
+
+fn info(t: &Arc<dyn Tool>) -> ToolInfo {
+    ToolInfo {
+        name: t.name().to_string(),
+        description: t.spec().description,
+        group: t.group(),
+        source: t.source(),
     }
 }
 

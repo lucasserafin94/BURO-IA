@@ -21,6 +21,7 @@ fn ctx(home: &Path) -> ToolContext {
         vision: false,
         browser: None,
         project: None,
+        files: Default::default(),
     }
 }
 
@@ -427,6 +428,109 @@ fn grep_is_capped() {
     assert_eq!(r.stopped, Some("cancelada"));
 }
 
+#[tokio::test]
+async fn grep_takes_patterns_globs_and_context_and_follows_gitignore() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    std::fs::create_dir_all(h.join("src")).unwrap();
+    std::fs::create_dir_all(h.join("gerado")).unwrap();
+    std::fs::write(h.join(".gitignore"), "/gerado/\n*.log\n").unwrap();
+    let code = "um\n    fn alfa() {}\ntres\nquatro\ncinco\n    fn beta() {}\nsete\n";
+    std::fs::write(h.join("src").join("a.rs"), code).unwrap();
+    std::fs::write(h.join("gerado").join("b.rs"), "fn alfa() {}").unwrap();
+    std::fs::write(h.join("x.log"), "fn alfa() {}").unwrap();
+    std::fs::write(h.join("ansi.txt"), b"fn alfa: op\xE7\xE3o").unwrap();
+    let grep = |args: Value| {
+        let c = &c;
+        async move {
+            tools::FsGrep.intent(&args, c).unwrap();
+            run(&tools::FsGrep, args, c).await.content
+        }
+    };
+    let out = grep(json!({"query": r"fn \w+\(\)", "regex": true})).await;
+    assert!(out.starts_with("2 ocorrência(s) em 1 arquivo(s)"), "{out}");
+    assert!(
+        out.contains("2 item(ns) fora por causa do .gitignore"),
+        "{out}"
+    );
+    let out = grep(json!({"query": "FN ALFA", "include_ignored": true})).await;
+    assert!(out.starts_with("4 ocorrência(s)"), "{out}");
+    let out = grep(json!({"query": "fn alfa", "glob": "*.txt"})).await;
+    assert!(
+        out.starts_with("1 ocorrência(s)") && out.contains("opção"),
+        "{out}"
+    );
+    let out = grep(json!({"query": "fn alfa", "glob": "src/**"})).await;
+    assert!(
+        out.starts_with("1 ocorrência(s)") && out.contains("a.rs"),
+        "{out}"
+    );
+
+    // Lines around, once each, with a mark where the file jumps.
+    let near = |n: usize| json!({"query": "fn ", "glob": "*.rs", "context": n});
+    let short = |out: String| -> Vec<String> {
+        let file = h.join("src").join("a.rs").display().to_string();
+        out.lines().skip(1).map(|l| l.replace(&file, "")).collect()
+    };
+    assert_eq!(
+        short(grep(near(1)).await),
+        [
+            "-1- um",
+            ":2:     fn alfa() {}",
+            "-3- tres",
+            "--",
+            "-5- cinco",
+            ":6:     fn beta() {}",
+            "-7- sete"
+        ]
+    );
+    assert_eq!(
+        short(grep(near(5)).await),
+        [
+            "-1- um",
+            ":2:     fn alfa() {}",
+            "-3- tres",
+            "-4- quatro",
+            "-5- cinco",
+            ":6:     fn beta() {}",
+            "-7- sete"
+        ]
+    );
+    let bad = json!({"query": "(", "regex": true});
+    let e = tools::FsGrep.intent(&bad, &c).unwrap_err();
+    assert!(e.contains("expressão regular inválida"), "{e}");
+    assert!(run(&tools::FsGrep, json!({"query": "("}), &c).await.ok);
+
+    // A search result leads to that part of the file.
+    let read = run(
+        &tools::FsRead,
+        json!({"path": "src/a.rs", "start_line": 6, "max_lines": 1}),
+        &c,
+    )
+    .await;
+    assert!(
+        read.content.contains("6\t    fn beta() {}"),
+        "{}",
+        read.content
+    );
+}
+
+#[tokio::test]
+async fn a_large_search_result_says_what_it_leaves_out() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let text: String = (0..90)
+        .map(|_| format!("alfa {}\n", "x".repeat(170)))
+        .collect();
+    std::fs::write(h.join("a.txt"), text).unwrap();
+    let out = run(&tools::FsGrep, json!({"query": "alfa"}), &c)
+        .await
+        .content;
+    assert!(out.starts_with("90 ocorrência(s)"));
+    assert!(out.contains("não mostrada(s)"), "{out}");
+    assert!(out.chars().count() < 12_000);
+}
+
 // ------------------------------------------------------- fs_read documents
 
 /// Stands for the app's extractors: says which file it read.
@@ -825,11 +929,14 @@ impl DocumentReader for SlowReader {
 async fn a_slow_document_does_not_hold_the_turn() {
     let (_d, h) = home();
     let p = h.join("enorme.pdf");
+    let (pages, files) = (crate::read::Pages::of(&json!({})), Default::default());
     std::fs::write(&p, b"%PDF-1.4").unwrap();
     let started = Instant::now();
-    let out = tools::read_document(
+    let out = crate::read::read_document(
         Arc::new(SlowReader),
         &p,
+        pages,
+        &files,
         Duration::from_millis(100),
         &CancellationToken::new(),
     )
@@ -847,8 +954,15 @@ async fn a_slow_document_does_not_hold_the_turn() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         stopper.cancel();
     });
-    let out =
-        tools::read_document(Arc::new(SlowReader), &p, Duration::from_secs(60), &cancel).await;
+    let out = crate::read::read_document(
+        Arc::new(SlowReader),
+        &p,
+        pages,
+        &files,
+        Duration::from_secs(60),
+        &cancel,
+    )
+    .await;
     assert!(
         !out.ok && out.content.contains("cancelada"),
         "{}",
@@ -916,7 +1030,7 @@ async fn a_project_edits_by_relative_path_shows_the_diff_and_undoes() {
 
     // "Desfazer": the folder is back as it was before the answer.
     let restored = crate::project::restore(&cp).unwrap();
-    assert_eq!(restored.len(), 2);
+    assert_eq!(restored.files.len(), 2);
     assert!(std::fs::read_to_string(root.join("src").join("main.rs"))
         .unwrap()
         .contains("\"oi\""));
@@ -1005,4 +1119,725 @@ async fn documents_are_made_in_documents_and_undone_in_a_project() {
     assert!(root.join("docs").join("relatorio.pdf").is_file());
     crate::project::restore(&cp).unwrap();
     assert!(!root.join("docs").join("relatorio.pdf").exists());
+}
+
+// ------------------------------------------------ fs_read: pages of lines
+
+#[tokio::test]
+async fn a_long_file_is_read_to_its_end() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    // Wide enough for a page of 250 lines to pass the old 12,000 limit.
+    let text: String = (1..=2000)
+        .map(|i| format!("linha {i} {}\n", "x".repeat(60)))
+        .collect();
+    std::fs::write(h.join("grande.rs"), &text).unwrap();
+    let mut args = json!({"path": "grande.rs"});
+    let mut lines = Vec::new();
+    for page in 0.. {
+        assert!(page < 20, "it never ends");
+        let out = run(&tools::FsRead, args.clone(), &c).await;
+        assert!(out.ok, "{}", out.content);
+        let (head, body) = out.content.split_once('\n').unwrap();
+        assert!(head.contains("de 2.000"), "{head}");
+        for l in body.lines() {
+            let (n, l) = l.split_once('\t').unwrap();
+            assert_eq!(n.parse::<usize>().unwrap(), lines.len() + 1);
+            lines.push(l.to_string());
+        }
+        match head.split_once("start_line=") {
+            Some((_, next)) => args["start_line"] = json!(next.parse::<usize>().unwrap()),
+            None => break,
+        }
+    }
+    assert_eq!(lines.join("\n") + "\n", text);
+
+    // Straight to a line, as after a search; the names other tools use too.
+    for a in [
+        json!({"path": "grande.rs", "start_line": 1840, "max_lines": 2}),
+        json!({"path": "grande.rs", "offset": "1840", "limit": 2}),
+    ] {
+        let out = run(&tools::FsRead, a, &c).await;
+        assert!(
+            out.content.starts_with(
+                "linhas 1.840-1.841 de 2.000; continue com start_line=1842\n1840\tlinha 1840 "
+            ),
+            "{}",
+            out.content
+        );
+        assert_eq!(out.content.lines().count(), 3);
+    }
+    let out = run(
+        &tools::FsRead,
+        json!({"path": "grande.rs", "start_line": 2001}),
+        &c,
+    )
+    .await;
+    assert!(
+        !out.ok && out.content.contains("passa do fim") && out.content.contains("2.000"),
+        "{}",
+        out.content
+    );
+}
+
+#[tokio::test]
+async fn small_empty_and_odd_files_say_what_they_are() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    std::fs::write(h.join("a.txt"), "um\r\ndois").unwrap();
+    std::fs::write(h.join("vazio.txt"), "").unwrap();
+    std::fs::write(h.join("ansi.txt"), b"a\xE7\xE3o").unwrap();
+    std::fs::write(h.join("b.bin"), b"a\0b").unwrap();
+    std::fs::write(h.join("uma-linha.json"), "z".repeat(50_000)).unwrap();
+    let read = |f: &str| {
+        let args = json!({"path": f});
+        let c = &c;
+        async move { run(&tools::FsRead, args, c).await }
+    };
+    assert_eq!(
+        read("a.txt").await.content,
+        "linhas 1-2 de 2 (arquivo inteiro)\n1\tum\n2\tdois"
+    );
+    assert!(read("vazio.txt").await.content.contains("vazio"));
+    assert!(read("ansi.txt").await.content.ends_with("1\tação"));
+    assert!(!read("b.bin").await.ok);
+    let long = read("uma-linha.json").await.content;
+    assert!(
+        long.contains("foi cortada: ela tem 50.000 caracteres"),
+        "{}",
+        &long[..200]
+    );
+    assert!(long.len() < 21_000);
+}
+
+/// A long document, counting how many times its text is taken.
+struct LongReader(std::sync::atomic::AtomicUsize);
+impl DocumentReader for LongReader {
+    fn read(&self, _path: &Path, max_chars: usize) -> Result<DocumentText, String> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let text: String = (1..=3000).map(|i| format!("parágrafo {i}\n")).collect();
+        Ok(DocumentText {
+            truncated: text.chars().count() > max_chars,
+            text: text.chars().take(max_chars).collect(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_long_document_reaches_its_last_page_and_is_extracted_once() {
+    let (_d, h) = home();
+    let p = h.join("livro.pdf");
+    std::fs::write(&p, b"%PDF-1.4").unwrap();
+    let reader = Arc::new(LongReader(Default::default()));
+    let files = crate::history::TurnFiles::default();
+    let page = |start: usize| {
+        let (reader, p, files) = (reader.clone(), &p, &files);
+        async move {
+            crate::read::read_document(
+                reader,
+                p,
+                crate::read::Pages::of(&json!({"start_line": start})),
+                files,
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+        }
+    };
+    let first = page(1).await.content;
+    assert!(
+        first.starts_with("linhas 1-250 de 3.000; continue com start_line=251\n1\tparágrafo 1\n"),
+        "{}",
+        &first[..80]
+    );
+    let last = page(2900).await.content;
+    assert!(last.ends_with("3000\tparágrafo 3000"));
+    assert!(last.contains("fim do arquivo"));
+    assert_eq!(reader.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Another version of the file is read again.
+    std::fs::write(&p, b"%PDF-1.4 outra").unwrap();
+    page(1).await;
+    assert_eq!(reader.0.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+// ------------------------------------------ fs_write and fs_edit: safety
+
+fn edit_args(path: &str, old: &str, new: &str) -> Value {
+    json!({"path": path, "old_text": old, "new_text": new})
+}
+
+#[tokio::test]
+async fn an_edit_with_another_indentation_says_so_and_shows_the_result() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    std::fs::write(
+        h.join("a.rs"),
+        "mod m {\n    fn f() {\n        1;\n    }\n}\n",
+    )
+    .unwrap();
+    let read = run(&tools::FsRead, json!({"path": "a.rs"}), &c).await;
+    assert!(read.content.contains("3\t        1;"));
+    let out = run(
+        &tools::FsEdit,
+        edit_args("a.rs", "fn f() {\n    1;\n}", "fn f() {\n    2;\n}"),
+        &c,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(
+        std::fs::read_to_string(h.join("a.rs")).unwrap(),
+        "mod m {\n    fn f() {\n        2;\n    }\n}\n"
+    );
+    assert!(
+        out.summary.contains("indentação ajustada"),
+        "{}",
+        out.summary
+    );
+    assert!(out.content.contains("3\t        2;"), "{}", out.content);
+    assert!(out.diff.unwrap().contains("+        2;"));
+    // Its own change is not "someone else's".
+    let out = run(
+        &tools::FsEdit,
+        edit_args("a.rs", "3\t        2;", "3\t        3;"),
+        &c,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+    assert!(std::fs::read_to_string(h.join("a.rs"))
+        .unwrap()
+        .contains("        3;\n"));
+}
+
+#[tokio::test]
+async fn several_edits_are_all_made_or_none() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.txt");
+    std::fs::write(&p, "um\ndois\ntrês\n").unwrap();
+    let args = |last: &str| {
+        json!({"path": "a.txt", "edits": [
+            {"old_text": "um", "new_text": "1"},
+            {"old_text": last, "new_text": "3"},
+        ]})
+    };
+    let out = run(&tools::FsEdit, args("quatro"), &c).await;
+    assert!(
+        !out.ok && out.content.contains("troca 2 de 2"),
+        "{}",
+        out.content
+    );
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "um\ndois\ntrês\n");
+    let out = run(&tools::FsEdit, args("três"), &c).await;
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "1\ndois\n3\n");
+    // With the main one, in order.
+    let mut both = edit_args("a.txt", "dois", "2");
+    both["edits"] = json!([{"old_text": "2\n3", "new_text": "fim"}]);
+    assert!(run(&tools::FsEdit, both, &c).await.ok);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "1\nfim\n");
+    for bad in [
+        json!({"path": "a.txt", "new_text": "x"}),
+        json!({"path": "a.txt", "edits": []}),
+        json!({"path": "a.txt", "edits": [{"new_text": "x"}]}),
+        json!({"path": "a.txt", "edits": "x"}),
+    ] {
+        assert!(tools::FsEdit.intent(&bad, &c).is_err(), "{bad}");
+    }
+}
+
+/// A forgotten or misnamed `new_text` never erases the passage: erasing is
+/// asked for with an empty text.
+#[tokio::test]
+async fn an_edit_without_the_new_text_changes_nothing() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.rs");
+    std::fs::write(&p, "fn soma() {}\nfn fim() {}\n").unwrap();
+    for bad in [
+        json!({"path": "a.rs", "old_text": "fn soma() {}"}),
+        json!({"path": "a.rs", "old_text": "fn soma() {}", "new_text": {}}),
+        json!({"path": "a.rs", "old_text": "fn soma() {}", "new_text": null}),
+        json!({"path": "a.rs", "old_text": "fn soma() {}", "new_content": "fn soma() { 1 }"}),
+        json!({"path": "a.rs", "edits": [{"old_text": "fn soma() {}"}]}),
+        json!({"path": "a.rs", "edits": [
+            {"old_text": "fn fim() {}", "new_text": "x"},
+            {"old_text": "fn soma() {}", "replacement": "y"},
+        ]}),
+    ] {
+        let e = tools::FsEdit.intent(&bad, &c).unwrap_err();
+        assert!(e.contains("new_text") && e.contains("apagar"), "{bad}: {e}");
+        let out = tools::FsEdit.run(&bad, &c, &CancellationToken::new()).await;
+        assert!(!out.ok, "{bad}: {}", out.content);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        "fn soma() {}\nfn fim() {}\n"
+    );
+    let erase = edit_args("a.rs", "fn soma() {}\n", "");
+    assert!(run(&tools::FsEdit, erase, &c).await.ok);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "fn fim() {}\n");
+}
+
+/// A JSON file sent as an object, or a text sent as its lines, is not an
+/// empty file.
+#[tokio::test]
+async fn a_content_that_is_not_text_never_empties_a_file() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("package.json");
+    std::fs::write(&p, "{\"name\": \"x\"}").unwrap();
+    let doc = json!({"path": "r.docx", "content": "# Oi"});
+    assert!(run(&tools::FsDocument, doc, &c).await.ok);
+    let docx = h.join("Documents").join("r.docx");
+    let before = std::fs::read(&docx).unwrap();
+    for content in [
+        json!({"name": "x", "dependencies": {}}),
+        json!(["um", "dois"]),
+        json!(null),
+    ] {
+        for (tool, path) in [
+            (&tools::FsWrite as &dyn Tool, "package.json"),
+            (&tools::FsDocument, "r.docx"),
+        ] {
+            let bad = json!({"path": path, "content": content});
+            assert!(tool.intent(&bad, &c).is_err(), "{bad}");
+            let out = tool.run(&bad, &c, &CancellationToken::new()).await;
+            assert!(!out.ok, "{bad}: {}", out.content);
+        }
+    }
+    for (tool, bad) in [
+        (
+            &tools::FsWrite as &dyn Tool,
+            json!({"path": "package.json"}),
+        ),
+        (&tools::FsDocument, json!({"path": "r.docx"})),
+        // Only a workbook is made of these.
+        (
+            &tools::FsDocument,
+            json!({"path": "r.docx", "sheets": [{"rows": [["a"]]}]}),
+        ),
+    ] {
+        assert!(tool.intent(&bad, &c).is_err(), "{bad}");
+        let out = tool.run(&bad, &c, &CancellationToken::new()).await;
+        assert!(!out.ok, "{bad}: {}", out.content);
+    }
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"name\": \"x\"}");
+    assert_eq!(std::fs::read(&docx).unwrap(), before);
+    // Asked for, an empty file is made.
+    let empty = json!({"path": "vazio.txt", "content": ""});
+    assert!(run(&tools::FsWrite, empty, &c).await.ok);
+    assert_eq!(std::fs::read(h.join("vazio.txt")).unwrap(), b"");
+}
+
+#[tokio::test]
+async fn an_edit_refuses_a_file_changed_since_it_was_read() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.txt");
+    std::fs::write(&p, "valor = 1\nfim\n").unwrap();
+    run(&tools::FsRead, json!({"path": "a.txt"}), &c).await;
+    std::fs::write(&p, "valor = 1\noutra coisa\n").unwrap();
+    let args = edit_args("a.txt", "valor = 1", "valor = 2");
+    let out = run(&tools::FsEdit, args.clone(), &c).await;
+    assert!(
+        !out.ok && out.content.contains("mudou desde a leitura"),
+        "{}",
+        out.content
+    );
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        "valor = 1\noutra coisa\n"
+    );
+    // The model was told: asked again, it is made on what is there now.
+    assert!(run(&tools::FsEdit, args, &c).await.ok);
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        "valor = 2\noutra coisa\n"
+    );
+}
+
+#[tokio::test]
+async fn files_keep_their_encoding() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("ansi.ini");
+    std::fs::write(&p, b"op\xE7\xE3o=a\r\n\x93x\x94=\xE9\r\n").unwrap();
+    let out = run(
+        &tools::FsEdit,
+        edit_args("ansi.ini", "opção=a", "opção=não"),
+        &c,
+    )
+    .await;
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        b"op\xE7\xE3o=n\xE3o\r\n\x93x\x94=\xE9\r\n"
+    );
+    // A character Windows-1252 does not have: refused, nothing lost.
+    let before = std::fs::read(&p).unwrap();
+    let out = run(&tools::FsEdit, edit_args("ansi.ini", "não", "🙂"), &c).await;
+    assert!(
+        !out.ok && out.content.contains("Windows-1252"),
+        "{}",
+        out.content
+    );
+    assert_eq!(std::fs::read(&p).unwrap(), before);
+    // Text added follows the file.
+    let add = json!({"path": "ansi.ini", "content": "ção\r\n", "append": true});
+    assert!(run(&tools::FsWrite, add, &c).await.ok);
+    assert!(std::fs::read(&p)
+        .unwrap()
+        .ends_with(b"\xE9\r\n\xE7\xE3o\r\n"));
+    // Replaced: UTF-8 from now on, and the card says it.
+    let whole = json!({"path": "ansi.ini", "content": "ção"});
+    let out = run(&tools::FsWrite, whole, &c).await;
+    assert!(
+        out.summary.contains("agora está em UTF-8"),
+        "{}",
+        out.summary
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_binary_is_not_shown_as_an_empty_file() {
+    let (_h, h) = home();
+    let (_p, root) = home();
+    let (_c, cp) = home();
+    let c = project_ctx(&h, &root, &cp);
+    std::fs::write(root.join("dados"), b"\0\x01\x02").unwrap();
+    let args = json!({"path": "dados", "content": "texto\n"});
+    let out = run(&tools::FsWrite, args, &c).await;
+    assert!(out.ok && out.diff.is_none(), "{:?}", out.diff);
+    assert!(out.summary.contains("binário"), "{}", out.summary);
+    crate::project::restore(&cp).unwrap();
+    assert_eq!(std::fs::read(root.join("dados")).unwrap(), b"\0\x01\x02");
+}
+
+/// The bytes of a file that cannot be replaced are still all there.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_open_elsewhere_keeps_its_content() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.txt");
+    std::fs::write(&p, "original").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&p)
+        .unwrap();
+    let out = run(
+        &tools::FsWrite,
+        json!({"path": "a.txt", "content": "novo"}),
+        &c,
+    )
+    .await;
+    assert!(
+        !out.ok && out.content.contains("outro programa"),
+        "{}",
+        out.content
+    );
+    let out = run(&tools::FsEdit, edit_args("a.txt", "original", "novo"), &c).await;
+    assert!(!out.ok, "{}", out.content);
+    drop(held);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "original");
+    assert_eq!(std::fs::read_dir(&h).unwrap().count(), 1);
+}
+
+/// The line a model gives is the one it read, whatever the edits before it
+/// in the same call moved.
+#[tokio::test]
+async fn a_line_given_with_several_edits_is_the_one_in_the_file_read() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.txt");
+    std::fs::write(&p, "a\nx\ny\na\nz\na\n").unwrap();
+    let args = json!({"path": "a.txt", "edits": [
+        {"old_text": "x\ny", "new_text": "x\n1\n2\n3\n4\n5\n6\ny"},
+        {"old_text": "a", "new_text": "certo", "near_line": 4},
+        {"old_text": "a", "new_text": "último", "near_line": 6},
+    ]});
+    let out = run(&tools::FsEdit, args, &c).await;
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(
+        std::fs::read_to_string(&p).unwrap(),
+        "a\nx\n1\n2\n3\n4\n5\n6\ny\ncerto\nz\núltimo\n"
+    );
+}
+
+/// A log with one broken character is still UTF-8 text: its accents are
+/// read right, text is added to it as it is, and an edit that would lose
+/// the broken part is refused.
+#[tokio::test]
+async fn utf8_with_a_broken_character_is_not_taken_for_another_encoding() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.log");
+    let old = b"a\xC3\xA7\xC3\xA3o\nquebrado \xC3\nfim\n".to_vec();
+    std::fs::write(&p, &old).unwrap();
+    let out = run(&tools::FsRead, json!({"path": "a.log"}), &c).await;
+    assert!(out.content.contains("ação"), "{}", out.content);
+    let out = run(&tools::FsEdit, edit_args("a.log", "fim", "é"), &c).await;
+    assert!(!out.ok, "{}", out.content);
+    assert_eq!(std::fs::read(&p).unwrap(), old);
+    let args = json!({"path": "a.log", "content": "é\n", "append": true});
+    let out = run(&tools::FsWrite, args, &c).await;
+    assert!(out.ok, "{}", out.content);
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        [&old[..], "é\n".as_bytes()].concat()
+    );
+}
+
+/// What the card shows is what the edit does, indentation included.
+#[tokio::test]
+async fn the_card_shows_the_change_before_it_is_made() {
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let p = h.join("a.rs");
+    std::fs::write(&p, "mod m {\n    fn f() {\n        1;\n    }\n}\n").unwrap();
+    let args = edit_args("a.rs", "fn f() {\n    1;\n}", "fn f() {\n    2;\n}");
+    let shown = tools::FsEdit.preview(&args, &c).unwrap();
+    assert!(shown.contains("-        1;\n+        2;\n"), "{shown}");
+    assert!(std::fs::read_to_string(&p).unwrap().contains("1;"));
+    let new = json!({"path": "a.rs", "content": "mod m {}\n"});
+    assert!(tools::FsWrite
+        .preview(&new, &c)
+        .unwrap()
+        .contains("+mod m {}"));
+    assert!(tools::FsEdit
+        .preview(&edit_args("a.rs", "nada", "x"), &c)
+        .is_none());
+    // Changed while the card waited: what was approved is not what would
+    // be made.
+    std::fs::write(
+        &p,
+        "mod m {\n    fn f() {\n        1;\n    }\n    // nova\n}\n",
+    )
+    .unwrap();
+    let out = run(&tools::FsEdit, args.clone(), &c).await;
+    assert!(
+        !out.ok && out.content.contains("mudou desde"),
+        "{}",
+        out.content
+    );
+    // Unchanged: the same lines are in the step's card.
+    let shown = tools::FsEdit.preview(&args, &c).unwrap();
+    let out = run(&tools::FsEdit, args, &c).await;
+    assert_eq!(out.diff.unwrap(), shown);
+}
+
+// ------------------------------------------- history outside a project
+
+/// A turn that keeps copies of files outside a project in `store`.
+fn history_ctx(home: &Path, store: &Path) -> ToolContext {
+    let mut c = ctx(home);
+    c.files = crate::history::TurnFiles::new(Some(crate::history::FileHistory::new(
+        store.to_path_buf(),
+        "conversa",
+        "resposta",
+    )));
+    c
+}
+
+#[tokio::test]
+async fn undo_brings_back_files_outside_a_project() {
+    let (_h, h) = home();
+    let (_s, store) = home();
+    let c = history_ctx(&h, &store);
+    std::fs::write(h.join("ansi.txt"), b"ol\xE1").unwrap();
+    std::fs::write(h.join("notas.txt"), "minhas notas").unwrap();
+    for (tool, args) in [
+        (
+            &tools::FsWrite as &dyn Tool,
+            json!({"path": "ansi.txt", "content": "olá"}),
+        ),
+        (&tools::FsEdit, edit_args("notas.txt", "minhas", "suas")),
+        (
+            &tools::FsWrite,
+            json!({"path": "notas.txt", "content": "nada"}),
+        ),
+        (
+            &tools::FsWrite,
+            json!({"path": "novo.txt", "content": "novo"}),
+        ),
+    ] {
+        let out = run(tool, args, &c).await;
+        assert!(out.ok, "{}", out.content);
+    }
+    let dir = store.join("conversa").join("resposta");
+    let r = crate::project::restore(&dir).unwrap();
+    assert_eq!(r.files.len(), 3);
+    assert_eq!(std::fs::read(h.join("ansi.txt")).unwrap(), b"ol\xE1");
+    assert_eq!(
+        std::fs::read_to_string(h.join("notas.txt")).unwrap(),
+        "minhas notas"
+    );
+    assert!(!h.join("novo.txt").exists());
+}
+
+/// A change that was not made has nothing to undo: "Desfazer" must not take
+/// the file back over what the person writes in it later.
+#[tokio::test]
+async fn a_failed_write_leaves_nothing_to_undo() {
+    let (_h, h) = home();
+    let (_s, store) = home();
+    let project = h.join("projeto");
+    std::fs::create_dir(&project).unwrap();
+    let mut c = history_ctx(&h, &store);
+    c.project = project_ctx(&h, &project, &store.join("projeto")).project;
+    for (p, dir) in [
+        (h.join("a.txt"), store.join("conversa").join("resposta")),
+        (project.join("a.txt"), store.join("projeto")),
+    ] {
+        std::fs::write(&p, "um").unwrap();
+        let args = json!({"path": s(&p), "content": "dois"});
+        let normal = std::fs::metadata(&p).unwrap().permissions();
+        let mut read_only = normal.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&p, read_only).unwrap();
+        let out = run(&tools::FsWrite, args.clone(), &c).await;
+        assert!(
+            !out.ok && out.content.contains("somente leitura"),
+            "{}",
+            out.content
+        );
+        std::fs::set_permissions(&p, normal).unwrap();
+        // Refused by the system, at the last moment.
+        let e = c.save(&p, b"dois", || Err(crate::atomic::SaveError::Changed));
+        assert!(e.is_err());
+        let left = crate::project::saved_files(&dir).unwrap_or_default();
+        assert!(left.is_empty(), "{left:?}");
+        // The next one that works keeps the file as it is then.
+        std::fs::write(&p, "da pessoa").unwrap();
+        assert!(run(&tools::FsWrite, args, &c).await.ok);
+        let e = c.save(&p, b"x", || Err(crate::atomic::SaveError::Changed));
+        assert!(e.is_err());
+        crate::project::restore(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "da pessoa");
+    }
+}
+
+/// Undoing again after a stop midway does not need to write the files that
+/// are already back.
+#[test]
+fn undo_leaves_a_file_that_is_already_back() {
+    let (_h, h) = home();
+    let p = h.join("a.txt");
+    std::fs::write(&p, "um").unwrap();
+    let dir = h.join("c");
+    crate::project::Checkpoint::new(dir.clone())
+        .save_before(&p)
+        .unwrap();
+    let normal = std::fs::metadata(&p).unwrap().permissions();
+    let mut read_only = normal.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&p, read_only).unwrap();
+    let r = crate::project::restore(&dir);
+    std::fs::set_permissions(&p, normal).unwrap();
+    assert_eq!(r.unwrap().files, [p]);
+}
+
+/// Replacing a file that is only in the cloud does not download it first.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_only_in_the_cloud_is_replaced_without_reading_it() {
+    let (_h, h) = home();
+    let (_s, store) = home();
+    let c = history_ctx(&h, &store);
+    let p = h.join("a.txt");
+    std::fs::write(&p, b"ol\xE1").unwrap();
+    mark_cloud_only(&p);
+    let args = json!({"path": "a.txt", "content": "novo"});
+    let out = run(&tools::FsWrite, args, &c).await;
+    assert!(out.ok, "{}", out.content);
+    assert!(out.summary.contains("só na nuvem"), "{}", out.summary);
+    // Its encoding could only come from reading it.
+    assert!(!out.summary.contains("1252"), "{}", out.summary);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "novo");
+}
+
+#[tokio::test]
+async fn undo_never_takes_what_the_person_wrote_later() {
+    let (_h, h) = home();
+    let (_s, store) = home();
+    let c = history_ctx(&h, &store);
+    std::fs::write(h.join("a.txt"), "antes").unwrap();
+    for f in ["a.txt", "novo.txt", "b.txt"] {
+        let args = json!({"path": f, "content": "do agente"});
+        assert!(run(&tools::FsWrite, args, &c).await.ok);
+    }
+    std::fs::write(h.join("a.txt"), "da pessoa").unwrap();
+    std::fs::write(h.join("novo.txt"), "da pessoa também").unwrap();
+    let dir = store.join("conversa").join("resposta");
+    let r = crate::project::restore(&dir).unwrap();
+    assert_eq!(r.files, [h.join("b.txt")]);
+    assert_eq!(r.changed_later.len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(h.join("a.txt")).unwrap(),
+        "da pessoa"
+    );
+    assert!(h.join("novo.txt").exists() && !h.join("b.txt").exists());
+}
+
+/// Who shows or checks the work reads which file was saved from the step,
+/// not from its text.
+#[tokio::test]
+async fn a_saved_file_comes_with_the_result() {
+    use crate::history::fingerprint;
+    use crate::Wrote;
+    let (_d, h) = home();
+    let c = ctx(&h);
+    let write = |args: Value| {
+        let c = &c;
+        async move { run(&tools::FsWrite, args, c).await.file.unwrap() }
+    };
+    let f = write(json!({"path": "novo.txt", "content": "um", "append": true})).await;
+    assert_eq!(f.how, Wrote::Whole, "a new file is all the agent's");
+    assert!(f.path.is_file());
+    assert_eq!(f.after, fingerprint(b"um"));
+    std::fs::write(h.join("diario.txt"), "da pessoa").unwrap();
+    let f = write(json!({"path": "diario.txt", "content": "\num", "append": true})).await;
+    let before = fingerprint(b"da pessoa");
+    assert_eq!(f.how, Wrote::Added { before });
+    assert_eq!(f.after, fingerprint(b"da pessoa\num"));
+    let f = write(json!({"path": "diario.txt", "content": "outro"})).await;
+    assert_eq!(f.how, Wrote::Whole);
+    let doc = json!({"path": "r.docx", "content": "# Oi"});
+    let f = run(&tools::FsDocument, doc, &c).await.file.unwrap();
+    assert_eq!(f.how, Wrote::Whole);
+    assert_eq!(f.after, fingerprint(&std::fs::read(&f.path).unwrap()));
+    // An edit says which version it changed.
+    let more = json!({"path": "novo.txt", "edits": [{"old_text": "um", "new_text": "dois"}]});
+    let f = run(&tools::FsEdit, more, &c).await.file.unwrap();
+    let before = fingerprint(b"um");
+    assert_eq!(f.how, Wrote::Edited { before });
+    assert_eq!(f.after, fingerprint(b"dois"));
+    assert_eq!(std::fs::read_to_string(h.join("novo.txt")).unwrap(), "dois");
+}
+
+/// Two conversations in one folder, taking turns on the same file: each
+/// checkpoint tells when its answer last changed it.
+#[tokio::test]
+async fn every_change_to_a_project_file_is_timed() {
+    let (_h, h) = home();
+    let (_p, root) = home();
+    let (_c, store) = home();
+    let (one, two) = (store.join("um"), store.join("dois"));
+    let a = project_ctx(&h, &root, &one);
+    let b = project_ctx(&h, &root, &two);
+    let of = |dir: &Path| crate::project::saved_files(dir).unwrap().remove(0);
+    let write = |text: &str| json!({"path": "a.txt", "content": text});
+    assert!(run(&tools::FsWrite, write("um"), &a).await.ok);
+    assert!(run(&tools::FsWrite, write("dois"), &b).await.ok);
+    assert!(of(&one).changed_at < of(&two).kept_at);
+    // Not its first change to the file, and still told.
+    assert!(run(&tools::FsWrite, write("três"), &a).await.ok);
+    assert!(of(&one).changed_at > of(&two).kept_at);
+    let gone = json!({"path": "a.txt"});
+    assert!(run(&tools::FsDelete, gone, &b).await.ok);
+    assert!(of(&two).changed_at > of(&one).changed_at);
+    // In a project the content is not compared.
+    assert!(of(&one).after.is_none() && of(&two).after.is_none());
 }

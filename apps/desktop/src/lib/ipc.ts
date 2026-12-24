@@ -4,6 +4,7 @@
 import { Channel, invoke as tauriInvoke, type InvokeArgs } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  ApiDeleteAsk,
   ApiServerStatus,
   ModelPreset,
   ModelLoadInfo,
@@ -27,6 +28,8 @@ import type {
   ContextUsage,
   ConversationContext,
   Conversation,
+  ConversationVersions,
+  SearchHit,
   DownloadState,
   ExportFormat,
   HardwareView,
@@ -62,8 +65,12 @@ import type {
   RemoteStatus,
   TtsStatus,
   BrowserFrame,
+  ImportedSkill,
   SkillDraft,
+  SkillFilesView,
+  SkillFileText,
   SkillView,
+  SettingsPatch,
   TaskView,
   McpManualServer,
   McpOverview,
@@ -138,7 +145,8 @@ export const api = {
   updateNow: () => invoke<UpdateInfo>('update_now'),
   updateRegistry: () => invoke<boolean>('update_registry'),
   getSettings: () => invoke<AppSettings>('get_settings'),
-  updateSettings: (settings: AppSettings) => invoke<AppSettings>('update_settings', { settings }),
+  /** Saves only the settings named in `patch`; returns all of them. */
+  patchSettings: (patch: SettingsPatch) => invoke<AppSettings>('patch_settings', { patch }),
 
   // models
   listInstalledModels: () => invoke<InstalledModelView[]>('list_installed_models'),
@@ -186,7 +194,9 @@ export const api = {
   unloadModel: (name: string) => invoke<null>('unload_model', { name }),
 
   // conversations
-  listConversations: (query?: string) => invoke<Conversation[]>('list_conversations', { query: query ?? null }),
+  listConversations: () => invoke<Conversation[]>('list_conversations'),
+  /** By title and by the text of the messages, without accents. */
+  searchConversations: (query: string) => invoke<SearchHit[]>('search_conversations', { query }),
   createConversation: () => invoke<Conversation>('create_conversation'),
   renameConversation: (id: string, title: string) => invoke<null>('rename_conversation', { id, title }),
   deleteConversation: (id: string) => invoke<null>('delete_conversation', { id }),
@@ -289,6 +299,16 @@ export const api = {
       },
     }),
   deleteCustomSkill: (id: string) => invoke<SkillView[]>('delete_custom_skill', { id }),
+  listSkillFiles: (conversationId: string | null) => invoke<SkillFilesView>('list_skill_files', { conversationId }),
+  readSkillFile: (id: string, conversationId: string | null) =>
+    invoke<SkillFileText>('read_skill_file', { id, conversationId }),
+  /** `hash`: of the text the person saw; needed to enable. */
+  setSkillFileEnabled: (id: string, enabled: boolean, hash: string | null, conversationId: string | null) =>
+    invoke<SkillFilesView>('set_skill_file_enabled', { id, enabled, hash, conversationId }),
+  importSkill: (zip: boolean, conversationId: string | null) =>
+    invoke<ImportedSkill | null>('import_skill', { zip, conversationId }),
+  deleteImportedSkill: (id: string, conversationId: string | null) =>
+    invoke<SkillFilesView>('delete_imported_skill', { id, conversationId }),
   mcpOverview: () => invoke<McpOverview>('mcp_overview'),
   mcpAddCatalog: (catalogId: string) => invoke<McpOverview>('mcp_add_catalog', { catalogId }),
   mcpAddManual: (server: McpManualServer) => invoke<McpOverview>('mcp_add_manual', { server }),
@@ -324,6 +344,8 @@ export const api = {
   listOutputs: (conversationId: string | null) => invoke<OutputView[]>('list_outputs', { conversationId }),
   openOutput: (id: string) => invoke<null>('open_output', { id }),
   revealOutput: (id: string) => invoke<null>('reveal_output', { id }),
+  /** Only after the person confirmed the site (`ExternalLink`). http and https only, checked again in Rust. */
+  openExternalUrl: (url: string) => invoke<null>('open_external_url', { url }),
   previewOutput: (id: string) => invoke<OutputPreview>('preview_output', { id }),
   listCodingTools: () => invoke<CodingToolView[]>('list_coding_tools'),
   engineStatus: () => invoke<EngineView>('engine_status'),
@@ -375,7 +397,11 @@ export const api = {
     channel.onmessage = onEvent;
     return invoke<null>('regenerate_message', { conversationId, messageId, model, onEvent: channel });
   },
-  /** New text for a message of yours; what came after it is removed and it is answered again. */
+  getVersions: (conversationId: string) => invoke<ConversationVersions>('get_versions', { conversationId }),
+  /** Puts another version of what follows the question `messageId` on screen. */
+  showVersion: (conversationId: string, messageId: string, version: number) =>
+    invoke<null>('show_version', { conversationId, messageId, version }),
+  /** New text for a message of yours, answered again; what there was becomes another version. */
   editMessage: (
     conversationId: string,
     messageId: string,
@@ -392,6 +418,11 @@ export const api = {
     invoke<Conversation>('fork_conversation', { conversationId, messageId, title }),
   // Group B: local API server on the local network
   setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
+  /** Whether other programs may install models, and ask to delete them, through the API. */
+  setApiServerManage: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_manage', { enabled }),
+  listApiDeleteAsks: () => invoke<ApiDeleteAsk[]>('list_api_delete_asks'),
+  /** `false`: the request had already ended (2 minutes, or the program left). */
+  answerApiDelete: (id: string, allow: boolean) => invoke<boolean>('answer_api_delete', { id, allow }),
   // Group D: per-model load settings ("Carregamento")
   getModelLoadInfo: (model: string) => invoke<ModelLoadInfo>('get_model_load_info', { model }),
   // Group L: agent work delegated to a local model, checked by the cloud
@@ -415,6 +446,8 @@ export const api = {
 };
 
 export const DOWNLOAD_EVENT = 'buro://download';
+/** Other programs asking to delete a model: carries the open requests, each time one opens or ends. */
+export const API_DELETE_ASKS_EVENT = 'buro://api-delete-asks';
 export const UPDATE_EVENT = 'buro://update';
 /** Download progress of an engine change. */
 export const ENGINE_EVENT = 'buro://engine-progress';
@@ -422,3 +455,7 @@ export const UPDATE_AVAILABLE_EVENT = 'buro://update-available';
 export const JOB_EVENT = 'buro://job-event';
 export const VOICE_EVENT = 'buro://voice-keyboard';
 export const CHAT_EVENT = 'buro://chat-event';
+/** The settings changed, here or on a paired phone: carries all of them. */
+export const SETTINGS_EVENT = 'buro://settings-changed';
+/** A paired phone deleted a conversation: carries its id. */
+export const CONVERSATION_DELETED_EVENT = 'buro://conversation-deleted';

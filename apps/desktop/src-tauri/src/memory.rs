@@ -11,7 +11,8 @@ use crate::settings::MemoryMode;
 use crate::state::{AppState, RuntimeModel};
 use buro_conversations::{Message, MessageStatus, Role};
 use buro_core::RuntimeKind;
-use buro_llama::{LaunchSettings, LoadOverrides, Tuning, ALL_GPU_LAYERS};
+use buro_llama::prompt_cache::checkpoint_bytes;
+use buro_llama::{LaunchSettings, LoadOverrides, PromptCache, Tuning, ALL_GPU_LAYERS};
 use buro_runtime::{KvCacheType, LoadedModel, RuntimeAdapter};
 use serde::Serialize;
 use std::time::Duration;
@@ -66,7 +67,7 @@ pub struct LoadedSplit {
 #[serde(rename_all = "camelCase")]
 pub struct MemoryStatus {
     pub gpus: Vec<GpuStatus>,
-    /// Combined dedicated VRAM BURO budgets for models.
+    /// VRAM of the one GPU chat models run on, as BURO budgets it.
     pub vram_total: u64,
     pub ram_total: u64,
     pub ram_available: u64,
@@ -74,20 +75,70 @@ pub struct MemoryStatus {
     pub mode: MemoryMode,
 }
 
-/// Dedicated VRAM across GPUs (integrated GPUs share RAM and are skipped).
+/// The one GPU the engine puts a chat model on. It never splits a model over
+/// two cards (`buro_llama::pick_device` passes a single `--device`), so two
+/// 24 GB cards hold a 24 GB model, not a 48 GB one. A CUDA build only sees
+/// NVIDIA cards, whatever else is in the PC. An integrated GPU shares the RAM
+/// and counts only when it is the only one.
+pub fn engine_gpu(
+    hw: &buro_hardware::HardwareProfile,
+    cuda: bool,
+) -> Option<&buro_hardware::GpuInfo> {
+    let best = if cuda {
+        hw.gpus
+            .iter()
+            .filter(|g| g.backends.contains(&buro_hardware::Backend::Cuda))
+            .max_by_key(|g| (!g.integrated, g.vram_total.unwrap_or(0)))
+            .or_else(|| hw.best_gpu())
+    } else {
+        hw.best_gpu()
+    };
+    best.filter(|g| !g.integrated || g.unified_memory && hw.gpus.len() == 1)
+}
+
+fn runs_on_cuda(state: &AppState) -> bool {
+    state
+        .llamacpp
+        .installed_package()
+        .is_some_and(|p| p.backend == buro_llama::LlamaBackend::Cuda)
+}
+
+/// Name of [`engine_gpu`] on this PC, as the drivers report it.
+pub fn engine_gpu_name(state: &AppState) -> Option<String> {
+    let hw = state.cached_hardware()?;
+    engine_gpu(&hw, runs_on_cuda(state)).map(|g| g.model.clone())
+}
+
+/// Whether [`engine_gpu`] has no memory of its own (Apple Silicon, a PC with
+/// only an integrated GPU): what a model takes there is RAM.
+fn gpu_shares_ram(state: &AppState) -> bool {
+    state
+        .cached_hardware()
+        .is_some_and(|h| engine_gpu(&h, runs_on_cuda(state)).is_some_and(|g| g.unified_memory))
+}
+
+/// VRAM models may use on [`engine_gpu`]; 0 without one.
+fn static_budget_of(gpu: Option<&buro_hardware::GpuInfo>) -> u64 {
+    let total = gpu.and_then(|g| g.vram_total).unwrap_or(0);
+    (total as f64 * VRAM_HEADROOM) as u64
+}
+
 fn vram_budget(state: &AppState) -> u64 {
     state
         .cached_hardware()
-        .map(|h| {
-            let dedicated: u64 = h
-                .gpus
-                .iter()
-                .filter(|g| !g.integrated || g.unified_memory && h.gpus.len() == 1)
-                .filter_map(|g| g.vram_total)
-                .sum();
-            (dedicated as f64 * VRAM_HEADROOM) as u64
-        })
-        .unwrap_or(0)
+        .map_or(0, |h| static_budget_of(engine_gpu(&h, runs_on_cuda(state))))
+}
+
+/// VRAM free right now on the GPU called `gpu`. Two equal cards have the same
+/// name, and the driver and CUDA may number them differently: the fuller one
+/// counts, so a plan never relies on memory the other card has. `None`
+/// without a live reading of that GPU (only NVIDIA reports one).
+pub fn free_on_gpu(live: &[buro_hardware::GpuMemory], gpu: Option<&str>) -> Option<u64> {
+    let gpu = gpu?;
+    live.iter()
+        .filter(|g| g.name.eq_ignore_ascii_case(gpu))
+        .map(|g| g.free)
+        .min()
 }
 
 /// Memory to run a model at the catalog's context: the estimate from its
@@ -386,6 +437,43 @@ pub fn plan_memory_with(
     plan
 }
 
+/// RAM llama-server may keep prompts in with this plan: sized from what stays
+/// free once the part of the model outside the GPU is loaded, so the two
+/// together never pass `free_ram`. `gpu_layers`: the person's own split;
+/// `budget` and `free_ram`: see [`ram_side`].
+pub fn prompt_cache_for(
+    plan: &MemoryPlan,
+    budget: u64,
+    gpu_layers: Option<u32>,
+    total_layers: Option<u32>,
+    free_ram: u64,
+    kv_per_token: Option<u64>,
+    num_ctx: u32,
+) -> PromptCache {
+    // A share that cannot be told counts as all in RAM.
+    let on_gpu = override_vram(plan, gpu_layers, total_layers)
+        .unwrap_or(0)
+        .min(budget);
+    let in_ram = plan.total.saturating_sub(on_gpu);
+    let kv = kv_per_token.map(|kv| plan.tuning.cache.from_f16(kv));
+    PromptCache::sized(
+        free_ram.saturating_sub(in_ram),
+        checkpoint_bytes(kv, num_ctx),
+    )
+}
+
+/// What [`prompt_cache_for`] counts with: the VRAM that spares RAM, and the
+/// RAM free once the loaded models go. On a GPU that shares the RAM
+/// ([`gpu_shares_ram`]) a model takes all of its size from it.
+fn ram_side(shared: bool, budget: u64, ram_available: u64, loaded: &[LoadedModel]) -> (u64, u64) {
+    if shared {
+        let held: u64 = loaded.iter().map(|m| m.size).sum();
+        (0, ram_available + held)
+    } else {
+        (budget, ram_free(ram_available, loaded))
+    }
+}
+
 /// GPU memory a load with `forced_layers` of `total_layers` on the GPU
 /// takes (the plan's own estimate without them). `None` when the share
 /// cannot be told (layer count unknown).
@@ -432,18 +520,16 @@ pub fn keeps_running(
     running.is_some_and(|(m, s)| m == name && s.context == num_ctx && s.overrides == overrides)
 }
 
-/// VRAM `model` can use right now: what the drivers report free plus what
-/// the loaded model holds (it is replaced before the answer), capped by the
-/// static budget. `None` without a live counter (only NVIDIA reports one).
+/// VRAM a model can use right now on `gpu` ([`engine_gpu`]): what the driver
+/// reports free there plus what the loaded model holds (it is replaced before
+/// the answer), capped by the static budget. `None` without a live counter.
 pub fn live_vram_budget(
     static_budget: u64,
     live: &[buro_hardware::GpuMemory],
+    gpu: Option<&str>,
     loaded: &[LoadedModel],
 ) -> Option<u64> {
-    if live.is_empty() {
-        return None;
-    }
-    let free: u64 = live.iter().map(|g| g.free).sum();
+    let free = free_on_gpu(live, gpu)?;
     let held: u64 = loaded.iter().map(|m| m.size_vram).sum();
     Some(
         (free + held)
@@ -554,7 +640,9 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
     let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
         .await
         .unwrap_or_default();
-    let budget = live_vram_budget(static_budget, &live, &loaded).unwrap_or(static_budget);
+    let gpu = engine_gpu_name(state);
+    let budget =
+        live_vram_budget(static_budget, &live, gpu.as_deref(), &loaded).unwrap_or(static_budget);
     let experts = info
         .as_ref()
         .map(|i| i.expert_bytes.as_slice())
@@ -563,7 +651,7 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
     let base = base_bytes(state, model, kv, mtp);
     let chosen = settings.model_gpu_percent.get(name).copied();
     let forced = load.gpu_layer_count();
-    let plan = plan_memory_with(
+    let mut plan = plan_memory_with(
         base,
         kv,
         num_ctx,
@@ -576,6 +664,21 @@ pub async fn preload_split(state: &AppState, model: &RuntimeModel) -> Option<Opt
         state.llamacpp.projector_bytes(name),
         load.planned_cache(),
     );
+    let (own_vram, free_ram) = ram_side(
+        gpu_shares_ram(state),
+        budget,
+        buro_hardware::live_ram().1,
+        &loaded,
+    );
+    plan.tuning.prompt_cache = Some(prompt_cache_for(
+        &plan,
+        own_vram,
+        forced.or_else(|| Some(layers_for(chosen?, layers?))),
+        layers,
+        free_ram,
+        kv,
+        num_ctx,
+    ));
     // Load settings that may not fit wait for the first message, which
     // tells the person why.
     let split = match (forced, chosen) {
@@ -670,7 +773,9 @@ async fn measure_and_plan(
     let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
         .await
         .unwrap_or_default();
-    let budget = live_vram_budget(static_budget, &live, &loaded).unwrap_or(static_budget);
+    let gpu = engine_gpu_name(state);
+    let budget =
+        live_vram_budget(static_budget, &live, gpu.as_deref(), &loaded).unwrap_or(static_budget);
     let experts = info
         .as_ref()
         .map(|i| i.expert_bytes.as_slice())
@@ -681,7 +786,7 @@ async fn measure_and_plan(
     // is chosen for it.
     let chosen = settings.model_gpu_percent.get(name).copied();
     let forced_layers = load.gpu_layer_count();
-    let plan = plan_memory_with(
+    let mut plan = plan_memory_with(
         base,
         kv,
         num_ctx,
@@ -694,6 +799,21 @@ async fn measure_and_plan(
         state.llamacpp.projector_bytes(name),
         load.planned_cache(),
     );
+    let (own_vram, free_ram) = ram_side(
+        gpu_shares_ram(state),
+        budget,
+        buro_hardware::live_ram().1,
+        &loaded,
+    );
+    plan.tuning.prompt_cache = Some(prompt_cache_for(
+        &plan,
+        own_vram,
+        forced_layers.or_else(|| Some(layers_for(chosen?, layers?))),
+        layers,
+        free_ram,
+        kv,
+        num_ctx,
+    ));
     // A server already running this model at this context, with these load
     // settings, keeps its choices: free VRAM moves with what it holds, and
     // a restart costs more than it saves.
@@ -1042,16 +1162,12 @@ pub async fn set_model_gpu_split(
             ));
         }
     }
-    let mut s = state.settings()?;
-    match percent {
-        Some(p) => {
-            s.model_gpu_percent.insert(model.clone(), p);
-        }
-        None => {
-            s.model_gpu_percent.remove(&model);
-        }
-    }
-    state.save_settings(&s)?;
+    state.update_settings(|s| {
+        match percent {
+            Some(p) => s.model_gpu_percent.insert(model.clone(), p),
+            None => s.model_gpu_percent.remove(&model),
+        };
+    })?;
     // Apply now if loaded: unload, then load with the new split. An answer
     // in progress (the chat, another app) ends first instead of being cut.
     let loaded = crate::commands::models::loaded_text_models(&state).await;
@@ -1116,9 +1232,7 @@ pub async fn decline_memory_split(
     gpu_only_always: bool,
 ) -> CmdResult<()> {
     if gpu_only_always {
-        let mut s = state.settings()?;
-        s.memory_mode = MemoryMode::GpuOnly;
-        state.save_settings(&s)?;
+        state.update_settings(|s| s.memory_mode = MemoryMode::GpuOnly)?;
     }
     let p = state
         .store()?
@@ -1169,9 +1283,7 @@ fn format_gb(bytes: u64) -> String {
 /// Sets the memory mode from the side panel's connector switch.
 #[tauri::command]
 pub fn set_memory_mode(state: State<'_, AppState>, mode: MemoryMode) -> CmdResult<()> {
-    let mut s = state.settings()?;
-    s.memory_mode = mode;
-    state.save_settings(&s)?;
+    state.update_settings(|s| s.memory_mode = mode)?;
     Ok(())
 }
 
@@ -1209,12 +1321,12 @@ pub async fn resolve_memory_split(
         .and_then(|n| n.meta.as_ref())
         .map(crate::commands::chat::resume_options)
         .unwrap_or_default();
-    let mut s = state.settings()?;
-    s.model_gpu_percent.insert(model.clone(), percent);
-    if never_ask {
-        s.memory_mode = MemoryMode::AllowRam;
-    }
-    state.save_settings(&s)?;
+    state.update_settings(|s| {
+        s.model_gpu_percent.insert(model.clone(), percent);
+        if never_ask {
+            s.memory_mode = MemoryMode::AllowRam;
+        }
+    })?;
     if let Some(notice_id) = &p.notice_message_id {
         let store = state.store()?;
         if let Some(mut n) = notice {
@@ -1234,7 +1346,10 @@ pub async fn resolve_memory_split(
         let state = app2.state::<AppState>();
         let emit_app = app2.clone();
         let emit_cid = cid.clone();
-        let emit = move |ev: ChatEvent| crate::image::emit_global(&emit_app, &emit_cid, ev);
+        let events = crate::delta_batch::DeltaBatcher::new(move |ev| {
+            crate::image::emit_global(&emit_app, &emit_cid, ev)
+        });
+        let emit = |ev: ChatEvent| events.send(ev);
         // Resumed by a click in the desktop: the turn can show cards.
         let res = crate::delegate::desktop_turn(crate::commands::chat::orchestrate_with(
             options,
@@ -1529,6 +1644,67 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_cache_uses_only_the_ram_the_model_leaves() {
+        const GIB: u64 = 1 << 30;
+        let ck = checkpoint_bytes(Some(KV_8B), 8192);
+        // Whole on a 24 GB card: the free RAM of 8, 16, 32 and 64 GB PCs.
+        let fits = plan_memory(7 * GB, Some(KV_8B), 8192, 22 * GB, &[], 0);
+        let of = |plan: &MemoryPlan, budget, layers, free| {
+            prompt_cache_for(plan, budget, layers, Some(40), free, Some(KV_8B), 8192)
+        };
+        let sizes = [3, 9, 22, 50].map(|gib| of(&fits, 22 * GB, None, gib * GIB).ram_mib);
+        assert_eq!(sizes, [0, 1792, 5120, 8192]);
+        // A MoE model with 14 layers of experts in RAM leaves less.
+        let moe = plan_memory(30 * GB, Some(KV_8B), 8192, 20 * GB, &[GB; 40], 0);
+        let in_ram = moe.total - moe.vram;
+        assert!(in_ram > 10 * GB);
+        for gib in [16, 22, 50] {
+            let free = gib * GIB;
+            let c = of(&moe, 20 * GB, None, free);
+            assert!(c.ram_mib < of(&fits, 22 * GB, None, free).ram_mib || gib == 50);
+            assert!(in_ram + c.bytes(ck) <= free, "{gib} GiB: {c:?}");
+        }
+        // Everything on the CPU: 0 GPU layers, or no GPU at all.
+        for (plan, budget, layers) in [
+            (fits, 22 * GB, Some(0)),
+            (plan_memory(7 * GB, Some(KV_8B), 8192, 0, &[], 0), 0, None),
+        ] {
+            let c = of(&plan, budget, layers, 9 * GIB);
+            assert_eq!(c.ram_mib, 0);
+            assert!(plan.total + c.bytes(ck) <= 9 * GIB);
+        }
+        // Not even room for the model: nothing on top of it.
+        let none = of(&moe, 20 * GB, None, GIB);
+        assert_eq!((none.ram_mib, none.checkpoints), (0, 0));
+    }
+
+    #[test]
+    fn a_gpu_that_shares_the_ram_leaves_less_for_the_prompt_cache() {
+        const GIB: u64 = 1 << 30;
+        // A Mac with 14 GiB free, a model of about 10 GB whole on its GPU.
+        let budget = 11 * GIB;
+        let plan = plan_memory(9 * GB, Some(KV_8B), 8192, budget, &[], 0);
+        assert!(plan.vram <= budget);
+        let of = |shared, available, loaded: &[LoadedModel]| {
+            let (own, free) = ram_side(shared, budget, available, loaded);
+            let c = prompt_cache_for(&plan, own, None, Some(40), free, Some(KV_8B), 8192);
+            (c, free)
+        };
+        let ck = checkpoint_bytes(Some(KV_8B), 8192);
+        let (dedicated, _) = of(false, 14 * GIB, &[]);
+        let (shared, free) = of(true, 14 * GIB, &[]);
+        assert!(plan.total + dedicated.bytes(ck) > free);
+        assert!(plan.total + shared.bytes(ck) <= free, "{shared:?}");
+        assert!(shared.ram_mib < dedicated.ram_mib);
+        // The model it replaces gives its memory back.
+        assert_eq!(of(true, 4 * GIB, &[loaded(10 * GIB, 10 * GIB)]).0, shared);
+        assert_eq!(
+            ram_side(false, budget, 4 * GIB, &[loaded(10 * GIB, 7 * GIB)]),
+            (budget, 7 * GIB)
+        );
+    }
+
+    #[test]
     fn fitting_and_layers() {
         assert_eq!(fitting_percent(10, 20), 100);
         assert_eq!(fitting_percent(30_000, 22_000), 73);
@@ -1687,19 +1863,126 @@ mod tests {
             total: 24 * GB,
             free,
         };
-        assert_eq!(live_vram_budget(22 * GB, &[], &[]), None);
+        let g = Some("g");
+        assert_eq!(live_vram_budget(22 * GB, &[], g, &[]), None);
         assert_eq!(
-            live_vram_budget(22 * GB, &[gpu(14 * GB)], &[]),
+            live_vram_budget(22 * GB, &[gpu(14 * GB)], g, &[]),
             Some(14 * GB - LIVE_VRAM_RESERVE)
         );
         assert_eq!(
-            live_vram_budget(22 * GB, &[gpu(4 * GB)], &[loaded(12 * GB, 10 * GB)]),
+            live_vram_budget(22 * GB, &[gpu(4 * GB)], g, &[loaded(12 * GB, 10 * GB)]),
             Some(14 * GB - LIVE_VRAM_RESERVE)
         );
         assert_eq!(
-            live_vram_budget(22 * GB, &[gpu(24 * GB)], &[]),
+            live_vram_budget(22 * GB, &[gpu(24 * GB)], g, &[]),
             Some(22 * GB)
         );
+    }
+
+    fn card(model: &str, vram: u64, integrated: bool) -> buro_hardware::GpuInfo {
+        use buro_hardware::{Backend, GpuVendor};
+        let vendor = GpuVendor::from_name(model);
+        let mut backends = vec![Backend::Vulkan];
+        if vendor == GpuVendor::Nvidia {
+            backends.push(Backend::Cuda);
+        }
+        buro_hardware::GpuInfo {
+            vendor,
+            model: model.into(),
+            vram_total: Some(vram),
+            vram_available: None,
+            driver: None,
+            compute_capability: None,
+            unified_memory: integrated,
+            integrated,
+            backends,
+        }
+    }
+
+    /// Budget and GPU name for a PC with `gpus`.
+    fn budget_of(gpus: Vec<buro_hardware::GpuInfo>, cuda: bool) -> (u64, Option<String>) {
+        let mut hw = buro_hardware::HardwareProfile {
+            detected_at: Default::default(),
+            os: buro_hardware::OsInfo {
+                family: buro_hardware::OsFamily::Windows,
+                name: String::new(),
+                version: String::new(),
+            },
+            architecture: String::new(),
+            cpu: buro_hardware::CpuInfo {
+                brand: String::new(),
+                physical_cores: None,
+                threads: 8,
+            },
+            ram_total: 32 * GB,
+            ram_available: 20 * GB,
+            gpus: Vec::new(),
+            storage: Vec::new(),
+        };
+        hw.gpus = gpus;
+        let gpu = engine_gpu(&hw, cuda);
+        (static_budget_of(gpu), gpu.map(|g| g.model.clone()))
+    }
+
+    #[test]
+    fn the_budget_is_the_one_card_the_engine_uses() {
+        let of = |gb: u64| ((gb * GB) as f64 * VRAM_HEADROOM) as u64;
+        let nv = |gb: u64| card("NVIDIA GeForce RTX 4090", gb * GB, false);
+        let amd = |gb: u64| card("AMD Radeon RX 7900 XTX", gb * GB, false);
+        let intel = || card("Intel(R) Graphics", 16 * GB, true);
+        // One card.
+        assert_eq!(budget_of(vec![nv(24)], true).0, of(24));
+        // A laptop: the integrated GPU adds nothing, in any order.
+        assert_eq!(budget_of(vec![intel(), nv(8)], true).0, of(8));
+        assert_eq!(budget_of(vec![nv(8), intel()], false).0, of(8));
+        // Two 24 GB cards: the engine runs on one of them, not on 48 GB.
+        assert_eq!(budget_of(vec![nv(24), nv(24)], true).0, of(24));
+        // Different cards: the one the engine is told to use.
+        let small = card("NVIDIA GeForce RTX 3060", 12 * GB, false);
+        let (budget, name) = budget_of(vec![small, nv(24)], true);
+        assert_eq!(budget, of(24));
+        assert_eq!(name.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+        // A CUDA build cannot use the bigger AMD card; Vulkan can.
+        assert_eq!(budget_of(vec![amd(24), nv(8)], true).0, of(8));
+        assert_eq!(budget_of(vec![amd(24), nv(8)], false).0, of(24));
+        // Only an integrated GPU (shared memory), and none at all.
+        assert_eq!(budget_of(vec![intel()], false).0, of(16));
+        assert_eq!(budget_of(Vec::new(), false), (0, None));
+    }
+
+    #[test]
+    fn a_model_for_two_cards_is_not_planned_whole_on_one() {
+        // 30 GB on two 24 GB cards: planned as "fits" with the summed
+        // budget, then the engine ran out of memory on the one it uses.
+        let card = || card("NVIDIA GeForce RTX 4090", 24 * GB, false);
+        let (budget, _) = budget_of(vec![card(), card()], true);
+        let plan = plan_memory(30 * GB, None, 4096, budget, &[], 0);
+        assert!(!plan.tuning.whole_on_gpu);
+        assert!(fitting_percent(plan.vram, budget) < 100);
+    }
+
+    #[test]
+    fn the_live_budget_reads_only_the_card_the_engine_uses() {
+        let gpu = |name: &str, free| buro_hardware::GpuMemory {
+            name: name.into(),
+            total: 24 * GB,
+            free,
+        };
+        let live = [gpu("RTX 3060", 11 * GB), gpu("RTX 4090", 6 * GB)];
+        let budget = |live: &[_], name| live_vram_budget(22 * GB, live, name, &[]);
+        assert_eq!(
+            budget(&live, Some("RTX 4090")),
+            Some(6 * GB - LIVE_VRAM_RESERVE)
+        );
+        // Two equal cards cannot be told apart by name: the fuller counts.
+        let twins = [gpu("RTX 4090", 23 * GB), gpu("RTX 4090", 5 * GB)];
+        assert_eq!(
+            budget(&twins, Some("RTX 4090")),
+            Some(5 * GB - LIVE_VRAM_RESERVE)
+        );
+        // No reading for that card: the static budget is used.
+        assert_eq!(budget(&live, Some("Radeon RX 7900 XTX")), None);
+        assert_eq!(budget(&live, None), None);
     }
 
     #[test]

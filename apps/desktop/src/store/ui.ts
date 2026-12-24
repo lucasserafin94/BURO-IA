@@ -1,13 +1,6 @@
 import { create } from 'zustand';
-import type {
-  DownloadState,
-  Effort,
-  StagedAttachment,
-  AgentEvent,
-  AgentStep,
-  ApprovalRequest,
-  RouteRecord,
-} from '@buro/shared-types';
+import type { DownloadState, Effort, AgentEvent, AgentStep, ApprovalRequest, RouteRecord } from '@buro/shared-types';
+import { isForgotten, useDrafts } from './drafts';
 
 /** Effort / fast mode picked before the conversation exists (saved on the first message). */
 export interface ControlsDraft {
@@ -125,8 +118,16 @@ interface UiState {
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   setActiveConversation: (id: string | null) => void;
-  /** The conversation just created from the new-chat screen: keeps the model picked there. */
+  /** The conversation just created: keeps the model picked and the message written on the new-chat screen. */
   startConversation: (id: string) => void;
+  /** A message found in a search, to show once its conversation is read. */
+  focusMessage: { conversationId: string; messageId: string } | null;
+  /** Opens the conversation at that message. */
+  openMessage: (conversationId: string, messageId: string) => void;
+  clearFocusMessage: () => void;
+  /** Ctrl+K: conversations, commands and settings in one box. */
+  paletteOpen: boolean;
+  setPaletteOpen: (open: boolean) => void;
   unreadChatResults: Record<string, ChatResult>;
   chatNotice: ChatNotice | null;
   notifyChatResult: (id: string, result: ChatResult) => void;
@@ -136,7 +137,7 @@ interface UiState {
   closeSettings: () => void;
 }
 
-export const useUi = create<UiState>((set) => ({
+export const useUi = create<UiState>((set, get) => ({
   activeConversationId: null,
   modelOverride: null,
   modelOverrides: readConversationModels(),
@@ -216,7 +217,8 @@ export const useUi = create<UiState>((set) => ({
       unreadChatResults: id ? without(s.unreadChatResults, id) : s.unreadChatResults,
       chatNotice: s.chatNotice?.conversationId === id ? null : s.chatNotice,
     })),
-  startConversation: (id) =>
+  startConversation: (id) => {
+    useDrafts.getState().moveNewChatTo(id);
     set((s) => {
       // The draft's choice moves to the conversation; the next new chat starts on auto.
       const { ['']: draft = null, ...rest } = s.modelOverrides;
@@ -225,13 +227,25 @@ export const useUi = create<UiState>((set) => ({
         modelOverride: draft,
         modelOverrides: saveConversationModel(rest, id, draft),
         controlsDraft: null,
+        activityConversationId: null,
       };
-    }),
+    });
+  },
+  focusMessage: null,
+  openMessage: (conversationId, messageId) => {
+    get().setActiveConversation(conversationId);
+    set({ focusMessage: { conversationId, messageId } });
+  },
+  clearFocusMessage: () => set({ focusMessage: null }),
+  paletteOpen: false,
+  setPaletteOpen: (open) => set({ paletteOpen: open }),
   unreadChatResults: {},
   chatNotice: null,
   notifyChatResult: (id, result) =>
     set((s) => {
       if (s.activeConversationId === id && !s.settingsOpen) return s;
+      // Deleted while it answered: "Abrir conversa" would open nothing.
+      if (isForgotten(id)) return s;
       return {
         unreadChatResults: { ...s.unreadChatResults, [id]: result },
         chatNotice: { conversationId: id, result },
@@ -394,6 +408,7 @@ export const useChat = create<ChatStore>((set) => ({
                     detail: e.detail,
                     images: e.images,
                     diff: e.diff ?? null,
+                    exitCode: e.exitCode ?? null,
                     ms: st.startedAt ? Date.now() - st.startedAt : undefined,
                   }
                 : st,
@@ -412,6 +427,7 @@ export const useChat = create<ChatStore>((set) => ({
               canAllowConversation: e.canAllowConversation,
               origin: e.origin,
               afterInjection: e.afterInjection,
+              diff: e.diff,
             },
           };
           break;
@@ -446,21 +462,6 @@ export function selectDownloadFor(byId: Record<string, DownloadState>, modelRef:
     .filter((d) => d.modelRef === modelRef)
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
 }
-
-interface ComposerFiles {
-  files: StagedAttachment[];
-  add: (files: StagedAttachment[]) => void;
-  remove: (id: string) => void;
-  clear: () => void;
-}
-
-/** Files attached in the composer, waiting to be sent. */
-export const useComposerFiles = create<ComposerFiles>((set) => ({
-  files: [],
-  add: (files) => set((s) => ({ files: [...s.files, ...files] })),
-  remove: (id) => set((s) => ({ files: s.files.filter((f) => f.id !== id) })),
-  clear: () => set({ files: [] }),
-}));
 
 // ------------------------------------------------------------ team jobs (Guru)
 

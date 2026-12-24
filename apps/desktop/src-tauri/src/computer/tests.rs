@@ -132,6 +132,7 @@ fn ctx(dir: &Path, vision: bool) -> ToolContext {
         vision,
         browser: None,
         project: None,
+        files: Default::default(),
     }
 }
 
@@ -429,6 +430,16 @@ async fn screenshot_gives_the_image_or_says_the_model_cannot_see() {
     let o = t.run(&args, &seeing, &CancellationToken::new()).await;
     assert!(o.content.contains("anexada"), "{}", o.content);
     assert!(!o.content.contains(&dir.path().display().to_string()));
+}
+
+/// A call with no target means the whole screen: the check of the required
+/// arguments must not turn it away.
+#[test]
+fn a_screenshot_needs_no_argument() {
+    let t = Screenshot::new(pc(Arc::new(fake())));
+    let args =
+        buro_agent::repair::arguments(&t.spec(), &t.source(), &json!({}), None, false).unwrap();
+    assert_eq!(args, json!({}));
 }
 
 #[tokio::test]

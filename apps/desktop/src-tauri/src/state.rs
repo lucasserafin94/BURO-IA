@@ -11,7 +11,8 @@ use buro_runtime::{InstalledModel, RuntimeAdapter};
 use buro_speech::WhisperEngine;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub struct AppPaths {
@@ -21,9 +22,16 @@ pub struct AppPaths {
     pub registry_cache: PathBuf,
 }
 
+/// Told about every saved change of the settings.
+type SettingsListener = Box<dyn Fn(&AppSettings) + Send + Sync>;
+
 pub struct AppState {
     pub paths: AppPaths,
     store: Mutex<Store>,
+    /// Held from reading the settings to saving them, so two changes at the
+    /// same time never overwrite each other.
+    settings_change: Mutex<()>,
+    settings_listener: OnceLock<SettingsListener>,
     hardware: RwLock<Option<HardwareProfile>>,
     pub registry: Arc<RwLock<ModelRegistry>>,
     /// Image generation engine (stable-diffusion.cpp).
@@ -38,6 +46,10 @@ pub struct AppState {
     pub downloads: DownloadManager,
     /// Cancellation tokens of in-flight generations, by conversation id.
     pub generations: Mutex<HashMap<String, CancellationToken>>,
+    /// Turns going on, from their first step to their last.
+    pub turns: Arc<crate::turn::Turns>,
+    /// BURO is closing: what fails from here on failed because of that.
+    pub closing: AtomicBool,
     pub http: reqwest::Client,
     /// Install references of models that just finished installing; the
     /// resume worker resumes requests that were waiting for them.
@@ -148,11 +160,15 @@ impl AppState {
             tts,
             paths,
             store: Mutex::new(store),
+            settings_change: Mutex::new(()),
+            settings_listener: OnceLock::new(),
             hardware: RwLock::new(hardware),
             registry,
             llamacpp,
             downloads: DownloadManager::new(),
             generations: Mutex::new(HashMap::new()),
+            turns: Default::default(),
+            closing: AtomicBool::new(false),
             staged: Mutex::new(HashMap::new()),
             permissions: Mutex::new(default_permissions()),
             approvals: Default::default(),
@@ -185,15 +201,49 @@ impl AppState {
             .migrate_context())
     }
 
-    /// Saves the settings; what is saved now is the person's choice (a
-    /// context of 8192 is no longer the old default).
-    pub fn save_settings(&self, s: &AppSettings) -> CmdResult<()> {
-        let s = AppSettings {
+    /// Sets who hears about saved settings (the window). Only the first
+    /// call counts.
+    pub fn on_settings_saved(&self, listener: impl Fn(&AppSettings) + Send + Sync + 'static) {
+        let _ = self.settings_listener.set(Box::new(listener));
+    }
+
+    /// Reads, changes and saves the settings in one step: the only way to
+    /// save them. `change` gets the settings as they are now, and nothing is
+    /// saved when it refuses. It must not use the store or the settings of
+    /// this state (both would wait for this same call).
+    pub fn change_settings<E: From<CommandError>>(
+        &self,
+        change: impl FnOnce(&AppSettings) -> Result<AppSettings, E>,
+    ) -> Result<AppSettings, E> {
+        // The lock guards no data of its own: a panic elsewhere left nothing
+        // half-written.
+        let _changing = self
+            .settings_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // What is saved now is the person's choice (a context of 8192 is no
+        // longer the old default).
+        let new = AppSettings {
             context_migrated: true,
-            ..s.clone()
+            ..change(&self.settings()?)?
         };
-        self.store()?.set_setting(SETTINGS_KEY, &s)?;
-        Ok(())
+        self.store()?
+            .set_setting(SETTINGS_KEY, &new)
+            .map_err(CommandError::from)?;
+        // Still inside the lock: the window hears the changes in order.
+        if let Some(listener) = self.settings_listener.get() {
+            listener(&new);
+        }
+        Ok(new)
+    }
+
+    /// [`Self::change_settings`] for a change that cannot be refused.
+    pub fn update_settings(&self, change: impl FnOnce(&mut AppSettings)) -> CmdResult<AppSettings> {
+        self.change_settings(|now| {
+            let mut new = now.clone();
+            change(&mut new);
+            Ok(new)
+        })
     }
 
     /// Text runtime adapter. BURO runs chat only on its own engine; image
@@ -404,4 +454,100 @@ pub fn capabilities_available(all: impl Iterator<Item = Capability>) -> BTreeSet
         caps.insert(Capability::Chat);
     }
     caps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{AgentPermissions, InternetAccess, Theme};
+    use serde_json::json;
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let paths = AppPaths {
+            data_dir: dir.join("data"),
+            log_dir: dir.join("logs"),
+            db_path: dir.join("buro.db"),
+            registry_cache: dir.join("registry.json"),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        AppState::new(
+            paths,
+            Store::open_in_memory().unwrap(),
+            ModelRegistry::load(None).unwrap(),
+            tx,
+        )
+    }
+
+    fn patch(st: &AppState, patch: serde_json::Value) -> CmdResult<AppSettings> {
+        st.change_settings(|now| {
+            now.patched(patch.as_object().unwrap())
+                .map_err(|e| CommandError::invalid(e.to_string()))
+        })
+    }
+
+    #[test]
+    fn two_changes_at_the_same_time_keep_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let (reading, has_read) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                st.change_settings::<CommandError>(|now| {
+                    // The other change starts after this one read the settings.
+                    reading.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    Ok(AppSettings {
+                        internet: InternetAccess::Full,
+                        ..now.clone()
+                    })
+                })
+                .unwrap();
+            });
+            has_read.recv().unwrap();
+            patch(&st, json!({ "theme": "dark" })).unwrap();
+        });
+        let saved = st.settings().unwrap();
+        assert_eq!(saved.internet, InternetAccess::Full);
+        assert_eq!(saved.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn a_removed_model_stays_forgotten_after_the_next_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let model = "llamacpp:gemma3-12b/q4_k_m";
+        patch(
+            &st,
+            json!({ "autoMode": false, "chatModel": model, "roleModels": { "coding": model, "vision": "outro" } }),
+        )
+        .unwrap();
+        st.update_settings(|s| s.forget_model(model)).unwrap();
+        // The composer's internet button, right after.
+        let saved = patch(&st, json!({ "internet": "full" })).unwrap();
+        assert_eq!(saved.chat_model, None);
+        assert_eq!(saved.role_models.coding, None);
+        assert_eq!(saved.role_models.vision.as_deref(), Some("outro"));
+        assert_eq!(saved.internet, InternetAccess::Full);
+        assert_eq!(st.settings().unwrap(), saved);
+    }
+
+    #[test]
+    fn a_refused_change_saves_and_announces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let log = heard.clone();
+        st.on_settings_saved(move |s| log.lock().unwrap().push(s.agent_permissions));
+        assert!(patch(&st, json!({ "theme": "dark", "nope": 1 })).is_err());
+        assert!(patch(&st, json!({ "theme": "dark", "contextWindow": 3 })).is_err());
+        assert_eq!(st.settings().unwrap(), AppSettings::default());
+        assert!(heard.lock().unwrap().is_empty());
+        patch(&st, json!({ "agentPermissions": "allowEdits" })).unwrap();
+        st.update_settings(|s| s.agent_permissions = AgentPermissions::Ask)
+            .unwrap();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [AgentPermissions::AllowEdits, AgentPermissions::Ask]
+        );
+    }
 }

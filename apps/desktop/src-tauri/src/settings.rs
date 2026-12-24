@@ -317,7 +317,63 @@ impl Default for AppSettings {
     }
 }
 
+/// Why a change to the settings was refused. Never carries the values.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SettingsPatchError {
+    #[error("Configuração desconhecida: {0}")]
+    UnknownKey(String),
+    /// A value of the wrong type.
+    #[error("Configurações inválidas.")]
+    WrongType,
+    #[error("{0}")]
+    Invalid(String),
+}
+
+/// Settings that are groups: a patch changes only the fields it names.
+const GROUPS: [&str; 2] = ["roleModels", "cloud"];
+
 impl AppSettings {
+    /// These settings with only the keys of `patch` changed, validated.
+    pub fn patched(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, SettingsPatchError> {
+        use serde_json::Value;
+        let mut doc = serde_json::to_value(self).map_err(|_| SettingsPatchError::WrongType)?;
+        for (key, value) in patch {
+            let slot = doc
+                .get_mut(key)
+                .ok_or_else(|| SettingsPatchError::UnknownKey(key.clone()))?;
+            match (slot, value) {
+                (Value::Object(group), Value::Object(fields)) if GROUPS.contains(&key.as_str()) => {
+                    for (field, value) in fields {
+                        *group.get_mut(field).ok_or_else(|| {
+                            SettingsPatchError::UnknownKey(format!("{key}.{field}"))
+                        })? = value.clone();
+                    }
+                }
+                (slot, value) => *slot = value.clone(),
+            }
+        }
+        let new: Self = serde_json::from_value(doc).map_err(|_| SettingsPatchError::WrongType)?;
+        new.validate().map_err(SettingsPatchError::Invalid)?;
+        Ok(new)
+    }
+
+    /// A removed model is not chosen for anything any more.
+    pub fn forget_model(&mut self, name: &str) {
+        self.role_models.forget(name);
+        for m in [
+            &mut self.chat_model,
+            &mut self.speech_model,
+            &mut self.image_model,
+        ] {
+            if m.as_deref() == Some(name) {
+                *m = None;
+            }
+        }
+    }
+
     /// Whether the context window is "Automático".
     pub fn context_auto(&self) -> bool {
         self.context_window == CONTEXT_AUTO
@@ -541,6 +597,64 @@ mod tests {
         assert!(s.validate().is_ok());
         s.cloud.daily_limit_cents = MAX_LIMIT_CENTS + 1;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn a_patch_changes_only_what_it_names() {
+        let patch = |s: &AppSettings, v: serde_json::Value| s.patched(v.as_object().unwrap());
+        let mut now = AppSettings {
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        now.cloud.enabled = true;
+        now.role_models.vision = Some("ve".into());
+        now.model_gpu_percent.insert("a".into(), 50);
+        let new = patch(
+            &now,
+            serde_json::json!({
+                "internet": "limited",
+                "cloud": { "delegateAgents": "off" },
+                "roleModels": { "coding": "codigo" },
+            }),
+        )
+        .unwrap();
+        let mut expected = now.clone();
+        expected.internet = InternetAccess::Limited;
+        expected.cloud.delegate_agents = DelegateAgents::Off;
+        expected.role_models.coding = Some("codigo".into());
+        assert_eq!(new, expected);
+        // A choice can be cleared.
+        let new = patch(
+            &now,
+            serde_json::json!({ "roleModels": { "vision": null } }),
+        )
+        .unwrap();
+        assert_eq!(new.role_models.vision, None);
+
+        for (bad, why) in [
+            (
+                serde_json::json!({ "agentPermission": "ask" }),
+                SettingsPatchError::UnknownKey("agentPermission".into()),
+            ),
+            (
+                serde_json::json!({ "cloud": { "apiKey": "x" } }),
+                SettingsPatchError::UnknownKey("cloud.apiKey".into()),
+            ),
+            (
+                serde_json::json!({ "internet": "tudo" }),
+                SettingsPatchError::WrongType,
+            ),
+            (
+                serde_json::json!({ "cloud": null }),
+                SettingsPatchError::WrongType,
+            ),
+        ] {
+            assert_eq!(patch(&now, bad), Err(why));
+        }
+        assert!(matches!(
+            patch(&now, serde_json::json!({ "chatModel": "../x" })),
+            Err(SettingsPatchError::Invalid(_))
+        ));
     }
 
     #[test]

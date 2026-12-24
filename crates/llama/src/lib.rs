@@ -13,6 +13,7 @@
 pub mod builds;
 mod engine;
 pub mod gguf;
+pub mod prompt_cache;
 mod puller;
 pub mod release;
 
@@ -21,6 +22,7 @@ pub use engine::{
     LlamaEngine, LoadOverrides, Tuning, ALL_GPU_LAYERS, BUILTIN_CHAT_TEMPLATES, DEFAULT_CONTEXT,
     UNSUPPORTED_FORMAT,
 };
+pub use prompt_cache::PromptCache;
 pub use puller::LlamaPuller;
 pub use release::{select_package, Flavor, LlamaBackend, Package, LLAMA_CPP_TAG};
 

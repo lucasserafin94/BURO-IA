@@ -33,9 +33,8 @@ const serverPids = () => {
   const app = await launch({ dataDir });
   let ok = false;
   try {
-    const s = await app.invoke('get_settings');
-    await app.invoke('update_settings', {
-      settings: { ...s, onboardingCompleted: true, autoMode: true, chatModel: null, internet: 'off' },
+    await app.invoke('patch_settings', {
+      patch: { onboardingCompleted: true, autoMode: true, chatModel: null, internet: 'off' },
     });
     await app.evaluate('location.reload()').catch(() => {});
     await sleep(3000);

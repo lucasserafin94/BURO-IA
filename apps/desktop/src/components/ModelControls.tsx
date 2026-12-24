@@ -12,6 +12,7 @@ import { qk } from '../lib/chat';
 import { CLOUD_PICKER_KEY, amountLabel, isCloudRef, resetLabel, shortPrice } from '../lib/cloud';
 import { useUi } from '../store/ui';
 import { Icon } from './Icon';
+import { Menu, Popover } from './Menu';
 
 export const EFFORT_LABEL: Record<Effort, string> = {
   off: 'Sem pensar',
@@ -147,7 +148,11 @@ function ModelControlRow({
         </button>
       )}
       {entry.cloud && <UsageButton model={entry.model} conversationId={conversationId} />}
-      {error && <span className="error-text small">{error}</span>}
+      {error && (
+        <span className="error-text small" role="alert">
+          {error}
+        </span>
+      )}
     </>
   );
 }
@@ -163,54 +168,38 @@ function EffortMenu({
   modelName: string;
   onChange: (e: Effort) => void;
 }) {
-  const [open, setOpen] = useState(false);
   const onOff = levels.length === 2 && levels.includes('off') && levels.includes('on');
   const label = value ? EFFORT_LABEL[value] : 'Padrão';
   return (
-    <div className="menu-wrap">
-      <button
-        type="button"
-        className="chip-btn"
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="menu"
-        title={`Quanto o ${modelName} pensa antes de responder`}
-      >
-        <Icon name="chip" size={13} /> {onOff ? label : `Esforço: ${label}`}
-        <Icon name="chevronDown" size={12} />
-      </button>
-      {open && (
-        <div className="menu up align-end" role="menu" onMouseLeave={() => setOpen(false)}>
-          <div className="menu-title">{onOff ? 'Raciocínio' : 'Esforço de raciocínio'}</div>
-          {[...levels].reverse().map((l) => (
-            <button
-              key={l}
-              type="button"
-              role="menuitemradio"
-              aria-checked={l === value}
-              className={l === value ? 'checked' : ''}
-              onClick={() => {
-                onChange(l);
-                setOpen(false);
-              }}
-            >
-              <span className="menu-check">{l === value && <Icon name="check" size={14} />}</span>
-              <span>
-                <strong>{EFFORT_LABEL[l]}</strong>
-                <small>
-                  {l === 'off'
-                    ? 'Responde direto, mais rápido e mais barato.'
-                    : l === 'on'
-                      ? 'Pensa antes de responder.'
-                      : l === levels[levels.length - 1]
-                        ? 'Pensa o máximo: mais lento e mais tokens.'
-                        : ''}
-                </small>
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+    <Menu
+      label={onOff ? 'Raciocínio' : 'Esforço de raciocínio'}
+      heading
+      className="up align-end"
+      button={{
+        className: 'chip-btn',
+        title: `Quanto o ${modelName} pensa antes de responder`,
+        children: (
+          <>
+            <Icon name="chip" size={13} /> {onOff ? label : `Esforço: ${label}`}
+            <Icon name="chevronDown" size={12} />
+          </>
+        ),
+      }}
+      items={[...levels].reverse().map((l) => ({
+        id: l,
+        label: EFFORT_LABEL[l],
+        help:
+          l === 'off'
+            ? 'Responde direto, mais rápido e mais barato.'
+            : l === 'on'
+              ? 'Pensa antes de responder.'
+              : l === levels[levels.length - 1]
+                ? 'Pensa o máximo: mais lento e mais tokens.'
+                : undefined,
+        checked: l === value,
+        onSelect: () => onChange(l),
+      }))}
+    />
   );
 }
 
@@ -251,44 +240,36 @@ function UsageButton({ model, conversationId }: { model: string; conversationId:
     staleTime: 60_000,
   });
   return (
-    <div className="menu-wrap">
-      <button
-        type="button"
-        className="chip-btn"
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="dialog"
-        title="Gasto e limites da nuvem"
-      >
-        ☁ Uso
-      </button>
-      {open && (
-        <div
-          className="menu up usage-popover"
-          role="dialog"
-          aria-label="Uso da nuvem"
-          onMouseLeave={() => setOpen(false)}
-        >
-          {q.isLoading && <div className="muted small">Buscando o uso…</div>}
-          {q.error && <div className="error-text">{errorMessage(q.error)}</div>}
-          {q.data && (
-            <>
-              <div className="menu-title">Limites do BURO</div>
-              {q.data.buro.map((b) => (
-                <UsageLine key={b.label} bar={b} />
-              ))}
-              {q.data.providerBars.length > 0 && <div className="menu-title">{q.data.providerLabel}</div>}
-              {q.data.providerBars.map((b) => (
-                <UsageLine key={b.label} bar={b} />
-              ))}
-              {q.data.notes.map((n) => (
-                <p key={n} className="usage-note muted">
-                  {n}
-                </p>
-              ))}
-            </>
-          )}
+    <Popover
+      open={open}
+      onOpenChange={setOpen}
+      label="Uso da nuvem"
+      className="up usage-popover"
+      button={{ className: 'chip-btn', title: 'Gasto e limites da nuvem', children: '☁ Uso' }}
+    >
+      {q.isLoading && <div className="muted small">Buscando o uso…</div>}
+      {q.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(q.error)}
         </div>
       )}
-    </div>
+      {q.data && (
+        <>
+          <div className="menu-title">Limites do BURO</div>
+          {q.data.buro.map((b) => (
+            <UsageLine key={b.label} bar={b} />
+          ))}
+          {q.data.providerBars.length > 0 && <div className="menu-title">{q.data.providerLabel}</div>}
+          {q.data.providerBars.map((b) => (
+            <UsageLine key={b.label} bar={b} />
+          ))}
+          {q.data.notes.map((n) => (
+            <p key={n} className="usage-note muted">
+              {n}
+            </p>
+          ))}
+        </>
+      )}
+    </Popover>
   );
 }

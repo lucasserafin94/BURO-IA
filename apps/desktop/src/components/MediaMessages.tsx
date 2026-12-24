@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import type { CatalogEntry, Message, MessageMeta } from '@buro/shared-types';
+import type { CatalogEntry, Message, MessageMeta, SettingsPatch } from '@buro/shared-types';
 import { api, errorMessage } from '../lib/ipc';
 import { qk } from '../lib/chat';
 import { RATING_LABEL, formatBytes, formatDuration } from '../lib/format';
@@ -71,7 +71,7 @@ function GeneratingCard({
     hint = 'Vídeos levam alguns minutos.';
   }
   return (
-    <div className={`gen-card${video ? ' video' : ''}`} role="status" aria-live="polite">
+    <div className={`gen-card${video ? ' video' : ''}`}>
       <div className="gen-head">
         <span className="activity-mark" aria-hidden="true">
           <i />
@@ -79,7 +79,10 @@ function GeneratingCard({
           <i />
           <i />
         </span>
-        <span className="gen-title">{video ? 'Criando seu vídeo' : 'Criando sua imagem'}</span>
+        {/* Only this is announced: the clock and the steps change all the time. */}
+        <span className="gen-title" role="status">
+          {video ? 'Criando seu vídeo' : 'Criando sua imagem'}
+        </span>
         {elapsed !== null && <span className="gen-time">{formatElapsed(elapsed)}</span>}
       </div>
       {request && <div className="gen-request">“{request}”</div>}
@@ -112,7 +115,6 @@ function GeneratingCard({
 
 export function InstallCard({ message, meta }: { message: Message; meta: InstallMeta }) {
   const qc = useQueryClient();
-  const settings = useQuery({ queryKey: qk.settings, queryFn: api.getSettings });
   const recs = useQuery({
     queryKey: qk.recommendations(meta.capability),
     queryFn: () => api.getRecommendations(meta.capability),
@@ -128,14 +130,11 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
 
   const install = useMutation({
     mutationFn: async (always: boolean) => {
-      if (!chosen?.recommendation.installRef || !settings.data) throw new Error('Nenhum modelo compatível.');
-      const next = {
-        ...settings.data,
-        imageModel:
-          meta.capability === 'IMAGE_GENERATION' ? chosen.recommendation.installRef : settings.data.imageModel,
-        autoInstall: always || settings.data.autoInstall,
-      };
-      qc.setQueryData(qk.settings, await api.updateSettings(next));
+      if (!chosen?.recommendation.installRef) throw new Error('Nenhum modelo compatível.');
+      const patch: SettingsPatch = {};
+      if (meta.capability === 'IMAGE_GENERATION') patch.imageModel = chosen.recommendation.installRef;
+      if (always) patch.autoInstall = true;
+      if (Object.keys(patch).length > 0) qc.setQueryData(qk.settings, await api.patchSettings(patch));
       return api.startModelDownload(chosen.recommendation.installRef, chosen.descriptor.id);
     },
     onSuccess: (d) => {
@@ -159,7 +158,10 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
           </div>
         ) : done ? (
           <div className="install-done-line">
-            <Icon name="check" size={14} /> Modelo instalado — executando seu pedido.
+            <Icon name="check" size={14} />{' '}
+            {meta.status === 'resumed'
+              ? 'Modelo instalado — executando seu pedido.'
+              : 'Modelo instalado. Faço seu pedido assim que esta conversa estiver livre.'}
           </div>
         ) : active && download ? (
           <div className="install-progress">
@@ -232,7 +234,11 @@ export function InstallCard({ message, meta }: { message: Message; meta: Install
             {download?.status === 'cancelled' && <div className="muted small">Instalação cancelada.</div>}
           </>
         )}
-        {error && <div className="error-text">{error}</div>}
+        {error && (
+          <div className="error-text" role="alert">
+            {error}
+          </div>
+        )}
       </div>
     </div>
   );

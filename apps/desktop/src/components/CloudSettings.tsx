@@ -13,6 +13,7 @@ import type {
 } from '@buro/shared-types';
 import { api, errorMessage, isCommandError } from '../lib/ipc';
 import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { contextLabel, formatUsd, sizeLabel } from '../lib/cloud';
 
 const CLOUD_STATUS = ['cloud-status'] as const;
@@ -61,18 +62,11 @@ function useCloudInvalidate() {
 }
 
 export function CloudSettings({ settings }: { settings: AppSettings }) {
-  const qc = useQueryClient();
   const invalidate = useCloudInvalidate();
   const status = useQuery({ queryKey: CLOUD_STATUS, queryFn: () => api.cloudStatus() });
-  const save = useMutation({
-    mutationFn: api.updateSettings,
-    onSuccess: (s) => {
-      qc.setQueryData(qk.settings, s);
-      invalidate();
-    },
-  });
+  const save = useSettingsPatch(invalidate);
   const cloud = settings.cloud;
-  const set = (patch: Partial<AppSettings['cloud']>) => save.mutate({ ...settings, cloud: { ...cloud, ...patch } });
+  const set = (patch: Partial<AppSettings['cloud']>) => save.mutate({ cloud: patch });
   const [confirming, setConfirming] = useState(false);
   const [imageModel, setImageModel] = useState(cloud.imageModel ?? '');
 
@@ -199,7 +193,11 @@ export function CloudSettings({ settings }: { settings: AppSettings }) {
       </div>
 
       <Limits settings={settings} onSave={set} />
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
 
       <h3 className="sub">Provedores</h3>
       {status.error && <div className="error-text">{errorMessage(status.error)}</div>}
@@ -450,7 +448,9 @@ function ProviderRow({
       )}
       {cancelNote && connect.isPending && <div className="field-help">{cancelNote}</div>}
       {(saveKey.error ?? refresh.error ?? connectError) && (
-        <div className="error-text">{errorMessage(saveKey.error ?? refresh.error ?? connectError)}</div>
+        <div className="error-text" role="alert">
+          {errorMessage(saveKey.error ?? refresh.error ?? connectError)}
+        </div>
       )}
     </div>
   );

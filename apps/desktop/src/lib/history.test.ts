@@ -10,7 +10,17 @@ vi.mock('@tauri-apps/api/core', () => ({
   },
 }));
 
-import { editChat, forkChat, lastAnswerId, messagesThrough, qk, regenerateChat, sideEffectsAfter } from './chat';
+import {
+  editChat,
+  forkChat,
+  lastAnswerId,
+  messagesThrough,
+  qk,
+  regenerateChat,
+  showVersion,
+  sideEffectsAfter,
+} from './chat';
+import { useDrafts } from '../store/drafts';
 import { useChat, useUi } from '../store/ui';
 
 const msg = (id: string, role: Message['role'], content = id): Message => ({
@@ -117,6 +127,36 @@ describe('history actions', () => {
       }),
     );
     expect(seen?.map((m) => [m.id, m.content])).toEqual([['u1', 'outra pergunta']]);
+  });
+
+  it('an edit with no new answer gives the text back in the message box', async () => {
+    const answer = (stored: string) =>
+      invoke.mockImplementation((cmd: string) =>
+        Promise.resolve(cmd === 'get_messages' ? [msg('u1', 'user', stored)] : null),
+      );
+    useDrafts.getState().update('c1', { text: 'já escrevia isto' });
+    answer('u1');
+    await editChat(qc, 'c1', 'u1', ' outra pergunta ', null);
+    expect(useDrafts.getState().drafts.c1?.text).toBe('outra pergunta\n\njá escrevia isto');
+    // Answered: it is in the conversation, not in the box.
+    useDrafts.setState({ drafts: {} });
+    answer('outra pergunta');
+    await editChat(qc, 'c1', 'u1', 'outra pergunta', null);
+    expect(useDrafts.getState().drafts.c1).toBeUndefined();
+  });
+
+  it('another version is asked for and everything about the turn is read again', async () => {
+    invoke.mockResolvedValue(null);
+    const keys = [qk.messages('c1'), qk.versions('c1'), ['project-changes', 'c1']];
+    for (const key of keys) qc.setQueryData(key, []);
+    useChat.getState().fail('c1', 'o motor parou');
+    await showVersion(qc, 'c1', 'u2', 1);
+    expect(invoke).toHaveBeenCalledWith('show_version', { conversationId: 'c1', messageId: 'u2', version: 1 });
+    for (const key of keys) expect(qc.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(useChat.getState().streams.c1).toBeUndefined();
+    invoke.mockRejectedValue({ code: 'conversation_busy', message: 'Espere a resposta terminar.' });
+    await showVersion(qc, 'c1', 'u2', 2);
+    expect(useChat.getState().streams.c1?.error).toBe('Espere a resposta terminar.');
   });
 
   it('a refused change shows the reason', async () => {

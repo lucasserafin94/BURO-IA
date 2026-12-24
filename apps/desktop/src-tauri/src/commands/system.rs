@@ -49,6 +49,9 @@ pub struct AppInfo {
     /// True when this build has a signing key and can fetch signed catalog
     /// updates from the official URL.
     pub registry_remote_enabled: bool,
+    /// BURO_DATA_DIR is in use. The window's own storage does not follow it:
+    /// what is kept there belongs to the usual data folder.
+    pub custom_data_dir: bool,
 }
 
 #[tauri::command]
@@ -68,6 +71,7 @@ pub fn get_app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
         registry_origin: reg.origin(),
         registry_models: reg.models().len(),
         registry_remote_enabled: buro_model_registry::remote_updates_enabled(),
+        custom_data_dir: crate::custom_data_dir().is_some(),
     })
 }
 
@@ -96,17 +100,47 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<AppSettings> {
     state.settings()
 }
 
+/// The settings changed, here or on a paired phone: carries all of them.
+pub const SETTINGS_EVENT: &str = "buro://settings-changed";
+
+/// Every saved change of the settings reaches the window from now on.
+pub fn announce_settings(app: &tauri::AppHandle, state: &AppState) {
+    use tauri::Emitter;
+    let app = app.clone();
+    state.on_settings_saved(move |s| {
+        if let Err(e) = app.emit(SETTINGS_EVENT, s) {
+            tracing::warn!(error = %e, "settings event");
+        }
+    });
+}
+
+/// [`AppState::change_settings`], and what a change needs outside the
+/// settings: the voice keyboard's shortcut.
+pub fn change_settings<E: From<CommandError>>(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    change: impl FnOnce(&AppSettings) -> Result<AppSettings, E>,
+) -> Result<AppSettings, E> {
+    let mut voice_before = false;
+    let new = state.change_settings(|now| {
+        voice_before = now.voice_keyboard;
+        change(now)
+    })?;
+    if voice_before != new.voice_keyboard {
+        crate::voice_keyboard::apply(app, new.voice_keyboard);
+    }
+    Ok(new)
+}
+
+/// Changes only the settings named in `patch`.
 #[tauri::command]
-pub fn update_settings(
+pub fn patch_settings(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    settings: AppSettings,
+    patch: serde_json::Map<String, serde_json::Value>,
 ) -> CmdResult<AppSettings> {
-    settings.validate().map_err(CommandError::invalid)?;
-    let before = state.settings()?.voice_keyboard;
-    state.save_settings(&settings)?;
-    if before != settings.voice_keyboard {
-        crate::voice_keyboard::apply(&app, settings.voice_keyboard);
-    }
-    Ok(settings)
+    change_settings(&app, &state, |now| {
+        now.patched(&patch)
+            .map_err(|e| CommandError::invalid(e.to_string()))
+    })
 }

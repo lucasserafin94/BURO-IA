@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Icon } from './Icon';
 
 /** "4 s", "1 min 12 s". */
 export function formatElapsed(ms: number): string {
@@ -18,11 +19,39 @@ export function messageTime(createdAt: string, latencyMs?: number | null): strin
   return latencyMs != null && latencyMs >= 0 ? `${hm} · ${formatElapsed(latencyMs)}` : hm;
 }
 
+const VERIFICATION = {
+  passed: { text: 'Verificado', title: 'Uma verificação do projeto rodou depois da última mudança e passou.' },
+  failed: {
+    text: 'Falhou na verificação',
+    title: 'Uma verificação do projeto rodou depois da última mudança e encontrou erros.',
+  },
+  notRun: { text: 'Não verificado', title: 'A última mudança não passou por uma verificação completa do projeto.' },
+};
+
+/** Whether the project's checks ran on what this answer changed (from the steps, not from the text). */
+export function VerificationBadge({ result }: { result: keyof typeof VERIFICATION }) {
+  const { text, title } = VERIFICATION[result];
+  return (
+    <div className={`msg-flag${result === 'failed' ? ' error' : ''}`} title={title}>
+      <Icon name={result === 'passed' ? 'check' : 'info'} size={12} /> {text}
+    </div>
+  );
+}
+
 /**
  * What BURO is doing right now: animated mark, a short operational label
  * and the elapsed time. Shows activity, never the model's private reasoning.
  */
-export function Activity({ label, since }: { label: string; since: number | null }) {
+export function Activity({
+  label,
+  since,
+  percent = null,
+}: {
+  label: string;
+  since: number | null;
+  /** How much of this step is done, when it is known. */
+  percent?: number | null;
+}) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 500);
@@ -37,7 +66,17 @@ export function Activity({ label, since }: { label: string; since: number | null
         <i />
       </span>
       <span className="activity-label">{label}</span>
-      {since !== null && <span className="activity-time">{formatElapsed(now - since)}</span>}
+      {/* They change all the time: a screen reader hears the step, not the clock. */}
+      {percent !== null && (
+        <span className="activity-time" aria-hidden="true">
+          {percent}%
+        </span>
+      )}
+      {since !== null && (
+        <span className="activity-time" aria-hidden="true">
+          {formatElapsed(now - since)}
+        </span>
+      )}
     </span>
   );
 }

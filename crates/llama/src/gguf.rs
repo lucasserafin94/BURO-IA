@@ -91,6 +91,102 @@ pub fn read_metadata(path: &Path) -> Result<serde_json::Map<String, serde_json::
     read_metadata_from(&mut r)
 }
 
+/// The three markers of "fill in the middle" (prefix, suffix, middle): the
+/// metadata keys that name them, and the token texts llama.cpp looks for
+/// when the keys are missing (`llama-vocab.cpp`).
+const FIM: [(&[&str], &[&str]); 3] = [
+    (
+        &[
+            "tokenizer.ggml.fim_pre_token_id",
+            "tokenizer.ggml.prefix_token_id",
+        ],
+        &[
+            "<|fim_prefix|>",
+            "<fim-prefix>",
+            "<fim_prefix>",
+            "<｜fim▁begin｜>",
+            "<PRE>",
+            "▁<PRE>",
+            "<|code_prefix|>",
+            "<|prefix|>",
+            "<|plamo:fim_prefix|>",
+        ],
+    ),
+    (
+        &[
+            "tokenizer.ggml.fim_suf_token_id",
+            "tokenizer.ggml.suffix_token_id",
+        ],
+        &[
+            "<|fim_suffix|>",
+            "<fim-suffix>",
+            "<fim_suffix>",
+            "<｜fim▁hole｜>",
+            "<SUF>",
+            "▁<SUF>",
+            "<|code_suffix|>",
+            "<|suffix|>",
+            "<|plamo:fim_suffix|>",
+        ],
+    ),
+    (
+        &[
+            "tokenizer.ggml.fim_mid_token_id",
+            "tokenizer.ggml.middle_token_id",
+        ],
+        &[
+            "<|fim_middle|>",
+            "<fim-middle>",
+            "<fim_middle>",
+            "<｜fim▁end｜>",
+            "<MID>",
+            "▁<MID>",
+            "<|code_middle|>",
+            "<|middle|>",
+            "<|plamo:fim_middle|>",
+        ],
+    ),
+];
+
+/// Whether llama-server can complete between a prefix and a suffix with
+/// this model (`/infill`): it refuses models without the three markers.
+pub fn supports_infill(path: &Path) -> Result<bool, GgufError> {
+    let mut r = BufReader::new(std::fs::File::open(path)?);
+    let keys = read_header(&mut r)?;
+    let mut found = [false; 3];
+    for _ in 0..keys {
+        let key = read_string(&mut r)?;
+        let ty = u32_le(&mut r)?;
+        if key != "tokenizer.ggml.tokens" || ty != 9 {
+            read_value(&mut r, ty)?;
+            for (f, (names, _)) in found.iter_mut().zip(FIM) {
+                *f |= names.contains(&key.as_str());
+            }
+            continue;
+        }
+        let elem = u32_le(&mut r)?;
+        let n = u64_le(&mut r)?;
+        if elem != 8 {
+            return Err(GgufError::Invalid(format!("vocabulário do tipo {elem}")));
+        }
+        for _ in 0..n {
+            let len = u64_le(&mut r)?;
+            // The markers are short; most of the vocabulary is not read.
+            if len > 32 {
+                skip(&mut r, len)?;
+                continue;
+            }
+            let mut token = [0u8; 32];
+            let token = &mut token[..len as usize];
+            r.read_exact(token)?;
+            for (f, (_, texts)) in found.iter_mut().zip(FIM) {
+                *f |= texts.iter().any(|t| t.as_bytes() == token);
+            }
+        }
+    }
+    Ok(found == [true; 3])
+}
+
 /// Metadata plus what the tensor table says (expert weights per layer).
 pub fn read_info(path: &Path) -> Result<GgufInfo, GgufError> {
     let file = std::fs::File::open(path)?;
@@ -243,9 +339,8 @@ pub fn metadata_from_prefix(
     Ok(out)
 }
 
-fn read_metadata_from<R: BufRead + Seek>(
-    r: &mut R,
-) -> Result<serde_json::Map<String, serde_json::Value>, GgufError> {
+/// Checks the header and returns how many metadata keys follow it.
+fn read_header<R: Read>(r: &mut R) -> Result<u64, GgufError> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC {
@@ -262,6 +357,13 @@ fn read_metadata_from<R: BufRead + Seek>(
     if keys > MAX_KEYS {
         return Err(GgufError::Invalid(format!("{keys} chaves")));
     }
+    Ok(keys)
+}
+
+fn read_metadata_from<R: BufRead + Seek>(
+    r: &mut R,
+) -> Result<serde_json::Map<String, serde_json::Value>, GgufError> {
+    let keys = read_header(r)?;
     let mut out = serde_json::Map::new();
     for _ in 0..keys {
         let key = read_string(r)?;
@@ -487,6 +589,47 @@ pub(crate) mod tests {
         assert!(!read_metadata(&p)
             .unwrap()
             .contains_key("tokenizer.ggml.tokens"));
+    }
+
+    #[test]
+    fn infill_needs_the_three_markers_by_key_or_by_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.gguf");
+        let check = |bytes: &[u8]| {
+            std::fs::write(&p, bytes).unwrap();
+            supports_infill(&p).unwrap()
+        };
+        assert!(!check(&qwen3_8b()));
+        let ids = [
+            ("tokenizer.ggml.fim_pre_token_id", 1.into()),
+            ("tokenizer.ggml.fim_suf_token_id", 2.into()),
+            ("tokenizer.ggml.fim_mid_token_id", 3.into()),
+        ];
+        assert!(check(&build(&ids)));
+        assert!(!check(&build(&ids[..2])));
+        // Qwen's files have no ids: llama.cpp finds the tokens by text.
+        let mut b = Vec::new();
+        b.extend_from_slice(MAGIC);
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        let s = |b: &mut Vec<u8>, t: &str| {
+            b.extend_from_slice(&(t.len() as u64).to_le_bytes());
+            b.extend_from_slice(t.as_bytes());
+        };
+        s(&mut b, "tokenizer.ggml.tokens");
+        b.extend_from_slice(&9u32.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes());
+        for t in [
+            "a token longer than any of the markers",
+            "<|fim_prefix|>",
+            "<|fim_middle|>",
+            "<|fim_suffix|>",
+        ] {
+            s(&mut b, t);
+        }
+        assert!(check(&b));
     }
 
     #[test]

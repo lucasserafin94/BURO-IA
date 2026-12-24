@@ -82,12 +82,16 @@ pub fn at_launch(app: &AppHandle) {
 }
 
 /// How often the idle check runs.
-const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(60);
+const IDLE_CHECK: std::time::Duration = std::time::Duration::from_secs(30);
+/// Silence before the open conversation's cache is written to disk.
+const SAVE_AFTER_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Frees the GPU when the chat model sat unused for
 /// `free_gpu_after_minutes` (like Ollama's keep-alive): games and other
 /// programs get the video memory back, and the next message reloads the
-/// model and goes on with the saved conversation.
+/// model and goes on with the saved conversation. That conversation is saved
+/// after a minute of silence even when the GPU is never freed, so closing
+/// BURO or a crash does not lose what the model already read.
 pub fn free_gpu_when_idle(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -96,6 +100,7 @@ pub fn free_gpu_when_idle(app: &AppHandle) {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
+            state.llamacpp.save_if_idle(SAVE_AFTER_IDLE).await;
             let minutes = state
                 .settings()
                 .map(|s| s.free_gpu_after_minutes)

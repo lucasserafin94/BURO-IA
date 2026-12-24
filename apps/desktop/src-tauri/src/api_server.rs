@@ -2,23 +2,30 @@
 //! other apps on this computer, through an OpenAI-, Ollama- and
 //! Anthropic-compatible API (`crates/api-server`). Off by default;
 //! 127.0.0.1 only unless "Permitir acesso na rede local" is on (then the
-//! key is mandatory); chat only.
+//! key is mandatory). Installing and deleting models ([`crate::api_manage`])
+//! has its own setting, also off by default.
 
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use async_trait::async_trait;
 use buro_api_server::{
-    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, Upstream,
+    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, Upstream,
 };
 use buro_core::{Capability, RuntimeKind};
 use buro_runtime::RuntimeAdapter;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 
 const SETTING_KEY: &str = "api_server";
 const KEY_SECRET: &str = "api-server-key";
+/// In the data folder while the server listens: its address, for the
+/// `buro` command (`crates/cli`). Never the key.
+const ADDRESS_FILE: &str = "api-server.json";
 /// Ollama's port: apps made for Ollama find BURO without changes.
 pub const DEFAULT_PORT: u16 = 11434;
 
@@ -32,6 +39,8 @@ pub struct ApiServerConfig {
     /// "Permitir acesso na rede local": listens on 0.0.0.0. Always with
     /// the key (set together; [`apply`] enforces it too).
     pub lan: bool,
+    /// "Permitir instalar e apagar modelos": `/api/pull` and `/api/delete`.
+    pub manage: bool,
 }
 
 impl Default for ApiServerConfig {
@@ -41,6 +50,7 @@ impl Default for ApiServerConfig {
             port: DEFAULT_PORT,
             require_key: false,
             lan: false,
+            manage: false,
         }
     }
 }
@@ -56,6 +66,8 @@ impl ApiServerConfig {
 pub struct ApiServerRuntime {
     running: Mutex<Option<(u16, CancellationToken)>>,
     error: Mutex<Option<String>>,
+    /// Other programs asking to delete a model.
+    pub delete_asks: crate::api_manage::DeleteAsks,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -75,6 +87,47 @@ pub struct ApiServerStatus {
     /// `http://<this computer's LAN address>:<port>` while running with
     /// `lan` (empty when no local network address was found).
     pub lan_urls: Vec<String>,
+    /// "Permitir instalar e apagar modelos" is on.
+    pub manage: bool,
+    /// How to run the `buro` command installed with BURO, ready to paste in
+    /// a terminal. `None` when it is not there.
+    pub cli: Option<String>,
+}
+
+/// The `buro` command next to this program.
+fn cli_command() -> Option<String> {
+    // An AppImage runs from a folder that is gone when BURO closes.
+    if std::env::var_os("APPIMAGE").is_some() {
+        return None;
+    }
+    let name = if cfg!(windows) { "buro.exe" } else { "buro" };
+    let file = std::env::current_exe().ok()?.with_file_name(name);
+    file.is_file().then(|| quoted(&file))
+}
+
+/// A program's path as a terminal takes it: PowerShell runs a quoted path
+/// only after `&`.
+fn quoted(file: &Path) -> String {
+    let call = if cfg!(windows) { "& " } else { "" };
+    format!("{call}\"{}\"", file.display())
+}
+
+/// Writes (or removes) [`ADDRESS_FILE`].
+fn publish_address(data_dir: &Path, port: Option<u16>) {
+    let file = data_dir.join(ADDRESS_FILE);
+    let done = match port {
+        Some(p) => std::fs::write(
+            &file,
+            serde_json::json!({ "url": format!("http://127.0.0.1:{p}") }).to_string(),
+        ),
+        None => match std::fs::remove_file(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(e) = done {
+        tracing::warn!(error = %e, "address of the local API server not saved");
+    }
 }
 
 /// A host name label: letters, digits and `-`, lower case.
@@ -244,6 +297,60 @@ fn installed_at(state: &AppState, id: &str) -> Option<String> {
     Some(chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
 }
 
+/// What only the model's file tells about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct FileFacts {
+    architecture: Option<String>,
+    thinking: bool,
+    insert: bool,
+}
+
+/// A file's path, size and time: another file in the same place is read
+/// again.
+type FileKey = (PathBuf, u64, Option<SystemTime>);
+
+/// [`FileFacts`] of the installed models. Clients list the models often,
+/// and reading a header takes a moment.
+fn facts_cache() -> &'static Mutex<HashMap<FileKey, FileFacts>> {
+    static CACHE: OnceLock<Mutex<HashMap<FileKey, FileFacts>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn facts_of(file: &Path) -> FileFacts {
+    let Ok(meta) = std::fs::metadata(file) else {
+        return FileFacts::default();
+    };
+    let key = (file.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Some(known) = facts_cache().lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return known;
+    }
+    let facts = match read_facts(file) {
+        Ok(facts) => facts,
+        Err(e) => {
+            // Not remembered: the file may only be busy (an antivirus).
+            tracing::debug!(error = %e, "model header not read");
+            return FileFacts::default();
+        }
+    };
+    if let Ok(mut c) = facts_cache().lock() {
+        c.insert(key, facts.clone());
+    }
+    facts
+}
+
+fn read_facts(file: &Path) -> Result<FileFacts, buro_llama::gguf::GgufError> {
+    let meta = buro_llama::gguf::read_metadata(file)?;
+    let text = |k: &str| meta.get(k).and_then(|v| v.as_str());
+    let template = text("tokenizer.chat_template").unwrap_or_default();
+    Ok(FileFacts {
+        architecture: text("general.architecture").map(str::to_string),
+        // A switch in the template, or a template that always thinks.
+        thinking: buro_runtime::effort_from_template(template).is_some()
+            || template.contains("<think>"),
+        insert: buro_llama::gguf::supports_infill(file)?,
+    })
+}
+
 struct BuroBackend {
     app: AppHandle,
 }
@@ -267,6 +374,11 @@ impl Backend for BuroBackend {
                     return None;
                 }
                 let id = m.model.name.strip_prefix(PREFIX)?.to_string();
+                let facts = state
+                    .llamacpp
+                    .model_file(&m.model.name)
+                    .map(|f| tokio::task::block_in_place(|| facts_of(&f)))
+                    .unwrap_or_default();
                 Some(ModelInfo {
                     family: m
                         .model
@@ -281,6 +393,9 @@ impl Backend for BuroBackend {
                     vision: caps.contains(&Capability::Vision),
                     tools: caps.contains(&Capability::Tools),
                     embedding,
+                    thinking: facts.thinking,
+                    insert: facts.insert,
+                    architecture: facts.architecture,
                     size: m.model.size,
                     modified_at: installed_at(&state, &id),
                     id,
@@ -409,6 +524,22 @@ impl Backend for BuroBackend {
         out
     }
 
+    async fn installable(&self) -> Vec<String> {
+        crate::api_manage::installable(&self.app.state::<AppState>()).await
+    }
+
+    async fn pull(
+        &self,
+        id: &str,
+        on_step: &(dyn Fn(PullStep) + Send + Sync),
+    ) -> Result<(), BackendError> {
+        crate::api_manage::pull(&self.app, id, on_step).await
+    }
+
+    async fn delete(&self, id: &str) -> Result<(), BackendError> {
+        crate::api_manage::delete(&self.app, id).await
+    }
+
     fn record(&self, route: &str, model: &str, ok: bool) {
         let state = self.app.state::<AppState>();
         let decision = if ok { "allowed" } else { "failed" };
@@ -437,6 +568,7 @@ pub async fn apply(app: &AppHandle) {
     let state = app.state::<AppState>();
     stop(&state);
     set_error(&state, None);
+    publish_address(&state.paths.data_dir, None);
     let cfg = config(&state);
     if !cfg.enabled {
         return;
@@ -484,6 +616,7 @@ pub async fn apply(app: &AppHandle) {
     if let Ok(mut r) = state.api_server.running.lock() {
         *r = Some((cfg.port, token.clone()));
     }
+    publish_address(&state.paths.data_dir, Some(cfg.port));
     tracing::info!(
         port = cfg.port,
         require_key = cfg.needs_key(),
@@ -496,6 +629,7 @@ pub async fn apply(app: &AppHandle) {
         api_key,
         lan: cfg.lan,
         host_names: if cfg.lan { host_names() } else { Vec::new() },
+        manage: cfg.manage,
     };
     tauri::async_runtime::spawn(async move {
         let mine = token.clone();
@@ -541,6 +675,8 @@ fn status_of(state: &AppState) -> CmdResult<ApiServerStatus> {
             Some(p) if cfg.lan => lan_urls(p),
             _ => Vec::new(),
         },
+        manage: cfg.manage,
+        cli: cli_command(),
     })
 }
 
@@ -560,7 +696,7 @@ pub async fn set_api_server(
         return Err(CommandError::invalid("Use uma porta entre 1024 e 65535."));
     }
     let state = app.state::<AppState>();
-    let lan = config(&state).lan;
+    let ApiServerConfig { lan, manage, .. } = config(&state);
     if lan && !require_key {
         return Err(CommandError::invalid(
             "Com o acesso na rede local ligado a chave é obrigatória. Desligue o acesso na rede local primeiro.",
@@ -571,6 +707,7 @@ pub async fn set_api_server(
         port,
         require_key,
         lan,
+        manage,
     };
     state.store()?.set_setting(SETTING_KEY, &cfg)?;
     let _ = state.store()?.audit(
@@ -617,9 +754,50 @@ pub async fn set_api_server_lan(app: AppHandle, enabled: bool) -> CmdResult<ApiS
     status_of(&state)
 }
 
+/// "Permitir instalar e apagar modelos".
+#[tauri::command]
+pub async fn set_api_server_manage(app: AppHandle, enabled: bool) -> CmdResult<ApiServerStatus> {
+    let state = app.state::<AppState>();
+    let cfg = ApiServerConfig {
+        manage: enabled,
+        ..config(&state)
+    };
+    state.store()?.set_setting(SETTING_KEY, &cfg)?;
+    let _ = state.store()?.audit(
+        "user",
+        "api.server.manage",
+        None,
+        if enabled { "enabled" } else { "disabled" },
+        None,
+    );
+    apply(&app).await;
+    status_of(&state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_file_has_the_address_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(ADDRESS_FILE);
+        publish_address(dir.path(), None);
+        publish_address(dir.path(), Some(11500));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "{\"url\":\"http://127.0.0.1:11500\"}"
+        );
+        publish_address(dir.path(), None);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn the_command_is_ready_to_paste() {
+        let shown = quoted(Path::new("/opt/BURO AI/buro"));
+        assert!(shown.ends_with("\"/opt/BURO AI/buro\""), "{shown}");
+        assert_eq!(shown.starts_with("& "), cfg!(windows));
+    }
 
     #[test]
     fn off_by_default_on_ollamas_port() {
@@ -630,6 +808,50 @@ mod tests {
         let old: ApiServerConfig = serde_json::from_str("{\"enabled\":true}").unwrap();
         assert_eq!(old.port, DEFAULT_PORT);
         assert!(!old.lan, "the LAN option is off for saved configurations");
+        assert!(!c.manage && !old.manage, "installing is off until asked");
+    }
+
+    /// A GGUF header with text keys only.
+    fn gguf(keys: &[(&str, &str)]) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+        for (k, v) in keys {
+            b.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            b.extend_from_slice(k.as_bytes());
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(v.len() as u64).to_le_bytes());
+            b.extend_from_slice(v.as_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn what_a_model_can_do_comes_from_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.gguf");
+        let arch = ("general.architecture", "qwen3");
+        let template = "tokenizer.chat_template";
+        std::fs::write(&file, gguf(&[arch, (template, "{{ messages }}")])).unwrap();
+        let plain = facts_of(&file);
+        assert_eq!(plain.architecture.as_deref(), Some("qwen3"));
+        assert!(!plain.thinking && !plain.insert);
+        // Another file in the same place is not answered from the cache.
+        let hybrid = "{% if enable_thinking %}<think>{% endif %}";
+        std::fs::write(&file, gguf(&[arch, (template, hybrid)])).unwrap();
+        assert!(facts_of(&file).thinking);
+        assert_eq!(
+            facts_of(&dir.path().join("sumiu.gguf")),
+            FileFacts::default()
+        );
+        // A file that could not be read is tried again on the next listing.
+        let broken = dir.path().join("ocupado.gguf");
+        std::fs::write(&broken, b"GG").unwrap();
+        assert_eq!(facts_of(&broken), FileFacts::default());
+        let cache = facts_cache().lock().unwrap();
+        assert!(cache.keys().any(|k| k.0 == file));
+        assert!(!cache.keys().any(|k| k.0 == broken));
     }
 
     #[test]

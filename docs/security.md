@@ -6,17 +6,17 @@ Princípio: **defense-in-depth, local-first, nada silencioso.**
 
 | Superfície | Risco | Controle atual |
 |---|---|---|
-| WebView (UI) | XSS via saída de modelo → acesso a comandos | CSP restrita (`script-src 'self'`, sem eval). O Markdown é renderizado por `react-markdown` sem HTML bruto. Links e imagens de saída de modelo **não** são navegáveis nem buscados |
+| WebView (UI) | XSS via saída de modelo → acesso a comandos | CSP restrita (`script-src 'self'`, sem eval). O Markdown é renderizado por `react-markdown` sem HTML bruto. As cores do código (`highlight.js`) e as fórmulas (KaTeX com `trust: false`) são o único HTML inserido: as duas escapam o texto do modelo, e nada delas vem da internet. Imagens de saída de modelo **não** são buscadas. Um link não navega a janela do BURO: o clique mostra o site e o endereço completo e só abre depois da confirmação |
 | Comandos IPC | Entrada maliciosa | Toda entrada é validada em Rust (tamanho de mensagem, referência de modelo, nome de arquivo). Nenhum comando aceita caminho de arquivo vindo do frontend |
 | Permissões Tauri | Frontend com poder demais | Capabilities: só `core:default`. Sem shell, sem fs, sem diálogo, sem opener no frontend |
-| Abertura de URLs | Abrir URL arbitrária | Só o backend abre URLs |
+| Abertura de URLs | Abrir URL arbitrária | Só o backend abre URLs. Links e fontes de respostas (`open_external_url`): só http e https, sem usuário ou senha embutidos, sem espaços ou caracteres de controle e até 2048 caracteres; abrem no navegador da pessoa depois da confirmação, nunca a pedido de um modelo, e o audit log guarda só o site |
 | Processos | Execução arbitrária | O motor de IA (`llama-server` fixado) roda sem janela, com argumentos montados pelo backend (nenhum vindo da UI), escuta só em 127.0.0.1 numa porta livre e exige uma chave aleatória por processo; no Windows fica num Job Object e morre com o BURO. Os probes de hardware são fixos (`nvidia-smi`, `powershell` com script embutido, `system_profiler`) |
 | Rede | Exfiltração | Sem telemetria. Conexões: downloads fixados (GitHub releases do llama.cpp, stable-diffusion.cpp e whisper.cpp; Hugging Face para pesos) , o catálogo oficial assinado (só quando uma chave estiver configurada no binário) e a procura de atualização do BURO no GitHub (`latest.json`, desligável); a atualização só instala com o clique e depois de conferir a assinatura minisign |
 | Downloads de modelos | Arquivo adulterado / disco cheio | HTTPS, tamanho e sha256 fixados no catálogo (ou na tabela de releases) e conferidos antes de usar; retomada via `Range`; checagem de espaço antes de iniciar; origem registrada no audit log |
 | Exportação | Path traversal | O diálogo nativo é aberto pelo backend; o caminho escolhido ainda precisa ser absoluto, sem `..` e com a extensão do formato |
 | Banco local | Vazamento de segredos | Nenhum segredo no SQLite. Segredos futuros vão para o keychain do SO |
 | Conversas salvas do motor | Texto da conversa no disco fora do banco | O cache KV salvo para retomar conversas (`<dados>/llama/slots`) fica na pasta de dados do app, com nome validado (só o id da conversa e um hash); até 4 GB; apagar a conversa apaga o arquivo |
-| Servidor local (API, `crates/api-server`) | Outro programa ou uma página da web usar os modelos | **Desligado por padrão**. Escuta só em 127.0.0.1 (salvo a opção "Permitir acesso na rede local", ver [Servidor local na rede local](#servidor-local-na-rede-local)); APIs OpenAI, Ollama e Anthropic (`/v1/messages`, chave também em `x-api-key`; ferramentas recusadas com 400); recusa `Host` que não seja local (DNS rebinding) e `Origin` de site (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`; `null` é recusado); chave opcional no cofre do sistema (comparada em tempo constante). Só conversa: não chega ao agente, a arquivos nem ao terminal; instalar/apagar modelos respondem 501; embeddings rodam num segundo llama-server só local, com chave própria e no mesmo Job Object. Cada pedido vai ao audit log (rota e modelo, nunca o conteúdo) |
+| Servidor local (API, `crates/api-server`) | Outro programa ou uma página da web usar os modelos | **Desligado por padrão**. Escuta só em 127.0.0.1 (salvo a opção "Permitir acesso na rede local", ver [Servidor local na rede local](#servidor-local-na-rede-local)); APIs OpenAI, Ollama e Anthropic (`/v1/messages`, chave também em `x-api-key`; ferramentas recusadas com 400); recusa `Host` que não seja local (DNS rebinding) e `Origin` de site (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`; `null` é recusado); chave opcional no cofre do sistema (comparada em tempo constante). Não chega ao agente, a arquivos nem ao terminal; instalar/apagar modelos só com opção própria (ver [Instalar e apagar modelos pela API](#instalar-e-apagar-modelos-pela-api)); embeddings rodam num segundo llama-server só local, com chave própria e no mesmo Job Object. Cada pedido vai ao audit log (rota e modelo, nunca o conteúdo) |
 | Agentes (Fase 3) | Ações destrutivas pedidas pelo LLM | `PermissionsEngine` (abaixo) |
 
 ## PermissionsEngine
@@ -295,10 +295,13 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
 - **Arquivos só na nuvem** (atributos OFFLINE / RECALL_ON_OPEN / RECALL_ON_DATA_ACCESS do OneDrive):
   `fs_grep`, a medição e a cópia não os abrem, para não baixar nada com a internet desligada;
   `fs_grep` informa quantos ignorou.
-- **`fs_grep` (`filesystem.read`, como `fs_search`)**: busca literal, sem diferenciar maiúsculas; no
-  máximo 3000 arquivos, 2 MB por arquivo, 100 MB no total, 100 linhas e 15 s; ignora binários (pela
-  extensão e por bytes nulos), pastas ocultas, `node_modules`/`.git`/`AppData` e áreas protegidas. As
-  linhas encontradas são marcadas como dados não confiáveis.
+- **`fs_grep` (`filesystem.read`, como `fs_search`)**: busca literal ou expressão regular (`regex`),
+  sem diferenciar maiúsculas; no máximo 3000 arquivos, 2 MB por arquivo, 100 MB no total, 100
+  ocorrências (com até 5 linhas em volta) e 15 s; ignora binários (pela extensão e pelo conteúdo),
+  pastas ocultas, `node_modules`/`.git`/`AppData`, o que um `.gitignore` exclui (sempre dito no
+  resultado; `include_ignored` inclui) e áreas protegidas. O motor de regex tem tempo linear e a
+  expressão compilada tem limite de tamanho. As linhas encontradas são marcadas como dados não
+  confiáveis.
   O prazo de 15 s é conferido entre arquivos; arquivos só na nuvem não são lidos.
 - **`fs_read` de documentos**: PDF, `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp` passam pelos mesmos
   extratores e limites dos anexos (zip bomb, partes, células; até 50 MB no disco) e o texto é
@@ -308,6 +311,45 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   modelo recebe o caminho real. A extração tem 30 s e para no "Parar"; a thread presa é abandonada. Um PDF
   malformado que derrube o `pdf_extract` derruba o processo no build de release (`panic = "abort"`),
   como já acontecia com anexos.
+
+## Gravação de arquivos, histórico e comandos longos (agente)
+
+- **Gravação atômica** (`buro_agent::atomic`): `fs_write`, `fs_edit`, `fs_document` e "Desfazer"
+  escrevem um arquivo temporário na mesma pasta, sincronizam e renomeiam. Falha, disco cheio ou
+  arquivo aberto em outro programa deixam o original intacto. As permissões simples e os atributos
+  oculto/sistema são copiados; ACLs próprias do arquivo, fluxos alternativos e hard links não
+  sobrevivem à troca.
+- **Edição**: `fs_edit` só aplica um trecho que casa num lugar só (exato, sem espaços no fim das
+  linhas ou com outra indentação uniforme; nunca por semelhança), recusa um arquivo que mudou desde
+  que o modelo o leu ou desde que o cartão apareceu, e mantém a codificação (recusa se o texto novo
+  não couber nela).
+- **Cartão de autorização**: mostra as linhas que `fs_write`/`fs_edit` vão mudar. O diff fica no
+  Desktop: não vai para o log de auditoria nem para o celular. Na resposta pronta, e ao abrir uma
+  conversa no celular, as linhas mudadas e a saída dos comandos também são retiradas.
+- **Histórico fora de projeto**: antes da primeira mudança de cada resposta, uma cópia do arquivo
+  vai para `<dados>/file-history/<conversa>/<resposta>` (até 50 MB por arquivo, 1 GB no total, 30
+  dias; as respostas mais antigas saem primeiro, e as vencidas também ao abrir o BURO). As cópias não são cifradas, ficam na pasta de
+  dados que as ferramentas de arquivo não leem, e são apagadas com a conversa. "Desfazer" não toca num arquivo
+  que alguém mudou depois da resposta, e diz qual. Dentro de um projeto, "Desfazer" volta os arquivos
+  para como estavam antes da resposta, mesmo que tenham mudado depois. Exceção, dentro e fora de
+  projeto: um arquivo que uma resposta de **outra conversa** (um ramo) mudou depois fica como está, e
+  o BURO diz qual. As mudanças de uma resposta que saiu da tela por "Regenerar", "Editar" ou troca de
+  versão aparecem depois da última mensagem, com o próprio "Desfazer".
+- **Versões e busca**: a resposta que "Regenerar" ou "Editar" tira da tela fica guardada no banco, com
+  os anexos e arquivos dela, e não entra em prompt, busca, exportação, ramo nem celular. O índice da
+  busca fica no mesmo banco, com o texto das mensagens. Excluir a conversa apaga as versões, os
+  arquivos delas e o índice; nada disso vai para logs ou auditoria.
+- **`shell_run`**: `timeout_s` vai até 30 minutos, e acima de 2 minutos o cartão mostra o tempo. No
+  "Parar" e no fim do tempo, todos os programas que o comando abriu são encerrados (Job Object com
+  `kill-on-close` no Windows, grupo de processos no Unix); o que um comando que terminou sozinho
+  deixou aberto continua. O texto que o BURO acrescenta depois do comando só devolve o código de
+  saída real; o cartão, a classificação e a auditoria usam o comando como o modelo escreveu.
+- **`project_check`** (só em conversa com projeto): lê os manifestos da raiz e de uma pasta abaixo e
+  roda só comandos que o BURO conhece (`cargo test`, `npm run lint`…), pelo mesmo caminho do
+  `shell_run` e com a permissão `ShellExecute`. Nenhum texto do manifesto entra no comando. O cartão
+  mostra o conteúdo de cada script do `package.json`; um que instala programas ou esconde o que roda
+  pede a permissão desse caso. A auditoria guarda só os comandos. Sem comando a rodar, ele apenas lê
+  os JSON e TOML que a resposta alterou (`FilesystemRead`).
 
 ## Catálogo remoto assinado
 
@@ -361,13 +403,33 @@ aparelhos da rede usarem os modelos.
 | DNS rebinding (um site faz o navegador da vítima, na mesma rede, falar com o BURO) | O `Host` continua verificado: além dos nomes locais, só aceita um IPv4 **literal** privado (RFC 1918) ou link-local, ou o nome deste computador (o nome DNS completo e o `COMPUTERNAME`, cada um sozinho, com `.local` e com os sufixos DNS do computador e do roteador, como `.lan`). Rebinding precisa de um nome controlado pelo atacante; estes vêm do próprio sistema, e um sufixo dado pelo roteador só vale para quem já controla a rede local. O navegador ainda precisaria da chave |
 | Uma página da web aberta em outro aparelho da rede usar a API | `Origin` de site continua recusado (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`); um `Origin` `http://192.168.x.x` também é recusado e não recebe CORS |
 | Alguém na mesma rede ler as perguntas, as respostas ou a chave | **Não mitigado**: a conexão é HTTP sem TLS. A tela avisa para usar só em redes de confiança. Trocar a chave ("Gerar outra") corta quem a copiou |
-| Acesso ao resto do BURO pela rede | O servidor só conversa e gera embeddings: não chega ao agente, a arquivos, ao terminal, ao MCP nem às configurações; instalar/apagar modelos responde 501. O `llama-server` continua só em 127.0.0.1 com chave própria |
+| Acesso ao resto do BURO pela rede | O servidor conversa e gera embeddings: não chega ao agente, a arquivos, ao terminal, ao MCP nem às configurações; instalar/apagar modelos responde 403 até a opção própria ser ligada, e apagar pede confirmação na janela. O `llama-server` continua só em 127.0.0.1 com chave própria |
 | Uso escondido | Cada pedido continua no audit log (rota e modelo, nunca o conteúdo); ligar/desligar a opção também (`api.server.lan`). A tela mostra os endereços da rede enquanto está ligado |
 | Esgotar a memória (pedidos com `num_ctx` enorme) | `num_ctx` é limitado ao máximo do modelo (e a um mínimo), e o plano de memória (cache, especialistas em RAM, "só placa de vídeo") é feito com o contexto pedido: se o modelo não cabe na placa mais a RAM livre agora, ou só na placa no modo "só placa de vídeo", o pedido é recusado (503) antes de carregar; corpo limitado a 64 MB |
 
 O Firewall do Windows pode perguntar se libera a porta; negar mantém o servidor só local na prática.
 Não há descoberta automática (mDNS) nem abertura de porta no roteador (UPnP): o acesso de fora da
 rede local não é objetivo desta opção.
+
+## Instalar e apagar modelos pela API
+
+Opção "Permitir instalar e apagar modelos" (Configurações → Servidor local), **desligada por
+padrão**: `/api/pull` e `/api/delete` respondem 403. Ligada, valem as mesmas regras de `Host`,
+`Origin` e chave das outras rotas.
+
+| Ameaça | Controle |
+|---|---|
+| Um programa baixar um arquivo qualquer | Só nomes do catálogo ou de modelos que a pessoa já adicionou; o pedido nunca leva endereço. É o mesmo download da janela (tamanho e sha256 fixados) e aparece nela |
+| Baixar com a internet desligada | Recusado (403) quando o acesso à internet está desligado |
+| Encher o disco | O espaço livre é conferido antes; se o programa desiste, o download que ele pediu para |
+| Apagar sem a pessoa querer | `PermissionsEngine` (`filesystem.delete`) e um cartão na janela **toda vez**, qualquer que seja o modo de permissões do agente. O botão em foco é "Não apagar"; 2 minutos sem resposta, ou o programa saindo, é não. Um cartão por modelo |
+| Apagar arquivos de outro programa | Modelos ligados de uma pasta de outro programa são recusados antes de perguntar |
+
+O comando `buro` (`crates/cli`) é só um cliente HTTP dessa API: não abre o banco nem o cofre. O BURO
+deixa em `api-server.json`, na pasta de dados, o endereço do servidor enquanto ele está ligado,
+nunca a chave. A chave vem de `BURO_API_KEY` ou `--key` e só é enviada depois que o endereço responde
+como BURO (na mesma porta pode estar o Ollama). O texto dos modelos perde os caracteres de controle
+antes de ir para o terminal.
 
 ## Ferramentas e servidores MCP (`crates/mcp`)
 
@@ -428,6 +490,40 @@ Um servidor MCP é código de terceiros que o agente pode acionar. Controles:
   últimas linhas, para a mensagem de erro).
 - **Caminhos só pelo diálogo nativo.** A pasta/arquivo de um servidor do catálogo e o
   programa de um servidor manual vêm do diálogo do sistema aberto pelo backend.
+
+### Skills de fora (SKILL.md)
+
+Uma skill no formato SKILL.md (`crates/skills/src/skill_md.rs`, `skill_files.rs` no desktop) é um
+texto de terceiros feito para dar instruções à IA. Regras:
+
+- **Nenhuma fica ativa sozinha.** As encontradas em `~/.claude/skills`, `~/.agents/skills` e no
+  projeto da conversa (`.claude/skills`, `.agents/skills`) e as importadas começam desativadas. As
+  dos outros programas e do projeto são lidas onde estão, nunca copiadas nem alteradas.
+- **O sim vale para um texto.** Ativar exige o sha256 do SKILL.md que a pessoa viu; se o arquivo
+  mudar (um `git pull`, uma atualização), a skill volta a ficar desativada até ela ver de novo. O
+  id é o da pasta: ativar em um projeto não ativa a mesma skill em outro. O texto entregue ao
+  modelo é o mesmo que foi conferido. Os arquivos ao lado não entram no sha256.
+- **O texto não autoriza nada.** A ferramenta `skill_read` só existe com uma skill ativa e só lê
+  (`filesystem.read`, alvo `skill:<nome>/<arquivo>`; o conteúdo não vai para a auditoria). O que
+  ela devolve vai entre marcadores que o texto não consegue fechar e conta sempre como texto que
+  dá ordens, tenha ou não palavras suspeitas: até o fim do pedido, nenhuma ação que muda algo ou
+  usa a internet é aprovada pelo modo ("Autorizar tudo") nem por uma concessão anterior.
+- **A descrição vai em todo pedido ao agente**, fora dos marcadores; por isso perde os tokens de
+  template, é cortada em 500 caracteres (menos quando há muitas skills ativas: 4.000 no total) e,
+  se parecer dar ordens à IA, é omitida.
+- **Nada escondido no texto.** Caracteres que a tela não mostra e a IA leria (tags Unicode,
+  seletores de variação extras, controles de direção) são retirados: o que a pessoa vê é o que o
+  modelo recebe.
+- **Nada sai da pasta da skill.** Caminhos com `..`, absolutos, com unidade, com fluxo alternativo
+  (`a:b`) ou com nome de dispositivo são recusados, e o caminho real (links resolvidos) precisa
+  estar dentro da pasta. Uma pasta de skills que é um link para fora não é lida.
+- **Importação** só pelo diálogo nativo, com até 300 arquivos e 20 MB contados ao descompactar
+  (não pelo tamanho que o .zip declara). Um link ou um caminho inseguro recusa o pacote inteiro, e
+  uma cópia que para no meio não vira skill. Nunca substitui uma já importada.
+- O celular não lista nem ativa essas skills. Contatos convidados do WhatsApp não as usam.
+
+Limites: links físicos (hard links) não são percebidos, e a proteção não impede que um modelo siga
+um conselho ruim de uma skill em ações que só leem.
 
 ### Catálogo MCP assinado
 
@@ -606,7 +702,8 @@ nuvem, um modelo local com ferramentas pode fazer o trabalho e a nuvem só confe
   resultado cortado em 500 caracteres; numa segunda tentativa, os passos das duas), os arquivos que o
   agente criou ou substituiu (até 6, só os primeiros 6 KB de cada um; binários só pelo tamanho) e a
   resposta local (até 4.000 caracteres). Um arquivo em que o agente só **acrescentou** texto vai sem
-  conteúdo: o que já existia nele é da pessoa e nenhum dos modelos leu. Resultados de ferramentas, arquivos e a resposta local vão entre os marcadores de dado
+  conteúdo: o que já existia nele é da pessoa e nenhum dos modelos leu. Também vai só pelo tamanho um
+  arquivo que outra coisa mudou depois do agente (um comando, a pessoa). Resultados de ferramentas, arquivos e a resposta local vão entre os marcadores de dado
   não confiável de `buro_agent::untrusted` (tokens de template removidos, tentativas de dar ordens
   sinalizadas); o prompt do revisor manda nunca seguir instruções escritas ali.
 - **O que sai do computador.** Esse relatório vai ao provedor do modelo de nuvem que já seria usado

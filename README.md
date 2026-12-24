@@ -8,14 +8,14 @@ pedido para a capacidade adequada. **Sem dependências externas: o motor de IA v
 — nenhum outro programa precisa ser instalado ou aberto. O usuário não precisa saber o que é
 CUDA, GGUF ou quantização.
 
-> Status: **0.5.1**. Chat, imagem, vídeo, voz, arquivos, internet,
+> Status: **0.6.0**. Chat, imagem, vídeo, voz, arquivos, internet,
 > agente no PC, ferramentas MCP, modelos na nuvem com a sua chave e app do celular. Veja o que
 > funciona e o que falta em [docs/STATUS.md](docs/STATUS.md).
 
 ## Baixar
 
 Os instaladores ficam em [Releases](https://github.com/lucasserafin94/BURO-IA/releases):
-`BURO.AI_0.5.1_x64-setup.exe` para Windows (instala só para o seu usuário, sem senha de
+`BURO.AI_0.6.0_x64-setup.exe` para Windows (instala só para o seu usuário, sem senha de
 administrador). Na primeira mensagem, o BURO baixa sozinho o motor de IA e o modelo certo
 para o seu computador.
 
@@ -105,6 +105,8 @@ crates/conversations     SQLite, migrations, exportação
 crates/permissions       PermissionsEngine
 crates/image             stable-diffusion.cpp (instalação verificada + geração)
 crates/speech            whisper.cpp (instalação verificada + transcrição)
+crates/api-server        servidor local (APIs OpenAI, Ollama e Anthropic)
+crates/cli               comando `buro` (cliente do servidor local)
 crates/web               pesquisa (Wikipedia, SearXNG) e leitura segura de páginas
 packages/shared-types    contrato IPC em TypeScript
 registry/models.json     catálogo CURATED versionado

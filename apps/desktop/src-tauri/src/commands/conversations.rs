@@ -1,7 +1,7 @@
 use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use buro_conversations::{
-    export_conversation as render_export, Conversation, ExportFormat, Message,
+    export_conversation as render_export, Conversation, ExportFormat, Message, SearchHit,
 };
 use std::path::{Component, Path};
 use tauri::State;
@@ -9,17 +9,17 @@ use tauri::State;
 pub const DEFAULT_TITLE: &str = "Nova conversa";
 
 #[tauri::command]
-pub fn list_conversations(
+pub fn list_conversations(state: State<'_, AppState>) -> CmdResult<Vec<Conversation>> {
+    Ok(state.store()?.list_conversations()?)
+}
+
+/// The conversations with `query` in the title or in a message, and where.
+#[tauri::command]
+pub fn search_conversations(
     state: State<'_, AppState>,
-    query: Option<String>,
-) -> CmdResult<Vec<Conversation>> {
-    let store = state.store()?;
-    Ok(
-        match query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-            Some(q) => store.search_conversations(q)?,
-            None => store.list_conversations()?,
-        },
-    )
+    query: String,
+) -> CmdResult<Vec<SearchHit>> {
+    Ok(state.store()?.search(&query)?)
 }
 
 #[tauri::command]
@@ -63,6 +63,7 @@ pub fn delete_conversation(state: State<'_, AppState>, id: String) -> CmdResult<
             &attachments,
             &assets,
         );
+        crate::projects::forget_conversation(&state.paths.data_dir, &id);
     }
     state.llamacpp.forget_conversation(&id);
     store.audit("user", "conversation.delete", Some(&id), "allowed", None)?;

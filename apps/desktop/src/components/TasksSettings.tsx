@@ -12,7 +12,32 @@ const EXAMPLES = [
   'toda sexta às 17h resuma minha semana',
 ];
 
+/** A one-time task: turned off, it is over instead of paused. */
+const isOnce = (s: unknown) => typeof s === 'object' && s !== null && 'kind' in s && s.kind === 'once';
+
+const ENDED_EARLY = new Set(['interrompida', 'cancelada']);
+
+/** What the last run did, when it says more than "it went fine". */
+function lastLabel(t: TaskView) {
+  switch (t.lastStatus) {
+    case 'na fila':
+      return ' · na fila: espera a conversa ou o modelo ficar livre';
+    case 'executando':
+      return ' · rodando agora';
+    case 'interrompida':
+      return ' · interrompida: o BURO fechou antes de terminar. Use Rodar agora para repetir';
+    case 'cancelada':
+      return ' · a última foi cancelada';
+    case 'erro':
+      return ' · a última falhou';
+    default:
+      return '';
+  }
+}
+
 function nextLabel(t: TaskView) {
+  if (!t.enabled && !isOnce(t.schedule)) return 'pausada';
+  if (!t.enabled && ENDED_EARLY.has(t.lastStatus ?? '')) return 'nenhuma';
   if (!t.enabled) return t.lastRun ? 'concluída' : 'pausada';
   if (!t.nextRun) return '—';
   const d = new Date(t.nextRun);
@@ -42,7 +67,10 @@ export function TasksSettings() {
     onSuccess: set,
   });
   const remove = useMutation({ mutationFn: api.deleteTask, onSuccess: set });
-  const runNow = useMutation({ mutationFn: api.runTaskNow });
+  const runNow = useMutation({
+    mutationFn: api.runTaskNow,
+    onSettled: () => void qc.invalidateQueries({ queryKey: key }),
+  });
   const err = create.error ?? toggle.error ?? remove.error ?? runNow.error ?? error;
 
   return (
@@ -78,7 +106,11 @@ export function TasksSettings() {
           </button>
         ))}
       </div>
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
       {data.length === 0 ? (
         <div className="muted small">Nenhuma tarefa ainda.</div>
       ) : (
@@ -94,7 +126,7 @@ export function TasksSettings() {
                 <div className="muted small">
                   {t.when} · próxima: {nextLabel(t)}
                   {t.runCount > 0 ? ` · executada ${t.runCount}×` : ''}
-                  {t.lastStatus === 'erro' ? ' · a última falhou' : ''}
+                  {lastLabel(t)}
                 </div>
               </div>
               <div className="skill-actions">

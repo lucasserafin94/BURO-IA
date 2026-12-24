@@ -174,6 +174,43 @@ pub struct Sampling {
     pub seed: Option<i64>,
 }
 
+/// What the engine itself measured. Integers, so outcomes stay comparable;
+/// durations are in microseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EngineTimings {
+    /// Prompt tokens read for this answer (without the cached ones).
+    pub prompt_tokens: u64,
+    pub prompt_us: u64,
+    /// Tokens written.
+    pub generated_tokens: u64,
+    pub generation_us: u64,
+    /// Prompt tokens reused from the engine's cache.
+    pub cached_tokens: u64,
+}
+
+impl EngineTimings {
+    /// Two steps of the same answer (an agent run) as one measure.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            prompt_tokens: self.prompt_tokens + other.prompt_tokens,
+            prompt_us: self.prompt_us + other.prompt_us,
+            generated_tokens: self.generated_tokens + other.generated_tokens,
+            generation_us: self.generation_us + other.generation_us,
+            cached_tokens: self.cached_tokens + other.cached_tokens,
+        }
+    }
+}
+
+/// How far the engine is in reading the prompt of an answer, before its
+/// first word. Only what it really has to read: tokens reused from its
+/// cache are left out, so 0 to `total` is the wait itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptProgress {
+    pub read: u64,
+    pub total: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatOutcome {
@@ -184,6 +221,13 @@ pub struct ChatOutcome {
     pub total_duration_ms: Option<u64>,
     pub done_reason: Option<String>,
     pub cancelled: bool,
+    /// Measured by the engine; `None` when it does not report timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<EngineTimings>,
+    /// The number BURO's own engine gave this request, in the order it took
+    /// them: tells whose text its cache holds now. `None`: another runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_request: Option<u64>,
 }
 
 /// A function the model may call (JSON-schema parameters).
@@ -260,6 +304,11 @@ pub struct ToolChatRequest {
     /// chat does (agent steps keep it hidden).
     #[serde(default)]
     pub show_reasoning: bool,
+    /// The answer must be a tool call (`tool_choice: "required"`): BURO's
+    /// engine and OpenAI-style providers. The other adapters let the model
+    /// choose, as always.
+    #[serde(default)]
+    pub require_tool: bool,
 }
 
 impl ChatRequest {
@@ -306,6 +355,7 @@ impl ToolChatRequest {
             }),
             sampling: request.sampling.clone(),
             show_reasoning: true,
+            require_tool: false,
         }
     }
 }
@@ -317,6 +367,15 @@ pub struct ToolChatOutcome {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub cancelled: bool,
+    /// Why the model stopped ("stop", "tool_calls", "length"…).
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+    /// Calls whose arguments could not be read: the index in `tool_calls`
+    /// and the raw text. They must never run as if they had no arguments.
+    #[serde(default)]
+    pub call_errors: Vec<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings: Option<EngineTimings>,
 }
 
 /// Contract every inference runtime implements. Methods that a runtime
@@ -378,6 +437,19 @@ pub trait RuntimeAdapter: Send + Sync {
         on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
         cancel: CancellationToken,
     ) -> RuntimeResult<ChatOutcome>;
+
+    /// [`RuntimeAdapter::chat_stream`] that also tells how much of the
+    /// prompt was read. A runtime that does not report it never calls
+    /// `on_prompt`.
+    async fn chat_stream_with_progress(
+        &self,
+        request: ChatRequest,
+        on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+        _on_prompt: &(dyn Fn(PromptProgress) + Send + Sync),
+        cancel: CancellationToken,
+    ) -> RuntimeResult<ChatOutcome> {
+        self.chat_stream(request, on_delta, cancel).await
+    }
 
     /// One model step with function calling. Text deltas stream through
     /// `on_delta`; requested tool calls are returned, not executed.

@@ -180,7 +180,9 @@ export function BrowserPanel() {
       </div>
       <div className="browser-foot muted small">
         {error ? (
-          <span className="error-text">{error}</span>
+          <span className="error-text" role="alert">
+            {error}
+          </span>
         ) : frame ? (
           <span title={frame.url}>{frame.title || frame.url}</span>
         ) : (

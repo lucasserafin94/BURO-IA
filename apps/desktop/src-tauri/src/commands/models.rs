@@ -383,42 +383,31 @@ pub async fn delete_model(
     runtime: RuntimeKind,
     name: String,
 ) -> CmdResult<()> {
+    remove_model(&state, runtime, &name).await
+}
+
+/// Deletes a model's files, after the person agreed.
+pub async fn remove_model(state: &AppState, runtime: RuntimeKind, name: &str) -> CmdResult<()> {
     if runtime == RuntimeKind::Piper {
-        let (m, v) = crate::tts::parse_piper_ref(&name)
+        let (m, v) = crate::tts::parse_piper_ref(name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.tts.remove_voice(&m, &v)?;
     } else if runtime == RuntimeKind::WhisperCpp {
-        let (m, v) = crate::speech::parse_whisper_ref(&name)
+        let (m, v) = crate::speech::parse_whisper_ref(name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.speech.remove_model(&m, &v)?;
     } else if runtime == RuntimeKind::SdCpp {
-        let (m, v) = crate::image::parse_sd_ref(&name)
+        let (m, v) = crate::image::parse_sd_ref(name)
             .ok_or_else(|| CommandError::invalid("Referência de modelo inválida."))?;
         state.image.remove_model(&m, &v)?;
     } else {
-        state.adapter(runtime)?.delete_model(&name).await?;
+        state.adapter(runtime)?.delete_model(name).await?;
     }
     // Forget the selection if the user removed the chosen model.
-    let mut s = state.settings()?;
-    if s.role_models.all().any(|m| *m == name) {
-        s.role_models.forget(&name);
-        state.save_settings(&s)?;
-    }
-    if s.chat_model.as_deref() == Some(name.as_str()) {
-        s.chat_model = None;
-        state.save_settings(&s)?;
-    }
-    if s.speech_model.as_deref() == Some(name.as_str()) {
-        s.speech_model = None;
-        state.save_settings(&s)?;
-    }
-    if s.image_model.as_deref() == Some(name.as_str()) {
-        s.image_model = None;
-        state.save_settings(&s)?;
-    }
+    state.update_settings(|s| s.forget_model(name))?;
     state
         .store()?
-        .audit("user", "model.delete", Some(&name), "allowed", None)?;
+        .audit("user", "model.delete", Some(name), "allowed", None)?;
     Ok(())
 }
 

@@ -2,7 +2,7 @@
 //! ready to open or save, like the files of ChatGPT or Claude.
 
 use crate::state::AppState;
-use std::path::Path;
+use buro_agent::{StepRecord, Wrote};
 
 /// A block shorter than this is an example in the text, not a file.
 const MIN_LINES: usize = 3;
@@ -134,32 +134,15 @@ pub fn save_code(state: &AppState, conversation_id: &str, message_id: &str, answ
         .count()
 }
 
-/// Files the agent created or changed ("Criar C:\…\a.txt"), as paths.
-pub fn written_files<'a>(steps: impl IntoIterator<Item = (&'a str, bool, &'a str)>) -> Vec<String> {
-    const VERBS: &[&str] = &["Criar ", "Substituir ", "Acrescentar texto em "];
-    // fs_document: "Criar planilha do Excel C:\…".
-    const KINDS: &[&str] = &[
-        "documento do Word ",
-        "planilha do Excel ",
-        "apresentação do PowerPoint ",
-        "PDF ",
-    ];
+/// Files the agent created, replaced or added to that are still there. One it
+/// only edited is the person's, not something the answer made.
+pub fn written_files<'a>(steps: impl IntoIterator<Item = &'a StepRecord>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for (tool, ok, summary) in steps {
-        if !ok || !matches!(tool, "fs_write" | "fs_document") {
-            continue;
-        }
-        let Some(mut path) = VERBS.iter().find_map(|v| summary.strip_prefix(v)) else {
-            continue;
-        };
-        if tool == "fs_document" {
-            let Some(p) = KINDS.iter().find_map(|k| path.strip_prefix(k)) else {
-                continue;
-            };
-            path = p;
-        }
-        if Path::new(path).is_file() && !out.iter().any(|p| p == path) {
-            out.push(path.to_string());
+    let saved = steps.into_iter().filter_map(|s| s.file.as_ref());
+    for f in saved.filter(|f| !matches!(f.how, Wrote::Edited { .. })) {
+        let path = f.path.display().to_string();
+        if f.path.is_file() && !out.contains(&path) {
+            out.push(path);
         }
     }
     out
@@ -178,6 +161,7 @@ pub fn save_written(state: &AppState, conversation_id: &str, message_id: &str, p
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn code_blocks_become_named_files() {
@@ -213,26 +197,46 @@ mod tests {
     }
 
     #[test]
-    fn agent_writes_are_found_in_step_summaries() {
-        let dir = std::env::temp_dir().join(format!("buro-written-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("a.txt");
-        std::fs::write(&f, "x").unwrap();
-        let summary = format!("Criar {}", f.display());
-        let steps = [
-            ("fs_write", true, summary.as_str()),
-            ("fs_write", false, "Criar C:/nao/existe.txt"),
-            ("fs_list", true, "Listar C:/"),
-        ];
-        assert_eq!(written_files(steps), vec![f.display().to_string()]);
-        // Documents made by fs_document are outputs too.
-        let x = dir.join("vendas.xlsx");
+    fn the_files_the_agent_saved_are_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, x) = (dir.path().join("a.txt"), dir.path().join("vendas.xlsx"));
+        std::fs::write(&a, "x").unwrap();
         std::fs::write(&x, "PK").unwrap();
-        let summary = format!("Criar planilha do Excel {}", x.display());
+        let wrote = |path: Option<&Path>, how: Wrote| StepRecord {
+            step_id: "s".into(),
+            tool: "fs_write".into(),
+            // Written for people, and shorter inside a project.
+            summary: "Salvou a.txt (o original era binário)".into(),
+            ok: true,
+            detail: String::new(),
+            decision: "allowed".into(),
+            images: Vec::new(),
+            diff: None,
+            exit_code: None,
+            evidence: false,
+            file: path.map(|p| buro_agent::FileWritten {
+                path: p.to_path_buf(),
+                how,
+                after: String::new(),
+            }),
+            mark: None,
+        };
+        let step = |path: Option<&Path>| wrote(path, Wrote::Whole);
+        let gone = dir.path().join("apagado.txt");
+        let edited = dir.path().join("da-pessoa.txt");
+        std::fs::write(&edited, "x").unwrap();
+        let before = String::new();
+        let steps = [
+            wrote(Some(&edited), Wrote::Edited { before }),
+            step(Some(&a)),
+            step(None),
+            step(Some(&gone)),
+            step(Some(&x)),
+            step(Some(&a)),
+        ];
         assert_eq!(
-            written_files([("fs_document", true, summary.as_str())]),
-            vec![x.display().to_string()]
+            written_files(&steps),
+            [a.display().to_string(), x.display().to_string()]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

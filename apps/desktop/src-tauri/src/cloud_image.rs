@@ -91,14 +91,11 @@ pub async fn run(
         ));
     }
     let started = std::time::Instant::now();
+    let mut turn = crate::turn::TurnGuard::start(state, cid);
+    let token = turn.token().clone();
     let assistant = state.store()?.add_message_with_meta(cid, Role::Assistant, "", MessageStatus::Streaming,
         Some(json!({"type":"image","status":"generating","model":format!("OpenAI · {model}"),"request":prompt})))?;
-    let token = CancellationToken::new();
-    if let Ok(mut generations) = state.generations.lock() {
-        if let Some(old) = generations.insert(cid.into(), token.clone()) {
-            old.cancel();
-        }
-    }
+    turn.writes(&assistant.id);
     send(ChatEvent::Started {
         user_message: user.clone(),
         assistant_message_id: assistant.id.clone(),
@@ -142,17 +139,7 @@ pub async fn run(
     .await;
     // "Parar" leaves this turn's token as the conversation's current one; a
     // newer turn replaced it (and owns the entry now).
-    let still_current = match state.generations.lock() {
-        Ok(mut generations) => {
-            let current = generations.get(cid) == Some(&token);
-            if current {
-                generations.remove(cid);
-            }
-            current
-        }
-        Err(_) => false,
-    };
-    let reason = crate::image::CancelReason::of(still_current);
+    let reason = crate::image::CancelReason::of(turn.end());
     let (status, error, meta) = match result {
         Ok((asset, width, height)) => (
             MessageStatus::Complete,
@@ -207,6 +194,7 @@ pub async fn run(
         })?;
         store.get_message(cid, &assistant.id)?
     };
+    turn.answered();
     if let Some(error) = error {
         send(ChatEvent::Failed {
             code: "cloud_image".into(),

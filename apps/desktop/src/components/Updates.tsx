@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import type { AppSettings, UpdateInfo, UpdateProgress } from '@buro/shared-types';
 import { api, errorMessage, UPDATE_AVAILABLE_EVENT, UPDATE_EVENT } from '../lib/ipc';
 import { formatBytes } from '../lib/format';
-import { qk } from '../lib/chat';
+import { useSettingsPatch } from '../lib/settings';
 import { Icon } from './Icon';
 
 /** Download progress of an update the person started. */
@@ -44,21 +44,21 @@ function InstallButton({ version }: { version: string }) {
         {busy ? 'Atualizando…' : `Atualizar para ${version} e reiniciar`}
       </button>
       {busy && progress && <span className="muted small">{progressLabel(progress)}</span>}
-      {install.error && <div className="error-text">{errorMessage(install.error)}</div>}
+      {install.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(install.error)}
+        </div>
+      )}
     </div>
   );
 }
 
 /** Configurações → Atualizações: the version, "Atualizar agora" and the automatic options. */
 export function UpdateSettings({ settings }: { settings: AppSettings }) {
-  const qc = useQueryClient();
   const info = useQuery({ queryKey: ['app-info'], queryFn: api.getAppInfo });
   const progress = useUpdateProgress();
   const now = useMutation({ mutationFn: api.updateNow });
-  const save = useMutation({
-    mutationFn: (patch: Partial<AppSettings>) => api.updateSettings({ ...settings, ...patch }),
-    onSuccess: (s) => qc.setQueryData(qk.settings, s),
-  });
+  const save = useSettingsPatch();
   const installing = now.isPending && !!progress && progress.status !== 'failed';
   const latest = now.data && !now.data.version;
   return (
@@ -79,9 +79,13 @@ export function UpdateSettings({ settings }: { settings: AppSettings }) {
       </div>
       <p className="field-help">
         Procura a versão mais nova; se houver, baixa, instala e reinicia o BURO. Suas conversas e modelos ficam como
-        estão. Se uma resposta estiver sendo escrita, espere terminar.
+        estão. Se houver uma resposta ou uma tarefa em andamento, espere terminar.
       </p>
-      {now.error && <div className="error-text">{errorMessage(now.error)}</div>}
+      {now.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(now.error)}
+        </div>
+      )}
       <div className="field">
         <div>
           <div className="field-label">Procurar ao abrir</div>
@@ -104,7 +108,7 @@ export function UpdateSettings({ settings }: { settings: AppSettings }) {
           <div className="field-label">Instalar sozinho</div>
           <div className="field-help">
             Quando a procura ao abrir encontra uma versão nova, o BURO instala e reinicia sem perguntar (a assinatura é
-            conferida do mesmo jeito). Se uma resposta estiver sendo escrita, ele só avisa.
+            conferida do mesmo jeito). Se houver uma resposta ou uma tarefa em andamento, ele espera terminar.
           </div>
         </div>
         <input
@@ -116,7 +120,11 @@ export function UpdateSettings({ settings }: { settings: AppSettings }) {
           aria-label="Instalar atualizações sozinho"
         />
       </div>
-      {save.error && <div className="error-text">{errorMessage(save.error)}</div>}
+      {save.error && (
+        <div className="error-text" role="alert">
+          {errorMessage(save.error)}
+        </div>
+      )}
     </div>
   );
 }

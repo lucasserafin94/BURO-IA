@@ -155,7 +155,11 @@ export function EngineSettings({ runtime }: { runtime: RuntimeStatus | undefined
           {back.isPending && <div className="muted small">Voltando…</div>}
         </>
       )}
-      {err && <div className="error-text">{errorMessage(err)}</div>}
+      {err && (
+        <div className="error-text" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
     </div>
   );
 }

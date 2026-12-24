@@ -172,10 +172,8 @@ async function installModel(app) {
   try {
     const model = await installModel(app);
     console.log(`modelo: ${model.name}`);
-    const s = await app.invoke('get_settings');
-    await app.invoke('update_settings', {
-      settings: {
-        ...s,
+    await app.invoke('patch_settings', {
+      patch: {
         onboardingCompleted: true,
         autoMode: false,
         chatModel: model.name,

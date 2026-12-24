@@ -45,12 +45,35 @@ a conta". Crie aqui (Nova tarefa) ou direto no chat; cada tarefa pode ser ativad
 resposta chega na conversa e numa notificação do computador. O BURO precisa estar aberto (pode
 ficar minimizado). Também abre pelo botão Tarefas no rodapé da barra lateral.
 
+Se a conversa da tarefa estiver ocupada, a tarefa espera até 30 minutos e depois roda numa conversa
+nova chamada Tarefas. Se o BURO fechar no meio, a tarefa aparece como interrompida: clique em Rodar
+agora para repetir. Desativar ou excluir a tarefa, ou excluir a conversa em que ela está
+respondendo, interrompe o que ela estiver fazendo. Depois de restaurar uma cópia do banco de dados,
+as tarefas de uma vez só que já passaram do horário também aparecem como interrompidas, porque já
+podem ter sido feitas; as que se repetem seguem no próximo horário.
+
 ## Configurações → Skills
 
 Skills são caminhos prontos para tipos de pedido (resumir vídeo do YouTube, ler uma página, etc.).
 O BURO escolhe a skill sozinho pelo que você escreve. Cada skill pode ser ativada ou desativada, e
 você pode criar a sua com nome, para que serve, quando ativar e instruções para a IA. Também abre
 pelo botão Skills no rodapé da barra lateral.
+
+Na parte Skills de fora (SKILL.md) ficam as skills no formato do Claude Code e do Codex: uma pasta
+com um arquivo SKILL.md e, às vezes, outros ao lado. O BURO mostra as que já estão nas pastas de
+skills desses programas e as do projeto aberto na conversa, sem copiar nem mudar nada. Para trazer
+outra, use Importar de uma pasta ou Importar de um .zip (até 300 arquivos e 20 MB). Só as importadas
+têm o botão de apagar, que remove a cópia do BURO.
+
+Todas começam desativadas, porque foram escritas por outras pessoas. Clique em Ver e ativar para ler
+o texto e ver de que pasta ele vem; só depois aparece o botão de ativar. Se o texto mudar, a skill
+fica desativada até você ver outra vez. O limite é de 20 ativas.
+
+A IA usa essas skills quando pode agir no computador, inclusive em um projeto de código; em uma
+conversa simples com a IA local, com ou sem arquivo anexado, elas não entram. Ela vê só o nome e a
+descrição e lê o resto quando o pedido combina. Para pedir uma pelo nome, escreva a palavra skill e o nome dela, por exemplo: use a
+skill revisar-contrato. Depois que a IA lê uma skill, até o fim daquele pedido o BURO pergunta antes
+de cada ação que muda algo ou usa a internet, mesmo com Autorizar tudo.
 
 ## Configurações → Ferramentas (MCP)
 
@@ -70,6 +93,8 @@ Agente no computador: o que o BURO pode fazer no PC (ler arquivos; criar ou alte
 sites, rodar comandos; instalar programas) e a Atividade recente, com cada ação e quem autorizou.
 Peça na conversa, por exemplo "liste os arquivos da pasta Downloads". Na caixa de mensagem, escolha **Agente do computador** ou **Agente de código** para definir quem executa aquele pedido com o modelo selecionado. Ative **Até concluir** para pedidos longos: o agente tenta e confere resultados por até 512 etapas; você pode parar a qualquer momento. As permissões e confirmações do agente continuam valendo.
 
+Numa conversa com um projeto aberto, o agente pode rodar as verificações que o projeto já tem (testes, lint, tipos e compilação, em Cargo, npm, Python e Go) e conferir os arquivos JSON e TOML que alterou. Quando ele muda código, a resposta mostra **Verificado** (uma verificação rodou depois da última mudança e passou), **Falhou na verificação** (rodou e achou erros) ou **Não verificado**. Isso vem do que rodou de verdade, não do que o modelo escreveu. Verificado não garante que não há erros: só diz que essas verificações passaram.
+
 ## Configurações → Conexões
 
 Usar o BURO fora deste computador. App BURO no celular: clique em Usar em casa (mesmo Wi-Fi), depois
@@ -85,8 +110,10 @@ existe.
 Deixa outros programas deste computador (VS Code com Continue ou Cline, Cursor, Open WebUI, scripts)
 usarem os modelos locais do BURO. Ligue em Ligar o servidor local; a porta padrão é 11434 (a mesma
 do Ollama) e pode ser trocada em Salvar porta. A API é compatível com OpenAI, Ollama e a API de
-mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. É só
-conversa: a API não usa o agente, os arquivos nem o terminal. Em Usar com Claude Code, Codex e
+mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. A API não usa
+o agente, os arquivos nem o terminal. Permitir instalar e apagar modelos (desligado) deixa outros
+programas baixarem modelos do catálogo, com a internet ligada em Privacidade; para apagar, o BURO
+pergunta na janela toda vez e, sem resposta em 2 minutos, não apaga. Em Usar com Claude Code, Codex e
 OpenCode, escolha o modelo e clique em Abrir numa pasta: o BURO abre o agente de código num
 terminal, já usando o modelo deste computador.
 
@@ -102,12 +129,24 @@ Acesso à internet (Desligada, Limitada ou Total), SearXNG opcional, Buscador da
 com chave grátis de api.search.brave.com, para notícias e preços do dia) e onde ficam o banco de
 dados, os modelos e os registros (logs).
 
+O BURO faz uma cópia do banco de dados por dia, na pasta backups ao lado dele, e guarda as 5 mais
+novas; também faz uma antes de uma atualização que muda o banco. Se o banco estragar, o BURO avisa ao
+abrir e pergunta antes de restaurar uma cópia. Uma conversa excluída continua nessas cópias até elas
+serem trocadas pelas mais novas.
+
+Uma cópia restaurada volta com o celular, o Telegram e o WhatsApp desligados: antes de ligar, veja em
+Configurações → Conexões quem pode usar o BURO. Ele também volta a perguntar antes de agir no
+computador. O arquivo com defeito fica na pasta damaged, ao lado do banco, por pelo menos 30 dias;
+depois disso, com o BURO funcionando bem, ele é apagado sozinho, com as conversas excluídas que ainda
+estavam nele.
+
 ## Configurações → Atualizações
 
 Mostra a versão instalada do BURO. Atualizar agora procura a versão mais nova no GitHub do BURO e,
 se houver, baixa, confere a assinatura, instala e reinicia o BURO; conversas e modelos ficam como
 estão. Procurar ao abrir avisa no topo quando sai uma versão nova, e Instalar sozinho instala essa
-versão sem perguntar. Uma versão com assinatura que não confere é recusada.
+versão sem perguntar, quando não há resposta nem tarefa em andamento. Uma versão com assinatura que
+não confere é recusada.
 
 ## Configurações → Avançado
 
@@ -119,7 +158,8 @@ vídeo), Janela de contexto, Mostrar detalhes técnicos nas respostas e Hardware
 
 ## Barra lateral e painel à direita
 
-Barra lateral: Nova conversa, Buscar conversas, o histórico (renomear e excluir em cada conversa) e,
+Barra lateral: Nova conversa, Buscar conversas (procura nos títulos e no texto das mensagens, com ou
+sem acento e pelo começo das palavras; clique num trecho encontrado para abrir a conversa naquela mensagem), o histórico (renomear e excluir em cada conversa) e,
 no rodapé, os botões Tarefas, Skills e Configurações. Painel à direita: Ambiente, Contexto (quanto
 da janela de contexto está em uso), memória de vídeo e RAM, e Saídas (código, arquivos, imagens,
 vídeos e áudios da conversa, com botão para baixar).
@@ -128,7 +168,25 @@ vídeos e áudios da conversa, com botão para baixar).
 
 Você pode subir para ler mensagens ou ações antigas enquanto o modelo trabalha. A seta para baixo volta à mensagem ou ação mais recente. Se outra conversa terminar, um aviso permite abri-la e o resultado fica indicado na barra lateral até você entrar nela.
 
+O que você escreve e anexa fica na conversa em que começou. A palavra Rascunho, na barra lateral, marca a conversa com uma mensagem não enviada. O texto volta mesmo depois de fechar o BURO (os anexos não); em conversas só locais, ele some ao fechar.
+
 Abra **Ramificações da conversa** no topo para copiar a conversa até aqui, ou clique em **Ramificar daqui** numa mensagem para escolher o ponto de origem. Adicione os ramos e defina um modelo, um agente e uma tarefa inicial opcional para cada um. **Dividir com o modelo principal** preenche sugestões de tarefas pelo modelo selecionado ou pelo coordenador do Guru. Revise as sugestões e clique em **Criar ramificações** para iniciar. Os ramos continuam separados e podem ser reabertos pelo mesmo menu. Diferentes modelos no motor local podem aguardar a vez.
+
+**Regenerar** responde de novo à sua última mensagem e **Editar** muda uma mensagem sua. O que havia antes não se perde: use as setas **‹ 2/3 ›** embaixo da resposta para ver as outras versões. O que veio depois vai junto com cada versão, e só a versão na tela conta para o BURO, para a busca e para o celular. Se a nova resposta falhar sem escrever nada, a anterior volta sozinha; o texto que você editou vai para a caixa de mensagem. Excluir a conversa apaga todas as versões.
+
+Quando aparecer "A resposta foi cortada pelo limite de tamanho", clique em **Continuar** para receber o resto. Clicar num link ou numa fonte de uma resposta mostra o site e pergunta antes de abrir no seu navegador.
+
+Fórmulas aparecem desenhadas e o código fica colorido quando a resposta termina, tudo sem internet. Linguagens que o BURO não conhece e códigos muito longos continuam sem cor. Os botões Copiar e Baixar entregam sempre o código original.
+
+Os menus e as janelas funcionam pelo teclado: setas, Início e Fim, ou a primeira letra para escolher num menu; Esc fecha e volta para o botão de onde você saiu.
+
+## Atalhos do teclado
+
+- **Ctrl+K** (⌘K no Mac): abre uma caixa com conversas, comandos e configurações. Escreva para
+  procurar, use as setas para escolher, Enter para abrir e Esc para fechar.
+- **Enter** envia a mensagem; **Shift+Enter** pula uma linha.
+- **Ctrl+Enter** (⌘Enter no Mac) envia uma mensagem que você está editando; **Esc** cancela.
+- **Tab** passa de um botão para o outro, e **Enter** aperta o botão.
 
 ## Controles da caixa de mensagem
 
@@ -170,3 +228,11 @@ Aparelhos conectados → Conectar um aparelho.
 Configurações → Servidor local (API) → Ligar o servidor local. O endereço padrão é
 http://127.0.0.1:11434, compatível com OpenAI, Ollama e Anthropic. Em Como conectar há o endereço e
 a chave para copiar no VS Code, no Cursor ou no Open WebUI.
+
+## Comando buro no terminal
+
+O BURO vem com o comando buro, que usa o servidor local: ligue-o em Configurações → Servidor local
+(API) e copie o comando pronto em Comando buro no terminal. Exemplos: buro list (modelos), buro run
+<modelo> (conversa; Ctrl+C para a resposta, /sair termina), buro run <modelo> "pergunta", buro ps
+(na memória), buro stop <modelo>, buro status e buro --help. buro pull e buro rm precisam de
+Permitir instalar e apagar modelos. Com a chave ligada, ponha-a na variável BURO_API_KEY.

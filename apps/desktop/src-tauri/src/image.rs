@@ -8,7 +8,9 @@ use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use async_trait::async_trait;
 use buro_capability_router::ExecutionPlan;
-use buro_conversations::{Execution, Message, MessageStatus, PendingStatus, Role};
+use buro_conversations::{
+    Execution, Message, MessageStatus, PendingExecution, PendingStatus, Role,
+};
 use buro_core::{Capability, RuntimeKind};
 use buro_hardware::{Backend, HardwareProfile};
 use buro_image::{select_asset, GenerateRequest, ImageBackend, ReleaseAsset, SdCppEngine};
@@ -20,6 +22,7 @@ use buro_runtime::{
 };
 use serde::Serialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -577,9 +580,10 @@ async fn restore_models(state: &AppState, freed: &[(String, u64)]) {
             num_ctx,
         ));
     }
+    let gpu = crate::memory::engine_gpu_name(state);
     tokio::spawn(async move {
         for (adapter, name, vram, num_gpu, num_ctx) in plan {
-            wait_for_vram(vram).await;
+            wait_for_vram(vram, gpu.as_deref()).await;
             let started = std::time::Instant::now();
             match adapter.load_model_with(&name, num_gpu, num_ctx).await {
                 Ok(()) => {
@@ -591,20 +595,23 @@ async fn restore_models(state: &AppState, freed: &[(String, u64)]) {
     });
 }
 
-/// Waits (up to 20 s) until the card has `needed` bytes free again. A model
-/// loaded onto a card still holding the image process's memory spills into
-/// shared memory: minutes to load and to answer. No live reading (not
-/// NVIDIA): no wait.
-async fn wait_for_vram(needed: u64) {
+/// Waits (up to 20 s) until `gpu`, the card chat models run on, has `needed`
+/// bytes free again. A model loaded onto a card still holding the image
+/// process's memory spills into shared memory: minutes to load and to answer.
+/// Another card's free memory does not help. No live reading (not NVIDIA): no
+/// wait.
+async fn wait_for_vram(needed: u64, gpu: Option<&str>) {
     const MARGIN: u64 = 512 * 1024 * 1024;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let live = tokio::task::spawn_blocking(buro_hardware::live_gpu_memory)
             .await
             .unwrap_or_default();
-        let free: u64 = live.iter().map(|g| g.free).sum();
-        if live.is_empty() || free >= needed + MARGIN || std::time::Instant::now() > deadline {
-            if !live.is_empty() && free < needed + MARGIN {
+        let Some(free) = crate::memory::free_on_gpu(&live, gpu) else {
+            return;
+        };
+        if free >= needed + MARGIN || std::time::Instant::now() > deadline {
+            if free < needed + MARGIN {
                 tracing::warn!(
                     free,
                     needed,
@@ -937,8 +944,24 @@ pub async fn run_media(
     Ok(())
 }
 
+/// Requests by conversation, in the order they came.
+pub fn by_conversation(
+    pending: Vec<PendingExecution>,
+) -> Vec<(String, VecDeque<PendingExecution>)> {
+    let mut groups: Vec<(String, VecDeque<PendingExecution>)> = Vec::new();
+    for p in pending {
+        match groups.iter_mut().find(|(c, _)| *c == p.conversation_id) {
+            Some((_, group)) => group.push_back(p),
+            None => groups.push((p.conversation_id.clone(), VecDeque::from([p]))),
+        }
+    }
+    groups
+}
+
 /// Resumes every request that was waiting for an image (or video) model.
-/// Called when such a model finishes installing.
+/// Called when such a model finishes installing. A conversation still
+/// writing an answer is waited for on the side: the caller goes on with the
+/// other conversations and the next installs.
 pub async fn resume_pending(app: AppHandle, media: Media) {
     let state = app.state::<AppState>();
     let pending = match state
@@ -951,7 +974,23 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             return;
         }
     };
-    for p in pending {
+    for (cid, mut group) in by_conversation(pending) {
+        while !group.is_empty() {
+            if crate::delegate::busy(&state, &cid) {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move { resume_group(&app, media, group).await });
+                break;
+            }
+            let next = VecDeque::from_iter(group.pop_front());
+            resume_group(&app, media, next).await;
+        }
+    }
+}
+
+/// Runs the parked requests of one conversation, one after the other.
+async fn resume_group(app: &AppHandle, media: Media, group: VecDeque<PendingExecution>) {
+    let state = app.state::<AppState>();
+    for p in group {
         tracing::info!(conversation = %p.conversation_id, "resuming image request after install");
         let cid = p.conversation_id.clone();
         let user_message = match state
@@ -974,6 +1013,48 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             .and_then(|id| state.store().ok()?.get_message(&cid, id).ok())
             .and_then(|n| n.meta)
             .and_then(|m| crate::media_confirm::install_resume_of(&m));
+        let ask_again = |media: Media, prompt: String| {
+            let changed = state.store().and_then(|s| {
+                Ok(crate::resume::ask_again(
+                    &s,
+                    &p,
+                    &user_message,
+                    media,
+                    prompt,
+                )?)
+            });
+            match changed {
+                Ok(list) => {
+                    for m in list {
+                        emit_everywhere(app, &cid, ChatEvent::Notice { message: m });
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
+            }
+        };
+        let Some((confirmed_media, prompt)) = confirmed else {
+            // Parked before media needed a confirmation (an auto-install
+            // started by itself): ask now instead of generating.
+            let offer = crate::media_confirm::Offer::legacy(media, &p.text);
+            ask_again(media, offer.prompt);
+            continue;
+        };
+        // The person may have kept chatting during the download: the answer
+        // being written ends first. One that takes too long is not stopped:
+        // the card asks again instead.
+        let turn = crate::turn::begin_when_free(
+            &state,
+            &cid,
+            crate::delegate::IDLE_POLL,
+            crate::delegate::IDLE_WAIT,
+        )
+        .await;
+        let Some(_turn) = turn else {
+            ask_again(confirmed_media, prompt);
+            continue;
+        };
+        // Only now: a card that says it is running has no buttons, and BURO
+        // may be closed during the wait.
         if let Some(notice_id) = &p.notice_message_id {
             if let Ok(store) = state.store() {
                 if let Ok(mut n) = store.get_message(&cid, notice_id) {
@@ -981,24 +1062,11 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                     meta["status"] = json!("resumed");
                     let _ = store.set_message_meta(notice_id, &meta);
                     if let Ok(updated) = store.get_message(&cid, notice_id) {
-                        emit_everywhere(&app, &cid, ChatEvent::Notice { message: updated });
+                        emit_everywhere(app, &cid, ChatEvent::Notice { message: updated });
                     }
                 }
             }
         }
-        let Some((confirmed_media, prompt)) = confirmed else {
-            // Parked before media needed a confirmation (an auto-install
-            // started by itself): ask now instead of generating.
-            let offer = crate::media_confirm::Offer::legacy(media, &p.text);
-            match crate::media_confirm::park(&state, &cid, &user_message, &offer) {
-                Ok(m) => emit_everywhere(&app, &cid, ChatEvent::Notice { message: m }),
-                Err(e) => tracing::warn!(error = %e.message, "could not post the media card"),
-            }
-            let _ = state
-                .store()
-                .map(|s| s.set_pending_status(&p.id, PendingStatus::Done));
-            continue;
-        };
         // Tell the user in the conversation before starting.
         if let Ok(store) = state.store() {
             if let Ok(m) = store.add_message(
@@ -1010,7 +1078,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
                 },
                 MessageStatus::Complete,
             ) {
-                emit_everywhere(&app, &cid, ChatEvent::Notice { message: m });
+                emit_everywhere(app, &cid, ChatEvent::Notice { message: m });
             }
         }
         // An edit request keeps its attached photo across the install.
@@ -1025,10 +1093,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             .find(|f| f.kind == crate::attachments::FileKind::Image)
             .map(|f| f.path.clone());
         let media = confirmed_media;
-        let token = CancellationToken::new();
-        if let Ok(mut g) = state.generations.lock() {
-            g.insert(cid.clone(), token.clone());
-        }
+        let mut turn = crate::turn::TurnGuard::start(&state, &cid);
         let app_for_emit = app.clone();
         let cid_for_emit = cid.clone();
         let emit = move |ev: ChatEvent| emit_everywhere(&app_for_emit, &cid_for_emit, ev);
@@ -1041,12 +1106,10 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
             prompt,
             &plan,
             &emit,
-            token,
+            turn.token().clone(),
         )
         .await;
-        if let Ok(mut g) = state.generations.lock() {
-            g.remove(&cid);
-        }
+        turn.end();
         let status = if res.is_ok() {
             PendingStatus::Done
         } else {
@@ -1055,7 +1118,7 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
         if let Err(e) = &res {
             tracing::error!(error = %e.message, "resumed image request failed");
             emit_everywhere(
-                &app,
+                app,
                 &cid,
                 ChatEvent::Failed {
                     code: e.code.into(),
@@ -1071,6 +1134,52 @@ pub async fn resume_pending(app: AppHandle, media: Media) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let paths = crate::state::AppPaths {
+            data_dir: dir.join("data"),
+            log_dir: dir.join("logs"),
+            db_path: dir.join("buro.db"),
+            registry_cache: dir.join("registry.json"),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        AppState::new(
+            paths,
+            buro_conversations::Store::open_in_memory().unwrap(),
+            ModelRegistry::load(None).unwrap(),
+            tx,
+        )
+    }
+
+    /// Requests waiting for a model are run conversation by conversation, so
+    /// a busy one never holds the others.
+    #[test]
+    fn waiting_requests_are_grouped_by_conversation_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        let store = st.store().unwrap();
+        let a = store.create_conversation("a").unwrap().id;
+        let b = store.create_conversation("b").unwrap().id;
+        let mut all = Vec::new();
+        for (cid, text) in [(&a, "a1"), (&b, "b1"), (&a, "a2")] {
+            let m = store
+                .add_message(cid, Role::User, text, MessageStatus::Complete)
+                .unwrap();
+            all.push(
+                store
+                    .add_pending(cid, &m.id, IMAGE_CAPABILITY, text)
+                    .unwrap(),
+            );
+        }
+        let groups: Vec<(String, Vec<String>)> = by_conversation(all)
+            .into_iter()
+            .map(|(c, g)| (c, g.into_iter().map(|p| p.text).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [(a, vec!["a1".into(), "a2".into()]), (b, vec!["b1".into()])]
+        );
+    }
 
     #[test]
     fn a_cancelled_generation_says_why() {

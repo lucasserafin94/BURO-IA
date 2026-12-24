@@ -14,6 +14,7 @@ import { FollowLatest } from './FollowLatest';
 export function stepKind(tool: string): { icon: IconName; label: string } {
   if (tool === 'delegate_local') return { icon: 'chip', label: 'Modelo local' };
   if (tool === 'delegate_review') return { icon: 'check', label: 'Conferência' };
+  if (tool === 'project_check') return { icon: 'check', label: 'Verificação' };
   if (tool === 'shell_run') return { icon: 'chip', label: 'Terminal' };
   if (tool === 'app_search' || tool === 'app_install') return { icon: 'download', label: 'Programa' };
   if (tool === 'fs_delete') return { icon: 'trash', label: 'Apagar' };
@@ -23,6 +24,7 @@ export function stepKind(tool: string): { icon: IconName; label: string } {
   if (tool === 'fs_list' || tool === 'fs_search' || tool === 'fs_grep' || tool === 'fs_mkdir')
     return { icon: 'folder', label: 'Pasta' };
   if (tool === 'fs_read') return { icon: 'file', label: 'Arquivo' };
+  if (tool === 'skill_read') return { icon: 'file', label: 'Skill' };
   if (tool.startsWith('browser_')) return { icon: 'globe', label: 'Navegador' };
   if (tool.startsWith('web_')) return { icon: 'globe', label: 'Internet' };
   return { icon: 'bolt', label: 'Ferramenta' };

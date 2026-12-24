@@ -142,6 +142,23 @@ impl Permission {
         self.risk() >= RiskLevel::SafeAction || self == Permission::WindowList
     }
 
+    /// Whether an action with this permission can change something, so that
+    /// what was read before it may no longer be true. A search on the web or
+    /// opening a page reaches the internet, but leaves files and programs as
+    /// they were; a click in a page does not.
+    pub fn can_change_state(self) -> bool {
+        use Permission::*;
+        match self {
+            FilesystemRead | ShellRead | NetworkLocal | NetworkInternet | BrowserNavigate
+            | McpRead | WindowList | ClipboardRead | ScreenCapture | Camera | Microphone => false,
+            FilesystemWrite | FilesystemDelete | ShellExecute | HiddenCommand | BrowserDownload
+            | BrowserInput | SoftwareInstall | AppLaunch | InputSimulation | ClipboardWrite
+            | WindowControl | WindowClose | Privileged | Payments | McpWrite | McpDestructive => {
+                true
+            }
+        }
+    }
+
     /// Whether a persistent "always allow" grant is acceptable.
     pub fn allows_always(self) -> bool {
         self.risk() <= RiskLevel::Write && !self.blocked_by_default()
@@ -327,6 +344,26 @@ mod tests {
             e.evaluate(&req(Permission::FilesystemRead, "/a")),
             Decision::Ask
         );
+    }
+
+    #[test]
+    fn reading_and_searching_change_nothing() {
+        for p in [
+            Permission::FilesystemRead,
+            Permission::ShellRead,
+            Permission::NetworkInternet,
+            Permission::BrowserNavigate,
+        ] {
+            assert!(!p.can_change_state(), "{p:?}");
+        }
+        for p in [
+            Permission::FilesystemWrite,
+            Permission::ShellExecute,
+            Permission::BrowserInput,
+            Permission::McpWrite,
+        ] {
+            assert!(p.can_change_state(), "{p:?}");
+        }
     }
 
     /// Acceptance scenario E: deleting a file requires confirmation and

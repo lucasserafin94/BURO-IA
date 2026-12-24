@@ -370,6 +370,7 @@ struct ChatChunk {
     done_reason: Option<String>,
     prompt_eval_count: Option<u64>,
     eval_count: Option<u64>,
+    eval_duration: Option<u64>,
     load_duration: Option<u64>,
     total_duration: Option<u64>,
     error: Option<String>,
@@ -689,9 +690,8 @@ impl RuntimeAdapter for OllamaAdapter {
                     o["tool_calls"] = json!(m
                         .tool_calls
                         .iter()
-                        .map(
-                            |c| json!({ "function": { "name": c.name, "arguments": c.arguments } })
-                        )
+                        .map(|c| json!({ "function": { "name": c.name,
+                                "arguments": crate::tool_args::for_history(&c.arguments) } }))
                         .collect::<Vec<_>>());
                 }
                 if let Some(t) = &m.tool_name {
@@ -778,21 +778,31 @@ impl RuntimeAdapter for OllamaAdapter {
                             if name.is_empty() {
                                 continue;
                             }
-                            let mut args = f.get("arguments").cloned().unwrap_or(json!({}));
                             // Some models send arguments as a JSON string.
-                            if let Some(s) = args.as_str() {
-                                args = serde_json::from_str(s).unwrap_or(json!({}));
-                            }
-                            out.tool_calls.push(ToolCall {
-                                name: name.to_string(),
-                                arguments: args,
-                            });
+                            let raw = match f.get("arguments") {
+                                Some(serde_json::Value::String(s)) => s.clone(),
+                                Some(v) => v.to_string(),
+                                None => String::new(),
+                            };
+                            let (read, errors) =
+                                crate::tool_args::read_calls([(name.to_string(), raw)]);
+                            let at = out.tool_calls.len();
+                            out.call_errors
+                                .extend(errors.into_iter().map(|(_, raw)| (at, raw)));
+                            out.tool_calls.extend(read);
                         }
                     }
                 }
                 if v.get("done").and_then(|d| d.as_bool()) == Some(true) {
                     out.prompt_tokens = v.get("prompt_eval_count").and_then(|x| x.as_u64());
                     out.completion_tokens = v.get("eval_count").and_then(|x| x.as_u64());
+                    out.finish_reason = v
+                        .get("done_reason")
+                        .and_then(|x| x.as_str())
+                        .map(String::from);
+                    let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
+                    out.timings =
+                        engine_timings(n("prompt_eval_count"), n("eval_count"), n("eval_duration"));
                     return Ok(out);
                 }
             }
@@ -912,6 +922,11 @@ impl RuntimeAdapter for OllamaAdapter {
                     out.done_reason = chunk.done_reason;
                     out.prompt_tokens = chunk.prompt_eval_count;
                     out.completion_tokens = chunk.eval_count;
+                    out.timings = engine_timings(
+                        chunk.prompt_eval_count,
+                        chunk.eval_count,
+                        chunk.eval_duration,
+                    );
                     out.load_duration_ms = ns_to_ms(chunk.load_duration);
                     out.total_duration_ms = ns_to_ms(chunk.total_duration);
                     return Ok(out);
@@ -924,6 +939,23 @@ impl RuntimeAdapter for OllamaAdapter {
             }
         }
     }
+}
+
+/// Ollama's counters, and the duration (nanoseconds) of the answer. The time
+/// it took to read the prompt is left out: its counter is the whole prompt,
+/// also the part its cache already had, so the two make no real speed.
+fn engine_timings(
+    prompt_tokens: Option<u64>,
+    generated_tokens: Option<u64>,
+    generation_ns: Option<u64>,
+) -> Option<EngineTimings> {
+    Some(EngineTimings {
+        prompt_tokens: prompt_tokens.unwrap_or(0),
+        prompt_us: 0,
+        generated_tokens: generated_tokens?,
+        generation_us: generation_ns? / 1000,
+        cached_tokens: 0,
+    })
 }
 
 /// Processes pull status lines. Returns true when the stream is finished.

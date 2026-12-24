@@ -113,13 +113,11 @@ const SUMMARY_FACTS = [
     const m = installed.find((x) => (x.name || x.model?.name || '').includes(want));
     if (!m) throw new Error(`modelo ${want} não instalado: ${installed.map((x) => x.name).join(', ')}`);
     const name = m.name || m.model.name;
-    // A fresh data folder shows the onboarding, which saves its own copy of
-    // the settings: apply ours after the reload too, and check them.
-    const apply = async () => {
-      const s = await app.invoke('get_settings');
-      await app.invoke('update_settings', {
-        settings: {
-          ...s,
+    // A fresh data folder shows the onboarding, which saves settings too:
+    // apply ours after the reload as well, and check them.
+    const apply = () =>
+      app.invoke('patch_settings', {
+        patch: {
           onboardingCompleted: true,
           autoMode: false,
           chatModel: name,
@@ -128,7 +126,6 @@ const SUMMARY_FACTS = [
           contextWindow: window,
         },
       });
-    };
     await apply();
     await app.evaluate('location.reload()').catch(() => {});
     await sleep(3000);

@@ -4,7 +4,6 @@ use crate::client::Client;
 use crate::{clean, piped, take, CliError, Io};
 use reqwest::Method;
 use serde_json::{json, Value};
-use std::io::Write;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 type Interrupts = UnboundedReceiver<()>;

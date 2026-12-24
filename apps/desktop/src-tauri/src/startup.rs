@@ -658,10 +658,15 @@ mod tests {
                 .unwrap();
             }
         }
-        // Messages are lost, so the tidying at start fails. No copy exists.
+        // Everything from the first message on is lost, indexes included, so
+        // the tidying at start fails. No copy exists.
         let mut bytes = std::fs::read(&db).unwrap();
-        let end = bytes.len();
-        bytes[end - 40_960..].fill(0xAA);
+        let text = "x".repeat(400);
+        let first = bytes
+            .windows(text.len())
+            .position(|w| w == text.as_bytes())
+            .unwrap();
+        bytes[first / 4096 * 4096..].fill(0xAA);
         std::fs::write(&db, bytes).unwrap();
         let mut asked = 0;
         let s = open_store(&db, &mut |d| {

@@ -299,7 +299,9 @@ pub async fn pull(
             return if state.llamacpp.model_installed(&reference) {
                 Ok(())
             } else {
-                Err(BackendError::Unavailable("o download terminou sem instalar".into()))
+                Err(BackendError::Unavailable(
+                    "o download terminou sem instalar".into(),
+                ))
             };
         };
         match step_of(&now) {
@@ -364,7 +366,11 @@ mod tests {
             assert_eq!(again, Err(NotAgreed::AlreadyAsked));
             assert!(asks.answer(&shown.id, allow));
             assert!(!asks.answer(&shown.id, true), "answered once");
-            let expected = if allow { Ok(()) } else { Err(NotAgreed::Denied) };
+            let expected = if allow {
+                Ok(())
+            } else {
+                Err(NotAgreed::Denied)
+            };
             assert_eq!(waiting.await.unwrap(), expected);
             assert!(asks.list().is_empty());
         }
@@ -396,10 +402,7 @@ mod tests {
     #[test]
     fn the_best_variant_answers_for_its_family() {
         let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let out = in_order(
-            list(&["b/q8", "fora/q4"]),
-            list(&["a/q4", "b/q4", "b/q8"]),
-        );
+        let out = in_order(list(&["b/q8", "fora/q4"]), list(&["a/q4", "b/q4", "b/q8"]));
         assert_eq!(out, ["b/q8", "a/q4", "b/q4"]);
     }
 

@@ -5,6 +5,28 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Adicionado
+- Regenerar e Editar não apagam mais o que havia: use as setas ‹ 2/3 › embaixo da resposta para ver as outras versões.
+- Se a nova resposta falhar sem escrever nada, a anterior volta sozinha, e o texto que você editou vai para a caixa de mensagem.
+- A busca de conversas encontra palavras com ou sem acento, mostra o trecho e abre a conversa naquela mensagem.
+- Ctrl+K (⌘K no Mac) abre uma caixa para achar conversas, comandos e configurações pelo teclado.
+- A Ajuda ganhou uma lista de atalhos do teclado.
+- Em conversas com projeto, o agente agora roda as verificações que o projeto já tem (testes, lint, tipos e compilação), com a sua autorização.
+- Quando o agente muda código, a resposta mostra "Verificado", "Falhou na verificação" ou "Não verificado", conforme o que rodou de verdade.
+- Se o agente salvar um arquivo JSON ou TOML do projeto com erro, ele é avisado na hora, com a linha do erro, para corrigir.
+- Outros programas podem instalar modelos do catálogo pelo servidor local, se você permitir em Configurações → Servidor local (desligado por padrão).
+- Quando um programa pede para apagar um modelo, o BURO pergunta a você toda vez; sem resposta em 2 minutos, nada é apagado.
+- Novo comando `buro` para usar os modelos no terminal: conversar, listar, carregar, tirar da memória, instalar e apagar. O comando pronto para copiar está em Configurações → Servidor local.
+- O BURO agora usa skills no formato SKILL.md, o mesmo do Claude Code e do Codex: encontra as que já estão no computador e no projeto aberto, e importa outras de uma pasta ou de um .zip.
+- Skills de fora começam sempre desativadas. Você vê a descrição, o texto e a pasta antes de ativar, e se o texto mudar o BURO pede para ver de novo.
+- Depois que a IA lê uma skill de fora, o BURO pede sua autorização para cada ação que muda algo ou usa a internet, mesmo com "Autorizar tudo".
+- Se você pedir uma skill de fora junto com um arquivo anexado e a resposta não puder usá-la, o BURO avisa e diz como fazer.
+- O aviso do cartão de autorização ficou mais claro: diz que a IA leu um texto de fora que pode dar ordens a ela.
+- O código das respostas agora aparece colorido, e as fórmulas matemáticas aparecem desenhadas. Tudo funciona sem internet.
+- Os menus funcionam pelo teclado: setas, Início e Fim, ou a primeira letra. Esc fecha e volta para o botão.
+- Esc fecha as Configurações, a prévia de documentos, as ramificações e a confirmação de link.
+- Textos e avisos ficaram mais fáceis de ler nos temas claro e escuro, e o verde saiu das telas que mostram mudanças em arquivos.
+- Leitores de tela avisam quando a resposta termina e quando algo dá errado, sem ler cada pedaço nem o relógio.
+- Conversas longas ficam mais leves enquanto uma resposta está sendo escrita.
 - Cópias de segurança das conversas, uma por dia e uma antes de cada atualização, com recuperação guiada se o banco estragar.
 - Agente: leitura de arquivos longos até o fim, várias edições de uma vez, busca por expressão, terminal de até 30 minutos com código de saída, e as linhas da mudança no cartão de autorização.
 - Desfazer também para arquivos fora de um projeto.

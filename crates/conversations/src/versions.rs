@@ -86,7 +86,11 @@ impl Turn {
     fn files(&self) -> Vec<(&'static str, &str)> {
         let mut out = Vec::new();
         for m in &self.messages {
-            out.extend(m.attachments.iter().map(|a| ("attachment", a.path.as_str())));
+            out.extend(
+                m.attachments
+                    .iter()
+                    .map(|a| ("attachment", a.path.as_str())),
+            );
             out.extend(m.assets.iter().map(|a| ("asset", a.path.as_str())));
         }
         out

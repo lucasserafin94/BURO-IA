@@ -1318,6 +1318,7 @@ async fn lan_mode_needs_a_key_and_accepts_lan_hosts() {
         api_key: Some("segredo".into()),
         lan: true,
         host_names: vec!["meu-pc".into(), "meu-pc.local".into()],
+        manage: false,
     })
     .await;
     let http = reqwest::Client::new();

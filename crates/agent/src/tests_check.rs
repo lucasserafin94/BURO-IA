@@ -330,7 +330,12 @@ async fn every_check_runs_and_the_code_is_the_real_one() {
         "{}",
         out.content
     );
-    let passed: Vec<bool> = env.project().take_checks().iter().map(|r| r.passed).collect();
+    let passed: Vec<bool> = env
+        .project()
+        .take_checks()
+        .iter()
+        .map(|r| r.passed)
+        .collect();
     assert_eq!(passed, [true]);
 
     // Alone, it leaves nothing checked: a good JSON file does not count for it.
@@ -351,7 +356,11 @@ async fn a_check_that_ran_out_of_time_leaves_the_change_unchecked() {
     let go_on = CancellationToken::new();
     let out = run_checks(two, limit, &env.ctx, env.project(), &go_on).await;
     assert!(!out.ok && out.exit_code.is_none(), "{}", out.content);
-    assert!(out.content.contains("dois: não verificou"), "{}", out.content);
+    assert!(
+        out.content.contains("dois: não verificou"),
+        "{}",
+        out.content
+    );
     assert!(env.project().take_checks().is_empty());
 }
 
@@ -396,10 +405,7 @@ fn the_error_names_its_line() {
         let p = Path::new(name);
         data_error(p, data_kind(p).unwrap(), text).map(|(line, _)| line)
     };
-    assert_eq!(
-        error("a.json", "{\n  \"a\": 1,\n  \"b\" 2\n}"),
-        Some(3)
-    );
+    assert_eq!(error("a.json", "{\n  \"a\": 1,\n  \"b\" 2\n}"), Some(3));
     assert_eq!(error("a.json", "{\"a\": [1, 2]}\n"), None);
     assert_eq!(error("a.toml", "a = 1\nb = = 2\n"), Some(2));
     assert_eq!(error("a.toml", "a = 1\n[b]\nc = \"ç\"\n"), None);

@@ -199,28 +199,8 @@ mod tests {
             "use foo-bar(\"x\") AND col:valor * 100%",
         );
         for q in [
-            "\"",
-            "\"\"",
-            "*",
-            "(",
-            ")",
-            "a\"b",
-            "AND",
-            "OR NOT",
-            "NEAR(",
-            "col:",
-            "-foo",
-            "^foo",
-            "{a b}",
-            "+",
-            "\\",
-            "%_%",
-            "'",
-            ";--",
-            "\0",
-            "a\0b",
-            "🙂",
-            "…",
+            "\"", "\"\"", "*", "(", ")", "a\"b", "AND", "OR NOT", "NEAR(", "col:", "-foo", "^foo",
+            "{a b}", "+", "\\", "%_%", "'", ";--", "\0", "a\0b", "🙂", "…",
         ] {
             assert!(s.search(q).is_ok(), "{q:?}");
             assert!(s.search_conversations(q).is_ok(), "{q:?}");
@@ -355,7 +335,10 @@ mod tests {
     fn what_runs_on_every_start_and_every_open_uses_an_index() {
         let s = Store::open_in_memory().unwrap();
         let plan = |sql: &str| -> String {
-            let mut st = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mut st = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
             let rows = st.query_map([], |r| r.get::<_, String>(3)).unwrap();
             rows.map(|r| r.unwrap()).collect::<Vec<_>>().join("; ")
         };

@@ -210,7 +210,8 @@ impl Buro {
     }
     /// The engine answers `text` to a request that has `body`.
     async fn answers(&self, body: Value, text: &str) {
-        let delta = json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] });
+        let delta =
+            json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] });
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(body_partial_json(body))
@@ -471,9 +472,7 @@ async fn embeds_a_text() {
         })))
         .mount(&buro.engine)
         .await;
-    let d = buro
-        .run(&["embed", "nomic-embed-text", "o", "gato"])
-        .await;
+    let d = buro.run(&["embed", "nomic-embed-text", "o", "gato"]).await;
     assert_eq!((d.code, d.out.as_str()), (0, "[0.5,0.25]\n"));
     let d = buro
         .piped(&["embed", "nomic-embed-text", "--json"], &["o gato"])

@@ -776,7 +776,10 @@ pub(crate) mod tests {
             })
             .collect();
         let spec = SkillRead { guides }.spec().description;
-        assert!(spec.contains(&format!("- s{}: é", MAX_ENABLED - 1)), "{spec}");
+        assert!(
+            spec.contains(&format!("- s{}: é", MAX_ENABLED - 1)),
+            "{spec}"
+        );
         assert!(spec.contains("é…"));
         assert!(spec.matches('é').count() < MAX_DESCRIPTIONS + 50);
     }

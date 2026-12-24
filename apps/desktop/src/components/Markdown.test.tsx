@@ -47,9 +47,7 @@ describe('code of an answer', () => {
 
 describe('formulas of an answer', () => {
   it('are drawn, inside a bold text, a list and a table too', async () => {
-    const { container } = render(
-      <Markdown text={'- **$x_1$**\n\n| a |\n| - |\n| \\(y^2\\) |\n\n$$\\frac{a}{b}$$'} />,
-    );
+    const { container } = render(<Markdown text={'- **$x_1$**\n\n| a |\n| - |\n| \\(y^2\\) |\n\n$$\\frac{a}{b}$$'} />);
     await waitFor(() => expect(container.querySelectorAll('.katex')).toHaveLength(3));
     expect(container.querySelector('li strong .katex')).not.toBeNull();
     expect(container.querySelector('td .katex')).not.toBeNull();

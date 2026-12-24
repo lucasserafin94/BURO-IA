@@ -232,10 +232,14 @@ fn npm(place: &Place<'_>, out: &mut Vec<Check>) -> bool {
             manager,
         );
         // npm also runs the scripts around it.
-        let parts: Vec<&str> = [format!("pre{name}"), name.to_string(), format!("post{name}")]
-            .iter()
-            .filter_map(|n| script(&package, n))
-            .collect();
+        let parts: Vec<&str> = [
+            format!("pre{name}"),
+            name.to_string(),
+            format!("post{name}"),
+        ]
+        .iter()
+        .filter_map(|n| script(&package, n))
+        .collect();
         check.script = Some(parts.join(" && "));
         if has_dependencies && !installed {
             check.missing = Some(format!(
@@ -292,8 +296,7 @@ fn python(place: &Place<'_>, out: &mut Vec<Check>) -> bool {
         .any(|f| place.read(f).is_some_and(|t| t.contains("pytest")));
     let ruff =
         place.has("ruff.toml") || place.has(".ruff.toml") || pyproject.contains("[tool.ruff");
-    let mypy =
-        place.has("mypy.ini") || pyproject.contains("[tool.mypy") || setup.contains("[mypy");
+    let mypy = place.has("mypy.ini") || pyproject.contains("[tool.mypy") || setup.contains("[mypy");
     let program = python_program(place);
     for (found, name, module, args) in [
         (ruff, "ruff check", "ruff", "ruff check ."),
@@ -438,8 +441,8 @@ fn data_state(project: &Project) -> Option<Vec<Unreadable>> {
         let Some(kind) = data_kind(&saved.path) else {
             continue;
         };
-        let small = std::fs::metadata(&saved.path)
-            .is_ok_and(|m| m.is_file() && m.len() <= MAX_DATA_BYTES);
+        let small =
+            std::fs::metadata(&saved.path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DATA_BYTES);
         if !small {
             continue;
         }
@@ -518,9 +521,7 @@ fn without_comments(text: &str) -> String {
                 in_string = true;
                 out.push(c);
             }
-            '/' if chars.peek() == Some(&'/') => {
-                while chars.next_if(|c| *c != '\n').is_some() {}
-            }
+            '/' if chars.peek() == Some(&'/') => while chars.next_if(|c| *c != '\n').is_some() {},
             '/' if chars.peek() == Some(&'*') => {
                 chars.next();
                 let mut last = ' ';

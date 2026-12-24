@@ -61,15 +61,9 @@ export interface MenuItem {
   onSelect: () => void;
 }
 
-const fold = (text: string) =>
-  text
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .toLowerCase();
+const fold = (text: string) => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
 
-const optionsOf = (list: HTMLElement | null) => [
-  ...(list?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? []),
-];
+const optionsOf = (list: HTMLElement | null) => [...(list?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
 
 /** Letters typed within this time are one word. */
 const TYPING_MS = 700;

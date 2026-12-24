@@ -178,7 +178,11 @@ fn continues(line: &str) -> bool {
 /// One line, without control characters.
 fn one_line(s: &str) -> String {
     s.split_whitespace()
-        .map(|w| w.chars().filter(|c| !c.is_control() && !hidden(*c)).collect::<String>())
+        .map(|w| {
+            w.chars()
+                .filter(|c| !c.is_control() && !hidden(*c))
+                .collect::<String>()
+        })
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -766,20 +770,14 @@ mod tests {
     fn malformed_files_say_what_is_wrong() {
         let head = |h: &str| parse(&format!("---\n{h}\n---\ncorpo")).unwrap_err();
         for text in ["", "# só texto\n", "---\nname: a\ndescription: b\nsem fim"] {
-            assert!(
-                matches!(parse(text), Err(SkillError::NoHeader)),
-                "{text}"
-            );
+            assert!(matches!(parse(text), Err(SkillError::NoHeader)), "{text}");
         }
         assert!(matches!(
             head("description: b"),
             SkillError::Missing("name")
         ));
         for h in ["name: a", "name: a\ndescription:"] {
-            assert!(
-                matches!(head(h), SkillError::Missing("description")),
-                "{h}"
-            );
+            assert!(matches!(head(h), SkillError::Missing("description")), "{h}");
         }
         assert!(matches!(
             head("name: a\nname: b\ndescription: c"),
@@ -1014,10 +1012,7 @@ mod tests {
         assert!(matches!(import(&zip, &to), Err(SkillError::TooMuch)));
 
         zip_with(&zip, &[("a/SKILL.md", GOOD), ("b/SKILL.md", GOOD)], None);
-        assert!(matches!(
-            import(&zip, &to),
-            Err(SkillError::SeveralSkills)
-        ));
+        assert!(matches!(import(&zip, &to), Err(SkillError::SeveralSkills)));
         zip_with(&zip, &[("leia.md", "x")], None);
         assert!(matches!(import(&zip, &to), Err(SkillError::NoSkill)));
         std::fs::write(&zip, "não é um zip").unwrap();

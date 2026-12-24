@@ -636,6 +636,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "toml 1.1.8+spec-1.1.0",
  "tracing",
  "trash",
  "uuid",
@@ -698,6 +699,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "buro-cli"
+version = "0.5.1"
+dependencies = [
+ "async-trait",
+ "buro-api-server",
+ "chrono",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "wiremock",
+]
+
+[[package]]
 name = "buro-computer"
 version = "0.5.1"
 dependencies = [
@@ -737,6 +754,7 @@ dependencies = [
  "buro-api-server",
  "buro-browser",
  "buro-capability-router",
+ "buro-cli",
  "buro-computer",
  "buro-conversations",
  "buro-core",

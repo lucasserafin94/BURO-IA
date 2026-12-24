@@ -358,7 +358,10 @@ describe('drafts in the window', () => {
 describe('versions of an answer', () => {
   it('are changed under it, and the keyboard stays on the button', async () => {
     let active = 2;
-    host.get_messages = () => [message('u1', 'user', 'pergunta'), message(`a${active}`, 'assistant', `texto ${active}`)];
+    host.get_messages = () => [
+      message('u1', 'user', 'pergunta'),
+      message(`a${active}`, 'assistant', `texto ${active}`),
+    ];
     host.get_versions = () => ({
       turns: [{ messageId: 'u1', active, total: 2, edited: false }],
       archived: [`a${3 - active}`],
@@ -418,7 +421,7 @@ describe('finding a message', () => {
     expect(await screen.findByText('AÇÃO', { selector: 'mark' })).toBeInTheDocument();
     expect(calls('search_conversations').at(-1)).toEqual({ query: 'acao' });
     expect(screen.getByText('1 conversa encontrada')).toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: /Marque a AÇÃO/ }));
+    await userEvent.click(screen.getByRole('button', { name: /Marque a\s*AÇÃO/ }));
     expect(await screen.findByText('Marque a AÇÃO hoje')).toBeInTheDocument();
     expect(useUi.getState().activeConversationId).toBe('b');
     await waitFor(() => expect(scrolled).toHaveBeenCalledWith('msg-m2'));

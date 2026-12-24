@@ -265,7 +265,9 @@ impl RemoteRuntime {
 /// Records a chat event for paired phones (ordered, resumable) and sends it
 /// to the connected ones. Cheap no-op while remote access is off.
 pub fn publish(app: &AppHandle, conversation_id: &str, ev: &ChatEvent) {
-    to_bus(app, conversation_id, || BusItem::Event(Box::new(ev.clone())));
+    to_bus(app, conversation_id, || {
+        BusItem::Event(Box::new(ev.clone()))
+    });
 }
 
 /// Messages left the conversation or came back ("Regenerar", "Editar",

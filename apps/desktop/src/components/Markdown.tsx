@@ -66,9 +66,7 @@ function useColoured(code: string, lang: string, ready: boolean): string | null 
   useEffect(() => {
     if (!ready) return;
     let left = false;
-    import('../lib/highlight')
-      .then((m) => !left && setDone({ code, html: m.colourCode(code, lang) }))
-      .catch(() => {});
+    import('../lib/highlight').then((m) => !left && setDone({ code, html: m.colourCode(code, lang) })).catch(() => {});
     return () => {
       left = true;
     };

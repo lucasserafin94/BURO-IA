@@ -923,10 +923,7 @@ async fn an_answer_after_unchecked_edits_waits_for_one_reminder() {
     let (o, llm) = in_project(script, green(), false).await;
     assert_eq!(o.run().answer, "Pronto, e os testes passam.");
     assert_eq!(reminders(&llm), 1);
-    assert_eq!(
-        check::verdict(&o.run().steps),
-        Some(check::Verdict::Passed)
-    );
+    assert_eq!(check::verdict(&o.run().steps), Some(check::Verdict::Passed));
 
     // The model does not check, or changes more after it: never a second one,
     // and the card does not take its word.
@@ -939,10 +936,7 @@ async fn an_answer_after_unchecked_edits_waits_for_one_reminder() {
     let (o, llm) = in_project(script, green(), false).await;
     assert_eq!(o.run().answer, "Tudo verificado.");
     assert_eq!(reminders(&llm), 1);
-    assert_eq!(
-        check::verdict(&o.run().steps),
-        Some(check::Verdict::NotRun)
-    );
+    assert_eq!(check::verdict(&o.run().steps), Some(check::Verdict::NotRun));
 }
 
 #[tokio::test]
@@ -988,7 +982,10 @@ async fn an_answer_that_was_ready_is_not_lost_after_the_reminder() {
         Err(RuntimeError::RateLimited("429".into())),
     ];
     let (o, _) = in_project_replying(replies, Fake::shell(vec![("", 0)]), false).await;
-    assert_eq!(o.run().stopped_reason.as_deref(), Some("provider_rate_limit"));
+    assert_eq!(
+        o.run().stopped_reason.as_deref(),
+        Some("provider_rate_limit")
+    );
 }
 
 #[tokio::test]
@@ -1064,7 +1061,9 @@ async fn a_broken_json_is_told_mended_and_checked() {
     ]);
     let o = run_with(&llm, &tools, &home, Some(project), 8, false).await;
     assert!(last_result(&llm.steps()[1]).contains("Erro na linha 2"));
-    assert!(o.run().steps[0].summary.contains("JSON inválido na linha 2"));
+    assert!(o.run().steps[0]
+        .summary
+        .contains("JSON inválido na linha 2"));
     assert_eq!(o.cards.len(), 2, "only the two writes ask");
     assert_eq!(o.run().answer, "Pronto.");
     let steps = &o.run().steps;

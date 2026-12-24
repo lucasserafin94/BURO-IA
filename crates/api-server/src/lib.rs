@@ -99,7 +99,10 @@ pub enum BackendError {
 pub enum PullStep {
     /// Accepted; no byte yet.
     Preparing,
-    Downloading { total: u64, completed: u64 },
+    Downloading {
+        total: u64,
+        completed: u64,
+    },
     Verifying,
 }
 

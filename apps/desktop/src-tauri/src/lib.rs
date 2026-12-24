@@ -3,6 +3,7 @@
 
 mod agent;
 mod answer_stats;
+mod api_audio;
 mod api_manage;
 mod api_server;
 mod app_actions;

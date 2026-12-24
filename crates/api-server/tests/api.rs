@@ -3,7 +3,8 @@
 
 use async_trait::async_trait;
 use buro_api_server::{
-    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, Upstream,
+    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, SpeechFormat,
+    SpeechRequest, TranscribeRequest, Upstream,
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,10 @@ struct Fake {
     /// Installations that ended before their end.
     abandoned: Arc<Mutex<u32>>,
     deleted: Mutex<Vec<String>>,
+    heard: Mutex<Vec<TranscribeRequest>>,
+    spoken: Mutex<Vec<SpeechRequest>>,
+    /// No voice engine installed.
+    mute: Mutex<bool>,
 }
 
 /// Counts an installation dropped on the way.
@@ -46,6 +51,9 @@ impl Fake {
             records: Mutex::default(),
             abandoned: Arc::default(),
             deleted: Mutex::default(),
+            heard: Mutex::default(),
+            spoken: Mutex::default(),
+            mute: Mutex::default(),
         })
     }
 
@@ -155,6 +163,29 @@ impl Backend for Fake {
         }
         self.deleted.lock().unwrap().push(id.to_string());
         Ok(())
+    }
+    async fn transcribers(&self) -> Vec<String> {
+        if *self.mute.lock().unwrap() {
+            return Vec::new();
+        }
+        vec!["whisper-small/q5".into(), "whisper-large/q5".into()]
+    }
+    async fn transcribe(&self, req: TranscribeRequest) -> Result<String, BackendError> {
+        self.heard.lock().unwrap().push(req);
+        Ok("bom dia".into())
+    }
+    async fn voices(&self) -> Vec<String> {
+        if *self.mute.lock().unwrap() {
+            return Vec::new();
+        }
+        vec!["faber/medium".into(), "cadu/medium".into()]
+    }
+    async fn speak(&self, req: SpeechRequest) -> Result<Vec<u8>, BackendError> {
+        if req.input == "falha" {
+            return Err(BackendError::Unavailable("a voz falhou".into()));
+        }
+        self.spoken.lock().unwrap().push(req);
+        Ok(b"RIFFaudio".to_vec())
     }
     fn record(&self, route: &str, _model: &str, ok: bool) {
         self.records.lock().unwrap().push((route.into(), ok));
@@ -312,7 +343,7 @@ async fn one_model_and_unknown_routes_answer_in_json() {
     assert_eq!((s, &v["error"]["code"]), (404, &json!("model_not_found")));
     assert!(fake.loaded.lock().unwrap().is_empty());
 
-    let (s, v) = ask(Method::POST, "/v1/audio/speech", "segredo").await;
+    let (s, v) = ask(Method::POST, "/v1/audio/translations", "segredo").await;
     assert_eq!((s, &v["error"]["code"]), (404, &json!("unknown_url")));
     let (s, v) = ask(Method::POST, "/v1/messages/batches", "segredo").await;
     assert_eq!((s, &v["error"]["type"]), (404, &json!("not_found_error")));
@@ -1935,4 +1966,215 @@ data: [DONE]\n\n";
         asked[0].contains("\"exec_command\""),
         "the command tool went to the engine"
     );
+}
+
+/// A multipart form: the recording and its fields.
+fn form(audio: &[u8], fields: &[(&str, &str)]) -> (String, Vec<u8>) {
+    let mut body = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--LIMITE\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        b"--LIMITE\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.webm\"\r\n\r\n",
+    );
+    body.extend_from_slice(audio);
+    body.extend_from_slice(b"\r\n--LIMITE--\r\n");
+    ("multipart/form-data; boundary=LIMITE".into(), body)
+}
+
+const WAV: &[u8] = b"RIFF\0\0\0\0WAVEfmt ";
+
+async fn send_audio(base: &str, audio: &[u8], fields: &[(&str, &str)]) -> (u16, String, String) {
+    let (kind, body) = form(audio, fields);
+    let r = reqwest::Client::new()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .bearer_auth("segredo")
+        .header("content-type", kind)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let kind = r.headers()["content-type"].to_str().unwrap().to_string();
+    (status, kind, r.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn recordings_become_text() {
+    let (base, _mock, fake, _stop) = start(Config::default()).await;
+    let (s, _, text) = send_audio(
+        &base,
+        WAV,
+        &[
+            ("model", "whisper-1"),
+            ("language", "pt-BR"),
+            ("prompt", "Serafin\n"),
+            ("temperature", "0"),
+        ],
+    )
+    .await;
+    assert_eq!((s, text.as_str()), (200, r#"{"text":"bom dia"}"#));
+    let (s, kind, text) = send_audio(
+        &base,
+        WAV,
+        &[("model", "whisper-large"), ("response_format", "text")],
+    )
+    .await;
+    assert_eq!((s, text.as_str()), (200, "bom dia\n"));
+    assert!(kind.starts_with("text/plain"));
+    {
+        let heard = fake.heard.lock().unwrap();
+        assert_eq!(heard[0].model, "whisper-small/q5");
+        assert_eq!(heard[0].audio.as_ref(), WAV);
+        assert_eq!(heard[0].language.as_deref(), Some("pt"));
+        assert_eq!(heard[0].prompt.as_deref(), Some("Serafin"));
+        assert_eq!(heard[1].model, "whisper-large/q5");
+        assert_eq!(heard[1].language, None);
+    }
+
+    // What BURO does not do is said, and no engine starts.
+    for (audio, field, status, param) in [
+        (
+            WAV,
+            ("response_format", "srt"),
+            400,
+            json!("response_format"),
+        ),
+        (WAV, ("temperature", "0.5"), 400, json!("temperature")),
+        (WAV, ("stream", "true"), 400, json!("stream")),
+        (WAV, ("language", "português"), 400, json!("language")),
+        (WAV, ("model", "gigante"), 404, json!(null)),
+        (
+            b"\x1A\x45\xDF\xA3webm".as_slice(),
+            ("model", ""),
+            400,
+            json!("file"),
+        ),
+        (b"".as_slice(), ("model", ""), 400, json!("file")),
+    ] {
+        let (s, _, text) = send_audio(&base, audio, &[field]).await;
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((s, &v["error"]["param"]), (status, &param), "{field:?}");
+    }
+    assert_eq!(fake.heard.lock().unwrap().len(), 2);
+    let route = "/v1/audio/transcriptions".to_string();
+    assert_eq!(
+        fake.records(2).await,
+        [(route.clone(), true), (route, true)]
+    );
+
+    let r = reqwest::Client::new()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .json(&json!({ "file": "x" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    *fake.mute.lock().unwrap() = true;
+    assert_eq!(send_audio(&base, WAV, &[]).await.0, 503);
+}
+
+#[tokio::test]
+async fn text_becomes_a_voice() {
+    let (base, _mock, fake, _stop) = start(Config::default()).await;
+    let say = |body: Value| {
+        let req = reqwest::Client::new()
+            .post(format!("{base}/v1/audio/speech"))
+            .json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            let kind = r.headers()["content-type"].to_str().unwrap().to_string();
+            (status, kind, r.bytes().await.unwrap())
+        }
+    };
+    let (s, kind, audio) = say(json!({ "model": "tts-1", "voice": "alloy", "input": "Olá" })).await;
+    assert_eq!((s, kind.as_str()), (200, "audio/wav"));
+    assert_eq!(audio.as_ref(), b"RIFFaudio");
+    let (s, kind, _) = say(json!({
+        "model": "tts-1", "voice": "cadu", "input": "Olá", "response_format": "opus", "speed": 1.5
+    }))
+    .await;
+    assert_eq!((s, kind.as_str()), (200, "audio/ogg"));
+    // A voice of BURO named as the model.
+    let (s, kind, _) = say(json!({
+        "model": "cadu/medium", "voice": "nova", "input": "Olá", "response_format": "pcm"
+    }))
+    .await;
+    assert_eq!((s, kind.as_str()), (200, "audio/pcm"));
+    {
+        let spoken = fake.spoken.lock().unwrap();
+        assert_eq!(spoken[0].voice, "faber/medium");
+        assert_eq!(
+            (spoken[0].speed, spoken[0].format),
+            (1.0, SpeechFormat::Wav)
+        );
+        assert_eq!(spoken[1].voice, "cadu/medium");
+        assert_eq!(
+            (spoken[1].speed, spoken[1].format),
+            (1.5, SpeechFormat::Opus)
+        );
+        assert_eq!(spoken[2].voice, "cadu/medium");
+    }
+
+    for (extra, param) in [
+        (json!({ "input": " " }), "input"),
+        (json!({ "input": "a".repeat(4097) }), "input"),
+        (json!({ "response_format": "mp3" }), "response_format"),
+        (json!({ "stream_format": "sse" }), "stream_format"),
+        (json!({ "instructions": "sussurre" }), "instructions"),
+        (json!({ "speed": 9 }), "speed"),
+        (json!({ "speed": "rápido" }), "speed"),
+        (json!({ "voice": "ninguem" }), "voice"),
+        (json!({ "model": "ninguem" }), "model"),
+    ] {
+        let mut body = json!({ "model": "tts-1", "voice": "alloy", "input": "Olá" });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let (s, _, text) = say(body).await;
+        let v: Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!((s, &v["error"]["param"]), (400, &json!(param)), "{extra}");
+    }
+    assert_eq!(fake.spoken.lock().unwrap().len(), 3);
+    let (s, _, _) = say(json!({ "model": "tts-1", "input": "falha" })).await;
+    assert_eq!(s, 503);
+    let oks: Vec<bool> = fake.records(4).await.into_iter().map(|r| r.1).collect();
+    assert_eq!(oks, [true, true, true, false]);
+    *fake.mute.lock().unwrap() = true;
+    assert_eq!(say(json!({ "input": "Olá" })).await.0, 503);
+}
+
+#[tokio::test]
+async fn the_voice_routes_need_the_key() {
+    let cfg = Config {
+        api_key: Some("segredo".into()),
+        ..Config::default()
+    };
+    let (base, _mock, fake, _stop) = start(cfg).await;
+    assert_eq!(send_audio(&base, WAV, &[]).await.0, 200);
+    let (kind, body) = form(WAV, &[]);
+    let http = reqwest::Client::new();
+    let r = http
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", kind)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = http
+        .post(format!("{base}/v1/audio/speech"))
+        .json(&json!({ "input": "Olá" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(fake.heard.lock().unwrap().len(), 1);
+    assert!(fake.spoken.lock().unwrap().is_empty());
 }

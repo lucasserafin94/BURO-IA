@@ -348,6 +348,67 @@ pub async fn transcribe_path(state: &AppState, path: &std::path::Path) -> CmdRes
     Ok(fix_with_model(state, &settings, text).await)
 }
 
+/// An audio file for one use, deleted even when the work is abandoned.
+pub(crate) struct TempAudio(std::path::PathBuf);
+
+impl TempAudio {
+    pub(crate) fn new(state: &AppState, extension: &str) -> std::io::Result<Self> {
+        let dir = state.paths.data_dir.join("tmp");
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(
+            dir.join(format!("{}.{extension}", uuid::Uuid::new_v4())),
+        ))
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempAudio {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The speech models other programs may use, the person's choice first.
+pub(crate) fn model_refs(state: &AppState) -> Vec<String> {
+    let mut out: Vec<String> = state
+        .installed_speech_models()
+        .into_iter()
+        .map(|m| m.model.name)
+        .collect();
+    if let Some(chosen) = state.settings().ok().and_then(|s| s.speech_model) {
+        out.sort_by_key(|r| *r != chosen);
+    }
+    out
+}
+
+/// Transcribes a recording sent by another program. No chat model corrects
+/// it: it could take the video memory from the one in use.
+pub(crate) async fn transcribe_bytes(
+    state: &AppState,
+    reference: &str,
+    (bytes, extension): (&[u8], &str),
+    language: Option<&str>,
+    hint: Option<&str>,
+) -> CmdResult<String> {
+    let (model_id, variant_id, _, w) = resolve(&state.registry, reference)?;
+    let model = state.speech.model_path(&model_id, &variant_id, &w.file)?;
+    let file = TempAudio::new(state, extension)?;
+    tokio::fs::write(file.path(), bytes).await?;
+    Ok(state
+        .speech
+        .transcribe_hinted(
+            &model,
+            file.path(),
+            language,
+            hint,
+            &CancellationToken::new(),
+        )
+        .await?)
+}
+
 /// Keeps the transcript of the `index`-th of `count` attachments of a user
 /// message in its meta, so the person can read what the model was given.
 /// Returns the updated message (for the screen), or `None` when unchanged.

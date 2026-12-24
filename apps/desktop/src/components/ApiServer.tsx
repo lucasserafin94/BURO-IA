@@ -356,6 +356,12 @@ export function ApiServerSettings() {
         Rodam num motor separado e pequeno: o modelo de conversa continua carregado. OpenAI: <code>/v1/embeddings</code>
         ; Ollama: <code>/api/embed</code>.
       </p>
+      <h3 className="sub">Voz</h3>
+      <p className="field-help">
+        Áudio para texto: <code>/v1/audio/transcriptions</code> (WAV, MP3, FLAC ou OGG). Texto para voz:{' '}
+        <code>/v1/audio/speech</code> (WAV, Opus ou PCM; não gera MP3). Usam o reconhecimento de voz e a voz natural
+        instalados no BURO; sem eles, a resposta é um erro.
+      </p>
       {err && (
         <div className="error-text" role="alert">
           {errorMessage(err)}

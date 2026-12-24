@@ -3,7 +3,8 @@
 //! OpenAI-compatible (`/v1/models`, `/v1/chat/completions`,
 //! `/v1/completions`) and Ollama-compatible (`/api/tags`, `/api/chat`,
 //! `/api/generate`, `/api/show`, `/api/version`, `/api/ps`) and
-//! Anthropic-compatible (`/v1/messages`, `/v1/messages/count_tokens`).
+//! Anthropic-compatible (`/v1/messages`, `/v1/messages/count_tokens`), with
+//! OpenAI's audio routes (`/v1/audio/transcriptions`, `/v1/audio/speech`).
 //!
 //! No tools of BURO, files, terminal or agent are reachable from here.
 //! Installing and deleting models (`/api/pull`, `/api/delete`) is off
@@ -26,10 +27,12 @@ mod stream;
 mod truncate;
 
 use async_trait::async_trait;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::routing::{get, post};
 use axum::Router;
 use routes::anthropic::{anthropic_count_tokens, anthropic_messages};
+use routes::audio::{openai_speech, openai_transcriptions};
 use routes::catalog::{
     not_here, openai_model, openai_models, ps, root, show, tags, unknown_route, version,
     wrong_method,
@@ -92,6 +95,9 @@ pub enum BackendError {
     /// A setting, or the person, said no.
     #[error("{0}")]
     Refused(String),
+    /// What was sent cannot be used (a damaged recording).
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// How the installation of a model is going (`/api/pull`).
@@ -125,6 +131,52 @@ pub struct LoadedModel {
     pub size_vram: Option<u64>,
     /// RFC 3339 time it will be freed if unused (`None`: not on a timer).
     pub expires_at: Option<String>,
+}
+
+/// The formats of a recording BURO reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioKind {
+    Wav,
+    Mp3,
+    Flac,
+    /// Ogg with Vorbis.
+    Ogg,
+    /// Ogg with Opus (voice messages).
+    OggOpus,
+}
+
+/// `/v1/audio/transcriptions`.
+#[derive(Debug, Clone)]
+pub struct TranscribeRequest {
+    /// One of [`Backend::transcribers`].
+    pub model: String,
+    pub audio: Bytes,
+    pub kind: AudioKind,
+    /// ISO code; `None` detects it.
+    pub language: Option<String>,
+    /// Names and words the recording may have.
+    pub prompt: Option<String>,
+}
+
+/// The formats BURO makes a voice in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeechFormat {
+    Wav,
+    /// 24 kHz, 16 bits, mono, no header.
+    Pcm,
+    /// Ogg/Opus.
+    Opus,
+}
+
+/// `/v1/audio/speech`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeechRequest {
+    /// One of [`Backend::voices`].
+    pub voice: String,
+    pub input: String,
+    /// 1 is the voice's own pace; 2 is twice as fast.
+    pub speed: f64,
+    pub format: SpeechFormat,
 }
 
 /// What the API needs from BURO.
@@ -170,6 +222,26 @@ pub trait Backend: Send + Sync {
     async fn delete(&self, _id: &str) -> Result<(), BackendError> {
         Err(BackendError::Unavailable(
             "este servidor não apaga modelos".into(),
+        ))
+    }
+    /// Installed speech recognition models, the person's choice first.
+    async fn transcribers(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The words of a recording. Dropping the future stops the engine.
+    async fn transcribe(&self, _req: TranscribeRequest) -> Result<String, BackendError> {
+        Err(BackendError::Unavailable(
+            "este servidor não transcreve áudio".into(),
+        ))
+    }
+    /// Installed voices, the person's choice first.
+    async fn voices(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The audio of a text. Dropping the future stops the engine.
+    async fn speak(&self, _req: SpeechRequest) -> Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unavailable(
+            "este servidor não gera voz".into(),
         ))
     }
     /// One request served (for the audit log; never the content).
@@ -296,6 +368,8 @@ pub fn router(backend: Arc<dyn Backend>, cfg: Config) -> Router {
         .route("/api/embed", post(ollama_embed))
         .route("/api/embeddings", post(ollama_embeddings_legacy))
         .route("/v1/embeddings", post(openai_embeddings))
+        .route("/v1/audio/transcriptions", post(openai_transcriptions))
+        .route("/v1/audio/speech", post(openai_speech))
         .fallback(unknown_route)
         .method_not_allowed_fallback(wrong_method)
         .layer(DefaultBodyLimit::max(MAX_BODY))

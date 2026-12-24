@@ -147,6 +147,7 @@ impl From<BackendError> for ApiError {
         let status = match e {
             BackendError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             BackendError::Refused(_) => StatusCode::FORBIDDEN,
+            BackendError::Invalid(_) => StatusCode::BAD_REQUEST,
         };
         Self::new(status, e.to_string())
     }

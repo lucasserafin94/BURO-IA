@@ -380,6 +380,20 @@ impl WhisperEngine {
         language: Option<&str>,
         cancel: &CancellationToken,
     ) -> RuntimeResult<String> {
+        self.transcribe_hinted(model, wav, language, None, cancel)
+            .await
+    }
+
+    /// [`WhisperEngine::transcribe`], with words the recording may have
+    /// after BURO's own vocabulary.
+    pub async fn transcribe_hinted(
+        &self,
+        model: &Path,
+        wav: &Path,
+        language: Option<&str>,
+        hint: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> RuntimeResult<String> {
         let bin = self.binary().ok_or(RuntimeError::NotInstalled)?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get().clamp(1, 16))
@@ -387,7 +401,10 @@ impl WhisperEngine {
         let prompt = self.supports_prompt(&bin).await;
         let mut cmd = tokio::process::Command::new(&bin);
         if prompt {
-            cmd.args(["--prompt", VOCABULARY_PROMPT]);
+            cmd.arg("--prompt").arg(match hint {
+                Some(hint) => format!("{VOCABULARY_PROMPT} {hint}"),
+                None => VOCABULARY_PROMPT.to_string(),
+            });
         }
         cmd.arg("-m")
             .arg(model)

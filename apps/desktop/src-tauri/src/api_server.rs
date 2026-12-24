@@ -9,7 +9,8 @@ use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use async_trait::async_trait;
 use buro_api_server::{
-    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, Upstream,
+    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, SpeechRequest,
+    TranscribeRequest, Upstream,
 };
 use buro_core::{Capability, RuntimeKind};
 use buro_runtime::RuntimeAdapter;
@@ -538,6 +539,22 @@ impl Backend for BuroBackend {
 
     async fn delete(&self, id: &str) -> Result<(), BackendError> {
         crate::api_manage::delete(&self.app, id).await
+    }
+
+    async fn transcribers(&self) -> Vec<String> {
+        crate::api_audio::transcribers(&self.app.state::<AppState>())
+    }
+
+    async fn transcribe(&self, req: TranscribeRequest) -> Result<String, BackendError> {
+        crate::api_audio::transcribe(&self.app.state::<AppState>(), req).await
+    }
+
+    async fn voices(&self) -> Vec<String> {
+        crate::api_audio::voices(&self.app.state::<AppState>())
+    }
+
+    async fn speak(&self, req: SpeechRequest) -> Result<Vec<u8>, BackendError> {
+        crate::api_audio::speak(&self.app.state::<AppState>(), req).await
     }
 
     fn record(&self, route: &str, model: &str, ok: bool) {

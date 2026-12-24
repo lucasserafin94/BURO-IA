@@ -83,6 +83,8 @@ pub struct Upstream {
     pub api_key: Option<String>,
     /// Name to put in `model` for the upstream server.
     pub model: String,
+    /// The engine's slot for this request (`id_slot`), when it has several.
+    pub slot: Option<u32>,
     /// Kept until the answer has been sent: the model is not unloaded
     /// while a client is still reading it.
     pub hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -92,6 +94,9 @@ pub struct Upstream {
 pub enum BackendError {
     #[error("{0}")]
     Unavailable(String),
+    /// Another model is answering; asking again later may work.
+    #[error("{0}")]
+    Busy(String),
     /// A setting, or the person, said no.
     #[error("{0}")]
     Refused(String),
@@ -196,6 +201,10 @@ pub trait Backend: Send + Sync {
     async fn unload(&self, _id: &str) -> Result<(), BackendError> {
         Ok(())
     }
+    /// The client wants `id` freed `after` this long without use
+    /// (`keep_alive`). Called when its answer is over; the person's own
+    /// setting may free it sooner.
+    fn keep_for(&self, _id: &str, _after: std::time::Duration) {}
     /// Models in memory now (`/api/ps`). Never loads anything.
     async fn loaded(&self) -> Vec<LoadedModel> {
         Vec::new()

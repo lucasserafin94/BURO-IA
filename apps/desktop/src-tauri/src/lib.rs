@@ -405,6 +405,7 @@ pub fn run() {
             // Group B: local API server on the local network
             api_server::set_api_server_lan,
             api_server::set_api_server_manage,
+            api_server::set_api_server_parallel,
             api_manage::list_api_delete_asks,
             api_manage::answer_api_delete,
             // Group D: per-model load settings.

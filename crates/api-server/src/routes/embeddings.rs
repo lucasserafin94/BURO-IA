@@ -19,9 +19,10 @@ pub(crate) async fn embed(
     requested: &str,
     mut body: Value,
     route: &'static str,
+    keep: KeepAlive,
 ) -> Result<(Value, String), ApiError> {
     let (id, up) = open(ctx, requested, true, None).await?;
-    let mut served = Served::new(ctx, route, id.clone(), &up, KeepAlive::Default);
+    let mut served = Served::new(ctx, route, id.clone(), &up, keep);
     let answer = async { json_of(send(ctx, &up, "/v1/embeddings", &mut body).await?).await }.await;
     if answer.is_err() {
         served.failed();
@@ -48,7 +49,7 @@ pub(crate) async fn openai_embeddings(
     if let Some(f) = req.get("encoding_format").filter(|f| !f.is_null()) {
         body["encoding_format"] = f.clone();
     }
-    match embed(&ctx, model, body, "/v1/embeddings").await {
+    match embed(&ctx, model, body, "/v1/embeddings", KeepAlive::Default).await {
         Ok((mut v, id)) => {
             v["model"] = json!(id);
             axum::Json(v).into_response()
@@ -86,7 +87,8 @@ pub(crate) async fn ollama_embed(State(ctx): Shared, headers: HeaderMap, body: B
     let started = std::time::Instant::now();
     // Always lists of numbers: Ollama's API has no other form.
     let body = json!({ "input": req.get("input") });
-    match embed(&ctx, &model, body, "/api/embed").await {
+    let keep = KeepAlive::parse(req.get("keep_alive"));
+    match embed(&ctx, &model, body, "/api/embed", keep).await {
         Ok((v, _)) => axum::Json(json!({
             "model": model,
             "embeddings": vectors(&v),
@@ -117,7 +119,9 @@ pub(crate) async fn ollama_embeddings_legacy(
         .unwrap_or("")
         .to_string();
     let prompt = req.get("prompt").cloned().unwrap_or(json!(""));
-    match embed(&ctx, &model, json!({ "input": prompt }), "/api/embeddings").await {
+    let keep = KeepAlive::parse(req.get("keep_alive"));
+    let body = json!({ "input": prompt });
+    match embed(&ctx, &model, body, "/api/embeddings", keep).await {
         Ok((v, _)) => axum::Json(json!({
             "embedding": vectors(&v).into_iter().next().unwrap_or_default(),
         }))

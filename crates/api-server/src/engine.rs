@@ -133,8 +133,10 @@ impl Drop for Served {
     fn drop(&mut self) {
         self.hold = None;
         self.ctx.backend.record(self.route, &self.id, self.ok);
-        if self.keep != KeepAlive::Unload {
-            return;
+        match self.keep {
+            KeepAlive::Unload => {}
+            KeepAlive::For(after) => return self.ctx.backend.keep_for(&self.id, after),
+            KeepAlive::Default | KeepAlive::Forever => return,
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -157,6 +159,9 @@ pub(crate) async fn send(
     body: &mut Value,
 ) -> Result<reqwest::Response, ApiError> {
     body["model"] = json!(up.model);
+    if let Some(slot) = up.slot {
+        body["id_slot"] = json!(slot);
+    }
     let mut req = ctx.http.post(format!("{}{path}", up.endpoint)).json(body);
     if let Some(k) = &up.api_key {
         req = req.bearer_auth(k);

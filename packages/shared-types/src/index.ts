@@ -1336,6 +1336,8 @@ export interface ApiServerStatus {
   lanUrls: string[];
   /** "Permitir instalar e apagar modelos" (`/api/pull`, `/api/delete`). */
   manage: boolean;
+  /** "Respostas ao mesmo tempo" (1 to 4). */
+  parallel: number;
   /** How to run the `buro` command, ready to paste in a terminal; null when it is not installed. */
   cli: string | null;
 }

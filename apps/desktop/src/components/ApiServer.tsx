@@ -127,12 +127,13 @@ export function ApiServerSettings() {
   const rotate = useMutation({ mutationFn: api.newApiServerKey, onSuccess: set });
   const lan = useMutation({ mutationFn: api.setApiServerLan, onSuccess: set });
   const manage = useMutation({ mutationFn: api.setApiServerManage, onSuccess: set });
+  const parallel = useMutation({ mutationFn: api.setApiServerParallel, onSuccess: set });
   const s = status.data;
   const [port, setPort] = useState('');
   useEffect(() => {
     if (s) setPort(String(s.port));
   }, [s?.port]); // eslint-disable-line react-hooks/exhaustive-deps
-  const err = save.error ?? rotate.error ?? lan.error ?? manage.error ?? status.error;
+  const err = save.error ?? rotate.error ?? lan.error ?? manage.error ?? parallel.error ?? status.error;
   const local = (models.data ?? []).filter((m) => m.runtime === 'llamaCpp');
   const ids = local.filter((m) => m.capabilities.includes('CHAT')).map((m) => m.name.replace(/^llamacpp:/, ''));
   const embeds = local
@@ -253,6 +254,28 @@ export function ApiServerSettings() {
           sem resposta em 2 minutos, nada é apagado.
           {s?.lan ? ' Vale também para os aparelhos da rede local que têm a chave.' : ''}
         </p>
+        <div className="field-row">
+          <label className="field-label" htmlFor="api-parallel">
+            Respostas ao mesmo tempo
+          </label>
+          <select
+            id="api-parallel"
+            className="text-input small"
+            value={s?.parallel ?? 1}
+            disabled={!s || parallel.isPending}
+            onChange={(e) => parallel.mutate(Number(e.target.value))}
+          >
+            <option value={1}>1 (padrão)</option>
+            <option value={2}>2</option>
+            <option value={3}>3</option>
+            <option value={4}>4</option>
+          </select>
+        </div>
+        <p className="field-help">
+          Com 1, os pedidos esperam a vez. Com mais, o chat do BURO tem um lugar só dele e os outros programas dividem
+          os demais, sem esperar. Todos dividem o mesmo contexto e a mesma placa, então cada resposta fica mais lenta.
+          Experimental: ainda não medido num computador real. Vale a partir do próximo pedido, que recarrega o modelo.
+        </p>
         {s?.lan && s.running && (
           <div className="api-lan">
             {s.lanUrls.length === 0 ? (
@@ -304,8 +327,9 @@ export function ApiServerSettings() {
         </li>
         <li>
           Pedidos podem escolher o tamanho do contexto (<code>options.num_ctx</code>, limitado ao máximo do modelo e à
-          memória livre; o modelo recarrega com ele) e <code>keep_alive: 0</code> tira o modelo da memória depois da
-          resposta. Os modelos carregados aparecem em <code>/api/ps</code> (<code>ollama ps</code>).
+          memória livre; o modelo recarrega com ele). Nas rotas do Ollama, <code>keep_alive</code> diz quanto tempo o
+          modelo fica na memória sem uso (<code>0</code> tira logo depois da resposta), até o limite de Liberar a placa,
+          em Configurações. Os modelos carregados aparecem em <code>/api/ps</code> (<code>ollama ps</code>).
         </li>
       </ul>
       <Line

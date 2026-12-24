@@ -1638,6 +1638,7 @@ fn friendly_error(e: &RuntimeError) -> (String, String) {
         RuntimeError::KeyRejected => ("cloud_key", "O provedor de nuvem recusou a chave. Confira em Configurações → Nuvem.".to_string()),
         RuntimeError::NoCredit(m) => ("cloud_credit", format!("Sua conta no provedor de nuvem está sem crédito ({m}). Adicione crédito no site do provedor ou escolha um modelo local.")),
         RuntimeError::RateLimited(_) => ("cloud_busy", "O provedor de nuvem está limitando pedidos agora. Tente de novo em instantes ou escolha outro modelo.".to_string()),
+        RuntimeError::Busy(_) => ("engine_busy", "Outro programa está usando o motor com outro modelo. Espere a resposta dele terminar ou use o mesmo modelo.".to_string()),
         RuntimeError::SpendLimit => ("spend_limit", "O limite de gasto com modelos de nuvem foi atingido. Aumente em Configurações → Nuvem ou escolha um modelo local.".to_string()),
         other => ("runtime", format!("O modelo falhou ao responder: {other}")),
     };

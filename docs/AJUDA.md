@@ -114,7 +114,8 @@ usarem os modelos locais do BURO. Ligue em Ligar o servidor local; a porta padr�
 do Ollama) e pode ser trocada em Salvar porta. A API é compatível com OpenAI, Ollama e a API de
 mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. Ela também
 transcreve áudio (WAV, MP3, FLAC ou OGG) e gera voz (WAV, Opus ou PCM, não MP3), com o reconhecimento
-de voz e a voz natural instalados no BURO. A API não usa
+de voz e a voz natural instalados no BURO. Respostas ao mesmo tempo (padrão 1) deixa outros programas
+serem atendidos sem esperar o chat do BURO; é experimental e cada resposta fica mais lenta. A API não usa
 o agente, os arquivos nem o terminal. Permitir instalar e apagar modelos (desligado) deixa outros
 programas baixarem modelos do catálogo, com a internet ligada em Privacidade; para apagar, o BURO
 pergunta na janela toda vez e, sem resposta em 2 minutos, não apaga. Em Usar com Claude Code, Codex e

@@ -420,6 +420,8 @@ export const api = {
   setApiServerLan: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_lan', { enabled }),
   /** Whether other programs may install models, and ask to delete them, through the API. */
   setApiServerManage: (enabled: boolean) => invoke<ApiServerStatus>('set_api_server_manage', { enabled }),
+  /** "Respostas ao mesmo tempo": the model loads again with it at the next request. */
+  setApiServerParallel: (parallel: number) => invoke<ApiServerStatus>('set_api_server_parallel', { parallel }),
   listApiDeleteAsks: () => invoke<ApiDeleteAsk[]>('list_api_delete_asks'),
   /** `false`: the request had already ended (2 minutes, or the program left). */
   answerApiDelete: (id: string, allow: boolean) => invoke<boolean>('answer_api_delete', { id, allow }),

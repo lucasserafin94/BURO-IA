@@ -20,7 +20,7 @@ pub mod release;
 pub use engine::{
     builtin_chat_template, parse_devices, parse_ref, pick_device, InUse, LaunchSettings,
     LlamaEngine, LoadOverrides, Tuning, ALL_GPU_LAYERS, BUILTIN_CHAT_TEMPLATES, DEFAULT_CONTEXT,
-    UNSUPPORTED_FORMAT,
+    MAX_PARALLEL, UNSUPPORTED_FORMAT,
 };
 pub use prompt_cache::PromptCache;
 pub use puller::LlamaPuller;

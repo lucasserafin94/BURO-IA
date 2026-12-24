@@ -27,6 +27,10 @@ struct Fake {
     deleted: Mutex<Vec<String>>,
     heard: Mutex<Vec<TranscribeRequest>>,
     spoken: Mutex<Vec<SpeechRequest>>,
+    /// How long each model was asked to stay.
+    kept: Mutex<Vec<(String, u64)>>,
+    /// The engine's slot given to requests.
+    slot: Mutex<Option<u32>>,
     /// No voice engine installed.
     mute: Mutex<bool>,
 }
@@ -53,6 +57,8 @@ impl Fake {
             deleted: Mutex::default(),
             heard: Mutex::default(),
             spoken: Mutex::default(),
+            kept: Mutex::default(),
+            slot: Mutex::default(),
             mute: Mutex::default(),
         })
     }
@@ -112,10 +118,17 @@ impl Backend for Fake {
             endpoint: self.upstream.clone(),
             api_key: Some("k-upstream".into()),
             model: format!("llamacpp:{id}"),
+            slot: *self.slot.lock().unwrap(),
             hold: None,
         })
     }
+    fn keep_for(&self, id: &str, after: std::time::Duration) {
+        self.kept.lock().unwrap().push((id.into(), after.as_secs()));
+    }
     async fn load_with(&self, id: &str, opts: &LoadOptions) -> Result<Upstream, BackendError> {
+        if opts.context == Some(4097) {
+            return Err(BackendError::Busy("outro modelo está respondendo".into()));
+        }
         self.contexts.lock().unwrap().push(opts.context);
         self.load(id).await
     }
@@ -2177,4 +2190,81 @@ async fn the_voice_routes_need_the_key() {
     assert_eq!(r.status(), 401);
     assert_eq!(fake.heard.lock().unwrap().len(), 1);
     assert!(fake.spoken.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn keep_alive_is_passed_on_and_slots_are_named() {
+    let (base, mock, fake, _stop) = start(Config::default()).await;
+    *fake.slot.lock().unwrap() = Some(1);
+    // Only a request that names its slot is answered.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({ "id_slot": 1 })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(SSE, "text/event-stream"))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": [{ "index": 0, "embedding": [1.0] }] })),
+        )
+        .mount(&mock)
+        .await;
+    let http = reqwest::Client::new();
+    let post = |path: &str, body: Value| {
+        let req = http.post(format!("{base}{path}")).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            let _ = r.text().await.unwrap();
+            status
+        }
+    };
+    let oi = json!([{ "role": "user", "content": "oi" }]);
+    for keep in [json!("5m"), json!(-1), json!(null)] {
+        let body = json!({ "model": "gemma3-12b", "messages": oi, "keep_alive": keep });
+        assert_eq!(post("/api/chat", body).await, 200);
+    }
+    // Only loads the model.
+    let load = json!({ "model": "gemma3-12b", "keep_alive": 90 });
+    assert_eq!(post("/api/generate", load).await, 200);
+    let embed = json!({ "model": "nomic-embed-text", "input": "oi", "keep_alive": "10s" });
+    assert_eq!(post("/api/embed", embed).await, 200);
+    // Told after the client got the end of the answer.
+    for _ in 0..100 {
+        if fake.kept.lock().unwrap().len() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let chat = "gemma3-12b/q4_k_m".to_string();
+    let mut kept = fake.kept.lock().unwrap().clone();
+    kept.sort();
+    assert_eq!(
+        kept,
+        [
+            (chat.clone(), 90),
+            (chat, 300),
+            ("nomic-embed-text/f16".to_string(), 10)
+        ]
+    );
+    assert!(fake.unloaded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_engine_says_when_to_come_back() {
+    let (base, _mock, _fake, _stop) = start(Config::default()).await;
+    let r = reqwest::Client::new()
+        .post(format!("{base}/api/chat"))
+        .json(&json!({
+            "model": "gemma3-12b",
+            "messages": [{ "role": "user", "content": "oi" }],
+            "options": { "num_ctx": 4097 }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "15");
 }

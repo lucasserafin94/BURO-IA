@@ -56,6 +56,7 @@ impl Backend for Fake {
             endpoint: self.upstream.clone(),
             api_key: None,
             model: id.into(),
+            slot: None,
             hold: None,
         })
     }

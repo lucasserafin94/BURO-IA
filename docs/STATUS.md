@@ -1,6 +1,6 @@
 # STATUS
 
-Última atualização: 2026-12-23 · versão 0.5.1 (onda 1 contra a concorrência na branch `feat/superar-concorrencia`) · Fases 0, 1 e boa parte da 2 · F1, F5, F12, F13 (Guru), compactação, celular, WhatsApp, atualização automática (testes automáticos ok; teste no app real pendente).
+Última atualização: 2026-12-24 · versão 0.6.0 (ondas 1 e 2 contra a concorrência) · Fases 0, 1 e boa parte da 2 · F1, F5, F12, F13 (Guru), compactação, celular, WhatsApp, atualização automática (testes automáticos ok; teste no app real pendente).
 
 Legenda: ✅ implementado e testado · 🟡 parcial · ⏳ pendente · ⚠️ problema conhecido
 

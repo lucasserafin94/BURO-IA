@@ -4,6 +4,8 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-24
+
 ### Adicionado
 - Regenerar e Editar não apagam mais o que havia: use as setas ‹ 2/3 › embaixo da resposta para ver as outras versões.
 - Se a nova resposta falhar sem escrever nada, a anterior volta sozinha, e o texto que você editou vai para a caixa de mensagem.

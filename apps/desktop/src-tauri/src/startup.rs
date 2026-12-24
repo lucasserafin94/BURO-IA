@@ -658,15 +658,24 @@ mod tests {
                 .unwrap();
             }
         }
-        // Everything from the first message on is lost, indexes included, so
-        // the tidying at start fails. No copy exists.
+        // An index the tidying at start reads is lost, so that fails. The
+        // conversations can still be listed. No copy exists.
+        let (page, size) = {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let page: u32 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'idx_messages_card'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let size: u32 = conn
+                .query_row("PRAGMA page_size", [], |r| r.get(0))
+                .unwrap();
+            (page as usize, size as usize)
+        };
         let mut bytes = std::fs::read(&db).unwrap();
-        let text = "x".repeat(400);
-        let first = bytes
-            .windows(text.len())
-            .position(|w| w == text.as_bytes())
-            .unwrap();
-        bytes[first / 4096 * 4096..].fill(0xAA);
+        bytes[(page - 1) * size..page * size].fill(0xAA);
         std::fs::write(&db, bytes).unwrap();
         let mut asked = 0;
         let s = open_store(&db, &mut |d| {

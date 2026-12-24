@@ -1575,11 +1575,21 @@ mod tests {
             for cmd in [
                 "gc C:\\Windows\\System32\\drivers\\etc\\hosts",
                 "Get-ChildItem C:\\Windows",
-                "Get-ChildItem \\Windows",
                 "Get-ChildItem C:\\ -Recurse",
             ] {
                 assert!(!ro(&d, cmd), "should ask: {cmd}");
             }
+            // Without a drive it is the one of the current folder, which here
+            // is where the temporary folder is: not always the system's.
+            let on_system_drive = d.home.to_string_lossy().to_lowercase().starts_with("c:");
+            if on_system_drive {
+                assert!(!ro(&d, "Get-ChildItem \\Windows"));
+            }
+            assert!(!classify(
+                "Get-ChildItem \\Windows",
+                Path::new("C:\\Users"),
+                &d.home
+            ));
         }
         // Reading the same names inside an allowed folder is fine.
         assert!(ro(&d, "Get-ChildItem ~/Documents -Recurse"));

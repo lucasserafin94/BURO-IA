@@ -96,6 +96,7 @@ keyring = { version = "3", features = ["linux-native"] }
 glib = "0.18"
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true
 # Paused time, for the tests of the delta batches.
 tokio = { workspace = true, features = ["test-util"] }

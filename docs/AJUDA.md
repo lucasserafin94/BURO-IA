@@ -95,6 +95,8 @@ Peça na conversa, por exemplo "liste os arquivos da pasta Downloads". Na caixa 
 
 Numa conversa com um projeto aberto, o agente pode rodar as verificações que o projeto já tem (testes, lint, tipos e compilação, em Cargo, npm, Python e Go) e conferir os arquivos JSON e TOML que alterou. Quando ele muda código, a resposta mostra **Verificado** (uma verificação rodou depois da última mudança e passou), **Falhou na verificação** (rodou e achou erros) ou **Não verificado**. Isso vem do que rodou de verdade, não do que o modelo escreveu. Verificado não garante que não há erros: só diz que essas verificações passaram.
 
+O agente também pode procurar e ler as suas outras conversas: peça, por exemplo, "o que decidimos em outra conversa sobre a viagem?". Ele pede autorização antes. Uma conversa marcada **Só local** só pode ser lida a partir de outra conversa **Só local**, porque as demais podem usar um modelo na nuvem.
+
 ## Configurações → Conexões
 
 Usar o BURO fora deste computador. App BURO no celular: clique em Usar em casa (mesmo Wi-Fi), depois

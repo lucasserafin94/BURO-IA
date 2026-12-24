@@ -4,6 +4,10 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ## [Unreleased]
 
+### Adicionado
+- O agente pode procurar e ler as suas outras conversas, com a sua autorização. Conversas marcadas "Só local" só aparecem para outra conversa "Só local", e contatos do WhatsApp nunca têm esse acesso.
+- O agente pode investigar muitos arquivos numa leitura à parte, que só lê, e trazer só a conclusão para a conversa.
+
 ## [0.6.0] — 2026-12-24
 
 ### Adicionado

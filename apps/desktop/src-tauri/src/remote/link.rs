@@ -521,12 +521,16 @@ mod tests {
     async fn after_a_working_connection_the_first_wait_is_short_again() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let id = Identity::generate().unwrap();
-        let host = start(listener.local_addr().unwrap(), id, fast());
+        let mut host = start(listener.local_addr().unwrap(), id, fast());
         // Four failures: the next wait would be 3.2 s.
         for _ in 0..4 {
             drop(soon("no connection", listener.accept()).await.unwrap());
         }
-        drop(soon("no connection", greet(&listener, &host.host_id)).await);
+        let line = soon("no connection", greet(&listener, &host.host_id)).await;
+        // Dropped before the host reads it, "ready" may never arrive, and it
+        // would be one more failure.
+        while soon("not connected", host.seen.recv()).await != Some(Seen::Ready) {}
+        drop(line);
         let at = Instant::now();
         soon("never dialled again", listener.accept())
             .await

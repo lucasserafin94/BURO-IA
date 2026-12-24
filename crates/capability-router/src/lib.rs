@@ -405,6 +405,26 @@ const COMPUTER: &[&str] = &[
     "aperta enter",
     "pressione enter",
 ];
+/// The person's other conversations with BURO: only the agent can read them.
+/// "A conversa" alone is the one on the screen.
+pub(crate) const OTHER_CHATS: &[&str] = &[
+    "outra conversa",
+    "outras conversas",
+    "conversa anterior",
+    "conversas anteriores",
+    "conversa antiga",
+    "conversas antigas",
+    "conversa passada",
+    "conversas passadas",
+    "nas minhas conversas",
+    "nas nossas conversas",
+    "historico de conversas",
+    "historico das conversas",
+    "em que conversa",
+    "em qual conversa",
+    "my other chats",
+    "previous conversation",
+];
 /// Imperative verbs that move or copy something ("copie a planilha …").
 const TRANSFER_VERBS: &[&str] = &[
     "mova ",
@@ -696,7 +716,7 @@ fn rules_after_media(t: &str, has_image: bool, has_audio: bool) -> Intent {
     if any(&t, SPEECH_OUT) {
         return Intent::SpeechSynthesis;
     }
-    if computer_task(&t) {
+    if computer_task(&t) || any(&t, OTHER_CHATS) {
         return Intent::ComputerTask;
     }
     if any(&t, BROWSER) || (t.contains("http") && any(&t, &["abra", "acesse", "open"])) {
@@ -1704,9 +1724,13 @@ mod tests {
             "digite no bloco de notas: lista de compras",
             "escreva no bloco de notas um poema curto",
             "aperte enter no Word",
+            "o que decidimos em outra conversa sobre a viagem?",
+            "procure nas minhas conversas a receita de bolo",
         ] {
             assert_eq!(classify(m, &[]), Intent::ComputerTask, "{m}");
         }
+        // The conversation on the screen needs no tool.
+        assert_ne!(classify("resuma esta conversa", &[]), Intent::ComputerTask);
         // Talking about windows is not acting on them.
         assert_ne!(
             classify("o que é uma janela de contexto em LLMs?", &[]),

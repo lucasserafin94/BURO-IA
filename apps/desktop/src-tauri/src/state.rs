@@ -27,7 +27,7 @@ type SettingsListener = Box<dyn Fn(&AppSettings) + Send + Sync>;
 
 pub struct AppState {
     pub paths: AppPaths,
-    store: Mutex<Store>,
+    store: Arc<Mutex<Store>>,
     /// Held from reading the settings to saving them, so two changes at the
     /// same time never overwrite each other.
     settings_change: Mutex<()>,
@@ -159,7 +159,7 @@ impl AppState {
             speech,
             tts,
             paths,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
             settings_change: Mutex::new(()),
             settings_listener: OnceLock::new(),
             hardware: RwLock::new(hardware),
@@ -191,6 +191,11 @@ impl AppState {
         self.store
             .lock()
             .map_err(|_| CommandError::internal("database lock poisoned"))
+    }
+
+    /// The database, for a tool that outlives the borrow of the state.
+    pub fn store_handle(&self) -> Arc<Mutex<Store>> {
+        self.store.clone()
     }
 
     pub fn settings(&self) -> CmdResult<AppSettings> {

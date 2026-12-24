@@ -558,6 +558,7 @@ const APP_OPEN: &str = "app_open";
 
 /// One registry: BURO's tools, `app_open` (when the Start menu can be
 /// listed), `project_check` (in a conversation with a project),
+/// `chat_search` and `chat_read` (not for a contact), `explore`,
 /// `skill_read` (when the person enabled a skill this conversation can see)
 /// and the connected MCP servers' tools; with the words that point at each
 /// server.
@@ -585,6 +586,13 @@ async fn tool_registry(
     if let Some(t) = crate::skill_files::agent_tool(state, conversation_id) {
         if let Err(e) = registry.register(Arc::new(t)) {
             tracing::warn!(error = %e, "skill_read not registered");
+        }
+    }
+    let mut own = crate::chat_history::agent_tools(state, conversation_id);
+    own.push(Arc::new(buro_agent::explore::Explore));
+    for t in own {
+        if let Err(e) = registry.register(t) {
+            tracing::warn!(error = %e, "BURO tool not registered");
         }
     }
     let (mcp_tools, mcp_words) = crate::mcp::agent_tools(state).await;
@@ -2750,6 +2758,34 @@ mod tests {
             );
             assert!(offered.contains(&"skill_read".to_string()), "{offered:?}");
             assert!(all || offered.len() <= MAX_TOOLS, "{offered:?}");
+        }
+    }
+
+    /// A WhatsApp contact never gets the person's other conversations.
+    #[tokio::test]
+    async fn a_contact_has_no_tools_for_the_other_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        std::fs::create_dir_all(&st.paths.data_dir).unwrap();
+        let config = crate::whatsapp::WhatsAppConfig {
+            chats: vec![crate::whatsapp::WhatsAppChat {
+                key: "5511".into(),
+                name: "Ana".into(),
+                jid: "5511@s.whatsapp.net".into(),
+                conversation_id: "contato".into(),
+                guest: true,
+            }],
+            ..Default::default()
+        };
+        st.store()
+            .unwrap()
+            .set_setting(crate::whatsapp::CONFIG_KEY, &config)
+            .unwrap();
+        for (id, has) in [("contato", false), ("minha", true)] {
+            let (registry, _) = tool_registry(&st, id).await;
+            for tool in ["chat_search", "chat_read"] {
+                assert_eq!(registry.get(tool).is_some(), has, "{id}: {tool}");
+            }
         }
     }
 

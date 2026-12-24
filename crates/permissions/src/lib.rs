@@ -65,6 +65,10 @@ pub enum Permission {
     /// document, a chat or a site). A "yes" covers the conversation.
     #[serde(rename = "window.list")]
     WindowList,
+    /// Searching and reading the person's other conversations with BURO. A
+    /// "yes" covers the conversation.
+    #[serde(rename = "chat.history.read")]
+    ChatHistoryRead,
     /// Bringing a window to the front, minimizing, maximizing or restoring
     /// it: the level of opening a program.
     #[serde(rename = "window.control")]
@@ -111,7 +115,9 @@ impl Permission {
     pub fn risk(self) -> RiskLevel {
         use Permission::*;
         match self {
-            FilesystemRead | ShellRead | NetworkLocal | McpRead | WindowList => RiskLevel::ReadOnly,
+            FilesystemRead | ShellRead | NetworkLocal | McpRead | WindowList | ChatHistoryRead => {
+                RiskLevel::ReadOnly
+            }
             BrowserNavigate | NetworkInternet => RiskLevel::SafeAction,
             FilesystemWrite | BrowserDownload | BrowserInput | Microphone | Camera | McpWrite
             | ClipboardWrite => RiskLevel::Write,
@@ -130,16 +136,17 @@ impl Permission {
 
     /// A "yes" on the card covers the rest of the conversation even when
     /// the person answered "só desta vez": the action is asked once per
-    /// conversation (listing the open windows).
+    /// conversation (listing the open windows, reading other conversations).
     pub fn approval_covers_conversation(self) -> bool {
-        matches!(self, Permission::WindowList)
+        matches!(self, Permission::WindowList | Permission::ChatHistoryRead)
     }
 
     /// Whether an earlier grant stops covering it once a tool result tried
     /// to give orders: anything that acts or reaches the internet, and the
-    /// open windows' titles (they name documents, chats and sites).
+    /// open windows' titles (they name documents, chats and sites) and the
+    /// other conversations.
     pub fn asks_again_after_injection(self) -> bool {
-        self.risk() >= RiskLevel::SafeAction || self == Permission::WindowList
+        self.risk() >= RiskLevel::SafeAction || self.approval_covers_conversation()
     }
 
     /// Whether an action with this permission can change something, so that
@@ -150,7 +157,8 @@ impl Permission {
         use Permission::*;
         match self {
             FilesystemRead | ShellRead | NetworkLocal | NetworkInternet | BrowserNavigate
-            | McpRead | WindowList | ClipboardRead | ScreenCapture | Camera | Microphone => false,
+            | McpRead | WindowList | ChatHistoryRead | ClipboardRead | ScreenCapture | Camera
+            | Microphone => false,
             FilesystemWrite | FilesystemDelete | ShellExecute | HiddenCommand | BrowserDownload
             | BrowserInput | SoftwareInstall | AppLaunch | InputSimulation | ClipboardWrite
             | WindowControl | WindowClose | Privileged | Payments | McpWrite | McpDestructive => {
@@ -527,6 +535,10 @@ mod tests {
         assert!(!WindowControl.allows_always());
         assert_eq!(WindowList.risk(), RiskLevel::ReadOnly);
         assert!(WindowList.approval_covers_conversation());
+        assert_eq!(ChatHistoryRead.risk(), RiskLevel::ReadOnly);
+        assert!(ChatHistoryRead.approval_covers_conversation());
+        assert!(ChatHistoryRead.asks_again_after_injection());
+        assert!(!ChatHistoryRead.can_change_state());
         assert!(!InputSimulation.approval_covers_conversation());
         assert!(!ScreenCapture.approval_covers_conversation());
         // A conversation grant of the list covers later calls.
@@ -547,6 +559,7 @@ mod tests {
             (ClipboardWrite, "\"clipboard.write\""),
             (ScreenCapture, "\"screen.capture\""),
             (WindowList, "\"window.list\""),
+            (ChatHistoryRead, "\"chat.history.read\""),
             (WindowControl, "\"window.control\""),
             (WindowClose, "\"window.close\""),
         ] {

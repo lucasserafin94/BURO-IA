@@ -327,6 +327,8 @@ Testes automáticos apenas: nada foi visto no app aberto, num celular real ou co
 | Contraste AA dos textos nos temas claro e escuro | ✅ código / ⏳ não visto no app real | calculado pelas cores do estilo, não medido na tela. |
 | Leitor de tela | ✅ código / ⏳ não visto no app real | avisa o fim da resposta e quando uma ação falha. Não testado com NVDA nem com o Narrador. |
 | Resposta em andamento não redesenha as mensagens antigas | ✅ código / ⏳ não visto no app real | implementado, com teste que conta os desenhos. Ganho de velocidade não medido. |
+| Procurar e ler outras conversas (`chat_search`, `chat_read`) | ✅ código / ⏳ não visto no app real | Pede autorização uma vez por conversa, e de novo depois de um texto que tentou dar ordens. O que é lido entra como dado não confiável. Nunca para contatos do WhatsApp; uma conversa "Só local" só aparece para outra "Só local". Não testado com um modelo real. |
+| Investigação de arquivos (`explore`) | ✅ código / ⏳ não visto no app real | Uma leitura à parte, de até 16 passos, só com ferramentas que leem; cada leitura passa pela mesma permissão. Só a conclusão entra na conversa. Não testado nem medido com um modelo real. |
 
 ## Testes (2026-10-29, Windows 11 x64)
 

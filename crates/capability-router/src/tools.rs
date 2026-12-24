@@ -183,6 +183,20 @@ fn builtin_keywords(group: &str) -> &'static [&'static str] {
             "ctrl+c",
             "ctrl+v",
         ],
+        // chat_search, chat_read.
+        "history" => crate::OTHER_CHATS,
+        // explore.
+        "explore" => &[
+            "explore",
+            "explorar",
+            "entenda o projeto",
+            "entender o projeto",
+            "analise o projeto",
+            "analise a pasta",
+            "onde fica",
+            "onde e feito",
+            "como funciona o projeto",
+        ],
         // screenshot.
         "screen" => &[
             "captura de tela",

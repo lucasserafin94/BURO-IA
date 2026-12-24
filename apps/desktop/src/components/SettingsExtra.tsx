@@ -129,6 +129,7 @@ const ACTION_LABEL: Record<string, string> = {
   ClipboardWrite: 'Copiar para a área de transferência',
   ScreenCapture: 'Capturar a tela',
   WindowList: 'Ver janelas abertas',
+  ChatHistoryRead: 'Ler outras conversas',
   WindowControl: 'Mover/minimizar janela',
   WindowClose: 'Fechar janela',
   NetworkInternet: 'Pesquisa na web',

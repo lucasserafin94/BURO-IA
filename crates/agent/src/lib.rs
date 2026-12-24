@@ -11,6 +11,7 @@ pub mod check;
 pub mod context;
 pub mod documents;
 mod edit;
+pub mod explore;
 mod globs;
 mod grep;
 pub mod history;
@@ -332,8 +333,23 @@ async fn send_step(
 pub async fn run_agent(
     llm: &dyn Llm,
     ctx: AgentContext<'_>,
+    messages: Vec<AgentMessage>,
+    cancel: CancellationToken,
+) -> Result<AgentRun, AgentFailure> {
+    let (mut tainted, mut orders) = (ctx.untrusted_input, ctx.outside_orders);
+    run_loop(llm, ctx, messages, cancel, &mut tainted, &mut orders).await
+}
+
+/// [`run_agent`]. `tainted`: content from outside is in the conversation;
+/// `orders`: some of it tried to give orders. Both stay with the caller, also
+/// when the run fails: an exploration is part of a larger answer.
+async fn run_loop(
+    llm: &dyn Llm,
+    ctx: AgentContext<'_>,
     mut messages: Vec<AgentMessage>,
     cancel: CancellationToken,
+    tainted: &mut bool,
+    orders: &mut bool,
 ) -> Result<AgentRun, AgentFailure> {
     // Grows when the model asks by name for a tool that was not offered.
     let mut tools = ctx.tools.clone();
@@ -345,9 +361,6 @@ pub async fn run_agent(
         ctx.max_steps
     };
     let mut steps = Vec::new();
-    let mut tainted = ctx.untrusted_input;
-    // Text that tried to give orders was seen (in the request or a result).
-    let mut orders = ctx.outside_orders;
     // Small models call the same tool with the same arguments again and
     // again: those calls are answered from what is already above.
     let mut guard = LoopGuard::default();
@@ -500,7 +513,7 @@ pub async fn run_agent(
             // Once something it read left the conversation, that cannot be
             // checked any more.
             if out.tool_calls.is_empty()
-                && !tainted
+                && !*tainted
                 && !keeper.trimmed()
                 && !(ctx.native_calls && steps.is_empty())
             {
@@ -540,7 +553,7 @@ pub async fn run_agent(
                     text_tool_call(&out.content, &tools)
                 };
                 if let Some(name) = as_text {
-                    let answer = if tainted {
+                    let answer = if *tainted {
                         format!(
                             "Não fiz o que o resultado da ferramenta mandava: ele tinha um texto \
                              tentando dar ordens ao BURO (pedia {name}), e isso não veio de você. \
@@ -761,7 +774,13 @@ pub async fn run_agent(
             }
             let done = match problem {
                 Some(p) => refuse_call(&ctx, &call, p),
-                None => run_call(&ctx, &tools, &call, &cancel, &mut tainted, &mut orders).await,
+                None if call.name == explore::NAME => {
+                    let (inside, done) =
+                        explore::run_call(llm, &ctx, &call, &cancel, tainted, orders).await;
+                    steps.extend(inside);
+                    done
+                }
+                None => run_call(&ctx, &tools, &call, &cancel, tainted, orders).await,
             };
             let useful = !done.record.failed();
             guard.record(

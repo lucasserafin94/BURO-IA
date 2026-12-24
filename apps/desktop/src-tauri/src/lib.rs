@@ -11,6 +11,7 @@ mod arbiter;
 mod attachments;
 mod browser_panel;
 mod channel_media;
+mod chat_history;
 mod cloud;
 mod cloud_image;
 mod code_outputs;

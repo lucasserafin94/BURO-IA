@@ -45,6 +45,15 @@ a conta". Crie aqui (Nova tarefa) ou direto no chat; cada tarefa pode ser ativad
 resposta chega na conversa e numa notificação do computador. O BURO precisa estar aberto (pode
 ficar minimizado). Também abre pelo botão Tarefas no rodapé da barra lateral.
 
+Uma tarefa também pode começar quando chega um arquivo numa pasta: "quando chegar um PDF em Downloads,
+faça um resumo" ou "vigie a pasta Entrada e me avise". Se o nome da pasta tiver vírgula ou não for
+encontrado, escreva o caminho completo entre aspas. Contam só os arquivos que chegarem depois de criar a
+tarefa, direto na pasta (subpastas não), inclusive os que chegarem com o BURO fechado: ele cuida deles
+quando abrir. Um arquivo leva até 1 minuto para contar, porque o BURO espera a cópia ou o download
+terminar. Cada pedido recebe até 10 arquivos por vez. O que o próprio BURO grava na pasta não conta. Para
+mudar qualquer coisa no computador nessas tarefas, o BURO pede sua autorização, mesmo com "Autorizar
+tudo". Rodar agora repete com os últimos arquivos se não houver novos.
+
 Se a conversa da tarefa estiver ocupada, a tarefa espera até 30 minutos e depois roda numa conversa
 nova chamada Tarefas. Se o BURO fechar no meio, a tarefa aparece como interrompida: clique em Rodar
 agora para repetir. Desativar ou excluir a tarefa, ou excluir a conversa em que ela está
@@ -81,6 +90,11 @@ Servidores MCP dão ao agente novas ferramentas (um banco de dados, uma pasta, o
 Há o Catálogo verificado e Meus servidores; use Adicionar servidor para um servidor fora do
 catálogo. Cada ação passa pelas mesmas permissões do agente.
 
+Se um servidor remoto (HTTP) pede uma conta, use **Entrar pelo navegador**: o BURO abre a página de
+login do próprio servidor e você entra lá; a sua senha não passa pelo BURO. O login fica no cofre do
+sistema e **Sair** o apaga deste computador. Precisa da internet ligada. Alguns servidores não
+aceitam esse login: nesse caso, crie um token na página deles e cole no campo do token.
+
 ## Configurações → Memória
 
 Fatos que você pediu para o BURO lembrar em todas as conversas. Na conversa, diga "lembre que…"
@@ -112,7 +126,10 @@ existe.
 Deixa outros programas deste computador (VS Code com Continue ou Cline, Cursor, Open WebUI, scripts)
 usarem os modelos locais do BURO. Ligue em Ligar o servidor local; a porta padrão é 11434 (a mesma
 do Ollama) e pode ser trocada em Salvar porta. A API é compatível com OpenAI, Ollama e a API de
-mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. A API não usa
+mensagens da Anthropic; a seção Como conectar mostra o endereço e a chave para copiar. Ela também
+transcreve áudio (WAV, MP3, FLAC ou OGG) e gera voz (WAV, Opus ou PCM, não MP3), com o reconhecimento
+de voz e a voz natural instalados no BURO. Respostas ao mesmo tempo (padrão 1) deixa outros programas
+serem atendidos sem esperar o chat do BURO; é experimental e cada resposta fica mais lenta. A API não usa
 o agente, os arquivos nem o terminal. Permitir instalar e apagar modelos (desligado) deixa outros
 programas baixarem modelos do catálogo, com a internet ligada em Privacidade; para apagar, o BURO
 pergunta na janela toda vez e, sem resposta em 2 minutos, não apaga. Em Usar com Claude Code, Codex e

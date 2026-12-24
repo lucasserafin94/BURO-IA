@@ -22,6 +22,7 @@ const off = {
   lan: false,
   lanUrls: [] as string[],
   manage: false,
+  parallel: 1,
   cli: null as string | null,
 };
 
@@ -47,6 +48,27 @@ describe('ApiServerSettings', () => {
     expect(invoke).toHaveBeenCalledWith('set_api_server', { enabled: true, port: 11434, requireKey: false });
     expect(await screen.findByText('Ligado em http://127.0.0.1:11434')).toBeInTheDocument();
     expect(screen.getByText('http://127.0.0.1:11434/v1')).toBeInTheDocument();
+    vi.mocked(invoke).mockReset();
+  });
+
+  it('changes how many answers run at the same time', async () => {
+    const { invoke } = await import('@tauri-apps/api/core');
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'api_server_status') return off;
+      if (cmd === 'set_api_server_parallel') return { ...off, ...(args as object) };
+      return cmd === 'list_installed_models' ? [] : null;
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ApiServerSettings />
+      </QueryClientProvider>,
+    );
+    const choice = screen.getByLabelText('Respostas ao mesmo tempo');
+    await waitFor(() => expect(choice).toBeEnabled());
+    expect(choice).toHaveValue('1');
+    await userEvent.selectOptions(choice, '3');
+    expect(invoke).toHaveBeenCalledWith('set_api_server_parallel', { parallel: 3 });
+    await waitFor(() => expect(choice).toHaveValue('3'));
     vi.mocked(invoke).mockReset();
   });
 

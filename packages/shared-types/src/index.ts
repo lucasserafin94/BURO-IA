@@ -1082,6 +1082,8 @@ export interface McpServerStatus {
   state: McpServerState;
   message: string | null;
   tools: number;
+  /** The server answered that the person must sign in. */
+  needsLogin: boolean;
 }
 
 export interface McpToolView {
@@ -1116,6 +1118,8 @@ export interface McpServerView {
   status: McpServerStatus;
   params: { key: string; label: string; value: string }[];
   secrets: { key: string; label: string; helpUrl: string; set: boolean }[];
+  /** `null`: a server without login by the browser. */
+  login: { signedIn: boolean } | null;
   tools: McpToolView[];
 }
 
@@ -1336,6 +1340,8 @@ export interface ApiServerStatus {
   lanUrls: string[];
   /** "Permitir instalar e apagar modelos" (`/api/pull`, `/api/delete`). */
   manage: boolean;
+  /** "Respostas ao mesmo tempo" (1 to 4). */
+  parallel: number;
   /** How to run the `buro` command, ready to paste in a terminal; null when it is not installed. */
   cli: string | null;
 }
@@ -1499,8 +1505,12 @@ export interface TaskView {
   lastRun: string | null;
   lastStatus: string | null;
   runCount: number;
-  /** e.g. "todo dia às 08:00" */
+  /** e.g. "todo dia às 08:00", "quando chegar um PDF em C:\\Entrada" */
   when: string;
+  /** It waits for a file in a folder, not for a time. */
+  watching: boolean;
+  /** The folder could not be read the last time BURO looked. */
+  folderMissing: boolean;
 }
 
 // ---------------------------------------------------------------- code projects

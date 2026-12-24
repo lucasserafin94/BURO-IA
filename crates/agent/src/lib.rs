@@ -1664,8 +1664,9 @@ async fn run_call(
 
 /// Content from outside BURO already in a request: web results, an
 /// attached file's text, a transcript, images.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OutsideInput {
+    #[default]
     None,
     /// Data only: nothing is approved by the mode or an earlier grant,
     /// except reading pages with the internet on "Total".

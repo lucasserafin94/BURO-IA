@@ -2,9 +2,13 @@
 
 use crate::BackendError;
 use axum::body::Bytes;
+use axum::http::header::RETRY_AFTER;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{json, Value};
+
+/// When to ask again while another model answers.
+const BUSY_RETRY_SECS: u32 = 15;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Style {
@@ -39,6 +43,8 @@ pub(crate) struct ApiError {
     pub param: Option<&'static str>,
     /// The conversation did not fit the context.
     pub overflow: Option<Overflow>,
+    /// Seconds after which asking again may work (`Retry-After`).
+    pub retry_after: Option<u32>,
 }
 
 /// A request longer than the context, in tokens.
@@ -60,6 +66,7 @@ impl ApiError {
             },
             param: None,
             overflow: None,
+            retry_after: None,
         }
     }
 
@@ -138,17 +145,25 @@ impl ApiError {
     }
 
     pub fn response(&self, style: Style) -> Response {
-        (self.status, axum::Json(self.body(style))).into_response()
+        let mut r = (self.status, axum::Json(self.body(style))).into_response();
+        if let Some(secs) = self.retry_after {
+            r.headers_mut().insert(RETRY_AFTER, secs.into());
+        }
+        r
     }
 }
 
 impl From<BackendError> for ApiError {
     fn from(e: BackendError) -> Self {
         let status = match e {
-            BackendError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            BackendError::Unavailable(_) | BackendError::Busy(_) => StatusCode::SERVICE_UNAVAILABLE,
             BackendError::Refused(_) => StatusCode::FORBIDDEN,
+            BackendError::Invalid(_) => StatusCode::BAD_REQUEST,
         };
-        Self::new(status, e.to_string())
+        Self {
+            retry_after: matches!(e, BackendError::Busy(_)).then_some(BUSY_RETRY_SECS),
+            ..Self::new(status, e.to_string())
+        }
     }
 }
 

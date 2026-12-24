@@ -46,6 +46,7 @@ async fn start(host: &McpHost, id: &str, values: BTreeMap<String, String>) -> Se
         .start(
             &cfg,
             StartOptions {
+                login: None,
                 internet_on: false,
                 ..Default::default()
             },

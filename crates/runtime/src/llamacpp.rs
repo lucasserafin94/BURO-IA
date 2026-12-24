@@ -22,6 +22,8 @@ pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8080";
 pub struct LlamaCppAdapter {
     endpoint: String,
     api_key: Option<String>,
+    /// See [`Self::with_slot`].
+    slot: Option<u32>,
     client: reqwest::Client,
     probe: reqwest::Client,
 }
@@ -40,6 +42,7 @@ impl LlamaCppAdapter {
         Self {
             endpoint: endpoint.into().trim_end_matches('/').to_string(),
             api_key: None,
+            slot: None,
             client: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .build()
@@ -55,6 +58,13 @@ impl LlamaCppAdapter {
     /// Bearer key the server was started with (`--api-key`).
     pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
         self.api_key = Some(key.into());
+        self
+    }
+
+    /// Always the server's slot `slot`, when it has more than one: the
+    /// others are for other programs.
+    pub fn with_slot(mut self, slot: u32) -> Self {
+        self.slot = Some(slot);
         self
     }
 
@@ -87,8 +97,8 @@ impl LlamaCppAdapter {
         }
     }
 
-    /// Saves (`save`) or loads (`restore`) the KV cache of the server's only
-    /// slot to a file inside the server's `--slot-save-path`. Returns the
+    /// Saves (`save`) or loads (`restore`) the KV cache of the slot BURO's
+    /// own conversations use to a file inside the server's `--slot-save-path`. Returns the
     /// tokens saved or restored.
     pub async fn slot_file(&self, action: &str, filename: &str) -> RuntimeResult<u64> {
         let resp = self
@@ -111,7 +121,10 @@ impl LlamaCppAdapter {
             .unwrap_or(0))
     }
 
-    async fn post_stream(&self, body: serde_json::Value) -> RuntimeResult<reqwest::Response> {
+    async fn post_stream(&self, mut body: serde_json::Value) -> RuntimeResult<reqwest::Response> {
+        if let Some(slot) = self.slot {
+            body["id_slot"] = slot.into();
+        }
         let resp = self
             .post("/v1/chat/completions")
             .json(&body)

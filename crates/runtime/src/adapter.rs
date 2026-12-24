@@ -25,6 +25,9 @@ pub enum RuntimeError {
     Protocol(String),
     #[error("transfer interrupted: {0}")]
     Interrupted(String),
+    /// The engine is answering with another model, and the wait is over.
+    #[error("{0}")]
+    Busy(String),
     /// A cloud provider needs an API key and none is saved.
     #[error("no API key for this provider")]
     MissingKey,

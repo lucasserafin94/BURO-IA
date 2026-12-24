@@ -3,11 +3,14 @@
 //! they work with any model, even a 3B one; the model is only used later
 //! to carry out a scheduled request.
 
+mod folder;
+pub use folder::FileKind;
+
 use buro_capability_router::normalize;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveTime, TimeZone, Weekday};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Schedule {
     Once {
@@ -29,6 +32,12 @@ pub enum Schedule {
     },
     Every {
         minutes: u32,
+    },
+    /// When a file arrives in a folder.
+    Folder {
+        path: String,
+        #[serde(default)]
+        only: FileKind,
     },
 }
 
@@ -260,6 +269,9 @@ fn at_time(date: chrono::NaiveDate, h: u32, m: u32) -> Option<DateTime<Local>> {
 
 /// Recognizes a task request. `None` when the message is not one.
 pub fn parse(text: &str, now: DateTime<Local>) -> Option<Parsed> {
+    if let Some(task) = folder::parse(text) {
+        return Some(task);
+    }
     let original: Vec<&str> = text.split_whitespace().collect();
     if original.is_empty() || original.len() > 80 {
         return None;
@@ -537,9 +549,11 @@ pub fn parse(text: &str, now: DateTime<Local>) -> Option<Parsed> {
     }))
 }
 
-/// Next time a schedule fires strictly after `after`.
+/// Next time a schedule fires strictly after `after`. A folder has no time:
+/// it is looked at from `after` on.
 pub fn next_run(schedule: &Schedule, after: DateTime<Local>) -> Option<DateTime<Local>> {
     match *schedule {
+        Schedule::Folder { .. } => Some(after),
         Schedule::Once { at } => (at > after).then_some(at),
         Schedule::Every { minutes } => {
             Some(after + Duration::minutes(i64::from(minutes.max(MIN_EVERY_MINUTES))))
@@ -570,6 +584,9 @@ pub fn describe(schedule: &Schedule) -> String {
         "segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo",
     ];
     match *schedule {
+        Schedule::Folder { ref path, only } => {
+            format!("quando chegar {} em {path}", only.describe())
+        }
         Schedule::Once { at } => format!(
             "{} {} às {:02}:{:02}",
             DAYS[at.weekday().num_days_from_monday() as usize],

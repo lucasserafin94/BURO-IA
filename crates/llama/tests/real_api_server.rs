@@ -68,6 +68,7 @@ impl Backend for EngineBackend {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),
             model: reference,
+            slot: None,
             hold: Some(Arc::new(held)),
         })
     }

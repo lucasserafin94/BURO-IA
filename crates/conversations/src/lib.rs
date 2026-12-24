@@ -1623,6 +1623,34 @@ impl Store {
         Ok(())
     }
 
+    /// What a folder task knows of its folder. `None`: it never looked, so
+    /// what is there now is not new.
+    pub fn task_watch<T: DeserializeOwned>(&self, id: &str) -> StoreResult<Option<T>> {
+        let v: Option<Option<String>> = self
+            .conn
+            .query_row("SELECT watch FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        Ok(match v.flatten() {
+            Some(s) => Some(serde_json::from_str(&s)?),
+            None => None,
+        })
+    }
+
+    pub fn set_task_watch<T: Serialize>(&self, id: &str, watch: &T) -> StoreResult<()> {
+        self.conn.execute(
+            "UPDATE tasks SET watch = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(watch)?],
+        )?;
+        Ok(())
+    }
+
+    /// Every folder task starts looking anew (an older copy of the database
+    /// does not know the files that were already done since).
+    pub fn forget_task_watches(&self) -> StoreResult<()> {
+        self.conn.execute("UPDATE tasks SET watch = NULL", [])?;
+        Ok(())
+    }
+
     pub fn set_task_conversation(&self, id: &str, conversation_id: &str) -> StoreResult<()> {
         self.conn.execute(
             "UPDATE tasks SET conversation_id = ?2 WHERE id = ?1",

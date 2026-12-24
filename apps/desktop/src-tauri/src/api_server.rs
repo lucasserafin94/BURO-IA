@@ -9,7 +9,8 @@ use crate::error::{CmdResult, CommandError};
 use crate::state::AppState;
 use async_trait::async_trait;
 use buro_api_server::{
-    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, Upstream,
+    Backend, BackendError, Config, LoadOptions, LoadedModel, ModelInfo, PullStep, SpeechRequest,
+    TranscribeRequest, Upstream,
 };
 use buro_core::{Capability, RuntimeKind};
 use buro_runtime::RuntimeAdapter;
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +42,8 @@ pub struct ApiServerConfig {
     pub lan: bool,
     /// "Permitir instalar e apagar modelos": `/api/pull` and `/api/delete`.
     pub manage: bool,
+    /// "Respostas ao mesmo tempo" (1: one after the other).
+    pub parallel: u32,
 }
 
 impl Default for ApiServerConfig {
@@ -51,6 +54,7 @@ impl Default for ApiServerConfig {
             require_key: false,
             lan: false,
             manage: false,
+            parallel: 1,
         }
     }
 }
@@ -68,7 +72,20 @@ pub struct ApiServerRuntime {
     error: Mutex<Option<String>>,
     /// Other programs asking to delete a model.
     pub delete_asks: crate::api_manage::DeleteAsks,
+    /// What the last request of each model asked with `keep_alive`.
+    keeps: Mutex<HashMap<String, Keep>>,
 }
+
+/// A program wants its model freed this long after its last use.
+struct Keep {
+    since: Instant,
+    after: Duration,
+    timer: tauri::async_runtime::JoinHandle<()>,
+}
+
+/// Longest wait for the answers in progress before a program that wants
+/// another model is told to come back later.
+const BUSY_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +106,8 @@ pub struct ApiServerStatus {
     pub lan_urls: Vec<String>,
     /// "Permitir instalar e apagar modelos" is on.
     pub manage: bool,
+    /// "Respostas ao mesmo tempo".
+    pub parallel: u32,
     /// How to run the `buro` command installed with BURO, ready to paste in
     /// a terminal. `None` when it is not there.
     pub cli: Option<String>,
@@ -435,8 +454,9 @@ impl Backend for BuroBackend {
             .capabilities_of(&reference)
             .contains(&Capability::Embeddings);
         let gpu = crate::memory::gpu_layers_for(&state, &reference).await;
-        let unavailable = |e: buro_runtime::RuntimeError| {
-            BackendError::Unavailable(format!("não foi possível carregar {id}: {e}"))
+        let unavailable = |e: buro_runtime::RuntimeError| match e {
+            buro_runtime::RuntimeError::Busy(m) => BackendError::Busy(m),
+            e => BackendError::Unavailable(format!("não foi possível carregar {id}: {e}")),
         };
         let (api, held) = if embedding {
             // Its own small server: the chat model stays loaded.
@@ -464,7 +484,7 @@ impl Backend for BuroBackend {
             // before this answer has been sent.
             state
                 .llamacpp
-                .ensure_server_held(&reference, gpu, Some(context))
+                .ensure_server_for_app(&reference, gpu, Some(context), BUSY_WAIT)
                 .await
                 .map_err(unavailable)?
         };
@@ -472,6 +492,7 @@ impl Backend for BuroBackend {
             endpoint: api.endpoint().to_string(),
             api_key: api.api_key().map(str::to_string),
             model: reference,
+            slot: held.slot(),
             hold: Some(Arc::new(held)),
         })
     }
@@ -487,37 +508,76 @@ impl Backend for BuroBackend {
             .map_err(|e| BackendError::Unavailable(format!("{id}: {e}")))
     }
 
+    fn keep_for(&self, id: &str, after: Duration) {
+        let state = self.app.state::<AppState>();
+        let limit = idle_limit(&state);
+        // The person's rule frees it by then.
+        if limit.is_some_and(|l| l <= after) {
+            return;
+        }
+        let reference = format!("{PREFIX}{id}");
+        let (app, model) = (self.app.clone(), reference.clone());
+        let timer = tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(after).await;
+            let state = app.state::<AppState>();
+            // Used again since then, by the chat or another program: that
+            // use has its own rule.
+            if state.llamacpp.free_if_idle(&model, after).await {
+                let _ = state
+                    .store()
+                    .map(|s| s.audit("api", "model.unload_idle", Some(&model), "ok", None));
+            }
+        });
+        let keep = Keep {
+            since: Instant::now(),
+            after,
+            timer,
+        };
+        if let Ok(mut keeps) = state.api_server.keeps.lock() {
+            if let Some(old) = keeps.insert(reference, keep) {
+                old.timer.abort();
+            }
+        };
+    }
+
     async fn loaded(&self) -> Vec<LoadedModel> {
         let state = self.app.state::<AppState>();
-        // "Liberar a placa depois de N minutos parado": the time is counted
-        // from now, the closest this can tell without waiting on the engine.
-        let minutes = state
-            .settings()
-            .map(|s| s.free_gpu_after_minutes)
-            .unwrap_or(0);
-        let expires_at = (minutes > 0).then(|| {
-            (chrono::Utc::now() + chrono::Duration::minutes(i64::from(minutes))).to_rfc3339()
-        });
+        let limit = idle_limit(&state);
+        let idle = if state.llamacpp.busy() {
+            Duration::ZERO
+        } else {
+            state.llamacpp.idle_for()
+        };
+        let expires_at = |reference: &str| {
+            let asked = state
+                .api_server
+                .keeps
+                .lock()
+                .ok()
+                .and_then(|k| k.get(reference).map(|k| (k.since.elapsed(), k.after)));
+            let left = chrono::Duration::from_std(expires_in(limit, asked, idle)?).ok()?;
+            Some(chrono::Utc::now().checked_add_signed(left)?.to_rfc3339())
+        };
         let mut out = Vec::new();
         if let Some((reference, launch)) = state.llamacpp.current_model() {
             if let Some(id) = reference.strip_prefix(PREFIX) {
                 out.push(LoadedModel {
+                    expires_at: expires_at(&reference),
                     id: id.to_string(),
                     context_length: Some(launch.context),
                     // `-ngl 0`: all in RAM. Otherwise llama.cpp fits what the
                     // card holds; shown as the whole model.
                     size_vram: (launch.gpu_layers == Some(0)).then_some(0),
-                    expires_at: expires_at.clone(),
                 });
             }
         }
         if let Some(reference) = state.llamacpp.embedding_model() {
             if let Some(id) = reference.strip_prefix(PREFIX) {
                 out.push(LoadedModel {
+                    expires_at: expires_at(&reference),
                     id: id.to_string(),
                     context_length: None,
                     size_vram: None,
-                    expires_at,
                 });
             }
         }
@@ -540,6 +600,22 @@ impl Backend for BuroBackend {
         crate::api_manage::delete(&self.app, id).await
     }
 
+    async fn transcribers(&self) -> Vec<String> {
+        crate::api_audio::transcribers(&self.app.state::<AppState>())
+    }
+
+    async fn transcribe(&self, req: TranscribeRequest) -> Result<String, BackendError> {
+        crate::api_audio::transcribe(&self.app.state::<AppState>(), req).await
+    }
+
+    async fn voices(&self) -> Vec<String> {
+        crate::api_audio::voices(&self.app.state::<AppState>())
+    }
+
+    async fn speak(&self, req: SpeechRequest) -> Result<Vec<u8>, BackendError> {
+        crate::api_audio::speak(&self.app.state::<AppState>(), req).await
+    }
+
     fn record(&self, route: &str, model: &str, ok: bool) {
         let state = self.app.state::<AppState>();
         let decision = if ok { "allowed" } else { "failed" };
@@ -547,6 +623,32 @@ impl Backend for BuroBackend {
             let _ = store.audit("api", route, Some(model), decision, None);
         };
     }
+}
+
+/// "Liberar a placa depois de N minutos parado"; `None` when it is off.
+fn idle_limit(state: &AppState) -> Option<Duration> {
+    let minutes = state.settings().map_or(0, |s| s.free_gpu_after_minutes);
+    (minutes > 0).then(|| Duration::from_secs(u64::from(minutes) * 60))
+}
+
+/// How long until a model unused for `idle` is freed: by the person's
+/// `limit`, or by what its last request `asked` (how long ago, and for how
+/// long) when nothing used the engine since.
+fn expires_in(
+    limit: Option<Duration>,
+    asked: Option<(Duration, Duration)>,
+    idle: Duration,
+) -> Option<Duration> {
+    /// Between the end of a use and its rule being written down.
+    const SAME_USE: Duration = Duration::from_secs(1);
+    let asked = asked
+        .filter(|(ago, _)| idle + SAME_USE >= *ago)
+        .map(|(_, after)| after);
+    let after = match (limit, asked) {
+        (Some(l), Some(a)) => l.min(a),
+        (l, a) => l.or(a)?,
+    };
+    Some(after.saturating_sub(idle))
 }
 
 fn stop(state: &AppState) {
@@ -570,6 +672,9 @@ pub async fn apply(app: &AppHandle) {
     set_error(&state, None);
     publish_address(&state.paths.data_dir, None);
     let cfg = config(&state);
+    state
+        .llamacpp
+        .set_parallel(if cfg.enabled { cfg.parallel } else { 1 });
     if !cfg.enabled {
         return;
     }
@@ -676,6 +781,7 @@ fn status_of(state: &AppState) -> CmdResult<ApiServerStatus> {
             _ => Vec::new(),
         },
         manage: cfg.manage,
+        parallel: cfg.parallel,
         cli: cli_command(),
     })
 }
@@ -696,8 +802,8 @@ pub async fn set_api_server(
         return Err(CommandError::invalid("Use uma porta entre 1024 e 65535."));
     }
     let state = app.state::<AppState>();
-    let ApiServerConfig { lan, manage, .. } = config(&state);
-    if lan && !require_key {
+    let current = config(&state);
+    if current.lan && !require_key {
         return Err(CommandError::invalid(
             "Com o acesso na rede local ligado a chave é obrigatória. Desligue o acesso na rede local primeiro.",
         ));
@@ -706,8 +812,7 @@ pub async fn set_api_server(
         enabled,
         port,
         require_key,
-        lan,
-        manage,
+        ..current
     };
     state.store()?.set_setting(SETTING_KEY, &cfg)?;
     let _ = state.store()?.audit(
@@ -774,9 +879,58 @@ pub async fn set_api_server_manage(app: AppHandle, enabled: bool) -> CmdResult<A
     status_of(&state)
 }
 
+/// "Respostas ao mesmo tempo": the model loads again with it at the next
+/// request.
+#[tauri::command]
+pub async fn set_api_server_parallel(app: AppHandle, parallel: u32) -> CmdResult<ApiServerStatus> {
+    if !(1..=buro_llama::MAX_PARALLEL).contains(&parallel) {
+        return Err(CommandError::invalid("Escolha de 1 a 4 respostas."));
+    }
+    let state = app.state::<AppState>();
+    let cfg = ApiServerConfig {
+        parallel,
+        ..config(&state)
+    };
+    state.store()?.set_setting(SETTING_KEY, &cfg)?;
+    if cfg.enabled {
+        state.llamacpp.set_parallel(parallel);
+    }
+    let _ = state.store()?.audit(
+        "user",
+        "api.server.parallel",
+        Some(&parallel.to_string()),
+        "allowed",
+        None,
+    );
+    status_of(&state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shorter_rule_frees_the_model() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        let zero = Duration::ZERO;
+        assert_eq!(expires_in(None, None, zero), None);
+        assert_eq!(expires_in(Some(min(15)), None, min(5)), Some(min(10)));
+        // Asked two minutes ago, and nothing used it since.
+        let asked = Some((min(2), min(5)));
+        assert_eq!(expires_in(Some(min(15)), asked, min(2)), Some(min(3)));
+        assert_eq!(expires_in(None, asked, min(2)), Some(min(3)));
+        assert_eq!(expires_in(Some(min(4)), asked, min(2)), Some(min(2)));
+        // The chat used it a minute ago: the person's rule again.
+        assert_eq!(expires_in(Some(min(15)), asked, min(1)), Some(min(14)));
+        assert_eq!(expires_in(None, asked, min(1)), None);
+        assert_eq!(expires_in(Some(min(1)), None, min(2)), Some(zero));
+    }
+
+    #[test]
+    fn an_old_configuration_answers_one_at_a_time() {
+        let c: ApiServerConfig = serde_json::from_str(r#"{"enabled":true,"port":11434}"#).unwrap();
+        assert_eq!(c.parallel, 1);
+    }
 
     #[test]
     fn the_address_file_has_the_address_and_nothing_else() {

@@ -1539,6 +1539,11 @@ pub fn with_turn_options(mut meta: serde_json::Value, options: TurnOptions) -> s
     if let Some(agent) = options.agent {
         meta["agentMode"] = serde_json::json!(agent.name());
     }
+    match options.outside {
+        buro_agent::OutsideInput::None => {}
+        buro_agent::OutsideInput::Data => meta["outside"] = serde_json::json!("data"),
+        buro_agent::OutsideInput::Orders => meta["outside"] = serde_json::json!("orders"),
+    }
     meta
 }
 
@@ -1551,6 +1556,11 @@ pub fn resume_options(meta: &serde_json::Value) -> TurnOptions {
         keep_working: meta.get("keepWorking").and_then(serde_json::Value::as_bool) == Some(true),
         agent: AgentChoice::parse(meta.get("agentMode").and_then(serde_json::Value::as_str))
             .unwrap_or_default(),
+        outside: match meta.get("outside").and_then(serde_json::Value::as_str) {
+            None => buro_agent::OutsideInput::None,
+            Some("data") => buro_agent::OutsideInput::Data,
+            Some(_) => buro_agent::OutsideInput::Orders,
+        },
     }
 }
 
@@ -1638,6 +1648,7 @@ fn friendly_error(e: &RuntimeError) -> (String, String) {
         RuntimeError::KeyRejected => ("cloud_key", "O provedor de nuvem recusou a chave. Confira em Configurações → Nuvem.".to_string()),
         RuntimeError::NoCredit(m) => ("cloud_credit", format!("Sua conta no provedor de nuvem está sem crédito ({m}). Adicione crédito no site do provedor ou escolha um modelo local.")),
         RuntimeError::RateLimited(_) => ("cloud_busy", "O provedor de nuvem está limitando pedidos agora. Tente de novo em instantes ou escolha outro modelo.".to_string()),
+        RuntimeError::Busy(_) => ("engine_busy", "Outro programa está usando o motor com outro modelo. Espere a resposta dele terminar ou use o mesmo modelo.".to_string()),
         RuntimeError::SpendLimit => ("spend_limit", "O limite de gasto com modelos de nuvem foi atingido. Aumente em Configurações → Nuvem ou escolha um modelo local.".to_string()),
         other => ("runtime", format!("O modelo falhou ao responder: {other}")),
     };
@@ -1855,6 +1866,9 @@ pub struct TurnOptions {
     pub keep_working: bool,
     /// The agent chosen for this message; `None`: the router decides.
     pub agent: Option<AgentChoice>,
+    /// The request carries text nobody here wrote: the names of the files
+    /// that started a folder task.
+    pub outside: buro_agent::OutsideInput,
 }
 
 tokio::task_local! {
@@ -1995,7 +2009,11 @@ async fn orchestrate_turn(
     // as a normal conversation turn.
     // Tasks and reminders ("me lembre amanhã às 9h…") are created by
     // rules, with no model involved.
-    if files.is_empty() && !guest && !turn_options().chat_only {
+    if files.is_empty()
+        && !guest
+        && !turn_options().chat_only
+        && turn_options().outside == buro_agent::OutsideInput::None
+    {
         if let Some(notice) = crate::tasks::handle_chat(state, &conversation_id, &text)? {
             let notice = crate::route::retag(state, &conversation_id, notice, "task", turn_clock);
             send(ChatEvent::Notice { message: notice });
@@ -3119,7 +3137,8 @@ async fn orchestrate_turn(
     // Reading pages with the internet on "Total" stays automatic, unless
     // that text tries to give orders (or is a picture, which cannot be read).
     let outside_content =
-        buro_agent::OutsideInput::of(&[&web_context, &file_context], !images.is_empty());
+        buro_agent::OutsideInput::of(&[&web_context, &file_context], !images.is_empty())
+            .max(turn_options().outside);
     // The person's "Ajustes" for this model (Configurações → Modelos).
     let preset = crate::model_presets::preset_for(state, &chosen.model.name);
     let system = match preset.instructions.as_deref() {
@@ -4617,11 +4636,13 @@ mod tests {
         let chosen = TurnOptions {
             keep_working: true,
             agent: Some(AgentChoice::Code),
+            outside: buro_agent::OutsideInput::Data,
             ..Default::default()
         };
         let back = resume_options(&with_turn_options(serde_json::json!({}), chosen));
         assert!(back.keep_working);
         assert_eq!(back.agent, Some(AgentChoice::Code));
+        assert_eq!(back.outside, buro_agent::OutsideInput::Data);
         assert!(AgentChoice::parse(Some("root")).is_err());
     }
 

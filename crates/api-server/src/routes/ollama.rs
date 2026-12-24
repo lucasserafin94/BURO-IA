@@ -3,7 +3,7 @@
 use crate::engine::{json_of, open, resolve_any, send, Served};
 use crate::error::{parse, ApiError, Style};
 use crate::guard::check;
-use crate::ollama::{self, Kind, StreamTranslator, Target};
+use crate::ollama::{self, KeepAlive, Kind, StreamTranslator, Target};
 use crate::stream::{respond, Chunk, Translator};
 use crate::truncate::send_trimmed;
 use crate::{Ctx, Shared};
@@ -80,6 +80,10 @@ async fn pass(
     let tr = StreamTranslator::new(kind, &t.model).timed(started, started.elapsed());
     if t.load_only {
         ctx.backend.record(route, &id, true);
+        drop(up);
+        if let KeepAlive::For(after) = t.keep_alive {
+            ctx.backend.keep_for(&id, after);
+        }
         return Ok(axum::Json(tr.nothing_said("load")).into_response());
     }
     let mut served = Served::new(ctx, route, id, &up, t.keep_alive);

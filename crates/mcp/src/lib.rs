@@ -6,6 +6,7 @@
 //! - [`host`]: starts servers (stdio children tied to a job object that dies
 //!   with BURO, or HTTP only while the internet is on), lists and calls
 //!   their tools.
+//! - [`login`]: "Entrar pelo navegador" for remote servers (OAuth).
 //! - [`tool`]: each server tool as a `buro_agent::Tool`, so it goes through
 //!   the same registry, PermissionsEngine and approval cards as BURO's own
 //!   tools, and its output is untrusted data.
@@ -14,6 +15,7 @@
 pub mod catalog;
 pub mod config;
 pub mod host;
+pub mod login;
 pub mod risk;
 pub mod runtime;
 pub mod tool;
@@ -34,6 +36,11 @@ pub enum McpError {
     InternetOff,
     #[error("falta configurar: {0}")]
     MissingSecret(String),
+    #[error(
+        "este servidor pede que você entre na sua conta: use Entrar pelo navegador ou cole um \
+         token, em Configurações → Ferramentas"
+    )]
+    LoginNeeded,
     #[error("falha ao instalar: {0}")]
     Install(String),
     #[error("o servidor não iniciou: {0}")]

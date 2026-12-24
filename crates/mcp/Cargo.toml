@@ -15,11 +15,14 @@ buro-model-registry.workspace = true
 buro-permissions.workspace = true
 buro-runtime.workspace = true
 rmcp = { version = "3.8", default-features = false, features = [
+    "auth",
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
     "reqwest",
 ] }
+# The version `rmcp` uses, for the client it signs.
+reqwest = { version = "0.13", default-features = false }
 process-wrap = { version = "10", default-features = false, features = [
     "tokio1",
     "job-object",
@@ -36,8 +39,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "form", "query"] }
 minisign.workspace = true
 rmcp = { version = "3.8", default-features = false, features = ["server", "transport-async-rw"] }
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

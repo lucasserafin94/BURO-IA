@@ -313,6 +313,17 @@ removidas das capabilities, então um XSS não consegue abrir diálogos nem pass
   malformado que derrube o `pdf_extract` derruba o processo no build de release (`panic = "abort"`),
   como já acontecia com anexos.
 
+### Pastas vigiadas pelas tarefas (2026-12-24)
+
+- Só a pessoa cria a vigia, numa frase dela; pastas protegidas (sistema, credenciais, dados do BURO)
+  são recusadas. O vigia lê só nomes, tamanhos e datas, sem entrar em subpastas nem seguir links.
+- O conteúdo é lido pelo agente, com as permissões de sempre. Os nomes dos arquivos entram como
+  dados de fora (`TurnOptions.outside`): nenhuma ação que muda algo é aprovada pelo modo de
+  permissão nem por um "sim" anterior. Um nome que tenta dar ordens faz toda chamada perguntar.
+- O texto do pedido com nomes de arquivos nunca cria outra tarefa. Arquivos gravados pelas ferramentas
+  de arquivo do BURO não disparam tarefas, para uma tarefa não iniciar a si mesma.
+- Os logs levam só o identificador da tarefa, nunca o nome dos arquivos.
+
 ## Gravação de arquivos, histórico e comandos longos (agente)
 
 - **Gravação atômica** (`buro_agent::atomic`): `fs_write`, `fs_edit`, `fs_document` e "Desfazer"
@@ -404,7 +415,7 @@ aparelhos da rede usarem os modelos.
 | DNS rebinding (um site faz o navegador da vítima, na mesma rede, falar com o BURO) | O `Host` continua verificado: além dos nomes locais, só aceita um IPv4 **literal** privado (RFC 1918) ou link-local, ou o nome deste computador (o nome DNS completo e o `COMPUTERNAME`, cada um sozinho, com `.local` e com os sufixos DNS do computador e do roteador, como `.lan`). Rebinding precisa de um nome controlado pelo atacante; estes vêm do próprio sistema, e um sufixo dado pelo roteador só vale para quem já controla a rede local. O navegador ainda precisaria da chave |
 | Uma página da web aberta em outro aparelho da rede usar a API | `Origin` de site continua recusado (só localhost e apps: `vscode-webview`, `app`, `tauri`, `file`); um `Origin` `http://192.168.x.x` também é recusado e não recebe CORS |
 | Alguém na mesma rede ler as perguntas, as respostas ou a chave | **Não mitigado**: a conexão é HTTP sem TLS. A tela avisa para usar só em redes de confiança. Trocar a chave ("Gerar outra") corta quem a copiou |
-| Acesso ao resto do BURO pela rede | O servidor conversa e gera embeddings: não chega ao agente, a arquivos, ao terminal, ao MCP nem às configurações; instalar/apagar modelos responde 403 até a opção própria ser ligada, e apagar pede confirmação na janela. O `llama-server` continua só em 127.0.0.1 com chave própria |
+| Acesso ao resto do BURO pela rede | O servidor conversa, gera embeddings, transcreve o áudio enviado e gera voz (os arquivos temporários são apagados no fim, também se o cliente desistir; nada disso usa o microfone nem os alto-falantes): não chega ao agente, a arquivos, ao terminal, ao MCP nem às configurações; instalar/apagar modelos responde 403 até a opção própria ser ligada, e apagar pede confirmação na janela. O `llama-server` continua só em 127.0.0.1 com chave própria |
 | Uso escondido | Cada pedido continua no audit log (rota e modelo, nunca o conteúdo); ligar/desligar a opção também (`api.server.lan`). A tela mostra os endereços da rede enquanto está ligado |
 | Esgotar a memória (pedidos com `num_ctx` enorme) | `num_ctx` é limitado ao máximo do modelo (e a um mínimo), e o plano de memória (cache, especialistas em RAM, "só placa de vídeo") é feito com o contexto pedido: se o modelo não cabe na placa mais a RAM livre agora, ou só na placa no modo "só placa de vídeo", o pedido é recusado (503) antes de carregar; corpo limitado a 64 MB |
 
@@ -486,6 +497,14 @@ Um servidor MCP é código de terceiros que o agente pode acionar. Controles:
 - **HTTP só com internet ligada**, só `https://` (ou loopback), token Bearer lido do cofre do
   sistema na hora de conectar. Servidores stdio que falam com a internet (Notion) também são
   marcados `needsInternet` e não iniciam com a internet desligada.
+- **Login pelo navegador (OAuth)**, `crates/mcp/src/login.rs`: a senha é digitada na página do
+  servidor, nunca no BURO. A página, a troca do código e o cadastro só valem em `https://` (ou neste
+  computador, para um servidor deste computador): um servidor não consegue fazer o BURO abrir um
+  arquivo ou outro programa. A resposta volta para uma porta local de uso único, num caminho
+  aleatório, e só vale com o `state` e o emissor daquele pedido. O login é guardado com o endereço
+  que o deu e nunca é enviado a outro. Fica no cofre do sistema (`mcp-login:<servidor>`), é apagado
+  ao sair ou remover o servidor, e nem o código nem os tokens vão para o log ou para mensagens de
+  erro. Sair apaga o login deste computador; não o cancela no servidor.
 - **Tokens no cofre do sistema** (`mcp:<servidor>:<campo>`), nunca em `servers.json`, nunca no
   log; removidos junto com o servidor. A saída de erro dos servidores fica só em memória (as
   últimas linhas, para a mensagem de erro).

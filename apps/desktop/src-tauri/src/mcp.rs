@@ -59,7 +59,7 @@ impl McpRuntime {
         self.servers.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
-    fn get(&self, id: &str) -> CmdResult<ServerConfig> {
+    pub fn get(&self, id: &str) -> CmdResult<ServerConfig> {
         self.servers()
             .into_iter()
             .find(|s| s.id == id)
@@ -151,6 +151,12 @@ pub struct McpSecretView {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct McpLoginView {
+    pub signed_in: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpParamView {
     pub key: String,
     pub label: String,
@@ -181,6 +187,8 @@ pub struct McpServerView {
     pub status: ServerStatus,
     pub params: Vec<McpParamView>,
     pub secrets: Vec<McpSecretView>,
+    /// `None`: a server without login by the browser.
+    pub login: Option<McpLoginView>,
     pub tools: Vec<McpToolView>,
 }
 
@@ -226,6 +234,9 @@ fn view(rt: &McpRuntime, cfg: &ServerConfig) -> McpServerView {
                     .is_some_and(|v| !v.is_empty()),
             })
             .collect(),
+        login: crate::mcp_login::store_for(cfg).map(|l| McpLoginView {
+            signed_in: l.signed_in(),
+        }),
         tools: cfg
             .tools
             .iter()
@@ -300,6 +311,7 @@ async fn start_server_now(state: &AppState, id: &str) -> CmdResult<()> {
             &cfg,
             StartOptions {
                 secrets: read_secrets(&cfg),
+                login: crate::mcp_login::store_for(&cfg),
                 internet_on,
             },
         )
@@ -322,14 +334,25 @@ async fn start_server_now(state: &AppState, id: &str) -> CmdResult<()> {
     Ok(())
 }
 
-fn spawn_start(app: &AppHandle, id: String) {
+/// Starts a server in the background. An enabled one shows "Conectando…" at
+/// once, so the screen that asked for it follows it to the end.
+pub fn spawn_start(app: &AppHandle, id: String) {
     let app = app.clone();
+    if let Some(state) = app.try_state::<AppState>() {
+        if state.mcp.get(&id).is_ok_and(|s| s.enabled) {
+            state.mcp.host.mark_starting(&id);
+        }
+    }
     tauri::async_runtime::spawn(async move {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
         if let Err(e) = start_server(&state, &id).await {
             tracing::warn!(server = %id, error = %e.message, "MCP server did not start");
+            // It failed before the host could say so.
+            if state.mcp.host.status(&id).state == ServerState::Starting {
+                state.mcp.host.mark_failed(&id, e.message);
+            }
         }
     });
 }
@@ -340,7 +363,7 @@ fn can_start(s: &ServerConfig, internet_on: bool) -> bool {
     s.enabled
         && (internet_on || !s.needs_internet)
         && s.secrets.iter().all(|x| {
-            x.label.contains("opcional")
+            x.is_optional()
                 || crate::secrets::get(&secret_name(&s.id, &x.key))
                     .ok()
                     .flatten()
@@ -438,7 +461,7 @@ impl McpRuntime {
 
     /// The person (Conectar, ativar, salvar o token) starts the count of
     /// automatic tries over.
-    fn forget_retries(&self, id: &str) {
+    pub fn forget_retries(&self, id: &str) {
         self.retried
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -506,10 +529,12 @@ async fn ensure_running(state: &AppState) {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     for s in state.mcp.servers() {
-        let st = state.mcp.host.status(&s.id).state;
+        let status = state.mcp.host.status(&s.id);
+        let st = status.state;
         let alive = st == ServerState::Running && state.mcp.host.is_running(&s.id).await;
         let now = std::time::Instant::now();
-        let due = st == ServerState::Failed && {
+        // Only the person can sign in: trying again would not help.
+        let due = st == ServerState::Failed && !status.needs_login && {
             let retried = state.mcp.retried.lock().unwrap_or_else(|e| e.into_inner());
             retry_due(retried.get(&s.id).copied(), now)
         };
@@ -1081,6 +1106,11 @@ pub async fn mcp_remove(state: State<'_, AppState>, id: String) -> CmdResult<Mcp
     state.mcp.host.uninstall(&id).await.map_err(mcp_err)?;
     for s in &cfg.secrets {
         let _ = crate::secrets::delete(&secret_name(&id, &s.key));
+    }
+    if cfg.can_login() {
+        if let Err(e) = crate::mcp_login::forget(&id) {
+            tracing::warn!(server = %id, error = %e.message, "could not delete the MCP login");
+        }
     }
     {
         let mut all = state

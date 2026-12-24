@@ -320,12 +320,14 @@ impl PiperEngine {
     }
 
     /// Speaks `text` (already cleaned with [`speakable`]) into a WAV file.
+    /// `speed` 1 is the voice's own pace.
     pub async fn synthesize(
         &self,
         model_id: &str,
         variant_id: &str,
         spec: &PiperRef,
         text: &str,
+        speed: f64,
         out: &Path,
     ) -> RuntimeResult<()> {
         let bin = self.binary().ok_or(RuntimeError::NotInstalled)?;
@@ -350,8 +352,12 @@ impl PiperEngine {
             .arg("--output_file")
             .arg(out)
             .arg("--espeak_data")
-            .arg(bin_dir.join("espeak-ng-data"))
-            .current_dir(&bin_dir)
+            .arg(bin_dir.join("espeak-ng-data"));
+        if speed.is_finite() && speed > 0.0 && speed != 1.0 {
+            // How long each sound lasts.
+            cmd.arg("--length_scale").arg(format!("{:.3}", 1.0 / speed));
+        }
+        cmd.current_dir(&bin_dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())

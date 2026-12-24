@@ -3,6 +3,7 @@
 
 mod agent;
 mod answer_stats;
+mod api_audio;
 mod api_manage;
 mod api_server;
 mod app_actions;
@@ -27,13 +28,16 @@ mod dialogs;
 mod engine_builds;
 mod error;
 mod escalation;
+mod folder_watch;
 mod guru;
 mod help;
 mod image;
 mod instance_lock;
 mod lite_prompt;
 mod longtext;
+mod loopback;
 mod mcp;
+mod mcp_login;
 mod media_confirm;
 mod memory;
 mod model_controls;
@@ -395,6 +399,9 @@ pub fn run() {
             mcp::mcp_set_tool_policy,
             mcp::mcp_set_secret,
             mcp::mcp_remove,
+            mcp_login::mcp_login,
+            mcp_login::mcp_login_cancel,
+            mcp_login::mcp_logout,
             // Group A: chat history controls (Regenerar, Editar, versions, Ramificar daqui)
             commands::history::get_versions,
             commands::history::show_version,
@@ -404,6 +411,7 @@ pub fn run() {
             // Group B: local API server on the local network
             api_server::set_api_server_lan,
             api_server::set_api_server_manage,
+            api_server::set_api_server_parallel,
             api_manage::list_api_delete_asks,
             api_manage::answer_api_delete,
             // Group D: per-model load settings.

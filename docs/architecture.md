@@ -47,7 +47,7 @@ filesystem; a única permissão de plugin é o diálogo nativo "Salvar como" usa
 | `apps/desktop/src-tauri` | Shell Tauri: comandos IPC, estado, logging, ciclo de vida | todos |
 
 Estrutura pedida que **ainda não existe como crate** (deliberadamente, para evitar crates
-vazias): `agents`, `connectors`, `updater`. Elas entram nas fases 3–5 (ver `docs/STATUS.md`).
+vazias): `connectors`, `updater`. Elas entram nas fases 3–5 (ver `docs/STATUS.md`).
 
 ## Fluxos principais
 

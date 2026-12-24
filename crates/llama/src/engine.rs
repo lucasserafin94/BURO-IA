@@ -230,6 +230,8 @@ pub struct LaunchSettings {
     pub direct_load: bool,
     /// The person's load settings for the model.
     pub overrides: LoadOverrides,
+    /// `-np`: answers at the same time (see [`LlamaEngine::set_parallel`]).
+    pub parallel: u32,
 }
 
 impl LaunchSettings {
@@ -243,6 +245,7 @@ impl LaunchSettings {
             mtp: false,
             direct_load: false,
             overrides: LoadOverrides::default(),
+            parallel: 1,
         }
     }
 
@@ -272,6 +275,7 @@ impl LaunchSettings {
             mtp: false,
             direct_load: false,
             overrides: self.overrides.safe(),
+            parallel: 1,
             ..self
         }
     }
@@ -333,6 +337,9 @@ impl LaunchSettings {
                 "especialistas de {n} {} na memória RAM",
                 if n == 1 { "camada" } else { "camadas" }
             ));
+        }
+        if self.parallel > 1 {
+            on.push(format!("até {} respostas ao mesmo tempo", self.parallel));
         }
         let on = match on.as_slice() {
             [] => "Configuração padrão do llama.cpp.".into(),
@@ -401,6 +408,9 @@ struct EmbedServer {
 /// Longest wait for other answers before switching models.
 const SWITCH_WAIT: Duration = Duration::from_secs(600);
 
+/// Most answers at the same time ([`LlamaEngine::set_parallel`]).
+pub const MAX_PARALLEL: u32 = 4;
+
 /// Physical batch with [`Tuning::big_batch`] (what Ollama uses too).
 pub const BIG_UBATCH: u32 = 1024;
 
@@ -416,6 +426,8 @@ struct Usage {
     /// Those for the chat server, which has one cache for all of them; the
     /// others (embeddings) run on a server of their own.
     in_flight_chat: std::sync::atomic::AtomicUsize,
+    /// Requests of other programs in each slot. Slot 0 is BURO's own.
+    slots: std::sync::Mutex<[usize; MAX_PARALLEL as usize]>,
 }
 
 impl Usage {
@@ -427,6 +439,23 @@ impl Usage {
     fn busy(&self) -> bool {
         self.in_flight.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
+    /// The least used of the slots other programs share: 1 to `parallel` - 1.
+    fn take_slot(&self, parallel: u32) -> u32 {
+        let Ok(mut slots) = self.slots.lock() else {
+            return 1;
+        };
+        let last = parallel.min(MAX_PARALLEL) as usize;
+        let slot = (1..last).min_by_key(|i| slots[*i]).unwrap_or(1);
+        slots[slot] += 1;
+        slot as u32
+    }
+    fn leave_slot(&self, slot: u32) {
+        if let Ok(mut slots) = self.slots.lock() {
+            if let Some(n) = slots.get_mut(slot as usize) {
+                *n = n.saturating_sub(1);
+            }
+        }
+    }
 }
 
 /// Keeps the model loaded while a request uses it (an answer streaming to
@@ -436,10 +465,23 @@ pub struct InUse {
     /// The request's number in [`LlamaEngine::slot_uses`]; `None` when it is
     /// not one for the chat server.
     request: Option<u64>,
+    /// The slot of another program's request, when the server has several.
+    slot: Option<u32>,
+}
+
+impl InUse {
+    /// The slot the request must name (`id_slot`), so it does not replace
+    /// the conversation of BURO's own chat.
+    pub fn slot(&self) -> Option<u32> {
+        self.slot
+    }
 }
 
 impl Drop for InUse {
     fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            self.usage.leave_slot(slot);
+        }
         if self.request.is_some() {
             self.usage
                 .in_flight_chat
@@ -582,6 +624,8 @@ pub struct LlamaEngine {
     shutting_down: std::sync::atomic::AtomicBool,
     /// Requests the chat server has taken (see [`SlotOwner::uses`]).
     slot_uses: std::sync::atomic::AtomicU64,
+    /// [`Self::set_parallel`].
+    parallel: std::sync::atomic::AtomicU32,
     /// Models whose start failed with the speed options and worked without
     /// them: later starts skip the try that fails.
     needs_safe: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -635,6 +679,7 @@ impl LlamaEngine {
             running: std::sync::Mutex::new(None),
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             slot_uses: std::sync::atomic::AtomicU64::new(0),
+            parallel: std::sync::atomic::AtomicU32::new(1),
             needs_safe: std::sync::Mutex::new(std::collections::HashSet::new()),
             abort_load: std::sync::atomic::AtomicBool::new(false),
             slot_owner: std::sync::Mutex::new(None),
@@ -652,6 +697,7 @@ impl LlamaEngine {
                 last: std::sync::Mutex::new(Instant::now()),
                 in_flight: std::sync::atomic::AtomicUsize::new(0),
                 in_flight_chat: std::sync::atomic::AtomicUsize::new(0),
+                slots: std::sync::Mutex::default(),
             }),
             #[cfg(windows)]
             job: kill_on_close_job(),
@@ -1662,13 +1708,19 @@ impl LlamaEngine {
             reference.into(),
             "-c".into(),
             settings.context.to_string(),
-            // One conversation at a time: every slot would split the context.
             "-np".into(),
-            "1".into(),
+            settings.parallel.to_string(),
             "--no-webui".into(),
             "-fa".into(),
             settings.flash_arg().into(),
         ];
+        if settings.parallel > 1 {
+            // One context for all, or each would get a part of it. By
+            // default a new request would then clear the slots at rest,
+            // and with them the conversation BURO saves.
+            a.push("--kv-unified".into());
+            a.push("--no-cache-idle-slots".into());
+        }
         match settings.overrides.chat_template {
             // Only allowlisted names: never a path or text from the UI.
             // Jinja is on by default in llama-server: with it, the name
@@ -1758,8 +1810,34 @@ impl LlamaEngine {
         gpu_layers: Option<u32>,
         context: Option<u32>,
     ) -> RuntimeResult<(LlamaCppAdapter, InUse)> {
+        self.ensure_held(reference, gpu_layers, context, SWITCH_WAIT, false)
+            .await
+    }
+
+    /// [`Self::ensure_server_held`] for a request of another program: gives
+    /// up with [`RuntimeError::Busy`] after `wait`, and with several slots
+    /// uses one of its own ([`InUse::slot`]).
+    pub async fn ensure_server_for_app(
+        &self,
+        reference: &str,
+        gpu_layers: Option<u32>,
+        context: Option<u32>,
+        wait: Duration,
+    ) -> RuntimeResult<(LlamaCppAdapter, InUse)> {
+        self.ensure_held(reference, gpu_layers, context, wait, true)
+            .await
+    }
+
+    async fn ensure_held(
+        &self,
+        reference: &str,
+        gpu_layers: Option<u32>,
+        context: Option<u32>,
+        wait: Duration,
+        other_app: bool,
+    ) -> RuntimeResult<(LlamaCppAdapter, InUse)> {
         self.touch();
-        let deadline = Instant::now() + SWITCH_WAIT;
+        let deadline = Instant::now() + wait;
         let mut waited = false;
         let (mut guard, tuning) = loop {
             if self.is_shutting_down() {
@@ -1776,9 +1854,11 @@ impl LlamaEngine {
                         tuning,
                         overrides,
                     )
+                    && s.settings.parallel == self.parallel_for(reference)
                 {
                     if s.alive() {
-                        return Ok((s.api.clone(), self.hold_server()));
+                        let held = self.hold_for(other_app, s.settings.parallel);
+                        return Ok((s.api.clone(), held));
                     }
                     tracing::warn!(model = %reference, "llama-server exited; restarting");
                 }
@@ -1794,7 +1874,7 @@ impl LlamaEngine {
                 waited = true;
             }
             if Instant::now() > deadline {
-                return Err(RuntimeError::Remote(
+                return Err(RuntimeError::Busy(
                     "o motor está respondendo outro pedido com outro modelo; tente de novo daqui a pouco"
                         .into(),
                 ));
@@ -1834,6 +1914,7 @@ impl LlamaEngine {
                 && gpu_layers.is_none_or(|n| n >= ALL_GPU_LAYERS)
                 && tuning.whole_on_gpu,
             overrides,
+            parallel: self.parallel_for(reference),
         };
         settings.tuning.prompt_cache = self.prompt_cache_for(reference, &settings);
         let settings = if self.needs_safe(reference) {
@@ -1863,9 +1944,10 @@ impl LlamaEngine {
             other => other?,
         };
         let api = server.api.clone();
+        let held = self.hold_for(other_app, server.settings.parallel);
         self.set_running(Some(&server));
         *guard = Some(server);
-        Ok((api, self.hold_server()))
+        Ok((api, held))
     }
 
     /// Whether [`Self::ensure_server`] with these arguments would reuse the
@@ -1890,6 +1972,7 @@ impl LlamaEngine {
                     tuning,
                     overrides,
                 )
+                && s.settings.parallel == self.parallel_for(reference)
                 && s.alive()
         })
     }
@@ -1970,6 +2053,11 @@ impl LlamaEngine {
         }
         tracing::info!(model = %reference, port, ?settings, device = ?device, ?flavor, "starting llama-server");
         let api = LlamaCppAdapter::new(format!("http://127.0.0.1:{port}")).with_api_key(key);
+        let api = if settings.parallel > 1 {
+            api.with_slot(0)
+        } else {
+            api
+        };
         let mut server = Server {
             child,
             model: reference.to_string(),
@@ -2214,7 +2302,12 @@ impl LlamaEngine {
         };
         let started = Instant::now();
         let saved = tokio::select! {
-            r = api.slot_file("save", name) => r.map_err(|e| e.to_string()),
+            r = api.slot_file("save", name) => match r {
+                // A full context shared with other programs may have
+                // emptied it: the file of before is worth more.
+                Ok(0) => Err("the cache is empty".to_string()),
+                r => r.map_err(|e| e.to_string()),
+            },
             () = &mut late => Err("took too long".to_string()),
         };
         let result = saved.and_then(|tokens| {
@@ -2401,7 +2494,8 @@ impl LlamaEngine {
         self.usage.touch();
     }
 
-    fn idle_for(&self) -> Duration {
+    /// Time since the last use of the engine.
+    pub fn idle_for(&self) -> Duration {
         self.usage
             .last
             .lock()
@@ -2412,6 +2506,34 @@ impl LlamaEngine {
     /// A request is using the server right now.
     pub fn busy(&self) -> bool {
         self.usage.busy()
+    }
+
+    /// Answers at the same time ("Respostas ao mesmo tempo", 1 to
+    /// [`MAX_PARALLEL`]): BURO's own requests keep the first slot, with the
+    /// conversation in its cache, and other programs share the others. They
+    /// all share one context. The next request loads the model again with it.
+    pub fn set_parallel(&self, parallel: u32) {
+        self.parallel.store(
+            parallel.clamp(1, MAX_PARALLEL),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    fn parallel_for(&self, reference: &str) -> u32 {
+        // Or the server started without it would never match a request.
+        if self.needs_safe(reference) {
+            return 1;
+        }
+        self.parallel.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn hold_for(&self, other_app: bool, parallel: u32) -> InUse {
+        if !other_app || parallel < 2 {
+            return self.hold_server();
+        }
+        let mut held = self.hold();
+        held.slot = Some(self.usage.take_slot(parallel));
+        held
     }
 
     /// [`Self::hold`] for a request to the chat server, which may replace
@@ -2437,6 +2559,7 @@ impl LlamaEngine {
         InUse {
             usage: self.usage.clone(),
             request: None,
+            slot: None,
         }
     }
 
@@ -2450,13 +2573,31 @@ impl LlamaEngine {
             return None;
         }
         let embed = self.stop_embedding_server().await;
+        self.free_chat_if_idle(idle, None).await.or(embed)
+    }
+
+    /// Frees `reference` alone (chat or embedding) when nothing used the
+    /// engine for `idle`: a program asked for less time than the person.
+    pub async fn free_if_idle(&self, reference: &str, idle: Duration) -> bool {
+        if self.usage.busy() || self.idle_for() < idle {
+            return false;
+        }
+        if self.embedding_model().as_deref() == Some(reference) {
+            self.stop_embedding_server_for(reference).await;
+            return true;
+        }
+        self.free_chat_if_idle(idle, Some(reference))
+            .await
+            .is_some()
+    }
+
+    async fn free_chat_if_idle(&self, idle: Duration, only: Option<&str>) -> Option<String> {
         let (api, model) = {
-            let Ok(g) = self.server.try_lock() else {
-                return embed;
-            };
-            let Some(s) = g.as_ref() else {
-                return embed;
-            };
+            let g = self.server.try_lock().ok()?;
+            let s = g.as_ref()?;
+            if only.is_some_and(|m| m != s.model) {
+                return None;
+            }
             (s.api.clone(), s.model.clone())
         };
         self.save_conversation(&api, SAVE_TIMEOUT).await;
@@ -4015,6 +4156,83 @@ mod tests {
         engine.stop_server().await;
         assert_eq!(asked(&mock, "save").await, 0);
         assert!(files(&engine).is_empty());
+    }
+
+    #[test]
+    fn several_answers_share_one_context() {
+        let args = |s: LaunchSettings| {
+            LlamaEngine::server_args("llamacpp:m/v", Path::new("m.gguf"), None, 1, "k", s, None)
+                .join(" ")
+        };
+        let one = LaunchSettings::basic(None, 8192);
+        assert!(args(one).contains("-np 1 "));
+        assert!(!args(one).contains("--kv-unified"));
+        let three = LaunchSettings { parallel: 3, ..one };
+        let a = args(three);
+        assert!(a.contains("-c 8192 -np 3 "), "{a}");
+        assert!(a.contains("--kv-unified --no-cache-idle-slots"), "{a}");
+        // A build that refuses the options answers one at a time.
+        assert_eq!(three.retry_after("unknown argument"), Some(one));
+    }
+
+    #[tokio::test]
+    async fn other_programs_leave_the_conversation_in_its_slot() {
+        let (_dir, engine, mock) = running(Duration::ZERO, 200).await;
+        let wait = Duration::ZERO;
+        let ask = || engine.ensure_server_for_app(M, None, None, wait);
+        // One slot: everybody uses it.
+        assert_eq!(ask().await.unwrap().1.slot(), None);
+
+        engine.set_parallel(3);
+        let settings = LaunchSettings {
+            parallel: 3,
+            ..LaunchSettings::basic(None, 8192)
+        };
+        start_fake(&engine, &mock, settings).await;
+        turn(&engine, "c1", 5000).await;
+        let (_, first) = ask().await.unwrap();
+        let (_, second) = ask().await.unwrap();
+        let (_, third) = ask().await.unwrap();
+        assert_eq!(
+            [first.slot(), second.slot(), third.slot()],
+            [Some(1), Some(2), Some(1)]
+        );
+        // BURO's own chat keeps the first.
+        let (_, own) = engine.ensure_server_held(M, None, None).await.unwrap();
+        assert_eq!(own.slot(), None);
+        drop((own, second));
+        assert_eq!(ask().await.unwrap().1.slot(), Some(2));
+        drop((first, third));
+
+        // The other programs did not count as a use of the conversation.
+        turn(&engine, "c1", 6000).await;
+        drop(ask().await.unwrap());
+        assert!(engine.save_if_idle(Duration::ZERO).await);
+        assert_eq!(files(&engine).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn another_model_is_told_to_wait() {
+        let (_dir, engine, _mock) = running(Duration::ZERO, 200).await;
+        let _answer = engine.hold_server();
+        let r = engine
+            .ensure_server_for_app("llamacpp:outro/v", None, None, Duration::ZERO)
+            .await;
+        assert!(matches!(r, Err(RuntimeError::Busy(_))));
+    }
+
+    #[tokio::test]
+    async fn a_model_is_freed_after_the_time_asked() {
+        let (_dir, engine, _mock) = running(Duration::ZERO, 200).await;
+        let zero = Duration::ZERO;
+        assert!(!engine.free_if_idle(M, Duration::from_secs(60)).await);
+        assert!(!engine.free_if_idle("llamacpp:outro/v", zero).await);
+        let answer = engine.hold_server();
+        assert!(!engine.free_if_idle(M, zero).await);
+        drop(answer);
+        assert!(engine.current_model().is_some());
+        assert!(engine.free_if_idle(M, zero).await);
+        assert!(engine.current_model().is_none());
     }
 
     #[tokio::test]

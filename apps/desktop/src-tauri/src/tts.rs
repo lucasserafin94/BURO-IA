@@ -3,6 +3,7 @@
 //! system's. The voice installs on first use like any model.
 
 use crate::error::{CmdResult, CommandError};
+use crate::speech::TempAudio;
 use crate::state::{AppState, RuntimeModel};
 use async_trait::async_trait;
 use buro_core::{Capability, RuntimeKind};
@@ -150,7 +151,7 @@ pub async fn synthesize_to_asset(
         .join(format!("voz-{}.wav", uuid::Uuid::new_v4().simple()));
     state
         .tts
-        .synthesize(&model_id, &variant_id, &spec, &spoken, &out)
+        .synthesize(&model_id, &variant_id, &spec, &spoken, 1.0, &out)
         .await?;
     let asset = state.store()?.add_asset(
         conversation_id,
@@ -159,6 +160,39 @@ pub async fn synthesize_to_asset(
         &out.display().to_string(),
     )?;
     Ok(asset.id)
+}
+
+/// The voices other programs may use, the person's choice first.
+pub(crate) fn voice_refs(state: &AppState) -> Vec<String> {
+    let mut out: Vec<String> = state
+        .installed_tts_models()
+        .into_iter()
+        .map(|m| m.model.name)
+        .collect();
+    if let Some(chosen) = state.settings().ok().and_then(|s| s.tts_voice) {
+        out.sort_by_key(|r| *r != chosen);
+    }
+    out
+}
+
+/// Speaks `text` for another program: the WAV's bytes, nothing kept.
+pub(crate) async fn synthesize_bytes(
+    state: &AppState,
+    reference: &str,
+    text: &str,
+    speed: f64,
+) -> CmdResult<Vec<u8>> {
+    let (model_id, variant_id, spec) = resolve(&state.registry, reference)?;
+    let spoken = speakable(text);
+    if spoken.is_empty() {
+        return Err(CommandError::invalid("Não há texto para falar."));
+    }
+    let out = TempAudio::new(state, "wav")?;
+    state
+        .tts
+        .synthesize(&model_id, &variant_id, &spec, &spoken, speed, out.path())
+        .await?;
+    Ok(tokio::fs::read(out.path()).await?)
 }
 
 #[derive(Serialize)]

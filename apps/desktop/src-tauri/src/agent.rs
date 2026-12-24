@@ -1305,8 +1305,8 @@ impl Round<'_> {
                 on_event: &on_event,
                 on_audit: &on_audit,
                 max_steps: DEFAULT_MAX_STEPS,
-                untrusted_input: false,
-                outside_orders: false,
+                untrusted_input: turn_options().outside != buro_agent::OutsideInput::None,
+                outside_orders: turn_options().outside == buro_agent::OutsideInput::Orders,
                 native_calls: self.cloud.is_some(),
                 keep_working: turn_options().keep_working,
             },
@@ -2027,7 +2027,7 @@ fn append_clock(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
 
@@ -2162,7 +2162,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    fn state(dir: &std::path::Path) -> AppState {
+    pub(crate) fn state(dir: &std::path::Path) -> AppState {
         let paths = crate::state::AppPaths {
             data_dir: dir.join("data"),
             log_dir: dir.join("logs"),

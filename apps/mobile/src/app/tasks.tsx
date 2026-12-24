@@ -94,7 +94,8 @@ function detail(task: TaskView): string {
     task.schedule.kind === 'once';
   if (!task.enabled && !once) parts.push('pausada');
   else if (!task.enabled && !endedEarly) parts.push(task.lastRun ? 'concluída' : 'pausada');
-  else if (task.nextRun) parts.push(`próxima: ${when(task.nextRun)}`);
+  else if (task.folderMissing) parts.push('não encontro a pasta agora');
+  else if (!task.watching && task.nextRun) parts.push(`próxima: ${when(task.nextRun)}`);
   if (task.runCount) parts.push(`rodou ${task.runCount}×`);
   if (task.lastStatus === 'executando') parts.push('rodando agora');
   else if (task.lastStatus === 'na fila') parts.push('na fila');

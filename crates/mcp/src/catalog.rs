@@ -165,10 +165,7 @@ impl Launch {
                 }
             }
             Launch::Http { url } => {
-                let ok = url.starts_with("https://")
-                    || url.starts_with("http://127.0.0.1")
-                    || url.starts_with("http://localhost");
-                if !ok || url.len() > 2000 || url.chars().any(|c| c.is_whitespace()) {
+                if !allowed_url(url) || url.len() > 2000 || url.chars().any(|c| c.is_whitespace()) {
                     return bad("o endereço precisa começar com https://");
                 }
             }
@@ -269,6 +266,24 @@ pub enum SecretTarget {
     Env { name: String },
     /// `Authorization: Bearer …` of an HTTP server.
     Bearer,
+}
+
+impl SecretSpec {
+    /// Whether the server may work without it. The label says so, which is
+    /// what the person reads and what `servers.json` already keeps.
+    pub fn is_optional(&self) -> bool {
+        self.label.contains("opcional")
+    }
+}
+
+/// `https://`, or plain HTTP to this computer. The host is compared whole:
+/// `http://127.0.0.1.example.com` is another computer.
+fn allowed_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| match u.scheme() {
+        "https" => u.host_str().is_some(),
+        "http" => matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    })
 }
 
 impl Catalog {

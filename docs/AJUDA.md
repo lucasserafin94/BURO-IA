@@ -81,6 +81,11 @@ Servidores MCP dão ao agente novas ferramentas (um banco de dados, uma pasta, o
 Há o Catálogo verificado e Meus servidores; use Adicionar servidor para um servidor fora do
 catálogo. Cada ação passa pelas mesmas permissões do agente.
 
+Se um servidor remoto (HTTP) pede uma conta, use **Entrar pelo navegador**: o BURO abre a página de
+login do próprio servidor e você entra lá; a sua senha não passa pelo BURO. O login fica no cofre do
+sistema e **Sair** o apaga deste computador. Precisa da internet ligada. Alguns servidores não
+aceitam esse login: nesse caso, crie um token na página deles e cole no campo do token.
+
 ## Configurações → Memória
 
 Fatos que você pediu para o BURO lembrar em todas as conversas. Na conversa, diga "lembre que…"

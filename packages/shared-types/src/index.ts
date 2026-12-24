@@ -1082,6 +1082,8 @@ export interface McpServerStatus {
   state: McpServerState;
   message: string | null;
   tools: number;
+  /** The server answered that the person must sign in. */
+  needsLogin: boolean;
 }
 
 export interface McpToolView {
@@ -1116,6 +1118,8 @@ export interface McpServerView {
   status: McpServerStatus;
   params: { key: string; label: string; value: string }[];
   secrets: { key: string; label: string; helpUrl: string; set: boolean }[];
+  /** `null`: a server without login by the browser. */
+  login: { signedIn: boolean } | null;
   tools: McpToolView[];
 }
 

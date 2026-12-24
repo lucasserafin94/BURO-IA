@@ -118,6 +118,66 @@ function SecretField({ server, secret }: { server: McpServerView; secret: McpSer
   );
 }
 
+/** "Entrar pelo navegador": the server's own sign-in page, in the system browser. */
+function LoginRow({ server, signedIn }: { server: McpServerView; signedIn: boolean }) {
+  const set = useSet();
+  const login = useMutation({ mutationFn: () => api.mcpLogin(server.id), onSuccess: set });
+  const cancel = useMutation({ mutationFn: api.mcpLoginCancel });
+  const logout = useMutation({ mutationFn: () => api.mcpLogout(server.id), onSuccess: set });
+  const err = login.error ?? cancel.error ?? logout.error;
+  return (
+    <div className="mcp-secret">
+      {login.isPending ? (
+        <>
+          <div className="small" role="status">
+            Esperando você entrar no navegador…
+          </div>
+          <button type="button" className="ghost-btn small" onClick={() => cancel.mutate()}>
+            Cancelar
+          </button>
+        </>
+      ) : signedIn ? (
+        <>
+          <div className="small">Você entrou pelo navegador. O login está no cofre do sistema.</div>
+          <button
+            type="button"
+            className="ghost-btn small"
+            disabled={logout.isPending}
+            onClick={() => {
+              login.reset();
+              logout.mutate();
+            }}
+          >
+            Sair
+          </button>
+        </>
+      ) : (
+        <>
+          <div className="field-help">
+            Se este servidor pede uma conta, o BURO abre a página dele no seu navegador. A sua senha não passa pelo
+            BURO.
+          </div>
+          <button
+            type="button"
+            className={`${server.status.needsLogin ? 'primary-btn' : 'ghost-btn'} small`}
+            onClick={() => {
+              logout.reset();
+              login.mutate();
+            }}
+          >
+            Entrar pelo navegador
+          </button>
+        </>
+      )}
+      {err && (
+        <div className="error-text small" role="alert">
+          {errorMessage(err)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ToolRow({ server, tool }: { server: McpServerView; tool: McpServerView['tools'][number] }) {
   const set = useSet();
   const change = useMutation({
@@ -209,7 +269,7 @@ function ServerCard({ s }: { s: McpServerView }) {
             className="icon-btn"
             aria-label={`Remover ${s.name}`}
             onClick={() => {
-              if (window.confirm(`Remover ${s.name}? O pacote instalado e o token guardado serão apagados.`))
+              if (window.confirm(`Remover ${s.name}? O pacote instalado e o token ou login guardado serão apagados.`))
                 remove.mutate();
             }}
           >
@@ -225,9 +285,8 @@ function ServerCard({ s }: { s: McpServerView }) {
           </label>
         </div>
       </div>
-      {s.secrets.map((x) => (
-        <SecretField key={x.key} server={s} secret={x} />
-      ))}
+      {s.login && <LoginRow server={s} signedIn={s.login.signedIn} />}
+      {!s.login?.signedIn && s.secrets.map((x) => <SecretField key={x.key} server={s} secret={x} />)}
       <label className="toggle-row">
         <input type="checkbox" checked={s.allowReads} onChange={(e) => reads.mutate(e.target.checked)} />
         <span>

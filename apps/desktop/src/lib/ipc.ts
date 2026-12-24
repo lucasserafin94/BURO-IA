@@ -319,6 +319,9 @@ export const api = {
   mcpSetToolPolicy: (id: string, tool: string, policy: McpToolPolicy) =>
     invoke<McpOverview>('mcp_set_tool_policy', { id, tool, policy }),
   mcpSetSecret: (id: string, key: string, value: string) => invoke<McpOverview>('mcp_set_secret', { id, key, value }),
+  mcpLogin: (id: string) => invoke<McpOverview>('mcp_login', { id }),
+  mcpLoginCancel: () => invoke<boolean>('mcp_login_cancel'),
+  mcpLogout: (id: string) => invoke<McpOverview>('mcp_logout', { id }),
   mcpRemove: (id: string) => invoke<McpOverview>('mcp_remove', { id }),
   listMemories: () => invoke<Memory[]>('list_memories'),
   addMemory: (content: string) => invoke<Memory>('add_memory', { content }),

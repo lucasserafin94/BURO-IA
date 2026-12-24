@@ -112,6 +112,12 @@ impl ServerConfig {
         Ok(())
     }
 
+    /// Whether the person may sign in to it by the browser: a remote server
+    /// that does not require a token of its own.
+    pub fn can_login(&self) -> bool {
+        self.launch.is_http() && self.secrets.iter().all(SecretSpec::is_optional)
+    }
+
     /// Prefix of the PermissionsEngine targets of this server's tools.
     pub fn target_prefix(&self) -> String {
         format!("mcp:{}/", self.id)

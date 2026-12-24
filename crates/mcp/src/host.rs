@@ -5,11 +5,13 @@
 //!   "kill on close": when BURO exits (even killed by the Task Manager) the
 //!   server and everything it started die with it.
 //! - HTTP servers only connect while BURO's internet is on; the bearer
-//!   token comes from the system vault through [`StartOptions`].
+//!   token or the login comes from the system vault through
+//!   [`StartOptions`].
 //! - Every call has a timeout and stops when the agent is cancelled.
 
 use crate::catalog::{fill_args, Launch, SecretTarget};
 use crate::config::ServerConfig;
+use crate::login::{asks_to_sign_in, signed_client, LoginStore};
 use crate::runtime::{python_link_failed, RuntimeKind, Runtimes};
 use crate::{McpError, McpResult};
 use rmcp::model::{CallToolRequestParams, CallToolResult, Tool as ToolDef};
@@ -49,6 +51,8 @@ pub struct ServerStatus {
     /// Error or progress line, in plain words.
     pub message: Option<String>,
     pub tools: usize,
+    /// It answered that the person must sign in.
+    pub needs_login: bool,
 }
 
 impl Default for ServerStatus {
@@ -57,6 +61,7 @@ impl Default for ServerStatus {
             state: ServerState::Stopped,
             message: None,
             tools: 0,
+            needs_login: false,
         }
     }
 }
@@ -67,12 +72,16 @@ pub struct StartOptions {
     /// Values of the server's secrets (by `SecretSpec::key`), read from the
     /// system vault by the app. Never logged.
     pub secrets: HashMap<String, String>,
+    /// Where the login by the browser is kept, for servers that have one.
+    pub login: Option<LoginStore>,
     pub internet_on: bool,
 }
 
 struct Connection {
     service: RunningService<RoleClient, ()>,
     tools: Vec<ToolDef>,
+    /// The person can sign in to it by the browser.
+    can_login: bool,
 }
 
 pub struct McpHost {
@@ -116,9 +125,36 @@ impl McpHost {
                     state,
                     message,
                     tools,
+                    needs_login: false,
                 },
             );
         }
+    }
+
+    /// Marks a server the person must sign in to.
+    fn set_needs_login(&self, id: &str) {
+        self.set_status(
+            id,
+            ServerState::Failed,
+            Some(McpError::LoginNeeded.to_string()),
+            0,
+        );
+        if let Ok(mut s) = self.status.lock() {
+            if let Some(s) = s.get_mut(id) {
+                s.needs_login = true;
+            }
+        }
+    }
+
+    /// Shows "Conectando…" from the moment a start is asked for, before the
+    /// task that does it runs.
+    pub fn mark_starting(&self, id: &str) {
+        self.set_status(id, ServerState::Starting, None, 0);
+    }
+
+    /// A start that ended without reaching the server.
+    pub fn mark_failed(&self, id: &str, message: String) {
+        self.set_status(id, ServerState::Failed, Some(message), 0);
     }
 
     fn server_dir(&self, id: &str) -> PathBuf {
@@ -310,6 +346,7 @@ impl McpHost {
         let res = self.start_inner(cfg, &opts).await;
         match &res {
             Ok(tools) => self.set_status(&cfg.id, ServerState::Running, None, tools.len()),
+            Err(McpError::LoginNeeded) => self.set_needs_login(&cfg.id),
             Err(e) => {
                 let tail = self.stderr_tail(&cfg.id);
                 let msg = if tail.is_empty() {
@@ -332,7 +369,7 @@ impl McpHost {
         if cfg.needs_internet && !opts.internet_on {
             return Err(McpError::InternetOff);
         }
-        for s in &cfg.secrets {
+        for s in cfg.secrets.iter().filter(|s| !s.is_optional()) {
             if opts.secrets.get(&s.key).is_none_or(|v| v.trim().is_empty()) {
                 return Err(McpError::MissingSecret(s.label.clone()));
             }
@@ -350,15 +387,38 @@ impl McpHost {
                     .iter()
                     .find(|s| s.target == SecretTarget::Bearer)
                     .and_then(|s| opts.secrets.get(&s.key))
-                    .cloned();
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty());
                 let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
-                if let Some(t) = token {
-                    config = config.auth_header(t.trim().to_string());
-                }
-                let transport = StreamableHttpClientTransport::from_config(config);
-                timed(START_TIMEOUT, ().serve(transport))
-                    .await?
-                    .map_err(|e| McpError::Start(e.to_string()))?
+                // The login, when there is one; otherwise the token.
+                let signed = match opts.login.clone().filter(|_| cfg.can_login()) {
+                    Some(store) => signed_client(url, store)
+                        .await
+                        .map_err(|e| McpError::Start(e.to_string()))?,
+                    None => None,
+                };
+                let started = match signed {
+                    Some(client) => {
+                        let t = StreamableHttpClientTransport::with_client(client, config);
+                        timed(START_TIMEOUT, ().serve(t)).await?
+                    }
+                    None => {
+                        if let Some(t) = token {
+                            config = config.auth_header(t.to_string());
+                        }
+                        let t = StreamableHttpClientTransport::from_config(config);
+                        timed(START_TIMEOUT, ().serve(t)).await?
+                    }
+                };
+                started.map_err(|e| {
+                    if !e.is_authorization_required() {
+                        McpError::Start(e.to_string())
+                    } else if cfg.can_login() {
+                        McpError::LoginNeeded
+                    } else {
+                        McpError::Start("o servidor recusou o token".into())
+                    }
+                })?
             }
             _ => {
                 let (program, args) = self.command_line(cfg)?;
@@ -393,6 +453,7 @@ impl McpHost {
             Arc::new(Connection {
                 service,
                 tools: tools.clone(),
+                can_login: cfg.can_login(),
             }),
         );
         Ok(tools)
@@ -530,6 +591,13 @@ impl McpHost {
             _ = cancel.cancelled() => Err(McpError::Cancelled),
             r = tokio::time::timeout(timeout, conn.service.peer().call_tool(params)) => match r {
                 Err(_) => Err(McpError::Timeout),
+                Ok(Err(e)) if conn.can_login && asks_to_sign_in(&e) => {
+                    // The login ended (revoked, or it could not be renewed).
+                    self.conns.write().await.remove(id);
+                    conn.service.cancellation_token().cancel();
+                    self.set_needs_login(id);
+                    Err(McpError::LoginNeeded)
+                }
                 Ok(Err(e)) => Err(McpError::Call(e.to_string())),
                 Ok(Ok(res)) => Ok(res),
             },
@@ -553,6 +621,7 @@ impl McpHost {
             Arc::new(Connection {
                 service,
                 tools: tools.clone(),
+                can_login: false,
             }),
         );
         self.set_status(id, ServerState::Running, None, tools.len());

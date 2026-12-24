@@ -486,6 +486,14 @@ Um servidor MCP é código de terceiros que o agente pode acionar. Controles:
 - **HTTP só com internet ligada**, só `https://` (ou loopback), token Bearer lido do cofre do
   sistema na hora de conectar. Servidores stdio que falam com a internet (Notion) também são
   marcados `needsInternet` e não iniciam com a internet desligada.
+- **Login pelo navegador (OAuth)**, `crates/mcp/src/login.rs`: a senha é digitada na página do
+  servidor, nunca no BURO. A página, a troca do código e o cadastro só valem em `https://` (ou neste
+  computador, para um servidor deste computador): um servidor não consegue fazer o BURO abrir um
+  arquivo ou outro programa. A resposta volta para uma porta local de uso único, num caminho
+  aleatório, e só vale com o `state` e o emissor daquele pedido. O login é guardado com o endereço
+  que o deu e nunca é enviado a outro. Fica no cofre do sistema (`mcp-login:<servidor>`), é apagado
+  ao sair ou remover o servidor, e nem o código nem os tokens vão para o log ou para mensagens de
+  erro. Sair apaga o login deste computador; não o cancela no servidor.
 - **Tokens no cofre do sistema** (`mcp:<servidor>:<campo>`), nunca em `servers.json`, nunca no
   log; removidos junto com o servidor. A saída de erro dos servidores fica só em memória (as
   últimas linhas, para a mensagem de erro).
